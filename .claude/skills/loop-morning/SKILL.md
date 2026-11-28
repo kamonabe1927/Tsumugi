@@ -30,7 +30,7 @@ description: Tsumugi 開発ループの「朝の点検」（毎朝 1 回の定�
 
 ## 3. 整合点検（手順書 §12）
 
-手順書 §12.1 の 1〜5（5 は月曜だけ）を点検し、§12.2 のとおり `loop:drift` issue に記録する。輪番の精読は、`loop:drift` issue の最後の点検コメントにある「次は <spec>」から読む（無ければ最後に閉じた `loop:drift` issue、それも無ければファイル名順の先頭）。
+手順書 §12.1 の 1〜6（5 は月曜だけ。6 は変わるシードの頑健性テストで、`TSUMUGI_FUZZ_SEED=<JST の YYYYMMDD> cargo test --test random_input_robustness` を 1 回走らせ、失敗は `D-N` に書く）を点検し、§12.2 のとおり `loop:drift` issue に記録する。輪番の精読は、`loop:drift` issue の最後の点検コメントにある「次は <spec>」から読む（無ければ最後に閉じた `loop:drift` issue、それも無ければファイル名順の先頭）。
 判断が要るずれは、手順書 §7.2 の形で選択肢を issue に書く（決めるのは進行の回の判断役）。
 
 手順書 §6.3 の試行のあいだは次も行う。
