@@ -1785,6 +1785,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "robustness-seed-a 実装スライス（頑健性テストのシードを環境変数で渡せるようにし、生成器を広げる）" }
 acceptance = ["RSD-AT-01..05"]
+design_pr  = 567
 order      = 137
 
 [[slice]]
@@ -1794,6 +1795,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "embed-host-example 実装スライス（Rust の host から組み込む例を `examples/` に置き、`cargo test` で動かす）" }
 acceptance = ["EHX-AT-01..04"]
+design_pr  = 567
 order      = 138
 
 # 見積もり: fuel・budget の各カウンタ・heap の軸の比較、監査付き実行・REPL の入力の列を頑健性テストに足す（verification-release-operations の
