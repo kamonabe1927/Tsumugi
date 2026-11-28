@@ -1031,6 +1031,8 @@ enum KnownFailure {
     /// 片方だけが panic する
     PanicTree,
     PanicVm,
+    /// 両方が panic する（lexer・parser・linker は共有なので、パースの panic はこの形）
+    PanicBoth,
 }
 
 /// 回帰ケースの期待。
@@ -1073,7 +1075,8 @@ fn judge_regression(
         Expect::KnownFailure(known) => {
             let matches = match (known, &actual) {
                 (KnownFailure::PanicTree, Verdict::PanicTree)
-                | (KnownFailure::PanicVm, Verdict::PanicVm) => true,
+                | (KnownFailure::PanicVm, Verdict::PanicVm)
+                | (KnownFailure::PanicBoth, Verdict::PanicBoth) => true,
                 (KnownFailure::Diverge { tree: t, vm: v }, Verdict::Diverge) => {
                     let (Ok(tree), Ok(vm)) = (tree, vm) else {
                         return Err(format!("{label}: 内部の不整合"));
@@ -1158,6 +1161,11 @@ fn regression_judging_fails_when_a_known_failure_is_fixed() {
         )
         .is_ok()
     );
+    // 両方が panic する形の通過と、直ったら落ちること。
+    let both = Expect::KnownFailure(KnownFailure::PanicBoth);
+    assert!(judge_regression("x", &both, &panicked(), &panicked()).is_ok());
+    assert!(judge_regression("x", &both, &done("a"), &done("a")).is_err());
+    assert!(judge_regression("x", &both, &panicked(), &done("a")).is_err());
     // 一致するようになったら落ちる。
     assert!(judge_regression("x", &diverge, &done("a"), &done("a")).is_err());
     assert!(

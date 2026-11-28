@@ -40,7 +40,7 @@ D-99・D-100 で capability-model に合わせた）。
 | `tsumugi --version` の stdout が目標の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)` でなく、`tsumugi <package-version>` だけである（`src/main.rs` の `CliOutcome::Version` の分岐が `CARGO_PKG_VERSION` だけを出す） | §7.1 | — |
 | `FilesystemModuleResolver` の resolve の契約を確かめる unit test（`src/capability.rs` の C6-b の節）は、空 root・重複 mount の 2 件を除き `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する） | §4.1.1 | capability-model C6-b |
 | release workflow・release artifact・GitHub Release が無い（リポジトリに release 用の workflow が無い） | §7・§8・§17 VRO-AT-10/11 | — |
-| `tests/random_input_robustness.rs` は fuel・budget の各カウンタ・heap の軸の比較、監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列、host function の呼び出しを含まない（VM パリティのフェーズが終わるまで入れない範囲）。変わるシードでの実行は朝の点検（手順書 §12.1 の 6）だけで、CI は固定シードのまま | §5.4 | —（未実装範囲。robustness-seed-b で足す） |
+| `tests/random_input_robustness.rs` は fuel・budget の各カウンタ・heap の軸の比較、監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列、host function の呼び出しを含まない（VM パリティのフェーズが終わるまで入れない範囲） | §5.4 | —（未実装範囲。robustness-seed-b で足す） |
 | fuzz target と stress・資源制約・failure injection の test 階層が無い（リポジトリに `fuzz/` が無い）。`ci.yml` に `fuzz-smoke` job も無い | §4.1・§5・§17 VRO-AT-04/05 | — |
 | OCI image が無い（`Dockerfile` が無い） | §9・§17 VRO-AT-12 | — |
 | Kubernetes の参照用 Job・NetworkPolicy が無い（`deploy/` が無い。§1.1 のとおり image の公開前には作らない） | §10・§11・§17 VRO-AT-13/14 | — |
