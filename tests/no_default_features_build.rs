@@ -47,3 +47,10 @@ fn ndf_at_02_tsumugi_bin_declares_required_features() {
     let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     assert!(toml.contains("required-features = [\"unstable-bytecode\"]"));
 }
+
+/// EHX-AT-03（後半）: 組み込みの例 `examples/embed_host.rs` が `--no-default-features` で build できる
+/// （low-level module に頼らないことの確かめ。embed-host-example）。
+#[test]
+fn ehx_at_03_embed_host_example_builds_without_default_features() {
+    run_cargo(&["build", "--example", "embed_host"]);
+}
