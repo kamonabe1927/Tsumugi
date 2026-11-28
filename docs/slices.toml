@@ -1781,11 +1781,12 @@ order      = 136
 [[slice]]
 id         = "robustness-seed-a"
 title      = "頑健性テスト（tests/random_input_robustness.rs）のシードを TSUMUGI_FUZZ_SEED で渡せるようにし、生成器の builtin・closure の形と回帰ケースの置き場を足す（verification-release-operations §5.4、issue #548）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "robustness-seed-a 実装スライス（頑健性テストのシードを環境変数で渡せるようにし、生成器を広げる）" }
 acceptance = ["RSD-AT-01..05"]
 design_pr  = 567
+impl_pr    = 568
 order      = 137
 
 [[slice]]
