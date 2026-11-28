@@ -42,6 +42,7 @@ REPL の budget の行は fix-repl-submission-budget（PR #497）で削除した
 | `EngineConfig`（`src/embedding.rs`）が目標の `backend`・`language_revision` に加えて pub field の `audit_sink`・`audit_slice_fuel` を持ち、`EngineBuilder::audit_slice_fuel` が `#[doc(hidden)]` なしで公開されている。目標は §3 のとおり `EngineConfig` は 2 field だけで、`audit_sink` は builder に置き、`audit_slice_fuel` は embedder 向けの契約にしない（[実行予算・協調実行仕様](execution-control.md) のテスト専用フックの項は「テスト専用の内部 surface」とする）。fix スライス fix-engine-config-audit-fields で直す。loop:drift #429 D-133 | §3 | A-1（`audit_sink`）、D3（`audit_slice_fuel`） |
 | CLI の REPL（`src/main.rs`、tree・VM の両 REPL loop が使う）は、継続入力の判定（`is_incomplete`）で `Lexer` を、EOF の診断（`finish_repl_at_eof`）で `Lexer`・`Parser` を直接呼ぶ。目標は §12 の「parser/compiler/evaluator/VMを直接呼ばない」。fix スライス fix-cli-repl-compile-diagnostics で、EOF の診断を `Engine::compile` の `CompileErrors` から出すようにする（継続判定のトークン走査を許すかはその設計で決める）。loop:drift #429 D-134 | §12 | E7（tree REPL の Engine API 統合） |
 | `HostErrorCode::new`（`src/embedding.rs`）は NUL を含まない文字種の違反（`"A"`・`"1a"`）にも `ConfigError::IdentifierContainsNul` を返す。目標は §8 のとおり `ConfigError::InvalidDescriptor { field: "host_error_code", code: "invalid_identifier" }`。fix スライス fix-host-error-code-invalid-descriptor で直す。loop:drift #352 D-68 | §3・§8 | 既存の挙動（loop:drift #352 D-68 で確認） |
+| `examples/` に Rust の host から Tsumugi を組み込む public example が無い（`examples/` は `.tsg` の 3 本だけで、`Cargo.toml` に `[[example]]` も無い）。EMB-AT-01 の「importなしpublic exampleがlow-level moduleなしでcompile→link→runできる」を確かめる例とテストが無い | §15 EMB-AT-01 | —（未実装範囲。embed-host-example で作る） |
 
 ## 1. 目的と規範範囲
 
@@ -1183,6 +1184,41 @@ VM REPL を含めるかは、判断役が選択（PR #496）の Q1=A・Q2=A に�
     fix-execution-budget-usage-fresh に残す）は、スライスの境界を変えずに済むが、そのスライスが済むまで CLI の REPL の予算超過の観測が engine ごとに分かれ
     test の期待値も engine 別になる。差は逸脱一覧で追えるのでマニフェストに反するとまでは見ないが、いま揃っている tree・VM の REPL の観測を新たにずらすことになり、
     原則 5 に照らして A に劣る。
+
+### embed-host-example 実装スライス（Rust の host から組み込む例を `examples/` に置き、`cargo test` で動かす）
+
+issue #548 を受け入れて足した（依頼の 3）。依頼の 1・2 は[検証・リリース・運用設計](verification-release-operations.md)の robustness-seed-a に置く。
+EMB-AT-01 は「importなしpublic exampleがlow-level moduleなしでcompile→link→runできる」で、本スライスの例がその public example になる。
+
+- **実装範囲**:
+  1. `examples/embed_host.rs` を足す。crate root で公開された型だけ（`tsumugi::EngineBuilder`・`EmbeddingEngine`・`EmbeddingRequest`・`EmbeddingContext`・`CapabilitySet`・`Output`・
+     `HostFunctionRegistry`・`BudgetConfig`・`InMemoryAuditSink` など。`tsumugi::eval`・`tsumugi::vm`・`tsumugi::compiler` などの low-level module と `unstable-bytecode` の feature に頼らない）で、次を順に行う。
+     - `EngineBuilder` で `Backend::TreeWalk` の engine を作る（VM は host function を受け付けない。本書の逸脱一覧の `HostFunctionsWithExperimentalBackend` の行）
+     - host function を 1 つ登録する（引数の数・cost・audit の値の扱いを descriptor に書く。外部に作用しない純粋な関数にする）
+     - audit sink（`InMemoryAuditSink`）を付ける
+     - capability は stdout（メモリへ書き込む `Output` の実装）だけを grant する。`import` は使わない
+     - 有限の `BudgetConfig` と deadline clock で `ExecutionRequest` を作り、`compile`→`link`→`run_audited`（または `run`）で実行する
+     - script は host function を呼んで結果を `print` する。もう 1 本、fuel が足りずに `BudgetExceeded` で止まる script を同じ engine で流す
+     - `main` は stdout・outcome・監査 event の種類の列を表示する。この処理は `pub fn run_example() -> <結果の型>` の形で `main` から切り分ける
+  2. `cargo test --all-features --locked`（CI と同じ）でこの例を動かし、結果を確かめるテストを足す（`tests/embed_host_example.rs` から例のファイルを取り込む形か、`Cargo.toml` の `[[example]]` の `test = true` の形かは実装で選び、PR 本文の「仕様外で判断した点」に書く）。
+  3. `--no-default-features` で例が build できることを確かめる（low-level module に頼らないことの確かめ。既存の `tests/no_default_features_build.rs` の検査に例を足すか、実装 PR で手元で確かめて本文に書く）。
+  4. Phase の完了 gate との結びつき: 例のテストを EMB-AT-01 を満たすテストにする。`docs/phase-gates.toml`（[検証・リリース・運用設計](verification-release-operations.md) §19）が main にあり、EMB-AT-01 の行があれば、
+     その行の `tests` に足し、`open` に本スライスの id があれば外す（[ドキュメント運用ガイド](documentation-guide.md)「実装スライスの運用」の ready → done の行）。
+     一覧がまだ無ければ（phase-gates-a は issue #560 で `blocked`）、一覧は作らず、phase-gates-a が EMB-AT-01 の行を作るときにこのテストを紐づける材料として PR 本文にテスト名を書く。
+  5. done にする PR で本書の逸脱一覧の EMB-AT-01 の public example の行を消す。
+- **範囲外**: VM backend での例（host function を受け付けない）。import・resolver・filesystem・環境変数など stdout 以外の capability。協調実行（`ExecutionHandle` の poll・pause・resume）。
+  README・`docs/` への使い方の文章（例のファイルの冒頭のコメントに手順を書くだけにする）。`docs/phase-gates.toml` を新しく作ること（phase-gates-a の範囲）。
+- **受入基準（embed-host-example）**:
+  - **EHX-AT-01**（例が動く）: `cargo test` が例を動かし、host function の結果を含む stdout・`Completed` の outcome・監査 event の種類の列（`ExecutionStarted` で始まり `Terminal` で終わる）が、
+    固定の期待と一致する。登録した host function の呼び出しの event が出るかは今の実装のまま固定し、出ないことは期待に書かない（host boundary の監査は audit-host-boundary-scope の範囲）。確かめ方: 足すテスト。
+  - **EHX-AT-02**（budget）: 同じ engine で流す fuel の足りない script が `BudgetExceeded` で止まり、host process は続き、その後の run も動く。確かめ方: 足すテスト。
+  - **EHX-AT-03**（low-level module なし）: 例が crate root の公開型だけを使い、`--no-default-features` で build できる。確かめ方: 実装範囲の 3。
+  - **EHX-AT-04**（EMB-AT-01）: 例のテストが EMB-AT-01 を満たすテストとして、`docs/phase-gates.toml` の行か（一覧があるとき）、実装 PR の本文（一覧がまだ無いとき）に挙がる。確かめ方: レビュー役が見る。
+- **想定の変更規模**: `src/` の差分は 0 行。`examples/embed_host.rs` +120〜200 行、テスト +60〜120 行。触る仕組みは埋め込み API の利用例 1 つ、受入基準は 4 項目で、
+  [開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない（VM は host function を受け付けず、例は tree の engine だけを使う）。
+- **触る trust boundary と脅威**: B2（認可境界）・B3（native code 境界）・B5（情報流出境界）を、公開 API の正しい使い方の例として通る。実行時の挙動は変えない。
+  例は stdout だけを明示に grant し（TM-001 の ambient 権限を持たない。CAP-AT の既存の受入試験のまま）、host function は外部に作用しない純粋な関数にする。
+  監査 event に載せる値は descriptor の audit の値の扱いに従う（R-1 の既存の redaction の受入試験のまま）。この例のために受入基準を増やさない。
 
 ## 15. 受入基準
 

@@ -40,6 +40,7 @@ D-99・D-100 で capability-model に合わせた）。
 | `tsumugi --version` の stdout が目標の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)` でなく、`tsumugi <package-version>` だけである（`src/main.rs` の `CliOutcome::Version` の分岐が `CARGO_PKG_VERSION` だけを出す） | §7.1 | — |
 | `FilesystemModuleResolver` の resolve の契約を確かめる unit test（`src/capability.rs` の C6-b の節）は、空 root・重複 mount の 2 件を除き `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する） | §4.1.1 | capability-model C6-b |
 | release workflow・release artifact・GitHub Release が無い（リポジトリに release 用の workflow が無い） | §7・§8・§17 VRO-AT-10/11 | — |
+| `tests/random_input_robustness.rs` は固定シードだけで走り、環境変数 `TSUMUGI_FUZZ_SEED` でシードを渡せない。生成器の builtin の表（`PURE_BUILTINS`）に、builtin registry で `PureCore` の `lower`・`starts_with`・`ends_with`・`ceil`・`format_time`・`path_join` が無く、capability の要る builtin の表（`DENIED_CALLS`）にも `exit`・`append_file`・`read_lines` などが無い（registry との突き合わせも無い）。closure を返す関数・外側の変数を capture したまま後で呼ぶ closure・List や Dict に入れた関数値の呼び出しを作らない。見つかった失敗を残す回帰ケースの置き場も無い | §5.4 | —（未実装範囲。robustness-seed-a で作る） |
 | fuzz target と stress・資源制約・failure injection の test 階層が無い（リポジトリに `fuzz/` が無い）。`ci.yml` に `fuzz-smoke` job も無い | §4.1・§5・§17 VRO-AT-04/05 | — |
 | OCI image が無い（`Dockerfile` が無い） | §9・§17 VRO-AT-12 | — |
 | Kubernetes の参照用 Job・NetworkPolicy が無い（`deploy/` が無い。§1.1 のとおり image の公開前には作らない） | §10・§11・§17 VRO-AT-13/14 | — |
@@ -292,6 +293,28 @@ wall-clockに敏感なstressは通常のunit testへ混在させない。決定�
 4. `fuzz/artifacts/<target>/<UTC日付>-<commit SHA>/`をCI artifactとして保存する。
 5. 修正時は最小入力をcorpusへ加え、可能ならunit/golden/defensive testにも昇格する。
 6. secret混入scan後だけartifactを共有する。外部へ自動公開しない。
+
+### 5.4 依存を足さない頑健性テスト（`tests/random_input_robustness.rs`）
+
+issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target とは別に、依存 crate を足さない自前の乱数（xorshift64）で入力を作る
+頑健性テストを `cargo test` の中に持つ。§5.2 を置き換えるものではない（`fuzz/` の target・corpus・minimize は §5.2 のまま目標に残る）。
+読む検査（設計・レビュー・審査・判断・事後点検）が同じ系統のモデルに閉じていても、実行で判定する検査は外から確かめられる、というのが置く理由である。
+
+- **確かめること**: lexer・parser・compiler・評価器・VM のどこでも panic しない（[脅威モデル](threat-model.md) TM-AT-07・TM-AT-15）。fuel の上限の中で止まる。
+  tree と VM で、パースの成否・実行の成否・error の kind・message・line・stdout が一致する（TM-AT-17。tree が規範で、差は VM 側の問題として扱う）。
+- **入力**: 文法どおりのプログラム（生成器）、token の列、`tests/fixtures/*.tsg` の変異の 3 種類。capability は stdout（メモリへの書き込み）だけを grant し、
+  `import` を含む入力は使わない（外部への作用を避ける）。
+- **生成器の範囲**: [開発ループ手順書](loop-runbook.md) §6.7 の差分テスト（`tests/vm_parity.rs`）で tree と VM の値・error・出力の差が無い範囲を入れる。
+  `tests/vm_parity.rs` の既知の差分一覧の項目と、tree と VM の差・host の abort が逸脱一覧に載っていて直すスライスが `done` でない範囲は、そのスライスが `done` になるまで入れない
+  （入れると、直していない既知の差で CI が落ちるため）。比べる軸は上の「確かめること」の軸で、fuel・budget の各カウンタ・heap は比べない（§6.7 の差分テストが持つ）。
+- **シード**: 環境変数 `TSUMUGI_FUZZ_SEED` が無いときは、テストごとの固定シードで走る（CI の結果は毎回同じ）。あるときは、その値（10 進の `u64`、または `0x` で始まる 16 進）を
+  元のシードにし、テストごとの固定の定数と排他的論理和を取ったものを各テストのシードにする。値が読めないときは固定シードに戻さず、テストを失敗させて理由を出す
+  （渡したつもりのシードで走らなかったことを見落とさないため）。失敗のメッセージには、元のシード・テスト名・ケース番号・入力を出す。
+  CI で毎回違うシードを使わない理由: 見つかった失敗が無関係な PR の CI を落としてループが止まり、同じ PR が通ったり落ちたりする。
+- **変わるシードで走らせる場所**: 朝の点検（[開発ループ手順書](loop-runbook.md) §12.1）で、その日の日付（JST の `YYYYMMDD` の 10 進）を `TSUMUGI_FUZZ_SEED` に渡して 1 回走らせる。
+  失敗は `loop:drift` の `D-N` に、シード・テスト名・ケース番号・入力を書く。`.github/` の workflow に長時間の fuzz ジョブは置かない（置くときは kamonabe が決める。凍結ファイルのため `frozen-ok` が要る）。
+- **回帰ケース**: 見つかった失敗の入力は、固定の回帰ケースとして同じテストファイルに残す（生成器を変えるとシードとケース番号からは同じ入力を作り直せないので、入力の文字列で持つ）。
+- **時間**: CI での実行時間の伸びは 3 OS とも数分以内に収める。ケース数を増やす変更は、PR に 3 OS の実測を書く。
 
 ### 5.3 stress、資源制約、failure injection
 
@@ -1227,6 +1250,56 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
   `tests/support/toml_subset.rs` +170 行程度）。`docs/phase-gates.toml` は Phase 0・1 で 25〜40 行のエントリ。触る仕組みは文書の契約テスト 1 つ、
   受入基準は 4 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
 - **触る trust boundary と脅威**: 該当なし。文書とテストだけを足し、[脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界の実行時の挙動も変えない。
+
+### robustness-seed-a 実装スライス（頑健性テストのシードを環境変数で渡せるようにし、生成器を広げる）
+
+issue #548 を受け入れて足した。目標は §5.4。issue #548 の 3 つの依頼のうち、1（生成器を広げる）と 2（シード）を本スライスに置き、
+3（Rust の host から組み込む例）は[組み込みAPI仕様](embedding-api.md)の embed-host-example に分ける（触る仕組みが別で、受入基準も別の spec の EMB-AT-01 に結びつくため）。
+
+| スライス | 範囲 |
+|---|---|
+| robustness-seed-a（本節） | `TSUMUGI_FUZZ_SEED`、生成器の builtin の表と registry の突き合わせ、closure の形、回帰ケースの置き場、朝の点検の手順 |
+| robustness-seed-b（`todo`） | §6.7 のフェーズが終わってから入れる範囲（下の「範囲外」の 1〜3） |
+
+割り方の理由: issue #548 は「VM パリティのフェーズ（手順書 §6.7）で揃えた範囲を入れる」としている。設計の時点（2026-11-28）で `tests/vm_parity.rs` の既知の差分一覧には
+KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力の fuel）・KD-5（監査の `HeapBytes`）が残り、VM の audit の slice fuel（audit-vm-slice-fuel-a・b）も終わっていない。
+値・error・出力の軸ではすでに差が無いので、本スライスはその軸の範囲だけを広げ、fuel・カウンタ・heap・監査の軸と REPL は b に送る。
+
+- **実装範囲**（`tests/random_input_robustness.rs` と手順書・朝の点検のスキル。`src/` は変えない）:
+  1. **シード**: §5.4 の「シード」のとおり `TSUMUGI_FUZZ_SEED` を読む。無いときの各テストのシードは今の定数のまま（`0x5052_4F47_5241_4D53` ほか）で、生成器を広げても
+     この 3 つの定数は変えない。あるときは「元のシード XOR そのテストの定数」を使う（元のシードが 0 になる組み合わせは `Rng::new` の今の扱いのまま 1 にする）。
+     失敗のメッセージの先頭に `seed=<元のシード、無ければ fixed> test=<テスト名> case=<ラベル>` を出す。値が読めないときは理由を出して失敗する。
+  2. **builtin の表**: `PURE_BUILTINS` に、`tsumugi::builtin_registry::PUBLIC_BUILTINS` で `PureCore` のもののうち今無いもの（`lower`・`starts_with`・`ends_with`・`ceil`・`format_time`・`path_join`）を足す。
+     `DENIED_CALLS` に、capability の要るもののうち今無いもの（`exit`・`append_file`・`read_lines`・`file_size`・`is_dir`・`is_file`・`path_exists`・`mkdir`・`remove`・`remove_dir`・`remove_tree`・`rename`・`args` のうち、stdout だけの grant で
+     拒否になるもの。拒否にならないものは理由を付けて除外の表に置く）を足す。`print` と、生成器が別の形で出すもの（`map`・`filter`・`each` など、今の表にあるもの）はそのまま。
+     PUBLIC_BUILTINS のどの名前も、`PURE_BUILTINS`・`DENIED_CALLS`・除外の表（理由付き）のどれか 1 つにだけあることを確かめるテストを足す（builtin を足したときの入れ漏れを止める）。
+  3. **closure の形**: 生成器の文と式に、closure を返す関数（`fn mk(p) return fn(q) p + q end end` の形の呼び出し）、外側の変数を capture したまま後で呼ぶ closure、
+     List・Dict に入れた関数値の呼び出し（`[f, g][0](a)`・`d["k"](a)` の形）を足す。入れ子は今の深さの上限（文 3・式 3）の中に収め、
+     [脅威モデル](threat-model.md)の逸脱一覧にある closure の capture の連鎖（fix-closure-capture-chain-stack）と callback を通る再帰（fix-vm-callback-recursion-stack）に届く長さの連鎖・再帰は作らない（§5.4 の「生成器の範囲」）。
+  4. **回帰ケース**: 固定の回帰ケースの表（ラベルと入力の文字列。ラベルは `D-N` かシードとケース番号）と、表の全件を `check_case` に通すテストを足す。
+     今ある `known_divergence_step_limit_line_after_caught_error`（issue #393）はこの表に移してよい。表に足すときの扱いは判断の候補 Q1（設計 PR #567 の本文）で決める。
+  5. **ケース数と時間**: `PROGRAM_CASES`・`TOKEN_CASES`・`MUTATIONS_PER_FIXTURE` は変えない。実装 PR の本文に、3 OS の CI の `random_input_robustness` の実行時間を main の直近の値と並べて書く（§5.4 の「時間」）。
+  6. **朝の点検**: [開発ループ手順書](loop-runbook.md) §12.1 に「変わるシードの頑健性テスト（毎回）」の項目を足し、`.claude/skills/loop-morning/SKILL.md` の手順に同じ 1 行を足す。
+     内容は §5.4 の「変わるシードで走らせる場所」のとおり（`TSUMUGI_FUZZ_SEED=<JST の YYYYMMDD> cargo test --test random_input_robustness` を CI と同じ debug build で 1 回走らせ、失敗は `D-N` に書く）。
+- **範囲外**（robustness-seed-b 以降）:
+  1. fuel・budget の各カウンタ・heap の軸の比較（KD-2〜KD-4 が残るあいだは、生成した入力で同じ原因の差が出て一覧の外の失敗になる）。
+  2. 監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列（KD-4・KD-5、audit-vm-slice-fuel-a・b、audit-vm-block-end-boundary）。
+  3. host function の呼び出し（VM に host function を呼ぶ経路が無い。[組み込みAPI仕様](embedding-api.md)の逸脱一覧の `HostFunctionsWithExperimentalBackend` の行）。
+  4. §5.2 の cargo-fuzz の target、`.github/` の workflow の変更、長時間の fuzz ジョブ。
+- **受入基準（robustness-seed-a）**:
+  - **RSD-AT-01**（シードが無いとき）: `TSUMUGI_FUZZ_SEED` が無いとき、各テストのシードは今の 3 つの定数のままで、同じ入力の列を 2 回作ると一致する。確かめ方: `generators_are_deterministic` を
+    広げた生成器（ProgramGen を含む）にも当てる。実装 PR の本文に「シードの定数は変えず、入力は生成器を広げた分だけ変わった」ことを書く。
+  - **RSD-AT-02**（シードがあるとき）: `TSUMUGI_FUZZ_SEED` に 10 進と 16 進の同じ値を渡すと同じ入力の列になり、違う値では違う列になり、読めない値（`abc`・空文字列・`u64` を超える値）ではテストが理由を出して失敗する。
+    失敗のメッセージにシード・テスト名・ケース番号が出る。確かめ方: 環境変数の文字列を受けてシードを返す関数を unit test で確かめ、実装 PR で `TSUMUGI_FUZZ_SEED=20261128` と `=0x1352B6B8` で 1 回ずつ走らせた結果を本文に書く。
+  - **RSD-AT-03**（builtin の表）: `PUBLIC_BUILTINS` のどの名前も 3 つの表のどれか 1 つにだけある。確かめ方: 足すテスト。実装 PR で表から 1 つ消して失敗することを確かめ、本文に書く。
+  - **RSD-AT-04**（広げた生成器で tree と VM が一致）: 広げた生成器で `random_valid_programs_never_panic_and_engines_agree`・`random_token_sequences_never_panic_and_engines_agree`・`mutated_fixtures_never_panic_and_engines_agree` と回帰ケースのテストが
+    `cargo test` で通る（[開発ループ手順書](loop-runbook.md) §14.1 の tree と VM の差分テストへの追加に当たる）。生成した入力に closure を返す関数と List・Dict に入れた関数値の呼び出しが現れる。確かめ方: 生成した 600 ケースのうちそれぞれの形を含むケースの数を数えるテスト。
+    広げた結果、tree と VM の差か panic が出たら、推測で生成器から外さずに止まって報告する（§5.4 の「生成器の範囲」に当たる既知の差かどうかの判断が要るため）。
+  - **RSD-AT-05**（朝の点検）: 手順書 §12.1 と loop-morning のスキルに 6 の 1 行がある。確かめ方: レビュー役が差分を読む。
+- **想定の変更規模**: `src/` の差分は 0 行。`tests/random_input_robustness.rs` +150〜250 行。手順書・スキルの各数行。触る仕組みは頑健性テスト 1 つ、受入基準は 5 項目で、
+  [開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないが、tree と VM に同じ入力を流すテストなので §14.1 の差分テストの規則には沿う。
+- **触る trust boundary と脅威**: B1（lexer/parser/linker の入力検証境界）に、生成した入力を通すテストを足す。TM-007・TM-015・TM-017 に対して、TM-AT-07（深さの境界が構造化 error）・TM-AT-15（panic で host が落ちない）・
+  TM-AT-17（tree と VM の一致）を、生成した入力の範囲で確かめる（RSD-AT-04）。実行時の境界の挙動は変えない。capability は stdout だけを grant する（B2 の明示の付与のまま）。
 
 ## 17. 最終受入基準
 
