@@ -919,6 +919,9 @@ order      = 76
 #   tree の方が早く Yielded/Resumed(AuditBackpressure) を出す）を消す。消し方は設計 PR で決める（spec「VM parity フェーズのスライス分割」の追記）。
 #   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は「フェーズの次の作業」にするため、まだ終わっていないフェーズのスライス
 #   （74〜76）より前の空き 69。既存のスライスの order は変えない。
+#   設計の順: kamonabe の回答（要確認 3 の A: https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247382754 ）により、
+#   §6.2 の 6 の組の順によらずフェーズの todo の中で先に設計する（判断役が選択（PR #571）、Q1=A。組の順では 3 の組で、
+#   2 の組の audit-vm-block-end-boundary が先になるため。すり抜けの印ではない。理由は spec「VM parity フェーズのスライス分割」の追記）。
 [[slice]]
 id         = "fix-audit-vm-heap-queue-kd5"
 title      = "監査付きの VM 実行で、中くらいの audit drain queue の上限でも Yielded/Resumed(AuditBackpressure) の位置を tree と一致させ、既知の差分一覧の KD-5 を消す"
