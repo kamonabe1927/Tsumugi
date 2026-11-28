@@ -313,7 +313,7 @@ issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target と�
   CI で毎回違うシードを使わない理由: 見つかった失敗が無関係な PR の CI を落としてループが止まり、同じ PR が通ったり落ちたりする。
 - **変わるシードで走らせる場所**: 朝の点検（[開発ループ手順書](loop-runbook.md) §12.1）で、その日の日付（JST の `YYYYMMDD` の 10 進）を `TSUMUGI_FUZZ_SEED` に渡して 1 回走らせる。
   失敗は `loop:drift` の `D-N` に、シード・テスト名・ケース番号・入力を書く。`.github/` の workflow に長時間の fuzz ジョブは置かない（置くときは kamonabe が決める。凍結ファイルのため `frozen-ok` が要る）。
-- **回帰ケース**: 見つかった失敗の入力は、固定の回帰ケースとして同じテストファイルに残す（生成器を変えるとシードとケース番号からは同じ入力を作り直せないので、入力の文字列で持つ）。
+- **回帰ケース**: 見つかった失敗の入力は、固定の回帰ケースとして同じテストファイルに残す（生成器を変えるとシードとケース番号からは同じ入力を作り直せないので、入力の文字列で持つ）。足すのは、その `D-N` を扱う手順書 §12.3 のずれの修正の PR で、期待を「既知の失敗」にする。直すスライスがその期待を「一致」に変える（robustness-seed-a の決定記録。判断役が選択（PR #567）、Q1=A）。
 - **時間**: CI での実行時間の伸びは 3 OS とも数分以内に収める。ケース数を増やす変更は、PR に 3 OS の実測を書く。
 
 ### 5.3 stress、資源制約、failure injection
@@ -1277,10 +1277,20 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
      List・Dict に入れた関数値の呼び出し（`[f, g][0](a)`・`d["k"](a)` の形）を足す。入れ子は今の深さの上限（文 3・式 3）の中に収め、
      [脅威モデル](threat-model.md)の逸脱一覧にある closure の capture の連鎖（fix-closure-capture-chain-stack）と callback を通る再帰（fix-vm-callback-recursion-stack）に届く長さの連鎖・再帰は作らない（§5.4 の「生成器の範囲」）。
   4. **回帰ケース**: 固定の回帰ケースの表（ラベルと入力の文字列。ラベルは `D-N` かシードとケース番号）と、表の全件を `check_case` に通すテストを足す。
-     今ある `known_divergence_step_limit_line_after_caught_error`（issue #393）はこの表に移してよい。表に足すときの扱いは判断の候補 Q1（設計 PR #567 の本文）で決める。
+     今ある `known_divergence_step_limit_line_after_caught_error`（issue #393）はこの表に移してよい。表の各行は期待を持つ。「一致」（tree と VM が一致し panic しない）と「既知の失敗」（失敗の kind と、tree と VM のどちらがどう違うか）の 2 種類である。
+     「既知の失敗」の行は、その失敗が今も同じ形で起きることを確かめる。失敗しなくなったらテストを落とす（`tests/vm_parity.rs` の `KNOWN_DIFFS` の「差の出ない項目」と同じ）。
+     host を落とす abort は表で受けられないので、`#[ignore]` のテストにして逸脱一覧の行から指す。
+  - **決定記録（判断役が選択（PR #567）、Q1=A）:** 朝の点検で変わるシードの失敗が見つかったら、その `D-N` を扱う[開発ループ手順書](loop-runbook.md) §12.3 のずれの修正の PR で、
+    入力を回帰ケースの表に「既知の失敗」として足す。直すスライスがその期待を「一致」に変える。
+    理由: §12.3 の流入の弁では、`すり抜け` の印が無い `D-N` は fix のスライスにならず逸脱一覧に留まる。§5.4 のとおり、生成器を変えるとシードとケース番号からは入力を作り直せない。
+    このため、入力がテストに残るのはこの形だけである（[マニフェスト](manifesto.md)原則 9 の再現可能な検証）。直ったことも CI で分かり、tree が規範のまま差を一覧で持つ（原則 5）。
+    §12.3 の「この PR では実装を変えない」には当たらない（`src/` を変えず、`tests/` の表に行を足すだけ）。abort を `#[ignore]` にして逸脱一覧から指すのは、CI を落とさずに未達を隠さない形である（原則 1・6）。
+    採らなかった案:
+    - B（直す実装 PR で「一致」として足す）: 直されないかぎり、入力が `D-N` と逸脱一覧の文章にしか残らない。
+    - C（朝の点検の回が `#[ignore]` のテストを足す PR を出す）: 手順書 §12 の「見つけて記録するだけで、直さない」という分担を変える。A で同じ入力が残るので、分担を変える理由が無い（原則 8）。
   5. **ケース数と時間**: `PROGRAM_CASES`・`TOKEN_CASES`・`MUTATIONS_PER_FIXTURE` は変えない。実装 PR の本文に、3 OS の CI の `random_input_robustness` の実行時間を main の直近の値と並べて書く（§5.4 の「時間」）。
   6. **朝の点検**: [開発ループ手順書](loop-runbook.md) §12.1 に「変わるシードの頑健性テスト（毎回）」の項目を足し、`.claude/skills/loop-morning/SKILL.md` の手順に同じ 1 行を足す。
-     内容は §5.4 の「変わるシードで走らせる場所」のとおり（`TSUMUGI_FUZZ_SEED=<JST の YYYYMMDD> cargo test --test random_input_robustness` を CI と同じ debug build で 1 回走らせ、失敗は `D-N` に書く）。
+     内容は §5.4 の「変わるシードで走らせる場所」のとおり（`TSUMUGI_FUZZ_SEED=<JST の YYYYMMDD> cargo test --test random_input_robustness` を CI と同じ debug build で 1 回走らせ、失敗は `D-N` に書く）。あわせて手順書 §12.3 に、その `D-N` を扱うずれの修正の PR が入力を回帰ケースの表に「既知の失敗」として足すことを 1 行足す（4 の決定記録）。
 - **範囲外**（robustness-seed-b 以降）:
   1. fuel・budget の各カウンタ・heap の軸の比較（KD-2〜KD-4 が残るあいだは、生成した入力で同じ原因の差が出て一覧の外の失敗になる）。
   2. 監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列（KD-4・KD-5、audit-vm-slice-fuel-a・b、audit-vm-block-end-boundary）。
