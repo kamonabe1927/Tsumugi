@@ -1776,3 +1776,34 @@ title      = "placeholder: 未着手の処理改善（dispatch の match 分割�
 status     = "todo"
 parent     = "品質改善"
 order      = 136
+
+# issue #548（kamonabe、仕分け「受け入れ」）。order は §8 の「それ以外」の既定（すべてのスライスより後）。
+[[slice]]
+id         = "robustness-seed-a"
+title      = "頑健性テスト（tests/random_input_robustness.rs）のシードを TSUMUGI_FUZZ_SEED で渡せるようにし、生成器の builtin・closure の形と回帰ケースの置き場を足す（verification-release-operations §5.4、issue #548）"
+status     = "ready"
+parent     = "AUD-022"
+spec       = { doc = "docs/verification-release-operations.md", section = "robustness-seed-a 実装スライス（頑健性テストのシードを環境変数で渡せるようにし、生成器を広げる）" }
+acceptance = ["RSD-AT-01..05"]
+design_pr  = 567
+order      = 137
+
+[[slice]]
+id         = "embed-host-example"
+title      = "Rust の host から組み込む例 examples/embed_host.rs（Engine・host function・stdout の grant・budget・監査 sink）を置き、cargo test で動かして EMB-AT-01 のテストにする（embedding-api §15、issue #548）"
+status     = "ready"
+parent     = "AUD-022"
+spec       = { doc = "docs/embedding-api.md", section = "embed-host-example 実装スライス（Rust の host から組み込む例を `examples/` に置き、`cargo test` で動かす）" }
+acceptance = ["EHX-AT-01..04"]
+design_pr  = 567
+order      = 138
+
+# 見積もり: fuel・budget の各カウンタ・heap の軸の比較、監査付き実行・REPL の入力の列を頑健性テストに足す（verification-release-operations の
+#   robustness-seed-a 小節の「範囲外」の 1・2）。§6.7 の VM パリティのフェーズが終わり、既知の差分一覧が 0 件になってから設計する。1〜2 本。
+[[slice]]
+id         = "robustness-seed-b"
+title      = "頑健性テストに fuel・budget の各カウンタ・heap の軸と、監査付き実行・REPL の入力の列を足す（verification-release-operations §5.4、issue #548 の残り）"
+status     = "todo"
+parent     = "AUD-022"
+depends_on = ["robustness-seed-a"]
+order      = 139
