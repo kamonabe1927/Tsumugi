@@ -1792,11 +1792,12 @@ order      = 137
 [[slice]]
 id         = "embed-host-example"
 title      = "Rust の host から組み込む例 examples/embed_host.rs（Engine・host function・stdout の grant・budget・監査 sink）を置き、cargo test で動かして EMB-AT-01 のテストにする（embedding-api §15、issue #548）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "embed-host-example 実装スライス（Rust の host から組み込む例を `examples/` に置き、`cargo test` で動かす）" }
 acceptance = ["EHX-AT-01..04"]
 design_pr  = 567
+impl_pr    = 569
 order      = 138
 
 # 見積もり: fuel・budget の各カウンタ・heap の軸の比較、監査付き実行・REPL の入力の列を頑健性テストに足す（verification-release-operations の
