@@ -1961,7 +1961,8 @@ impl ExecutionContext {
     /// `#[doc(hidden)]` かつ `unstable-bytecode` feature 限定）。
     ///
     /// `VmExperimental` の engine の context では、VM の実行ループの yield 可能点（トップレベルと
-    /// 関数本体の文/反復境界と末尾）で yield する（audit-vm-slice-fuel-a）。`map`・`filter`・`each` の
+    /// 関数本体の文/反復境界、if・else・try・catch・ループの本体と root・関数本体の末尾、式 frame の
+    /// 入口と operand の境界）で yield する（audit-vm-slice-fuel-a）。`map`・`filter`・`each` の
     /// callback の中と `join`・`contains`・`sort` の chunk 境界では yield しない（audit-vm-slice-fuel-b
     /// の範囲）。
     #[cfg(feature = "unstable-bytecode")]
@@ -9640,8 +9641,9 @@ let y = 2
         );
     }
 
-    /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界・root と
-    /// 関数本体の末尾）を tree と比べる（この PR の範囲。式の境界・if/try の block の末尾は未実装）。
+    /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界、if・else・try・
+    /// catch・ループの本体と root・関数本体の末尾、式 frame の入口と operand の境界）を tree と比べる。
+    /// callback の中と bulk builtin の chunk 境界は audit-vm-slice-fuel-b の範囲。
     #[cfg(feature = "unstable-bytecode")]
     mod audit_vm_slice_fuel_a_tests {
         use super::*;
@@ -9680,7 +9682,8 @@ let y = 2
                 .count()
         }
 
-        /// この PR で tree と同じ位置になる source（式の境界・if/try の block を含まないもの）。
+        /// tree と同じ位置になる source（文/反復境界・block の末尾・式の入口と operand の境界を含み、
+        /// `map`・`filter`・`each`・`join`・`contains`・`sort` を含まないもの）。
         const STATEMENT_SOURCES: &[&str] = &[
             "let a = 1\nlet b = 2\nlet c = a\n",
             "let i = 0\nwhile i < 3\n  i = i + 1\nend\n",
@@ -9746,7 +9749,7 @@ let y = 2
         ];
 
         #[test]
-        fn avsf_at_01_forced_yield_matches_tree_on_statement_boundaries() {
+        fn avsf_at_01_forced_yield_matches_tree_on_all_yield_points() {
             for (i, source) in STATEMENT_SOURCES.iter().enumerate() {
                 let mut tree = slice_side(Backend::TreeWalk, None, true);
                 let mut vm = slice_side(Backend::VmExperimental, None, true);

@@ -911,9 +911,13 @@ depends_on = ["audit-vm-triple-c"]
 order      = 74
 issues     = [563, 565]
 
+# audit-vm-slice-fuel-a の実装 PR #577 で範囲を書き足した（判断役が選択（PR #577）、Q1=A）: a の compiler は式 frame にするかを
+#   識別子 callee の静的な束縛で決めるので、builtin 名を global のユーザー関数で上書きした呼び出しでは式の入口・operand の
+#   yield 可能点が tree とずれうる。b は ConfigError::AuditSliceFuelWithExperimentalBackend を外す前にこの差を解消し、
+#   上書きのケースを差分テストに足す（spec「audit-vm-slice-fuel のスライス分割」の追記、a の小節の決定記録）。
 [[slice]]
 id         = "audit-vm-slice-fuel-b"
-title      = "VM の map・filter・each の callback と join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
+title      = "VM の map・filter・each の callback と join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、builtin 名を上書きした呼び出しの式の yield 可能点の差を解消してから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
 status     = "todo"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"

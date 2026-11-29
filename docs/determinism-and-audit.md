@@ -2647,6 +2647,8 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 - 公開の build の拒否は、b で (3)・(4) まで揃ってから外す。a の間に外すと、callback の中や bulk builtin の中で slice を使い切った VM の実行が tree より後で yield し、backend ごとに違う event 列が公開 API に出る（audit-vm-triple-c の決定記録 Q2=A の理由と同じ。[マニフェスト](manifesto.md) 原則 5・原則 6）。
 - a は crate 内の比較 test で確かめる。強制 yield フックを VM でも効かせれば、全 yield 可能点で yield させた列を tree と比べられ、課金 0 の境界も含めて yield 可能点の集合の一致を固定できる（tree の TEC-AT-01 と同じ確かめ方）。
 
+追記（audit-vm-slice-fuel-a の実装 PR #577 の判断。判断役が選択（PR #577）、Q1=A。上の表と理由は設計時点の記録として書き換えない）: b の範囲に次を足す。`ConfigError::AuditSliceFuelWithExperimentalBackend` を外す前に、builtin 名を global のユーザー関数で上書きした呼び出しで VM の式の入口・operand の yield 可能点が tree とずれうる差（a の compiler が式 frame にするかを識別子 callee の静的な束縛で決めるため。冒頭の逸脱一覧の行と a の小節の決定記録）を解消し、上書きのケースを差分テスト（AVSF-AT-01 と同じ強制 yield の比較か、`tests/vm_parity.rs` の `Axis::Audit`）に足す。
+
 #### audit-vm-slice-fuel-a 実装スライス（VM の実行ループの slice fuel の yield 可能点と `Yielded`/`Resumed(SliceFuelExhausted)`）
 
 > 状態: **未実装**（設計のみ）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。上の「audit-vm-slice-fuel のスライス分割」小節の a の行を具体化する。[開発ループ手順書](loop-runbook.md) §6.7 のフェーズのスライスで、§14.1 の上限は当てず 1 回の実装（§14.3 の 90 分、実装役は Opus）に収める。下の実装範囲から決定記録（PR #562）までは最初の設計 PR（main `bb926a6`）の記録で、yield 可能点の (a)(b)・block の末尾・「判定の順」・想定の変更規模は、後半の「再設計（main `16038ae`。issue #563 の判断の反映）」で置き換える。決定記録 Q3=A（PR #562）のうち「side table は chunk の heap の課金に含めない」は、その後の「chunk の heap の課金の再設計（kamonabe の決定、issue #565 は B）」で置き換える。
@@ -2779,6 +2781,10 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 
 - **決定記録（判断役が選択（PR #576 のレビュー 03c977d の指摘 2）。Q1=A）**:
   - **Q1（compile の途中で止めるときの上限の数え方と `BudgetExceeded(HeapBytes)` の値）= A**: 1 回の compile の全 chunk（root と全 prototype）の合計で数え、`limit = max_live_heap_bytes`、`used`・`reserved` は compile を呼ぶ時点の ledger の値、`requested = 16 ×（超えた時点の要素と飛び元の数の合計）` とする。理由: chunk ごとに数えると prototype の数だけ上限を超えて課金前の host のメモリに積め、上の決定記録 Q2=A の理由と合わない（[マニフェスト](manifesto.md) 原則 1・原則 3、優先順位の表「制御可能な最悪時負荷」）。合計で数えれば、上限 floor(残り ÷ 16) を超えた compile は adopt の課金でも必ず超え、「新しく落ちる script は増えない」を保てる。`requested` は上限と比べた量そのもので、`used + reserved + requested > limit` が記録の上で必ず成り立ち、`src/budget.rs` の `HeapLedger::charge` の超過と execution-control §7.1 の読み方、逐次に積んで打ち切る経路の `requested` を打ち切った時点の量とする既存の決定（`join` の超過、PR #403 の `path_join`）と同じ規則である（原則 7、原則 5 の説明可能性）。値は全 chunk の合計の数から一意に決まり、AVSF-AT-05 (3) と同じ数で確かめられる（原則 9）。ledger を作る前に compile する呼び出し元では、`used`・`reserved` を「残り」と同じ基準（config の `max_live_heap_bytes` に対して 0）で書く。採らなかった案: B（`requested` を作りかけの chunk 1 つの `bytecode_chunk` の値にする）は、マニフェストに反するとまでは読めないが、合計のうち他の chunk の分を含まず、`used + reserved + requested <= limit` なのに `BudgetExceeded` という記録だけでは説明できない terminal・監査 event が出うる（原則 7）。上限と比べていない量（opcode・定数）が混ざり、値が compiler の内部の進み具合に依るので固定して確かめにくい（原則 9、原則 8）。
+
+##### 実装中の判断（PR #577。判断役が選択（PR #577）、Q1=A）
+
+- **Q1（builtin 名を global のユーザー関数で上書きした呼び出しで、VM の式の入口・operand の yield 可能点が tree とずれうる近似を a でどう扱うか）= A**: a ではこの近似を受け入れる。compiler は式 frame にするか（tree の `needs_expr_frame`）を識別子 callee の静的な束縛（local・upvalue）で決め、静的な束縛を持たない builtin 名は builtin、それ以外の名前はユーザー関数として扱う。b の範囲に「`ConfigError::AuditSliceFuelWithExperimentalBackend` を外す前にこの差を解消し、上書きのケースを差分テストに足す」を書き（`slices.toml` の b の title・コメントと、上の分割小節の追記）、冒頭の逸脱一覧の行は残す。理由: `EngineBuilder::build` は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を拒否し（AVSF-AT-05）、host function も `ConfigError::HostFunctionsWithExperimentalBackend` で VM に届かないので、a の間この差は公開 API から観測できない。拒否の撤去は b の範囲そのものなので、解消を b の範囲と差分テストに結びつければ、差が公開される前に再現可能な test で拾われる（[マニフェスト](manifesto.md) 原則 5・原則 9、優先順位の表「一貫した意味論」「再現可能な検証」）。a の決定記録 Q1=A（PR #562）と audit-vm-triple-c の Q2=A（PR #556）と同じ形で、a の変更をこれ以上広げない（原則 8）。採らなかった案: B（a の中で、builtin 名の共有 lowering の経路ごとに判定点を置き分ける）は、マニフェストには反しないが、`Charge(Expression)` と `ExprEntry` が `JumpIfGlobalDefined` の分岐より前にあるため、入口の判定点を実行時の経路で効かせ分ける新しい仕掛けが lowering 3 種に及び、設計に無い機構をレビュー済みの実装 PR に足すことになる（原則 8）。C（近似を受け入れ、b の範囲には書かない）はマニフェストに反しうる（原則 5・原則 6。b の設計が拾い損ねると、同じ入力で `Yielded` の位置が backend ごとに違う event 列が公開 API に出うる）。
 
 ## 15. 受入基準
 
