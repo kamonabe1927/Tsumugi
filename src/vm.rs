@@ -258,6 +258,9 @@ pub struct Vm {
     /// 直前の到着（audit-vm-slice-fuel-a の「数える到着」）。飛ぶ命令で飛んだら飛び元の ip、try
     /// handler へ切り替えたら例外の配送、それ以外の命令の後は fallthrough。
     arrival: crate::chunk::Arrival,
+
+    /// 今の命令が飛んだか（[`Self::set_ip`] が立て、`run_frames` が到着へ写す）。
+    jumped: bool,
 }
 
 /// REPL の入力 1 回の構造状態の checkpoint（`run_repl_chunk` の rollback 用。audit-vm-triple-c で
@@ -339,6 +342,7 @@ impl Vm {
             yield_for_slice_fuel: false,
             slice_resume_point: None,
             arrival: crate::chunk::Arrival::Fallthrough,
+            jumped: false,
         }
     }
 
@@ -390,6 +394,7 @@ impl Vm {
             yield_for_slice_fuel: false,
             slice_resume_point: None,
             arrival: crate::chunk::Arrival::Fallthrough,
+            jumped: false,
         }
     }
 
@@ -806,6 +811,7 @@ impl Vm {
                 )?;
                 self.push_audit_event(event);
                 self.slice_resume_point = Some((depth, ip, index));
+                if std::env::var("DBG_VM").is_ok() { eprintln!("VMYIELD depth={depth} ip={ip} idx={index} fuel={}", self.budget.committed_fuel()); }
                 self.yield_for_slice_fuel = true;
                 return Ok(true);
             }
@@ -1251,6 +1257,7 @@ impl Vm {
                         self.stack.push(error_value);
                         // catch ブロックへジャンプ
                         self.set_ip(handler.catch_ip, line)?;
+                        self.jumped = false;
                         self.arrival = crate::chunk::Arrival::Exception;
                     } else {
                         // このハンドラは呼び出し元のもの → 戻してからエラーを伝播
@@ -1263,12 +1270,12 @@ impl Vm {
             }
 
             // 直前の到着を記録する（audit-vm-slice-fuel-a）。例外の配送は上で書き換え済み。
-            if self.arrival != crate::chunk::Arrival::Exception || result_is_ok {
-                self.arrival = match self.frames.last() {
-                    Some(frame) if self.frames.len() == depth_before && frame.ip != ip_before + 1 => {
-                        crate::chunk::Arrival::Jump(ip_before)
-                    }
-                    _ => crate::chunk::Arrival::Fallthrough,
+            let jumped = std::mem::take(&mut self.jumped);
+            if result_is_ok {
+                self.arrival = if jumped && self.frames.len() == depth_before {
+                    crate::chunk::Arrival::Jump(ip_before)
+                } else {
+                    crate::chunk::Arrival::Fallthrough
                 };
             }
 
@@ -1414,6 +1421,8 @@ impl Vm {
     /// 命令ポインタを移動する
     fn set_ip(&mut self, target: usize, line: usize) -> Result<(), TsumugiError> {
         self.frame_mut(line)?.ip = target;
+        // 飛んだ（飛び先が次の命令と同じ位置でも飛び元として数える。audit-vm-slice-fuel-a）。
+        self.jumped = true;
         Ok(())
     }
 

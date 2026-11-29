@@ -97,6 +97,8 @@ pub(crate) enum YieldArrival {
     Counted {
         fallthrough: bool,
         sources: Vec<usize>,
+        /// 例外の配送（try handler への切り替え）による到着でも効くか（catch の本体の末尾）。
+        exception: bool,
     },
 }
 
@@ -119,10 +121,11 @@ impl YieldPoint {
             YieldArrival::Counted {
                 fallthrough,
                 sources,
+                exception,
             } => match arrival {
                 Arrival::Fallthrough => *fallthrough,
                 Arrival::Jump(from) => sources.contains(&from),
-                Arrival::Exception => false,
+                Arrival::Exception => *exception,
             },
         }
     }
@@ -150,6 +153,25 @@ impl Chunk {
         &self.yield_points[start..end]
     }
 
+    /// block の本体（`body_start` から今の位置の前まで）の末尾に `BlockEnd` を記録する
+    /// （audit-vm-slice-fuel-a の「数える到着」）。飛び元は、飛び先が今の位置で、本体の命令の範囲に
+    /// ある飛ぶ命令すべてである。その block を外側から囲むループの `break`・`continue` の `Jump` は
+    /// この時点ではまだ patch されていない（飛び先が今の位置ではない）ので入らない。
+    pub(crate) fn mark_block_end(&mut self, body_start: usize, fallthrough: bool, exception: bool) {
+        let end = self.code.len();
+        let sources = (body_start..end)
+            .filter(|&ip| self.code.get(ip).and_then(jump_target) == Some(end))
+            .collect();
+        self.mark_yield_point_with(
+            YieldPointKind::BlockEnd,
+            YieldArrival::Counted {
+                fallthrough,
+                sources,
+                exception,
+            },
+        );
+    }
+
     /// heap の課金に含める飛び元の数（`BlockEnd` の数える到着の飛び元の合計）。
     pub(crate) fn yield_jump_source_count(&self) -> usize {
         self.yield_points
@@ -159,6 +181,20 @@ impl Chunk {
                 YieldArrival::Counted { sources, .. } => sources.len(),
             })
             .sum()
+    }
+}
+
+/// 飛ぶ命令の飛び先（飛ばない命令は `None`）。
+fn jump_target(op: &OpCode) -> Option<usize> {
+    match op {
+        OpCode::Jump(target)
+        | OpCode::JumpIfFalse(target)
+        | OpCode::JumpIfFalseKeep(target)
+        | OpCode::JumpIfTrueKeep(target)
+        | OpCode::JumpIfGlobalDefined(_, target)
+        | OpCode::JumpIfBuiltinMark(_, target)
+        | OpCode::Loop(target) => Some(*target),
+        _ => None,
     }
 }
 

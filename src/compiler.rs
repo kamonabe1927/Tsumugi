@@ -220,16 +220,6 @@ impl Compiler {
         self.locals.truncate(count);
     }
 
-    /// ループの本体の末尾の yield 可能点（audit-vm-slice-fuel-a）。
-    fn mark_loop_body_end(&mut self) {
-        self.chunk.mark_yield_point_with(
-            YieldPointKind::BlockEnd,
-            YieldArrival::Counted {
-                fallthrough: true,
-                sources: Vec::new(),
-            },
-        );
-    }
 
     /// 文をコンパイル
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), TsumugiError> {
@@ -368,9 +358,12 @@ impl Compiler {
 
         // try ブロック
         self.begin_scope();
+        let try_start = self.chunk.len();
         for stmt in try_body {
             self.compile_stmt(stmt)?;
         }
+        // try の本体の末尾（audit-vm-slice-fuel-a。例外で途中から抜けた経路では通らない）。
+        self.chunk.mark_block_end(try_start, true, false);
         self.end_scope(line);
 
         // try 正常完了: ハンドラを解除して catch をスキップ
@@ -397,6 +390,8 @@ impl Compiler {
         for stmt in catch_body {
             self.compile_stmt(stmt)?;
         }
+        // catch の本体の末尾（audit-vm-slice-fuel-a）。本体が空なら例外の配送で直接着く。
+        self.chunk.mark_block_end(catch_start, true, true);
         self.end_scope(line);
 
         // catch 後への合流点
@@ -420,9 +415,12 @@ impl Compiler {
 
         // then ブロック
         self.begin_scope();
+        let then_start = self.chunk.len();
         for stmt in then_body {
             self.compile_stmt(stmt)?;
         }
+        // then の本体の末尾（audit-vm-slice-fuel-a）。この if 自身の `JumpIfFalse` は本体の範囲の外。
+        self.chunk.mark_block_end(then_start, true, false);
         self.end_scope(line);
 
         // then の末尾で else の後ろへジャンプ（else がある場合のみ）
@@ -432,14 +430,27 @@ impl Compiler {
 
             // else ブロック（elif は Parser が再帰的に If ノードに変換済み）
             self.begin_scope();
+            let else_start = self.chunk.len();
             for stmt in else_body {
                 self.compile_stmt(stmt)?;
             }
+            // else の本体の末尾（audit-vm-slice-fuel-a）。
+            self.chunk.mark_block_end(else_start, true, false);
             self.end_scope(line);
 
             self.patch_jump(jump_over_else)?;
         } else {
             self.patch_jump(jump_to_else)?;
+            // else の無い if の空の else の末尾（tree は偽の経路で空の else の frame を積む。
+            // audit-vm-slice-fuel-a）。この if の `JumpIfFalse` で飛んで来たときだけ効く。
+            self.chunk.mark_yield_point_with(
+                YieldPointKind::BlockEnd,
+                YieldArrival::Counted {
+                    fallthrough: false,
+                    sources: vec![jump_to_else],
+                    exception: false,
+                },
+            );
         }
 
         Ok(())
@@ -474,12 +485,13 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
-        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。本体を
-        // 最後まで実行したとき（fallthrough）だけ効き、`continue`・`break` の飛び先では効かない。
-        self.mark_loop_body_end();
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
+        // `continue`・`break` の飛び先では効かない。
+        self.chunk.mark_block_end(body_start, true, false);
         self.end_scope(line);
 
         // ループ先頭に戻る
@@ -534,6 +546,7 @@ impl Compiler {
             YieldArrival::Counted {
                 fallthrough: true,
                 sources: Vec::new(),
+                exception: false,
             },
         );
         let loop_start = self.chunk.len();
@@ -568,12 +581,13 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
-        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。本体を
-        // 最後まで実行したとき（fallthrough）だけ効き、`continue`・`break` の飛び先では効かない。
-        self.mark_loop_body_end();
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
+        // `continue`・`break` の飛び先では効かない。
+        self.chunk.mark_block_end(body_start, true, false);
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -1733,5 +1747,19 @@ mod tests {
         // while と for の body の先頭 1 か所ずつ、呼び出し 2 か所。
         assert_eq!(iterations, 2);
         assert_eq!(calls, 2);
+    }
+}
+#[cfg(test)]
+mod dbg_tmp {
+    #[test]
+    fn dbg_dump() {
+        let src = "let a = 1\nif a == 1\n  for x in [1, 2]\n    a = x\n  end\nend\n";
+        let src = std::env::var("DBG_SRC").map(|s| s.replace("\\n", "\n")).unwrap_or(src.to_string());
+        let program = crate::parser::Parser::new(crate::lexer::Lexer::new(&src).tokenize()).parse().unwrap();
+        let chunk = super::Compiler::new().compile(&program).unwrap().into_inner();
+        for (i, op) in chunk.code.iter().enumerate() {
+            let pts: Vec<_> = chunk.yield_points_at(i).iter().map(|p| format!("{:?}{:?}", p.kind, p.arrival)).collect();
+            eprintln!("{i}: {op:?} {pts:?}");
+        }
     }
 }
