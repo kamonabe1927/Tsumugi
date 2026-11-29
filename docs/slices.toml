@@ -913,6 +913,24 @@ spec_slice = "determinism Slice 6"
 depends_on = ["audit-vm-slice-fuel-a"]
 order      = 76
 
+# loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:
+#   https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247382754 ）。§12.3 の流入の弁の例外（kamonabe が回答箱で求めた fix。§8）。
+#   audit-vm-triple-c が既知の差分一覧に足した KD-5（中くらいの queue の上限で、tree だけが出す HeapBytes の BudgetCharged の分だけ
+#   tree の方が早く Yielded/Resumed(AuditBackpressure) を出す）を消す。消し方は設計 PR で決める（spec「VM parity フェーズのスライス分割」の追記）。
+#   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は「フェーズの次の作業」にするため、まだ終わっていないフェーズのスライス
+#   （74〜76）より前の空き 69。既存のスライスの order は変えない。
+#   設計の順: kamonabe の回答（要確認 3 の A: https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247382754 ）により、
+#   §6.2 の 6 の組の順によらずフェーズの todo の中で先に設計する（判断役が選択（PR #571）、Q1=A。組の順では 3 の組で、
+#   2 の組の audit-vm-block-end-boundary が先になるため。すり抜けの印ではない。理由は spec「VM parity フェーズのスライス分割」の追記）。
+[[slice]]
+id         = "fix-audit-vm-heap-queue-kd5"
+title      = "監査付きの VM 実行で、中くらいの audit drain queue の上限でも Yielded/Resumed(AuditBackpressure) の位置を tree と一致させ、既知の差分一覧の KD-5 を消す"
+status     = "todo"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+depends_on = ["audit-vm-triple-c"]
+order      = 69
+
 # audit-vm-triple-c の実装 PR #557 で登録（判断の候補 Q1=A、判断役が選択（PR #557））。VM の audit drain queue の上限の判定点に、
 #   tree の run_driver と同じ block（if・else・try・catch の本体）の末尾を足し、上限が Resumed 1 件の計上 byte 数より小さいときも
 #   Yielded/Resumed(AuditBackpressure) の数を tree と一致させる。受入基準の候補: その上限のケースを tests/vm_parity.rs の
