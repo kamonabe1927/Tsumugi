@@ -1551,6 +1551,11 @@ order      = 45
 #   判断: A）で fix-dict-retrack-key-bytes の depends_on（fix-vm-dict-literal-depth-settle、blocked）を外し、VM parity のフェーズの中で先に設計・実装する
 #   ことになった（PR #577 の判断 Q1=A で、PR #577 はこのスライスが done になるまで一時停止）。設計で ready にした。order 114 は ready の
 #   phase-gates-a（121）より前で、一時停止の PR がある audit-vm-slice-fuel-a（74）は新しく実装しないので、次に着手する ready になる。
+#   上の「このスライスが done になるまで issue #374 の目標は未達」「設計ではその受入基準を必ず入れる」は、依存を外した後は次のように読む
+#   （判断役が選択（PR #582）、Q1=A）。fix-dict-retrack-key-bytes に置くのは、スカラーの上書きのリテラルと index 代入の時間（DRK-AT-02・03）までである。
+#   VM が深度を読み直す形（最も深い値を浅い値で上書きするリテラル）の時間の受入基準は、fix-vm-dict-literal-depth-settle の blocked を解く
+#   再設計に必ず入れる。issue #374 の目標は、fix-dict-retrack-key-bytes の done だけでは満たされず、2 本とも done になるまで未達である
+#   （execution-control の逸脱一覧の retrack_dict の行で追う）。
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
