@@ -132,14 +132,14 @@ note   = "Phase 1 の範囲（Completed・Runtime・InternalFailure・pre-run Ca
 phase  = 1
 id     = "EMB-AT-08"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = ["src/embedding.rs::e4_runtime_error_rolls_back_language_state", "src/embedding.rs::e4_completed_commits_language_state", "src/embedding.rs::e4_caught_error_then_completed_commits"]
-note   = "Phase 1 の範囲（tree の Completed・caught error 後の Completed の commit と Runtime の rollback）。Exited・完了済み外部 I/O の audit 記録・VM との一致は Phase 2 以降"
+tests  = []
+note   = "src/embedding.rs の e4_runtime_error_rolls_back_language_state・e4_completed_commits_language_state・e4_caught_error_then_completed_commits は top-level の let binding が次の実行から見えるか・見えないかだけを確かめる。既存の List/Dict の書き換え・captured cell・function・module marker の rollback（embedding-api §10 規則 5、E4 の完了条件の「全 language-state」）と、Exited・完了済み外部 I/O の audit 記録・VM backend adapter（E9）との一致を確かめるテストが無い（判断役が選択（PR #573）、Q1=A）"
 
 [[gate]]
 phase  = 1
 id     = "EMB-AT-09"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = ["tests/engine_api.rs::runtime_error_surfaces_as_runtime_error_outcome", "src/embedding.rs::e5_pre_run_cancel_returns_cancelled_without_running", "src/embedding.rs::e6_run_panic_maps_to_internal_failure_and_poisons"]
+tests  = ["tests/engine_api.rs::runtime_error_surfaces_as_runtime_error_outcome", "src/embedding.rs::e4_completed_commits_language_state", "src/embedding.rs::e5_pre_run_cancel_returns_cancelled_without_running", "src/embedding.rs::e6_run_panic_maps_to_internal_failure_and_poisons"]
 note   = "Phase 1 の範囲（Completed・Runtime・InternalFailure・pre-run Cancelled）"
 
 [[gate]]
