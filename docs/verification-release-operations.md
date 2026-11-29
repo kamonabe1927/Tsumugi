@@ -1246,6 +1246,22 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
     #559 で起きたのは定義の欠落ではなく基準を全行に当てなかったことで、実装範囲 2 と PGT-AT-04 への追記で直る（原則 8）。採らなかった B（§19.2 にも 1 文足し、
     b・c にも当たる形にする）は、b・c で基準が抜ける余地を減らす利点はあるが、回答の範囲を越えて目標の章を変える差分が `blocked` の解除の PR に混ざり、
     解除の根拠が回答だけでなくなる。b・c の設計で §19.2 の文言では足りないと分かれば、そのときの設計 PR か整合点検のずれとして目標の章を直す。
+- **2 回目の blocked の解除と実装し直し（issue #574、回答箱 #492 の kamonabe の判断 A: https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7250907757 ）:**
+  実装し直した実装 PR #573 の審査（manifesto-gate 7f58375）が、`docs/phase-gates.toml` の EMB-AT-07（embedding-api §15「InternalFailure以外のterminal後はframe cleanで
+  commit/rollback規則どおり再利用可、InternalFailureだけpoison」）の行を原則 9 の疑いとし、#573 を閉じて本スライスを `blocked` にした（issue #574）。紐づけた 4 テスト
+  （`src/embedding.rs` の `e4_runtime_error_does_not_poison`・`e4_internal_failure_poisons_and_blocks_reuse`・`e5_pre_run_cancel_does_not_poison`・`run_reuses_context_bindings`）は
+  poison の有無と次の実行が Completed になることだけを確かめ、呼び出しや handler の途中で失敗したあとの frame の復元（§10 規則 3）と、commit/rollback 規則どおりの
+  再利用を確かめない。行の `note` は範囲を「再利用と poison」に絞っていたが、その根拠は spec に無かった。kamonabe は進め方 A を選んだ: EMB-AT-07 を `tests = []` にし、
+  確かめていない部分（frame clean・commit/rollback 規則どおりの再利用）を `note` に書いて実装し直す。あわせて、実装範囲 2 と PGT-AT-04 に「対応表は受入 ID の原文を
+  要素ごとに分け、テストの無い要素が残れば `tests = []`」「Phase の範囲を絞ってよいのは原文が『Phase N で』と分けて書いているときだけ」を足す。足りない部分を
+  確かめるテストのスライスを足すこと（進め方 B）は今回は行わない。これを実装範囲 2 と PGT-AT-04 に書き、`blocked` を解いて `ready` に戻した。範囲・範囲外・受入 ID の数は変えない。
+  - **決定記録（判断役が選択（PR #573、閉）、Q1=A）:** EMB-AT-08 を `tests = []` にし、紐づけていた 3 テスト（`src/embedding.rs` の `e4_runtime_error_rolls_back_language_state`・
+    `e4_completed_commits_language_state`・`e4_caught_error_then_completed_commits`）の名前と、確かめていない部分（List/Dict の書き換え・captured cell・function・module marker の
+    rollback ほか）を `note` に書いて残りに数える。理由: §10 規則 5・§14 の E4 の完了条件・§15 の EMB-AT-08 はどれも全 language-state を対象にし、3 テストは top-level の
+    `let` binding の見え方しか確かめない。範囲を binding に絞る根拠は spec に無い（原則 9）。#573 は閉じたので、この記録は本 PR で小節に移した。
+  - 実装し直すときの材料（指示ではなく、#573 で分かっていること）: Phase 0・1 の受入 ID のうち、原文が Phase ごとに分けて書いているのは embedding-api §15 の
+    EMB-AT-05（「Phase 2で」import）・EMB-AT-09・EMB-AT-13（「Phase 1で」「Phase 2で」）と、threat-model §11 の Phase 0 の見出しの下の「TM-AT-12（host部分）」である。
+    EMB-AT-07・08・16・17 などは表の Phase の列（`1〜4`・`1/5` など）だけで、原文は分けていない。#573 で `tests` を残した行もすべて、要素ごとの対応表で見直す。
 
 - **実装範囲**:
   1. `docs/phase-gates.toml` を作り、冒頭のコメントに §19.2 のフィールドの定義を置く。
@@ -1256,6 +1272,9 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
      `tests` に置くのは、受入 ID の Phase の範囲（その Phase の完了 gate が求める部分）を全体として確かめるテストだけにする。範囲を覆う既存テストを探して
      `tests` に足し、それでも覆えない部分が残る ID は `tests = []` にして、部分を確かめるテストの名前と確かめていない部分を `note` に書く（残りに数える）。
      この基準は Phase 0・1 の全行（`[[gate]]` のすべての受入 ID）に同じく当て、行ごとに範囲を覆うかを実装 PR の本文の対応表（PGT-AT-04）に書く。
+     対応表では受入 ID の原文を要素ごとに分け、要素ごとに確かめるテストを書く。テストの無い要素が 1 つでも残る ID は `tests = []` にする。
+     受入 ID の範囲を原文より絞ってよいのは、原文が「Phase N で」と分けて書いているときだけで、そのときは Phase 0・1 に当たる部分だけを要素に分ける
+     （threat-model §11 の Phase 0 の見出しの下の「TM-AT-12（host部分）」のように、原文がその Phase の部分を名指ししているときも同じに扱う）。表の Phase の列（`1〜4`・`1/2` など）だけでは絞らない。
   3. `tests/phase_gates_contract.rs` を足し、§19.3 の 1〜4 を確かめる。TOML の部分集合パーサは `tests/slices_contract.rs` から
      `tests/support/toml_subset.rs` へ移し、両方のテストから `#[path = "support/toml_subset.rs"] mod toml_subset;` で取り込む（`[[slice]]` 以外の表名 `[[gate]]`・`[[unnumbered]]` も読めるようにする。
      読める書き方の範囲は変えず、部分集合の外は今までどおり失敗させる）。`slices_contract.rs` の検査の中身は変えない。
@@ -1273,7 +1292,9 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
     数によって失敗しない。確かめ方: 出力を実装 PR の本文に貼る。
   - **PGT-AT-04**（Phase 0・1 の行）: ロードマップの Phase 0・1 の「完了 gate」列に挙がる受入 ID がすべて一覧にあり、受入 ID の無い条件は
     `[[unnumbered]]` にある。`tests` が空でない `[[gate]]` の行は、紐づけたテストが受入 ID の Phase の範囲を全体として確かめる（実装範囲 2 の基準）。
-    `cargo test`（`slices_contract` を含む）がすべて通る。確かめ方: 列と一覧の対応表（行ごとに、紐づけたテストと、範囲を覆うか・覆わない部分）を
+    対応表は受入 ID の原文を要素ごとに分けたもので、テストの無い要素が残る行は `tests = []` である。範囲を原文より絞った行は、絞る根拠になる原文の
+    「Phase N で」の箇所（または Phase の部分を名指しした箇所）を対応表に引く。
+    `cargo test`（`slices_contract` を含む）がすべて通る。確かめ方: 列と一覧の対応表（行ごとに、原文の要素、要素ごとに紐づけたテスト、テストの無い要素）を
     実装 PR の本文に書き、レビュー役が受入 ID の原文と突き合わせて見る。
 - **想定の変更規模**: `src/` の差分は 0 行。テストは `tests/phase_gates_contract.rs` +200〜350 行と、パーサの移動（`tests/slices_contract.rs` −160 行程度・
   `tests/support/toml_subset.rs` +170 行程度）。`docs/phase-gates.toml` は Phase 0・1 で 25〜40 行のエントリ。触る仕組みは文書の契約テスト 1 つ、
