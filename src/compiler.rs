@@ -6,7 +6,7 @@ use crate::ast::{
     BinOpKind, Expr, FStrExprPart, Program, Stmt, UnaryOpKind, validate_program_depth,
 };
 use crate::budget::ChargeKind;
-use crate::chunk::{Chunk, ChunkBuildError, FunctionPrototype};
+use crate::chunk::{Chunk, ChunkBuildError, FunctionPrototype, YieldArrival, YieldPointKind};
 use crate::error::TsumugiError;
 use crate::opcode::{CaptureDesc, MutationTarget, OpCode};
 use crate::value::Value;
@@ -84,6 +84,38 @@ pub struct Compiler {
     enclosing_upvalues: Option<Vec<Upvalue>>,
     /// この chunk で local テーブルが到達した最大長（REV-006 の V3 検証用の宣言 local 数）。
     max_locals: usize,
+    /// 次に compile する式が tree の式 frame で段階評価される式か（audit-vm-slice-fuel-a）。
+    /// [`Self::compile_expr`] が入口で取り出し、その式の入口と operand の末尾を yield 可能点にする。
+    frame_next: bool,
+    /// compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    /// [`Self::compile_limited`]・[`Self::compile_repl_line_limited`] だけが張り、子の compiler
+    /// （関数本体・lambda）と共有して 1 回の compile の全 chunk の合計で数える。
+    side_table_budget: Option<std::rc::Rc<SideTableBudget>>,
+}
+
+/// compile の途中の side table の上限と、積んだ数（要素と飛び元の合計。audit-vm-slice-fuel-a）。
+#[derive(Debug)]
+pub(crate) struct SideTableBudget {
+    /// 積んでよい数の上限。
+    limit: u64,
+    /// 積んだ数。
+    used: std::cell::Cell<u64>,
+    /// 上限を超えた時点の数（積まなかった分を含む）。
+    exceeded: std::cell::Cell<Option<u64>>,
+}
+
+/// 上限つきの compile の失敗（audit-vm-slice-fuel-a）。
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum LimitedCompileError {
+    /// 通常の compile の失敗。
+    Compile(TsumugiError),
+    /// side table の要素と飛び元の合計が上限を超えた。`units` は超えた時点の合計（呼び出し側が
+    /// `requested = 16 × units` の `BudgetExceeded(HeapBytes)` へ写す）。
+    SideTableExceeded {
+        /// 超えた時点の要素と飛び元の数の合計。
+        units: u64,
+    },
 }
 
 impl Compiler {
@@ -98,6 +130,8 @@ impl Compiler {
             enclosing_locals: None,
             enclosing_upvalues: None,
             max_locals: 0,
+            frame_next: false,
+            side_table_budget: None,
         }
     }
 
@@ -113,6 +147,8 @@ impl Compiler {
             enclosing_locals: Some(enclosing_locals),
             enclosing_upvalues: Some(enclosing_upvalues),
             max_locals: 0,
+            frame_next: false,
+            side_table_budget: None,
         }
     }
 
@@ -160,6 +196,123 @@ impl Compiler {
         })
     }
 
+    /// side table に yield 可能点を 1 つ積む（audit-vm-slice-fuel-a）。上限つきの compile では、積む前に
+    /// 合計を上限と比べ、超えるなら積まずに止める。
+    fn push_yield_point(&mut self, point: crate::chunk::YieldPoint) -> Result<(), TsumugiError> {
+        if let Some(budget) = &self.side_table_budget {
+            let next = budget.used.get().saturating_add(point.units());
+            if next > budget.limit {
+                budget.exceeded.set(Some(next));
+                return Err(TsumugiError::internal_control(
+                    0,
+                    "compile の途中で side table の上限を超えました",
+                ));
+            }
+            budget.used.set(next);
+        }
+        self.chunk.yield_points.push(point);
+        Ok(())
+    }
+
+    fn mark_yield_point(&mut self, kind: YieldPointKind) -> Result<(), TsumugiError> {
+        self.mark_yield_point_with(kind, YieldArrival::Any)
+    }
+
+    fn mark_yield_point_with(
+        &mut self,
+        kind: YieldPointKind,
+        arrival: YieldArrival,
+    ) -> Result<(), TsumugiError> {
+        let point = self.chunk.yield_point_here(kind, arrival);
+        self.push_yield_point(point)
+    }
+
+    fn mark_counted(
+        &mut self,
+        kind: YieldPointKind,
+        start: usize,
+        fallthrough: bool,
+        exception: bool,
+    ) -> Result<(), TsumugiError> {
+        let point = self
+            .chunk
+            .counted_point_here(kind, start, fallthrough, exception);
+        self.push_yield_point(point)
+    }
+
+    /// block の本体の末尾に `BlockEnd` を積む（[`crate::chunk::Chunk::counted_point_here`] の数える到着）。
+    fn mark_block_end(
+        &mut self,
+        start: usize,
+        fallthrough: bool,
+        exception: bool,
+    ) -> Result<(), TsumugiError> {
+        self.mark_counted(YieldPointKind::BlockEnd, start, fallthrough, exception)
+    }
+
+    /// 上限つきで compile する間だけ side table の上限を張り、失敗を写す（audit-vm-slice-fuel-a）。
+    fn with_side_table_limit<T>(
+        &mut self,
+        limit_units: u64,
+        run: impl FnOnce(&mut Self) -> Result<T, TsumugiError>,
+    ) -> Result<T, LimitedCompileError> {
+        let budget = std::rc::Rc::new(SideTableBudget {
+            limit: limit_units,
+            used: std::cell::Cell::new(0),
+            exceeded: std::cell::Cell::new(None),
+        });
+        self.side_table_budget = Some(std::rc::Rc::clone(&budget));
+        let result = run(self);
+        self.side_table_budget = None;
+        result.map_err(|error| match budget.exceeded.get() {
+            Some(units) => LimitedCompileError::SideTableExceeded { units },
+            None => LimitedCompileError::Compile(error),
+        })
+    }
+
+    /// [`Self::compile`] の上限つきの入口（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    /// side table の要素と飛び元の合計（全 chunk）が `limit_units` を超えたら、それ以上積まずに止める。
+    #[doc(hidden)]
+    pub fn compile_limited(
+        mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> Result<VerifiedChunk, LimitedCompileError> {
+        self.with_side_table_limit(limit_units, |compiler| compiler.clone().compile(program))
+    }
+
+    /// test 用: 上限つきで compile し、積んだ数も返す（AVSF-AT-05 (3)）。
+    #[cfg(test)]
+    pub(crate) fn compile_repl_line_limited_for_test(
+        &mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> (Result<VerifiedChunk, LimitedCompileError>, u64) {
+        let budget = std::rc::Rc::new(SideTableBudget {
+            limit: limit_units,
+            used: std::cell::Cell::new(0),
+            exceeded: std::cell::Cell::new(None),
+        });
+        self.side_table_budget = Some(std::rc::Rc::clone(&budget));
+        let result = self.compile_repl_line(program);
+        self.side_table_budget = None;
+        let result = result.map_err(|error| match budget.exceeded.get() {
+            Some(units) => LimitedCompileError::SideTableExceeded { units },
+            None => LimitedCompileError::Compile(error),
+        });
+        (result, budget.used.get())
+    }
+
+    /// [`Self::compile_repl_line`] の上限つきの入口（audit-vm-slice-fuel-a）。
+    #[doc(hidden)]
+    pub fn compile_repl_line_limited(
+        &mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> Result<VerifiedChunk, LimitedCompileError> {
+        self.with_side_table_limit(limit_units, |compiler| compiler.compile_repl_line(program))
+    }
+
     /// プログラム全体をコンパイルして検証済みチャンクを返す（REV-006）。
     ///
     /// compiler 出力は構造的に不変条件を満たすため、`verify` を再走せず
@@ -169,6 +322,7 @@ impl Compiler {
         for stmt in program {
             self.compile_stmt(stmt)?;
         }
+        self.mark_yield_point(YieldPointKind::BlockEnd)?;
         self.chunk.emit(OpCode::Return, 0);
         self.chunk.max_locals = self.max_locals;
         Ok(VerifiedChunk::from_trusted(self.chunk))
@@ -192,6 +346,7 @@ impl Compiler {
             for stmt in program {
                 self.compile_stmt(stmt)?;
             }
+            self.mark_yield_point(YieldPointKind::BlockEnd)?;
             self.chunk.emit(OpCode::Return, 0);
             self.chunk.max_locals = self.max_locals;
 
@@ -220,12 +375,14 @@ impl Compiler {
 
     /// 文をコンパイル
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), TsumugiError> {
-        // statement へ入る（§4.1、F-2c Q3 = A 規則 1）。ブロックは数えない。
+        // statement へ入る（§4.1、F-2c Q3 = A 規則 1）。ブロックは数えない。文の境界は slice fuel の
+        // yield 可能点（audit-vm-slice-fuel-a）。
+        self.mark_yield_point(YieldPointKind::Statement)?;
         self.chunk
             .emit(OpCode::Charge(ChargeKind::Statement), stmt.line());
         match stmt {
             Stmt::Let { name, value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.emit_operation(*line);
                 // AUD-016: 同一scopeでの再宣言も必ず新しいslot（=新しいcell）を割り当てる。
                 // 既存slotへのSetLocalはcell経由で過去のclosureへ波及するため使わない。
@@ -234,7 +391,7 @@ impl Compiler {
                 self.declare_local(name.clone(), *line);
             }
             Stmt::Assign { name, value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.emit_operation(*line);
                 if let Ok(slot) = self.resolve_local(name, *line) {
                     self.chunk.emit(OpCode::SetLocal(slot), *line);
@@ -262,13 +419,13 @@ impl Compiler {
                     self.chunk
                         .emit(OpCode::RequireGlobal(global.clone()), *line);
                 }
-                self.compile_expr(index, *line)?;
-                self.compile_expr(value, *line)?;
+                self.compile_slot_expr(index, *line)?;
+                self.compile_slot_expr(value, *line)?;
                 self.emit_operation(*line);
                 self.chunk.emit(OpCode::SetIndex(target), *line);
             }
             Stmt::ExprStmt { expr, line } => {
-                self.compile_expr(expr, *line)?;
+                self.compile_value_expr(expr, *line)?;
                 self.chunk.emit(OpCode::Pop, *line);
             }
             Stmt::If {
@@ -309,7 +466,7 @@ impl Compiler {
                 self.compile_fn_def(name, params, body, *line)?;
             }
             Stmt::Return { value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.chunk.emit(OpCode::ReturnValue, *line);
             }
             // import はリンク時に解決済みなので、ここへは到達しない
@@ -353,9 +510,12 @@ impl Compiler {
 
         // try ブロック
         self.begin_scope();
+        let try_start = self.chunk.len();
         for stmt in try_body {
             self.compile_stmt(stmt)?;
         }
+        // try の本体の末尾（audit-vm-slice-fuel-a。例外で途中から抜けた経路では通らない）。
+        self.mark_block_end(try_start, true, false)?;
         self.end_scope(line);
 
         // try 正常完了: ハンドラを解除して catch をスキップ
@@ -382,6 +542,8 @@ impl Compiler {
         for stmt in catch_body {
             self.compile_stmt(stmt)?;
         }
+        // catch の本体の末尾（audit-vm-slice-fuel-a）。本体が空なら例外の配送で直接着く。
+        self.mark_block_end(catch_start, true, true)?;
         self.end_scope(line);
 
         // catch 後への合流点
@@ -399,15 +561,18 @@ impl Compiler {
         line: usize,
     ) -> Result<(), TsumugiError> {
         // 条件式をコンパイル
-        self.compile_expr(condition, line)?;
+        self.compile_slot_expr(condition, line)?;
         // 偽なら else ブロックへジャンプ（飛び先は後でパッチ）
         let jump_to_else = self.chunk.emit_jump(OpCode::JumpIfFalse(0), line);
 
         // then ブロック
         self.begin_scope();
+        let then_start = self.chunk.len();
         for stmt in then_body {
             self.compile_stmt(stmt)?;
         }
+        // then の本体の末尾（audit-vm-slice-fuel-a）。この if 自身の `JumpIfFalse` は本体の範囲の外。
+        self.mark_block_end(then_start, true, false)?;
         self.end_scope(line);
 
         // then の末尾で else の後ろへジャンプ（else がある場合のみ）
@@ -417,14 +582,27 @@ impl Compiler {
 
             // else ブロック（elif は Parser が再帰的に If ノードに変換済み）
             self.begin_scope();
+            let else_start = self.chunk.len();
             for stmt in else_body {
                 self.compile_stmt(stmt)?;
             }
+            // else の本体の末尾（audit-vm-slice-fuel-a）。
+            self.mark_block_end(else_start, true, false)?;
             self.end_scope(line);
 
             self.patch_jump(jump_over_else)?;
         } else {
             self.patch_jump(jump_to_else)?;
+            // else の無い if の空の else の末尾（tree は偽の経路で空の else の frame を積む。
+            // audit-vm-slice-fuel-a）。この if の `JumpIfFalse` で飛んで来たときだけ効く。
+            self.mark_yield_point_with(
+                YieldPointKind::BlockEnd,
+                YieldArrival::Counted {
+                    fallthrough: false,
+                    sources: vec![jump_to_else],
+                    exception: false,
+                },
+            )?;
         }
 
         Ok(())
@@ -451,7 +629,7 @@ impl Compiler {
         });
 
         // 条件式
-        self.compile_expr(condition, line)?;
+        self.compile_slot_expr(condition, line)?;
         let exit_jump = self.chunk.emit_jump(OpCode::JumpIfFalse(0), line);
         // loop iteration 開始（§4.1、F-2c Q3 = A 規則 5）: condition が真と決まった後、body の直前。
         self.chunk
@@ -459,12 +637,17 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
+        // `continue`・`break` の飛び先では効かない。
+        self.mark_block_end(body_start, true, false)?;
         self.end_scope(line);
 
         // ループ先頭に戻る
+        self.mark_yield_point(YieldPointKind::BackEdge)?;
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // ループ脱出先をパッチ
@@ -492,7 +675,7 @@ impl Compiler {
         self.begin_scope();
 
         // コレクションを評価してスタックに積む（隠しローカル変数として）
-        self.compile_expr(iter, line)?;
+        self.compile_slot_expr(iter, line)?;
         // 辞書/文字列をリストに変換（リストはそのまま）
         self.chunk.emit(OpCode::ToIterList, line);
         let collection_slot = self.locals.len();
@@ -507,7 +690,17 @@ impl Compiler {
         self.chunk.emit_constant(Value::Null, line);
         self.add_local(var.to_string());
 
-        // ループ先頭
+        // ループ先頭。最初の反復へ入る前（tree の for の frame の最初の周）も yield 可能点で、
+        // back-edge の `Loop` で戻って来たとき（反復の境界は `Loop` の前で判定済み）は効かない
+        // （audit-vm-slice-fuel-a）。
+        self.mark_yield_point_with(
+            YieldPointKind::BackEdge,
+            YieldArrival::Counted {
+                fallthrough: true,
+                sources: Vec::new(),
+                exception: false,
+            },
+        )?;
         let loop_start = self.chunk.len();
         // for では continue_target を後で設定する（インクリメント位置）
         self.loops.push(LoopState {
@@ -540,9 +733,13 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
+        // `continue`・`break` の飛び先では効かない。
+        self.mark_block_end(body_start, true, false)?;
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -563,6 +760,7 @@ impl Compiler {
         self.chunk.emit(OpCode::Pop, line);
 
         // ループ先頭に戻る
+        self.mark_yield_point(YieldPointKind::BackEdge)?;
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // 脱出先パッチ
@@ -640,6 +838,7 @@ impl Compiler {
         if continue_resolved {
             // while: 飛び先が確定している。loop iteration は次の反復の開始で課金する
             // （F-2c Q3 = A 規則 5）。
+            self.mark_yield_point(YieldPointKind::BackEdge)?;
             self.chunk.emit(OpCode::Loop(continue_target), loop_line);
         } else {
             // for: 飛び先（インクリメント位置）は前方なので、前方 Jump を仮で発行して後でパッチ
@@ -652,6 +851,109 @@ impl Compiler {
 
     /// 式をコンパイル（結果はスタックトップに積まれる）
     fn compile_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        // tree の式 frame で段階評価される式なら、入口（その式の `Charge(Expression)` の前）を
+        // yield 可能点にする（audit-vm-slice-fuel-a の `ExprEntry`）。
+        let framed = std::mem::take(&mut self.frame_next);
+        if framed {
+            self.mark_yield_point(YieldPointKind::ExprEntry)?;
+        }
+        self.compile_expr_body(expr, line, framed)
+    }
+
+    /// 式 frame の根の式として compile する（tree の `exec_driver_call_stmt`・`exec_driver_slot_stmt`
+    /// が根の式 frame を積む式。audit-vm-slice-fuel-a）。
+    fn compile_slot_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        self.frame_next = self.needs_expr_frame(expr);
+        self.compile_expr(expr, line)
+    }
+
+    /// 文の値の式（式文・`let`・再代入・`return`）を compile する。tree は callee と全引数が
+    /// 呼び出しを含まない呼び出し（e1 の形）を式 frame にせず、それ以外の式 frame を要する式を
+    /// 根の式 frame にする（audit-vm-slice-fuel-a）。
+    fn compile_value_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        let e1_shape = matches!(
+            expr,
+            Expr::Call { callee, args }
+                if !crate::ast::contains_call(callee) && !args.iter().any(crate::ast::contains_call)
+        ) && !self.is_frame_only_builtin_call(expr, line);
+        self.frame_next = !e1_shape && self.needs_expr_frame(expr);
+        self.compile_expr(expr, line)
+    }
+
+    /// 式 frame の子を compile する。親が式 frame なら、子が式 frame を要するときだけ子も式 frame に
+    /// し、子の命令列の末尾の次を親の operand の境界（`Operand`）にする（audit-vm-slice-fuel-a）。
+    fn compile_operand(
+        &mut self,
+        child: &Expr,
+        line: usize,
+        framed: bool,
+    ) -> Result<(), TsumugiError> {
+        let start = self.chunk.len();
+        self.frame_next = framed && self.needs_expr_frame(child);
+        self.compile_expr(child, line)?;
+        if framed {
+            self.mark_counted(YieldPointKind::Operand, start, true, false)?;
+        }
+        Ok(())
+    }
+
+    /// 識別子の名前がこの位置で静的な束縛（local・upvalue）を持つか。
+    fn has_static_binding(&mut self, name: &str, line: usize) -> bool {
+        self.resolve_local(name, line).is_ok() || self.resolve_upvalue(name).is_some()
+    }
+
+    /// `map`・`filter`・`each` と `join`・`contains`・`sort` の呼び出しか（tree の
+    /// `is_callback_call`・`is_bulk_call`。静的な束縛を持たない builtin 名）。
+    fn is_frame_only_builtin_call(&mut self, expr: &Expr, line: usize) -> bool {
+        match expr {
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name)
+                    if matches!(name.as_str(), "map" | "filter" | "each")
+                        || crate::builtin_core::is_bulk_builtin(name) =>
+                {
+                    !self.has_static_binding(name, line)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// tree の `Evaluator::needs_expr_frame` を compile 時に写したもの（audit-vm-slice-fuel-a）。
+    /// 識別子 callee の束縛は静的な束縛（local・upvalue）で判定し、静的な束縛を持たない builtin 名は
+    /// builtin として、それ以外の名前はユーザー関数として扱う。
+    fn needs_expr_frame(&mut self, expr: &Expr) -> bool {
+        if !crate::ast::contains_call(expr) {
+            return false;
+        }
+        match expr {
+            Expr::Call { callee, args } => match callee.as_ref() {
+                Expr::Ident(name) if is_builtin(name) && !self.has_static_binding(name, 0) => {
+                    match name.as_str() {
+                        "map" | "filter" | "each" => true,
+                        _ if crate::builtin_core::is_bulk_builtin(name) => true,
+                        "input" | "args" | "now" | "pop" => false,
+                        _ => args.iter().any(crate::ast::contains_call),
+                    }
+                }
+                _ => true,
+            },
+            Expr::BinOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Index { .. }
+            | Expr::List(_)
+            | Expr::Dict(_)
+            | Expr::FStr(_) => true,
+            _ => false,
+        }
+    }
+
+    fn compile_expr_body(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        framed: bool,
+    ) -> Result<(), TsumugiError> {
         // expression へ入る（§4.1、F-2c Q3 = A 規則 2、前順）。
         self.emit_expression(line);
         match expr {
@@ -678,30 +980,30 @@ impl Compiler {
                 match op {
                     // and: 短絡評価（左辺が偽なら左辺の値を返す）
                     BinOpKind::And => {
-                        self.compile_expr(left, line)?;
+                        self.compile_operand(left, line, framed)?;
                         // 右を評価するかを決める前に operation 1（F-2c Q3 = A 規則 3）
                         self.emit_operation(line);
                         // 左辺が偽ならスタックに残したままジャンプ
                         let jump = self.chunk.emit_jump(OpCode::JumpIfFalseKeep(0), line);
                         // 左辺が真 → 左辺を捨てて右辺を評価
                         self.chunk.emit(OpCode::Pop, line);
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(right, line, framed)?;
                         self.patch_jump(jump)?;
                     }
                     // or: 短絡評価（左辺が真なら左辺の値を返す）
                     BinOpKind::Or => {
-                        self.compile_expr(left, line)?;
+                        self.compile_operand(left, line, framed)?;
                         self.emit_operation(line);
                         // 左辺が真ならスタックに残したままジャンプ
                         let jump = self.chunk.emit_jump(OpCode::JumpIfTrueKeep(0), line);
                         // 左辺が偽 → 左辺を捨てて右辺を評価
                         self.chunk.emit(OpCode::Pop, line);
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(right, line, framed)?;
                         self.patch_jump(jump)?;
                     }
                     _ => {
-                        self.compile_expr(left, line)?;
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(left, line, framed)?;
+                        self.compile_operand(right, line, framed)?;
                         let opcode = match op {
                             BinOpKind::Add => OpCode::Add,
                             BinOpKind::Sub => OpCode::Sub,
@@ -722,7 +1024,7 @@ impl Compiler {
                 }
             }
             Expr::UnaryOp { op, expr } => {
-                self.compile_expr(expr, line)?;
+                self.compile_operand(expr, line, framed)?;
                 self.emit_operation(line);
                 match op {
                     UnaryOpKind::Neg => self.chunk.emit(OpCode::Negate, line),
@@ -736,7 +1038,7 @@ impl Compiler {
                         let arg_count = args.len();
                         self.emit_invocation(line);
                         for arg in args {
-                            self.compile_expr(arg, line)?;
+                            self.compile_operand(arg, line, framed)?;
                         }
                         self.chunk.emit(OpCode::Print(arg_count), line);
                         self.chunk.emit_constant(Value::Null, line);
@@ -756,21 +1058,21 @@ impl Compiler {
                                 let user_jump = self
                                     .chunk
                                     .emit_jump(OpCode::JumpIfGlobalDefined(name.clone(), 0), line);
-                                self.compile_builtin_call(name, args, line)?;
+                                self.compile_builtin_call(name, args, line, framed)?;
                                 let end_jump = self.chunk.emit_jump(OpCode::Jump(0), line);
 
                                 self.patch_jump(user_jump)?;
-                                self.compile_user_call(callee, args, line)?;
+                                self.compile_user_call(callee, args, line, framed)?;
                                 self.patch_jump(end_jump)?;
                             } else {
-                                self.compile_shared_builtin_call(callee, name, args, line)?;
+                                self.compile_shared_builtin_call(callee, name, args, line, framed)?;
                             }
                             return Ok(());
                         }
                     }
                 }
 
-                self.compile_user_call(callee, args, line)?;
+                self.compile_user_call(callee, args, line, framed)?;
             }
             Expr::List(elements) => {
                 self.chunk.emit_constant(
@@ -778,7 +1080,7 @@ impl Compiler {
                     line,
                 );
                 for elem in elements {
-                    self.compile_expr(elem, line)?;
+                    self.compile_operand(elem, line, framed)?;
                     self.chunk.emit(OpCode::ListPush, line);
                 }
             }
@@ -789,10 +1091,18 @@ impl Compiler {
                     )),
                     line,
                 );
-                for (key, val) in pairs {
-                    self.compile_expr(key, line)?;
-                    self.compile_expr(val, line)?;
+                for (i, (key, val)) in pairs.iter().enumerate() {
+                    self.compile_operand(key, line, framed)?;
+                    // tree の Dict の式 frame は key の型検査を 1 段、挿入（最後の組でなければ）を
+                    // 1 段として進めるので、その段の間も yield 可能点（audit-vm-slice-fuel-a）。
+                    if framed {
+                        self.mark_yield_point(YieldPointKind::Operand)?;
+                    }
+                    self.compile_operand(val, line, framed)?;
                     self.chunk.emit(OpCode::DictInsert, line);
+                    if framed && i + 1 < pairs.len() {
+                        self.mark_yield_point(YieldPointKind::Operand)?;
+                    }
                 }
             }
             Expr::Index { object, index } => {
@@ -804,12 +1114,15 @@ impl Compiler {
                 {
                     // object の識別子は読み取りを出さないが、expression 1 は払う。
                     self.emit_expression(line);
-                    self.compile_expr(index, line)?;
+                    if framed {
+                        self.mark_yield_point(YieldPointKind::Operand)?;
+                    }
+                    self.compile_operand(index, line, framed)?;
                     self.emit_operation(line);
                     self.chunk.emit(OpCode::IndexLocal(slot), line);
                 } else {
-                    self.compile_expr(object, line)?;
-                    self.compile_expr(index, line)?;
+                    self.compile_operand(object, line, framed)?;
+                    self.compile_operand(index, line, framed)?;
                     self.emit_operation(line);
                     self.chunk.emit(OpCode::Index, line);
                 }
@@ -829,7 +1142,7 @@ impl Compiler {
                             self.chunk.emit(OpCode::LoadConstRaw(idx), line);
                         }
                         FStrExprPart::Expr(expr) => {
-                            self.compile_expr(expr, line)?;
+                            self.compile_operand(expr, line, framed)?;
                         }
                     }
                 }
@@ -857,6 +1170,7 @@ impl Compiler {
         name: &str,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         self.emit_invocation(line);
         if crate::builtin_core::is_context_builtin(name) {
@@ -902,7 +1216,7 @@ impl Compiler {
 
         let arg_count = args.len();
         for arg in args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
         self.chunk
             .emit(OpCode::CallBuiltin(builtin_id, arg_count), line);
@@ -933,6 +1247,7 @@ impl Compiler {
         name: &str,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         let builtin_id = self.resolve_builtin_id(name, line)?;
         let arg_count = args.len();
@@ -1004,7 +1319,7 @@ impl Compiler {
         // --- 共有する引数 ---
         self.patch_jump(to_args)?;
         for arg in shared_args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
 
         // --- 引数の後: 印で経路を選ぶ ---
@@ -1058,6 +1373,7 @@ impl Compiler {
         callee: &Expr,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         // step/depth検査 → callee評価 → callable/arity検査 → 引数評価 → Call
         let arg_count = args.len();
@@ -1069,11 +1385,11 @@ impl Compiler {
             // 「未定義の変数または関数」にする（AUD-019）。
             self.compile_name_read(name, line, true);
         } else {
-            self.compile_expr(callee, line)?;
+            self.compile_operand(callee, line, framed)?;
         }
         self.chunk.emit(OpCode::ValidateCall(arg_count), line);
         for arg in args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
         self.chunk.emit(OpCode::Call(arg_count), line);
         Ok(())
@@ -1147,6 +1463,7 @@ impl Compiler {
         // （親の enclosing_locals + 親の enclosing_upvalues を合成）
         let ancestor_vars = self.build_ancestor_vars();
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
+        fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = name.to_string();
 
         // 再帰呼び出し用に関数自身の名前を slot 0 として登録
@@ -1162,7 +1479,9 @@ impl Compiler {
             fn_compiler.compile_stmt(stmt)?;
         }
 
-        // 明示的な return がない場合のフォールバック: null を返す
+        // 明示的な return がない場合のフォールバック: null を返す。本体の末尾は slice fuel の
+        // yield 可能点（audit-vm-slice-fuel-a。tree の関数本体の frame を畳む前の周）。
+        fn_compiler.mark_yield_point(YieldPointKind::BlockEnd)?;
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 
@@ -1203,6 +1522,7 @@ impl Compiler {
     ) -> Result<(), TsumugiError> {
         let ancestor_vars = self.build_ancestor_vars();
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
+        fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = "<lambda>".to_string();
 
         // ラムダ自身は物理slot 0を使うが、sourceから参照できない内部名にする。
@@ -1216,6 +1536,8 @@ impl Compiler {
             fn_compiler.compile_stmt(stmt)?;
         }
 
+        // 本体の末尾は slice fuel の yield 可能点（audit-vm-slice-fuel-a）。
+        fn_compiler.mark_yield_point(YieldPointKind::BlockEnd)?;
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 

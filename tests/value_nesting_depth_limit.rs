@@ -433,4 +433,7 @@ const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
 // CCP-AT-04（fix-cow-copy-parity）: 期待値を変えたのはこの 1 件だけ。`pop(<識別子>)` の lowering が 4 命令（`GetX`・`PopUpdate`・`SetX`・`Pop`）から
 // `PopBinding` 1 命令になり、この script の `pop` 1 箇所で bytecode_chunk の課金（16 × 命令数）が 48 byte
 // 減った。fuel と tree の値、bytecode 以外の heap は変わらない。
-const VM_EXPECTED: (u64, u64, u64) = (3996, 25076, 25076);
+// audit-vm-slice-fuel-a で、bytecode_chunk の課金に slice fuel の yield 可能点の side table（16 × 判定点の
+// 要素の数 + 16 × 記録した飛び元の数、決定記録 Q1=A（PR #576））を足したため、この script の chunk の
+// 要素と飛び元の 27 個ぶん 432 byte 増えた。fuel と tree の値、bytecode 以外の heap は変わらない。
+const VM_EXPECTED: (u64, u64, u64) = (3996, 25508, 25508);

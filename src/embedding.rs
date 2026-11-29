@@ -253,7 +253,7 @@ pub enum ConfigError {
     /// （audit-vm-triple-c、決定記録 Q2=A（PR #556））。
     ///
     /// VM の監査付き実行は slice fuel の境界で yield しない（`Yielded`/`Resumed(SliceFuelExhausted)`
-    /// を tree と同じ位置に出すのは `audit-vm-slice-fuel`）。設定した slice の分割が VM で黙って
+    /// を tree と同じ位置に出すのは `audit-vm-slice-fuel-b`）。設定した slice の分割が VM で黙って
     /// 効かないことを避けるため、この組み合わせは build 時に拒否する。sink の無い build では
     /// `audit_slice_fuel` は効かないので拒否しない。
     AuditSliceFuelWithExperimentalBackend,
@@ -456,7 +456,7 @@ impl EngineBuilder {
             return Err(ConfigError::ExperimentalBackendNotEnabled);
         }
         // audit-vm-triple-c（決定記録 Q2=A）: VM の監査付き実行は slice fuel の境界で yield しない
-        // （`audit-vm-slice-fuel`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
+        // （`audit-vm-slice-fuel-b`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
         if self.config.audit_sink.is_some()
             && self.config.audit_slice_fuel.is_some()
             && self.config.backend == Backend::VmExperimental
@@ -1808,7 +1808,7 @@ impl ExecutionRequest {
     /// `clock` は `budget.deadline` を生成した clock と同じ domain（`clock_id` 一致）でなければ
     /// ならない。構築時に [`BudgetConfig::validate`](crate::budget::BudgetConfig::validate) を
     /// 呼び、clock domain 不一致を [`BudgetConfigError::ForeignClock`](crate::budget::ConfigError::ForeignClock)、
-    /// `heap_accounting_revision != 1` を
+    /// `heap_accounting_revision != HEAP_ACCOUNTING_REVISION`（現在は 2）を
     /// [`BudgetConfigError::UnsupportedHeapAccountingRevision`](crate::budget::ConfigError::UnsupportedHeapAccountingRevision)、
     /// `fuel_accounting_revision != 1` を
     /// [`BudgetConfigError::UnsupportedFuelAccountingRevision`](crate::budget::ConfigError::UnsupportedFuelAccountingRevision)、
@@ -1960,11 +1960,24 @@ impl ExecutionContext {
     /// 安定した公開契約ではない（[`EngineBuilder::audit_slice_fuel`] と同じテスト用の内部 surface。
     /// `#[doc(hidden)]` かつ `unstable-bytecode` feature 限定）。
     ///
-    /// `VmExperimental` の engine の context では何もしない（VM の経路は slice yield を持たない）。
+    /// `VmExperimental` の engine の context では、VM の実行ループの yield 可能点（トップレベルと
+    /// 関数本体の文/反復境界、if・else・try・catch・ループの本体と root・関数本体の末尾、式 frame の
+    /// 入口と operand の境界）で yield する（audit-vm-slice-fuel-a）。`map`・`filter`・`each` の
+    /// callback の中と `join`・`contains`・`sort` の chunk 境界では yield しない（audit-vm-slice-fuel-b
+    /// の範囲）。
     #[cfg(feature = "unstable-bytecode")]
     #[doc(hidden)]
     pub fn force_yield_at_every_boundary_for_test(&mut self, enabled: bool) {
+        self.set_force_yield_every_boundary(enabled);
+    }
+
+    /// 強制 yield フックを tree の評価器と VM の両方へ設定する（audit-vm-slice-fuel-a）。
+    #[cfg(feature = "unstable-bytecode")]
+    pub(crate) fn set_force_yield_every_boundary(&mut self, enabled: bool) {
         self.evaluator.set_force_yield_every_boundary(enabled);
+        if let Some(state) = self.vm.as_deref_mut() {
+            state.vm.set_force_yield_every_boundary(enabled);
+        }
     }
 
     /// test 専用: 次の [`Engine::run`] で評価器境界を panic させる（E6 の panic 隔離検証用）。
@@ -2843,7 +2856,7 @@ impl Engine {
     /// （audit-vm-triple-c）。driver はそのたびに buffer を配送して queue を 0 へ戻し、`Resumed` を
     /// 積んでから続きを回す（tree の `YieldedAuditQueue` と同じ順、§8 規則8）。terminal の後に
     /// buffer → accumulator に残る `BudgetCharged` の順で配送する（[`AuditDelivery::flush_events`]、
-    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel`）。yield の配送で
+    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b`）。yield の配送で
     /// 監査が失敗したら、実行の開始時点へ rollback して `withheld: Cancelled` の `Failed` を返す（tree の
     /// yield の途中の失敗と同じ）。terminal の後の配送の失敗は、実行の outcome を
     /// `terminal_outcome_from(&outcome, None)` で写した `withheld` を添える（tree と同じ規則）。
@@ -2874,6 +2887,13 @@ impl Engine {
         );
         // Phase 6 R-1: host-call payload 構築へ注入 redaction policy を渡す（§9.1）。
         state.vm.set_redaction_policy(self.redaction_policy.clone());
+        // slice fuel（audit-vm-slice-fuel-a）: tree の `install_execution_state` と同じ値（監査 sink が
+        // あるときだけ `audit_slice_fuel.unwrap_or(u64::MAX)`）を VM へ渡す。公開の build は
+        // `audit_slice_fuel` と `VmExperimental` の同時設定を拒否するので、公開 API からは u64::MAX
+        // だけが届く（`audit-vm-slice-fuel-b` で拒否を外す）。
+        state
+            .vm
+            .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
         let mut on_yield = |context: &mut ExecutionContext| delivery.flush_events(context, journal);
         let result =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield);
@@ -2881,6 +2901,7 @@ impl Engine {
             state
                 .vm
                 .set_capabilities(crate::capability::CapabilitySet::empty());
+            state.vm.set_slice_fuel(None);
         }
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -2951,7 +2972,9 @@ impl Engine {
             return *pre_cancel;
         }
 
-        // sink 無しの経路は queue の計器を持たないので yield せず、hook は呼ばれない。
+        // sink 無しの経路は queue の計器と slice fuel を持たないので yield しない（強制 yield フックの
+        // yield は配送せずに続きを回す）。
+        state.vm.set_slice_fuel(None);
         let mut on_yield = |_: &mut ExecutionContext| Ok(());
         let outcome =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield)
@@ -3033,14 +3056,31 @@ impl Engine {
         };
         // 5. compile して実行する。失敗した実行は compiler の状態も開始時点へ戻す。
         let compiler_checkpoint = state.compiler.clone();
-        let mut step = match state.compiler.compile_repl_line(program) {
+        // compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+        let limit_units = state.vm.side_table_compile_limit();
+        let mut step = match state
+            .compiler
+            .compile_repl_line_limited(program, limit_units)
+        {
             Ok(chunk) => state.vm.run_repl_chunk_resumable(chunk),
-            Err(error) => VmRunStep::Done(Err(error)),
+            Err(crate::compiler::LimitedCompileError::Compile(error)) => {
+                VmRunStep::Done(Err(error))
+            }
+            Err(crate::compiler::LimitedCompileError::SideTableExceeded { units }) => {
+                VmRunStep::Done(Err(state.vm.side_table_exceeded_error(units)))
+            }
         };
         let result = loop {
             match step {
                 VmRunStep::Done(result) => break result,
-                VmRunStep::Yielded => {
+                VmRunStep::Yielded(reason) => {
+                    // yield の事由は queue の上限か slice fuel（audit-vm-slice-fuel-a）。どちらも buffer を
+                    // 配送してから続きを回す（tree の `YieldedAuditQueue`・`YieldedSliceFuel` と同じ順）。
+                    debug_assert!(matches!(
+                        reason,
+                        crate::audit::AuditYieldReason::AuditBackpressure
+                            | crate::audit::AuditYieldReason::SliceFuelExhausted
+                    ));
                     let delivered = on_yield(context);
                     let Some(state) = context.vm.as_deref_mut() else {
                         return Ok(internal_failure("VM の状態を持たない実行コンテキストです"));
@@ -6195,10 +6235,10 @@ mod tests {
     fn e11_request_new_rejects_unsupported_revision() {
         let clock: Arc<dyn crate::budget::MonotonicClock> = Arc::new(FakeClock::new());
         let mut budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        budget.heap_accounting_revision = 2;
+        budget.heap_accounting_revision = 1;
         assert_eq!(
             ExecutionRequest::new(budget, Arc::clone(&clock)).unwrap_err(),
-            BudgetConfigError::UnsupportedHeapAccountingRevision(2)
+            BudgetConfigError::UnsupportedHeapAccountingRevision(1)
         );
         // F2a-AT-02: fuel の会計版は別の variant。両方不正なら heap を先に返す。
         // F2c-AT-04: 現在版は 2 で、旧版 1 は拒否される。
@@ -6208,10 +6248,10 @@ mod tests {
             ExecutionRequest::new(budget, Arc::clone(&clock)).unwrap_err(),
             BudgetConfigError::UnsupportedFuelAccountingRevision(1)
         );
-        budget.heap_accounting_revision = 2;
+        budget.heap_accounting_revision = 1;
         assert_eq!(
             ExecutionRequest::new(budget, clock).unwrap_err(),
-            BudgetConfigError::UnsupportedHeapAccountingRevision(2)
+            BudgetConfigError::UnsupportedHeapAccountingRevision(1)
         );
     }
 
@@ -9599,5 +9639,388 @@ let y = 2
             matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
             "{out:?}"
         );
+    }
+
+    /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界、if・else・try・
+    /// catch・ループの本体と root・関数本体の末尾、式 frame の入口と operand の境界）を tree と比べる。
+    /// callback の中と bulk builtin の chunk 境界は audit-vm-slice-fuel-b の範囲。
+    #[cfg(feature = "unstable-bytecode")]
+    mod audit_vm_slice_fuel_a_tests {
+        use super::*;
+
+        /// crate 内の比較の入口（`#[cfg(test)]`）: 公開の build は監査 sink・`audit_slice_fuel`・
+        /// `VmExperimental` の同時設定を拒否するので、build の後に config へ直接 slice fuel を入れる。
+        fn slice_side(backend: Backend, slice_fuel: Option<u64>, forced: bool) -> Side {
+            slice_side_full(backend, slice_fuel, forced, None, None)
+        }
+
+        fn slice_side_full(
+            backend: Backend,
+            slice_fuel: Option<u64>,
+            forced: bool,
+            plan: Option<Vec<ScriptedResponse>>,
+            max_pending_bytes: Option<u64>,
+        ) -> Side {
+            let mut side = side_full(backend, plan, None, max_pending_bytes);
+            side.engine.config.audit_slice_fuel = slice_fuel;
+            side.ctx = ExecutionContext::new(&side.engine);
+            side.ctx.set_force_yield_every_boundary(forced);
+            side
+        }
+
+        fn count_slice_yields(envs: &[AuditEnvelope]) -> usize {
+            envs.iter()
+                .filter(|env| {
+                    matches!(
+                        env.event,
+                        AuditEvent::Yielded {
+                            reason: crate::audit::AuditYieldReason::SliceFuelExhausted,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        }
+
+        /// tree と同じ位置になる source（文/反復境界・block の末尾・式の入口と operand の境界を含み、
+        /// `map`・`filter`・`each`・`join`・`contains`・`sort` を含まないもの）。
+        const STATEMENT_SOURCES: &[&str] = &[
+            "let a = 1\nlet b = 2\nlet c = a\n",
+            "let i = 0\nwhile i < 3\n  i = i + 1\nend\n",
+            "let i = 0\nwhile i < 4\n  i = i + 1\n  continue\nend\n",
+            "let i = 0\nwhile true\n  i = i + 1\n  break\nend\n",
+            "for x in [1, 2, 3]\n  let y = x\nend\n",
+            "for x in [1, 2, 3]\n  let y = x\n  continue\nend\n",
+            // if・else・try・catch の本体の末尾（block の末尾）
+            "let a = 1\nif a == 1\n  let b = 2\nend\n",
+            "let a = 1\nif a == 2\n  let b = 2\nend\n",
+            "let a = 1\nif a == 2\n  a = 3\nend\nlet c = 1\n",
+            "let a = 1\nif a == 1\n  a = 3\nelse\n  a = 4\nend\n",
+            "let a = 1\nif a == 2\n  a = 3\nelse\n  let d = 4\nend\n",
+            "let a = 1\nif a == 1\nend\nif a == 2\nelse\nend\n",
+            "let a = 1\nif a == 1\n  if a == 2\n    a = 5\n  end\nend\n",
+            "let a = 1\nif a == 1\n  if a == 1\n    if a == 3\n      a = 5\n    end\n  end\nend\n",
+            "let a = 1\nif a == 2\n  a = 3\nelif a == 1\n  a = 4\nelse\n  a = 5\nend\n",
+            "let i = 0\nwhile i < 4\n  i = i + 1\n  if i == 2\n    continue\n  end\nend\n",
+            "let i = 0\nwhile i < 4\n  i = i + 1\n  if i == 3\n    break\n  end\nend\n",
+            "for x in [1, 2, 3]\n  if x == 2\n    continue\n  end\nend\n",
+            "for x in [1, 2, 3]\n  let y = x\n  if x == 2\n    break\n  end\nend\n",
+            "let a = 1\nif a == 1\n  let i = 0\n  while i < 2\n    i = i + 1\n  end\nend\n",
+            "let a = 1\nif a == 1\n  let i = 0\n  while true\n    i = i + 1\n    break\n  end\nend\n",
+            "let a = 1\nif a == 1\n  for x in [1, 2]\n    a = x\n  end\nend\n",
+            "let a = true\nif a\n  let b = a and false\nend\n",
+            "let a = true\nif a\n  a = a or false\nend\n",
+            "try\n  let a = 1\ncatch e\n  let b = 2\nend\n",
+            "try\n  let a = 1 / 0\ncatch e\n  let b = 2\nend\n",
+            "try\n  let a = 1 / 0\ncatch e\nend\n",
+            "try\n  let a = 1\n  if a == 2\n    a = 3\n  end\ncatch e\n  if true\n    let c = 1\n  end\nend\n",
+            "try\n  let a = 1 / 0\ncatch e\n  if false\n    let c = 1\n  end\nend\n",
+            // 文レベルのユーザー関数の呼び出し（再帰を含む）と、return の有る・無い関数本体
+            "fn f(n)\n  let m = n\nend\nf(1)\n",
+            "fn f(n)\n  let m = n\n  return m\nend\nlet r = f(1)\n",
+            "fn f(n)\n  if n <= 0\n    return 0\n  end\n  return f(n - 1)\nend\nf(3)\n",
+            "fn f(n)\n  if n > 0\n    f(n - 1)\n  end\nend\nf(2)\n",
+            // 呼び出しを含む二項演算・単項演算・index・List/Dict リテラル・f-string・call の引数
+            "fn f(n)\n  return n\nend\nlet a = f(1) + 2\n",
+            "fn f(n)\n  return n\nend\nlet a = 2 * f(1)\n",
+            "fn f(n)\n  return n\nend\nlet a = -f(1)\n",
+            "fn f(n)\n  return true\nend\nlet a = not f(1)\n",
+            "fn f(n)\n  return n\nend\nlet xs = [1, 2]\nlet a = xs[f(1)]\n",
+            "fn f(n)\n  return [n]\nend\nlet a = f(1)[0]\n",
+            "fn f(n)\n  return n\nend\nlet a = [f(1), 2, f(3)]\n",
+            "fn f(n)\n  return n\nend\nlet a = {\"k\": f(1), \"j\": 2}\n",
+            "fn f(n)\n  return n\nend\nlet a = f\"x{f(1)}y{2}\"\n",
+            "fn f(n)\n  return n\nend\nlet a = f(f(1))\n",
+            "fn f(a, b)\n  return a\nend\nlet a = f(1, f(2, 3))\n",
+            "fn f(n)\n  return n\nend\nprint(f(1))\n",
+            "fn f(n)\n  return n\nend\nlet a = len([f(1)])\n",
+            "fn f(n)\n  return n\nend\nlet a = (f(1) + f(2)) * (f(3) - 1)\n",
+            "fn f(n)\n  return n > 0\nend\nlet a = f(1) and f(0)\n",
+            "fn f(n)\n  return n > 0\nend\nlet a = f(0) and f(1)\n",
+            "fn f(n)\n  return n > 0\nend\nlet a = f(0) or f(1)\n",
+            "fn f(n)\n  return n > 0\nend\nlet a = f(1) or f(0)\n",
+            "fn f(n)\n  return n\nend\nif f(1) == 1\n  let b = 1\nend\n",
+            "fn f(n)\n  return n\nend\nlet i = 0\nwhile f(i) < 2\n  i = i + 1\nend\n",
+            "fn f(n)\n  return [n, n]\nend\nfor x in f(1)\n  let y = x\nend\n",
+            "fn f(n)\n  return n\nend\nlet xs = [1, 2]\nxs[f(0)] = f(5)\n",
+            "fn f(n)\n  return n\nend\nfn g(n)\n  return f(n) + 1\nend\nlet a = g(1)\n",
+            "fn f(n)\n  return n\nend\nlet a = 0\na = f(1) + f(2)\n",
+            "let g = fn(n)\n  return n + 1\nend\nlet a = g(1) + g(2)\n",
+        ];
+
+        #[test]
+        fn avsf_at_01_forced_yield_matches_tree_on_all_yield_points() {
+            for (i, source) in STATEMENT_SOURCES.iter().enumerate() {
+                let mut tree = slice_side(Backend::TreeWalk, None, true);
+                let mut vm = slice_side(Backend::VmExperimental, None, true);
+                let (envs, _) = assert_parity_on(
+                    &format!("forced {i}"),
+                    &mut tree,
+                    &mut vm,
+                    &input(source, Grant::None),
+                    601,
+                );
+                assert!(count_slice_yields(&envs) > 0, "case {i}: 強制 yield が出る");
+            }
+        }
+
+        #[test]
+        fn avsf_at_02_real_slice_fuel_matches_tree() {
+            for slice_fuel in [1, 2, 3, 5, 16] {
+                for (i, source) in STATEMENT_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                    let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                    assert_parity_on(
+                        &format!("slice {slice_fuel} case {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        602,
+                    );
+                }
+            }
+            // host call（fs 4 builtin の allow・deny）を関数本体の中と式の operand の位置に含む source。
+            let host_sources: &[(&'static str, Grant)] = &[
+                (
+                    "fn w(n)\n  write_file(\"@data/a.txt\", \"x\")\n  return n\nend\nlet i = 0\nwhile i < 2\n  i = i + w(1)\nend\nlet c = read_file(\"@data/a.txt\") + f\"{w(2)}\"\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "fn r()\n  append_file(\"@data/a.txt\", \"y\")\n  return read_lines(\"@data/a.txt\")\nend\nwrite_file(\"@data/a.txt\", \"x\")\nlet n = len(r()) + len([r(), 1])\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "fn w()\n  try\n    write_file(\"@data/a.txt\", \"x\")\n  catch e\n    return 0\n  end\n  return 1\nend\nlet a = w() + w()\n",
+                    Grant::ReadOnly,
+                ),
+                (
+                    "fn rd()\n  return read_file(\"@data/missing.txt\")\nend\ntry\n  let a = [rd()]\ncatch e\n  let b = 1\nend\n",
+                    Grant::None,
+                ),
+            ];
+            for slice_fuel in [1, 2, 3, 5, 16, 64] {
+                for (i, (source, grant)) in host_sources.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                    let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                    assert_parity_on(
+                        &format!("host slice {slice_fuel} case {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, *grant),
+                        606,
+                    );
+                }
+            }
+            // audit_slice_fuel を設定しない実行は SliceFuelExhausted の yield を出さない。
+            let mut vm = slice_side(Backend::VmExperimental, None, false);
+            let clock = Arc::new(FakeClock::new());
+            let (envs, _) = run(
+                &mut vm,
+                &input(STATEMENT_SOURCES[1], Grant::None),
+                603,
+                &clock,
+            );
+            assert_eq!(count_slice_yields(&envs), 0);
+        }
+
+        /// AVSF-AT-03: queue の上限と slice fuel が同じ境界で当たると事由は `SliceFuelExhausted`。slice fuel の
+        /// yield の配送に `PendingThenAck` を返すと `Yielded`/`Resumed(AuditBackpressure)` の対が tree と同じ
+        /// 位置に入る。
+        #[test]
+        fn avsf_at_03_queue_limit_and_backpressure_with_slice_fuel_match_tree() {
+            let source = "let i = 0\nwhile i < 3\n    write_file(\"@data/a.txt\", \"x\")\n    i = i + 1\nend\nlet done = 1\n";
+            for slice_fuel in [1, 4, 32] {
+                let mut tree =
+                    slice_side_full(Backend::TreeWalk, Some(slice_fuel), false, None, Some(400));
+                let mut vm = slice_side_full(
+                    Backend::VmExperimental,
+                    Some(slice_fuel),
+                    false,
+                    None,
+                    Some(400),
+                );
+                let (envs, _) = assert_parity_on(
+                    &format!("queue slice {slice_fuel}"),
+                    &mut tree,
+                    &mut vm,
+                    &input(source, Grant::ReadWrite),
+                    607,
+                );
+                if slice_fuel < 32 {
+                    assert!(count_slice_yields(&envs) > 0, "slice {slice_fuel}");
+                }
+            }
+            // slice fuel 1 は毎文の境界で使い切るので、queue の上限にも当たる境界の事由は SliceFuelExhausted になる。
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, None, Some(400));
+            let mut vm = slice_side_full(Backend::VmExperimental, Some(1), false, None, Some(400));
+            let (envs, _) = assert_parity_on(
+                "queue same boundary",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::ReadWrite),
+                608,
+            );
+            assert_eq!(backpressure_pairs(&envs), 0, "{envs:#?}");
+            // slice fuel の yield の配送に Pending を返す。
+            let plan = || {
+                vec![
+                    ScriptedResponse::AckCorrect,
+                    ScriptedResponse::PendingThenAck { pending_times: 1 },
+                    ScriptedResponse::AckCorrect,
+                    ScriptedResponse::PendingThenAck { pending_times: 2 },
+                ]
+            };
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(3), false, Some(plan()), None);
+            let mut vm =
+                slice_side_full(Backend::VmExperimental, Some(3), false, Some(plan()), None);
+            let (envs, _) = assert_parity_on(
+                "pending",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::ReadWrite),
+                609,
+            );
+            assert!(backpressure_pairs(&envs) > 0, "{envs:#?}");
+        }
+
+        #[test]
+        fn avsf_at_03_audit_failure_during_slice_yield_matches_tree() {
+            // 最初の配送（Started と最初の Yielded の batch）で sink が Failed を返す。
+            let plan = || vec![ScriptedResponse::Fail];
+            let source = "let i = 0\nwhile i < 3\n  i = i + 1\nend\n";
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, Some(plan()), None);
+            let mut vm =
+                slice_side_full(Backend::VmExperimental, Some(1), false, Some(plan()), None);
+            let (_, outcome) = assert_parity_on(
+                "failed",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::None),
+                604,
+            );
+            assert!(
+                matches!(outcome, AuditedOutcome::AuditFailed { .. }),
+                "{outcome:?}"
+            );
+            // 2 回目以降の配送（実行の途中の slice fuel の yield）で失敗しても、context の言語状態は実行の前と
+            // 同じ（次の実行から `i` が見えない）。
+            let plan = || vec![ScriptedResponse::AckCorrect, ScriptedResponse::Fail];
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(2), false, Some(plan()), None);
+            let mut vm =
+                slice_side_full(Backend::VmExperimental, Some(2), false, Some(plan()), None);
+            let (_, outcome) = assert_parity_on(
+                "failed mid",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::None),
+                610,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    AuditedOutcome::AuditFailed {
+                        withheld: crate::audit::TerminalOutcome::Cancelled,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            let probe = input("let seen = i\n", Grant::None);
+            let (_, probe_outcome) =
+                assert_parity_on("failed probe", &mut tree, &mut vm, &probe, 611);
+            assert!(
+                comparable_outcome(&probe_outcome).contains("RuntimeError"),
+                "{probe_outcome:?}"
+            );
+        }
+
+        #[test]
+        fn avsf_at_04_terminal_paths_match_tree_across_slice_yields() {
+            fn tiny_fuel(budget: &mut BudgetConfig) {
+                budget.total_fuel = 40;
+            }
+            let mut exit = input(
+                "fn f(n)\n  return n\nend\nlet i = f(1)\nwhile i < 3\n  i = i + 1\nend\nexit(3)\nlet after = 1\n",
+                Grant::None,
+            );
+            exit.exit = true;
+            let mut fuel = input(
+                "fn f(n)\n  return n + 1\nend\nlet i = 0\nwhile i < 100\n  i = f(i)\nend\n",
+                Grant::None,
+            );
+            fuel.tweak = tiny_fuel;
+            let cases = [
+                // 未捕捉 error（rollback）
+                input(
+                    "fn f(n)\n  return n\nend\nlet i = 0\nwhile i < 3\n  i = i + f(1)\nend\nlet z = 1 / 0\n",
+                    Grant::None,
+                ),
+                // 成功（commit）
+                input(
+                    "fn f(n)\n  return n\nend\nlet i = 0\nwhile i < 2\n  i = i + f(1)\nend\n",
+                    Grant::None,
+                ),
+                // exit（実行済みの文まで commit）
+                exit,
+                // fuel の上限（BudgetExceeded）
+                fuel,
+            ];
+            // 次の実行から見える context の状態。
+            let probe = input("let seen = [i]\n", Grant::None);
+            for (i, case) in cases.iter().enumerate() {
+                let mut baseline: Option<(String, String, String)> = None;
+                for slice_fuel in [None, Some(1), Some(3), Some(16)] {
+                    let mut tree = slice_side(Backend::TreeWalk, slice_fuel, false);
+                    let mut vm = slice_side(Backend::VmExperimental, slice_fuel, false);
+                    let label = format!("terminal {i} slice {slice_fuel:?}");
+                    let (envs, outcome) = assert_parity_on(&label, &mut tree, &mut vm, case, 605);
+                    if slice_fuel.is_some() && i != 3 {
+                        assert!(count_slice_yields(&envs) > 0, "{label}");
+                    }
+                    let (_, probe_outcome) = assert_parity_on(
+                        &format!("{label} probe"),
+                        &mut tree,
+                        &mut vm,
+                        &probe,
+                        606,
+                    );
+                    // slice fuel を設定しない実行とも（Yielded/Resumed を除いて）一致する。
+                    let terminal = envs
+                        .iter()
+                        .rev()
+                        .find_map(|env| match &env.event {
+                            AuditEvent::Terminal { .. } => Some(format!("{:?}", env.event)),
+                            _ => None,
+                        })
+                        .expect("Terminal");
+                    let observed = (
+                        terminal,
+                        comparable_outcome(&outcome),
+                        comparable_outcome(&probe_outcome),
+                    );
+                    match &baseline {
+                        None => baseline = Some(observed),
+                        Some(expected) => assert_eq!(&observed, expected, "{label}"),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn avsf_at_05_public_build_still_rejects_slice_fuel_with_vm() {
+            let err = Engine::builder()
+                .config(EngineConfig {
+                    backend: Backend::VmExperimental,
+                    language_revision: LanguageRevision::CURRENT,
+                    audit_sink: None,
+                    audit_slice_fuel: None,
+                })
+                .allow_experimental_backend(true)
+                .audit_sink(Arc::new(InMemoryAuditSink::new()))
+                .audit_slice_fuel(8)
+                .build()
+                .expect_err("拒否は残す");
+            assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+        }
     }
 }

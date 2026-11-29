@@ -32,8 +32,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// heap 論理サイズ表の revision。初期実装は 1 だけを受理する（§3.1 / §5.1）。
-pub const HEAP_ACCOUNTING_REVISION: u32 = 1;
+/// heap 論理サイズ表の revision（§3.1 / §5.1）。audit-vm-slice-fuel-a で bytecode chunk の行に slice fuel の
+/// yield 可能点の side table（判定点の要素と飛び元）を足して 2 にした（決定記録 Q3=A（PR #576））。受理するのは
+/// 2 だけである。
+pub const HEAP_ACCOUNTING_REVISION: u32 = 2;
 
 /// fuel 課金表（§4.1）の版。F-2c で §4.1 の主要 charge point へ移行して 2 にし、fuel-bulk-charge-a で
 /// collection element の走査・copy・生成の課金を足して 3 にした。
@@ -240,6 +242,39 @@ impl ChargeKind {
     /// `Vm::call_fn_value` から直接課金する（F-2b Q5 = A）。要素の課金（[`ChargeKind::Element`]）も同じ。
     pub const fn allowed_in_bytecode(self) -> bool {
         !matches!(self, ChargeKind::HostCallAttempt | ChargeKind::Element)
+    }
+}
+
+/// slice fuel の計器（execution-control §4.2、audit-vm-slice-fuel-a）。tree の `Evaluator` と VM の
+/// `Vm` が同じ型・同じ関数で持つ。使用量は slice 開始時からの台帳の committed fuel の差で数え
+/// （fuel-bulk-chunk-yield Q1 = A）、上限以上なら使い切ったとする。上限が無い（`None`）ときは
+/// 使い切らない（同期 `run`・テスト・sink の無い経路）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SliceFuelMeter {
+    /// この slice の開始時の committed fuel。
+    base: u64,
+    /// この slice で消費を許す fuel の上限。
+    limit: Option<u64>,
+}
+
+impl SliceFuelMeter {
+    /// slice を張る（slice ごとに 0 から数える）。
+    pub(crate) fn start(&mut self, committed_fuel: u64, limit: u64) {
+        self.base = committed_fuel;
+        self.limit = Some(limit);
+    }
+
+    /// slice の上限を外す（同期経路が影響を受けないように）。
+    pub(crate) fn clear(&mut self) {
+        self.limit = None;
+    }
+
+    /// この slice の fuel を使い切ったか。
+    pub(crate) fn exhausted(&self, committed_fuel: u64) -> bool {
+        match self.limit {
+            Some(limit) => committed_fuel.saturating_sub(self.base) >= limit,
+            None => false,
+        }
     }
 }
 
@@ -783,7 +818,7 @@ pub struct CumulativeRequest {
 pub struct AllocationId(pub u64);
 
 /// §5.1 の論理サイズ表。allocator・platform・Rust compiler に依存しない固定値を
-/// `HEAP_ACCOUNTING_REVISION = 1` として返す純関数群。
+/// `HEAP_ACCOUNTING_REVISION = 2` として返す純関数群。
 ///
 /// header 定数は byte 長・要素数から独立しており、object の種別だけで決まる。
 /// payload（String body の byte 長、collection の要素数、Dict key の byte 長など）は
@@ -831,12 +866,25 @@ pub mod heap_size {
         64u64.saturating_add(owned_bytes)
     }
 
-    /// bytecode chunk（64 + 16 × opcode 数 + 32 × constant slot 数）。
-    pub fn bytecode_chunk(opcode_count: u64, constant_count: u64) -> u64 {
+    /// bytecode chunk（64 + 16 × opcode 数 + 32 × constant slot 数 + 16 × yield 可能点の判定点の要素の数 +
+    /// 16 × 記録した飛び元の数）。後ろの 2 項は slice fuel の yield 可能点の side table
+    /// （audit-vm-slice-fuel-a、決定記録 Q1=A（PR #576））。
+    pub fn bytecode_chunk(
+        opcode_count: u64,
+        constant_count: u64,
+        yield_point_count: u64,
+        jump_source_count: u64,
+    ) -> u64 {
         64u64
             .saturating_add(opcode_count.saturating_mul(16))
             .saturating_add(constant_count.saturating_mul(32))
+            .saturating_add(yield_point_count.saturating_mul(16))
+            .saturating_add(jump_source_count.saturating_mul(16))
     }
+
+    /// side table の要素 1 つ・飛び元 1 つの単価（[`bytecode_chunk`] の後ろの 2 項。compile の途中の
+    /// 上限の計算に使う）。
+    pub const YIELD_SIDE_TABLE_UNIT: u64 = 16;
 
     /// imported module record（96 + normalized module ID の UTF-8 byte 長）。
     pub fn imported_module_record(module_id_bytes: u64) -> u64 {
@@ -2403,6 +2451,11 @@ impl BudgetLedger {
         self.accumulator.finalized_queue_bytes(envelope_overhead)
     }
 
+    /// live heap の上限（`BudgetConfig::max_live_heap_bytes`。audit-vm-slice-fuel-a の compile の途中の上限）。
+    pub(crate) fn heap_limit(&self) -> u64 {
+        self.config.max_live_heap_bytes
+    }
+
     /// 現在の live heap byte 数（REPL rollback の snapshot 用）。
     pub fn live_heap_bytes(&self) -> u64 {
         self.heap.borrow().live_bytes()
@@ -2672,7 +2725,8 @@ mod tests {
     fn standard_config_sets_documented_defaults() {
         let clock = FakeClock::new();
         let config = BudgetConfig::standard(&clock).unwrap();
-        assert_eq!(config.heap_accounting_revision, 1);
+        // AVSF-AT-05: heap の会計版の既定は 2（決定記録 Q3=A（PR #576））。
+        assert_eq!(config.heap_accounting_revision, 2);
         // FBCa-AT-05: fuel の会計版の既定は 3、既定 total_fuel は版 3 で測った値。
         assert_eq!(config.fuel_accounting_revision, 3);
         assert_eq!(config.total_fuel, 20_000_000);
@@ -2691,10 +2745,11 @@ mod tests {
     fn f2a_at_02_validate_rejects_unsupported_accounting_revisions() {
         let clock = FakeClock::new();
         let mut config = BudgetConfig::standard(&clock).unwrap();
-        config.heap_accounting_revision = 2;
+        // AVSF-AT-05: heap の版は 2 だけを受理し、旧版 1 は拒否する。
+        config.heap_accounting_revision = 1;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedHeapAccountingRevision(2))
+            Err(ConfigError::UnsupportedHeapAccountingRevision(1))
         );
         // F2c-AT-04 / FBCa-AT-05: 旧版 1・2 は旧課金で動くのではなく拒否される。未来の版 4 も拒否される。
         let mut config = BudgetConfig::standard(&clock).unwrap();
@@ -3999,8 +4054,13 @@ mod tests {
         assert_eq!(heap_size::AST_ROOT, 64);
         assert_eq!(heap_size::ast_node(0), 64);
         assert_eq!(heap_size::ast_node(7), 71);
-        assert_eq!(heap_size::bytecode_chunk(0, 0), 64);
-        assert_eq!(heap_size::bytecode_chunk(4, 2), 64 + 16 * 4 + 32 * 2);
+        assert_eq!(heap_size::bytecode_chunk(0, 0, 0, 0), 64);
+        assert_eq!(heap_size::bytecode_chunk(4, 2, 0, 0), 64 + 16 * 4 + 32 * 2);
+        // AVSF-AT-05 (1): side table の判定点の要素と飛び元は 1 つ 16 byte（決定記録 Q1=A（PR #576））。
+        assert_eq!(
+            heap_size::bytecode_chunk(4, 2, 3, 5),
+            64 + 16 * 4 + 32 * 2 + 16 * 3 + 16 * 5
+        );
         assert_eq!(heap_size::imported_module_record(0), 96);
         assert_eq!(heap_size::imported_module_record(8), 104);
         assert_eq!(heap_size::continuation_frame(0), 96);
