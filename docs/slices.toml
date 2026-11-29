@@ -1547,6 +1547,10 @@ order      = 45
 # order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）にすべきだが、ready の最小は 35 で 0〜34 に
 #   空きが無い（done を含む全スライスで重複を弾く）。先例（PR #368・PR #381・PR #388 の Q1=A、PR #399 の設計）と同じく、この PR では
 #   付け直しをせず、仮にすべてのスライスより後（113・114）に置いた。マージ後に PM が付け直しだけの状態整理 PR で 35 より前へ移す。
+# 2026-11-29: 回答箱 #492 への kamonabe の回答（https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7254728210 、#577 について
+#   判断: A）で fix-dict-retrack-key-bytes の depends_on（fix-vm-dict-literal-depth-settle、blocked）を外し、VM parity のフェーズの中で先に設計・実装する
+#   ことになった（PR #577 の判断 Q1=A で、PR #577 はこのスライスが done になるまで一時停止）。設計で ready にした。order 114 は ready の
+#   phase-gates-a（121）より前で、一時停止の PR がある audit-vm-slice-fuel-a（74）は新しく実装しないので、次に着手する ready になる。
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
@@ -1562,9 +1566,10 @@ order      = 113
 [[slice]]
 id         = "fix-dict-retrack-key-bytes"
 title      = "retrack_dict が挿入のたびに全 key の byte 長を数え直し、Dict の構築が entry 数の 2 乗の時間になるのを、新しい key の分だけの delta にして直す（execution-control §5.1、issue #374）"
-status     = "todo"
+status     = "ready"
 parent     = "REV-015"
-depends_on = ["fix-vm-dict-literal-depth-settle"]
+spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
+acceptance = ["DRK-AT-01..05"]
 order      = 114
 
 # issue #400（kamonabe、issue #393 の不具合の取り込み。§8 の仕分けで「受け入れ」）から作った fix。原因は tree の `while` が初回の条件が
