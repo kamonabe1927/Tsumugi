@@ -1674,7 +1674,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-a 実装スライス（Phase の完了 gate の一覧の形と検査を作り、Phase 0・1 を載せる）" }
 acceptance = ["PGT-AT-01..04"]
-design_pr  = 572
+design_pr  = 580
 order      = 121
 issues     = [560, 574]
 
