@@ -936,9 +936,13 @@ order      = 76
 [[slice]]
 id         = "fix-audit-vm-heap-queue-kd5"
 title      = "監査付きの VM 実行で、中くらいの audit drain queue の上限でも Yielded/Resumed(AuditBackpressure) の位置を tree と一致させ、既知の差分一覧の KD-5 を消す"
-status     = "todo"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "fix-audit-vm-heap-queue-kd5 実装スライス（`HeapBytes` の `BudgetCharged` を audit drain queue の判定に入れず、既知の差分一覧の KD-5 を消す）" }
+acceptance = ["HQK-AT-01..04"]
+design_pr  = 583
+impl_pr    = 586
 depends_on = ["audit-vm-triple-c"]
 order      = 69
 
@@ -1552,6 +1556,15 @@ order      = 45
 # order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）にすべきだが、ready の最小は 35 で 0〜34 に
 #   空きが無い（done を含む全スライスで重複を弾く）。先例（PR #368・PR #381・PR #388 の Q1=A、PR #399 の設計）と同じく、この PR では
 #   付け直しをせず、仮にすべてのスライスより後（113・114）に置いた。マージ後に PM が付け直しだけの状態整理 PR で 35 より前へ移す。
+# 2026-11-29: 回答箱 #492 への kamonabe の回答（https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7254728210 、#577 について
+#   判断: A）で fix-dict-retrack-key-bytes の depends_on（fix-vm-dict-literal-depth-settle、blocked）を外し、VM parity のフェーズの中で先に設計・実装する
+#   ことになった（PR #577 の判断 Q1=A で、PR #577 はこのスライスが done になるまで一時停止）。設計で ready にした。order 114 は ready の
+#   phase-gates-a（121）より前で、一時停止の PR がある audit-vm-slice-fuel-a（74）は新しく実装しないので、次に着手する ready になる。
+#   上の「このスライスが done になるまで issue #374 の目標は未達」「設計ではその受入基準を必ず入れる」は、依存を外した後は次のように読む
+#   （判断役が選択（PR #582）、Q1=A）。fix-dict-retrack-key-bytes に置くのは、スカラーの上書きのリテラルと index 代入の時間（DRK-AT-02・03）までである。
+#   VM が深度を読み直す形（最も深い値を浅い値で上書きするリテラル）の時間の受入基準は、fix-vm-dict-literal-depth-settle の blocked を解く
+#   再設計に必ず入れる。issue #374 の目標は、fix-dict-retrack-key-bytes の done だけでは満たされず、2 本とも done になるまで未達である
+#   （execution-control の逸脱一覧の retrack_dict の行で追う）。
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
@@ -1564,13 +1577,21 @@ depends_on = ["fix-value-depth-settle-quadratic"]
 design_pr  = 447
 order      = 113
 
+# fix-dict-retrack-key-bytes: needs-design issue #584（実装役が止まった件。DRK-AT-02・03 の「既定の budget の CLI で 10 秒以内」が
+#   debug build で修正の有無によらず満たせない）の Q1=A を反映した設計 PR で、DRK-AT-02・03 の壁時計の確かめを、fuel だけを
+#   2,000,000 に下げた budget を in-process で両 backend に与える形に直し、design_pr をその PR（#585）にした（初版の設計 PR は #582）。
+#   status・order・acceptance は変えない。
 [[slice]]
 id         = "fix-dict-retrack-key-bytes"
 title      = "retrack_dict が挿入のたびに全 key の byte 長を数え直し、Dict の構築が entry 数の 2 乗の時間になるのを、新しい key の分だけの delta にして直す（execution-control §5.1、issue #374）"
-status     = "todo"
+status     = "done"
 parent     = "REV-015"
-depends_on = ["fix-vm-dict-literal-depth-settle"]
+spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
+acceptance = ["DRK-AT-01..05"]
+design_pr  = 585
+impl_pr    = 588
 order      = 114
+issues     = [584]
 
 # issue #400（kamonabe、issue #393 の不具合の取り込み。§8 の仕分けで「受け入れ」）から作った fix。原因は tree の `while` が初回の条件が
 #   真のとき条件を 2 回評価すること（条件の副作用・fuel が VM と食い違い、ステップ上限の行がずれる）。見積もり: src/ 15〜60 行、触る仕組みは
@@ -1668,16 +1689,20 @@ order      = 120
 # a は実装 PR #559 の審査の疑い（EMB-AT-01・15 が範囲の一部しか確かめないテストで「満たした」に数えられる。原則 9）で blocked にした（issue #560）。
 #   回答箱 #492 の kamonabe の判断 A（#559 の Q1=A の扱いを EMB-AT-01・15 にも当てて実装し直す）を受けた設計 PR で、小節の実装範囲 2 と PGT-AT-04 に
 #   全行に同じ基準を当てることを足して ready に戻した。範囲・受入 ID の数は変えず、design_pr をその PR にした（初版の設計 PR は #558）。
+# 実装し直した実装 PR #573 の審査の疑い（EMB-AT-07 が frame の復元・commit/rollback 規則どおりの再利用を確かめないテストで「満たした」に数えられる。原則 9）で
+#   再び blocked にした（issue #574）。回答箱 #492 の kamonabe の判断 A（EMB-AT-07 を tests = [] にし、対応表を原文の要素ごとに分け、Phase の範囲を絞るのは
+#   原文が「Phase N で」と分けて書くときだけにする）を受けた設計 PR で、小節の実装範囲 2 と PGT-AT-04 にそれを足して ready に戻した。
+#   範囲・受入 ID の数は変えず、design_pr をその PR にした（前の設計 PR は #558・#572）。
 [[slice]]
 id         = "phase-gates-a"
 title      = "Phase の完了 gate の一覧 docs/phase-gates.toml の形と検査 tests/phase_gates_contract.rs を作り、Phase 0・1 の受入 ID とテストを載せる（verification-release-operations §19、issue #547）"
-status     = "blocked"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-a 実装スライス（Phase の完了 gate の一覧の形と検査を作り、Phase 0・1 を載せる）" }
 acceptance = ["PGT-AT-01..04"]
-design_pr  = 572
+design_pr  = 580
+impl_pr    = 581
 order      = 121
-blocked_reason = "manifesto: 原則9（学びと検証）— 実装 PR #573 の docs/phase-gates.toml で、EMB-AT-07（InternalFailure 以外の terminal 後は frame clean で commit/rollback 規則どおり再利用可）の行が poison の有無と次の実行の Completed だけを確かめるテストで §19.2 の「満たした」に数えられ、検証していない条件（frame の復元・規則どおりの再利用）を満たしたと数える（実装 PR #573 の審査、issue #574）"
 issues     = [560, 574]
 
 # 見積もり: docs/phase-gates.toml に Phase 2・3・4 の行（CAP-AT-01〜30 の該当分・TM-AT の Phase 2/3 分・execution-control §15・§16・EMB-AT-21・22 ほか、

@@ -2437,6 +2437,14 @@ impl BudgetLedger {
         self.accumulator.flush()
     }
 
+    /// host call の開始前の drain（§7.3）。[`Self::drain_budget_charges`] と同じだが、live heap
+    /// （`HeapBytes`）のグループは accumulator に残す（fix-audit-vm-heap-queue-kd5）。
+    pub(crate) fn drain_budget_charges_before_host_call(
+        &mut self,
+    ) -> Vec<crate::audit::AuditEvent> {
+        self.accumulator.flush_before_host_call()
+    }
+
     /// 確定済み（256-charge cut 済み・未 drain）`BudgetCharged` が audit drain queue に占める
     /// 推定 byte 数（Phase 6 B-2、§10.2）。進行中の未確定集約は数えない。
     pub(crate) fn audit_finalized_charge_bytes(&self, envelope_overhead: u64) -> u64 {
