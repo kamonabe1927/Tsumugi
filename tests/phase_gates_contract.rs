@@ -158,7 +158,7 @@ fn check(text: &str, statuses: &BTreeMap<String, String>) -> (Vec<String>, BTree
                         Some(md) => {
                             if let Some(i) = id.as_deref().filter(|_| gate) {
                                 let body = section_body(&md, sec).unwrap_or_default();
-                                if !body.contains(i) {
+                                if !contains_id(&body, i) {
                                     problems.push(format!(
                                         "{at}: {doc} の「{sec}」の節に {i} が現れない"
                                     ));
@@ -232,6 +232,17 @@ fn check(text: &str, statuses: &BTreeMap<String, String>) -> (Vec<String>, BTree
 }
 
 /// `tests` の 1 項目 `<パス>::<関数名>` の問題（無ければ None）。
+/// `body` に受入 ID `id` がそのままの形で現れるか。一致した位置の前後が ID の続きの文字
+/// （英数字か `-`）なら、別の ID の一部（`TM-AT-0` が `TM-AT-07` に含まれるなど）として数えない。
+fn contains_id(body: &str, id: &str) -> bool {
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    body.match_indices(id).any(|(start, _)| {
+        let before = body[..start].chars().next_back();
+        let after = body[start + id.len()..].chars().next();
+        !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
+    })
+}
+
 fn check_test(item: &str) -> Option<String> {
     let Some((path, name)) = item.split_once("::") else {
         return Some("<パス>::<関数名> の形でない".into());
@@ -298,6 +309,7 @@ fn assert_reports(text: &str, needle: &str) {
 
 const GOOD_SOURCE: &str = r#"source = { doc = "docs/threat-model.md", section = "Phase 0" }"#;
 
+/// PGT-AT-01（形）: 必須フィールドの欠け・`phase` の範囲外・見出しの不在・同じ組の重複・節に `id` が無いことを報告する。
 #[test]
 fn pgt_at_01_shape_violations_are_reported() {
     let good = format!("[[gate]]\nphase = 0\nid = \"TM-AT-07\"\n{GOOD_SOURCE}\ntests = []\n");
@@ -335,10 +347,14 @@ fn pgt_at_01_shape_violations_are_reported() {
     assert_reports(&good.replace("threat-model.md", "no-such.md"), "実在しない");
     // id が節に現れない
     assert_reports(&good.replace("TM-AT-07", "TM-AT-99"), "TM-AT-99 が現れない");
+    // 受入 ID を途中で切った id（節の TM-AT-07 の一部）も現れないと数える
+    assert_reports(&good.replace("TM-AT-07", "TM-AT-0"), "TM-AT-0 が現れない");
+    assert_reports(&good.replace("TM-AT-07", "AT-07"), "AT-07 が現れない");
     // 重複
     assert_reports(&format!("{good}\n{good}"), "重複");
 }
 
+/// PGT-AT-02（テストの紐づけ）: `tests` のパス・ファイル・`fn` の不在と、`open` の id の不在・`done` を報告する。
 #[test]
 fn pgt_at_02_test_and_open_links_are_checked() {
     let with = |extra: &str| {
