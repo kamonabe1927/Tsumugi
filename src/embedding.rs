@@ -1808,7 +1808,7 @@ impl ExecutionRequest {
     /// `clock` は `budget.deadline` を生成した clock と同じ domain（`clock_id` 一致）でなければ
     /// ならない。構築時に [`BudgetConfig::validate`](crate::budget::BudgetConfig::validate) を
     /// 呼び、clock domain 不一致を [`BudgetConfigError::ForeignClock`](crate::budget::ConfigError::ForeignClock)、
-    /// `heap_accounting_revision != 1` を
+    /// `heap_accounting_revision != HEAP_ACCOUNTING_REVISION`（現在は 2）を
     /// [`BudgetConfigError::UnsupportedHeapAccountingRevision`](crate::budget::ConfigError::UnsupportedHeapAccountingRevision)、
     /// `fuel_accounting_revision != 1` を
     /// [`BudgetConfigError::UnsupportedFuelAccountingRevision`](crate::budget::ConfigError::UnsupportedFuelAccountingRevision)、
@@ -1971,6 +1971,7 @@ impl ExecutionContext {
     }
 
     /// 強制 yield フックを tree の評価器と VM の両方へ設定する（audit-vm-slice-fuel-a）。
+    #[cfg(feature = "unstable-bytecode")]
     pub(crate) fn set_force_yield_every_boundary(&mut self, enabled: bool) {
         self.evaluator.set_force_yield_every_boundary(enabled);
         if let Some(state) = self.vm.as_deref_mut() {
@@ -6216,10 +6217,10 @@ mod tests {
     fn e11_request_new_rejects_unsupported_revision() {
         let clock: Arc<dyn crate::budget::MonotonicClock> = Arc::new(FakeClock::new());
         let mut budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        budget.heap_accounting_revision = 2;
+        budget.heap_accounting_revision = 1;
         assert_eq!(
             ExecutionRequest::new(budget, Arc::clone(&clock)).unwrap_err(),
-            BudgetConfigError::UnsupportedHeapAccountingRevision(2)
+            BudgetConfigError::UnsupportedHeapAccountingRevision(1)
         );
         // F2a-AT-02: fuel の会計版は別の variant。両方不正なら heap を先に返す。
         // F2c-AT-04: 現在版は 2 で、旧版 1 は拒否される。
@@ -6229,10 +6230,10 @@ mod tests {
             ExecutionRequest::new(budget, Arc::clone(&clock)).unwrap_err(),
             BudgetConfigError::UnsupportedFuelAccountingRevision(1)
         );
-        budget.heap_accounting_revision = 2;
+        budget.heap_accounting_revision = 1;
         assert_eq!(
             ExecutionRequest::new(budget, clock).unwrap_err(),
-            BudgetConfigError::UnsupportedHeapAccountingRevision(2)
+            BudgetConfigError::UnsupportedHeapAccountingRevision(1)
         );
     }
 
@@ -9624,6 +9625,7 @@ let y = 2
 
     /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界・root と
     /// 関数本体の末尾）を tree と比べる（この PR の範囲。式の境界・if/try の block の末尾は未実装）。
+    #[cfg(feature = "unstable-bytecode")]
     mod audit_vm_slice_fuel_a_tests {
         use super::*;
 

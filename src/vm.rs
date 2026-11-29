@@ -562,6 +562,8 @@ impl Vm {
         let bytes = crate::budget::heap_size::bytecode_chunk(
             chunk.code.len() as u64,
             chunk.constants.len() as u64,
+            chunk.yield_points.len() as u64,
+            chunk.yield_jump_source_count() as u64,
         );
         let token =
             Value::new_heap_token(bytes, &self.budget.heap_handle(), ExecutionPhase::Compile)
@@ -761,6 +763,7 @@ impl Vm {
     }
 
     /// テスト専用の強制 yield フックを設定する（audit-vm-slice-fuel-a）。
+    #[cfg(feature = "unstable-bytecode")]
     pub(crate) fn set_force_yield_every_boundary(&mut self, enabled: bool) {
         self.force_yield_every_boundary = enabled;
     }
