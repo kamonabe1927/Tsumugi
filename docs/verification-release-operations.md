@@ -1259,6 +1259,14 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
     `e4_completed_commits_language_state`・`e4_caught_error_then_completed_commits`）の名前と、確かめていない部分（List/Dict の書き換え・captured cell・function・module marker の
     rollback ほか）を `note` に書いて残りに数える。理由: §10 規則 5・§14 の E4 の完了条件・§15 の EMB-AT-08 はどれも全 language-state を対象にし、3 テストは top-level の
     `let` binding の見え方しか確かめない。範囲を binding に絞る根拠は spec に無い（原則 9）。#573 は閉じたので、この記録は本 PR で小節に移した。
+  - **決定記録（判断役が選択（PR #580）、Q1=A）:** 実装範囲 2 の「原文が『Phase N で』と分けて書いているとき」には、受入 ID の原文そのものが Phase ごとの部分を
+    書き分けているときだけを数える。「Phase N で」の文言と、原文がその Phase の見出しの下で部分を名指ししているもの（threat-model §11 の「TM-AT-12（host部分）」）を数え、
+    表の Phase の列だけでは絞らない。理由: threat-model §11 は「TM-AT-12（host部分）」を Phase 0 の見出しの下、「TM-AT-12（engine部分）」を Phase 1 の見出しの下に別の項目として
+    書いており、これは実装者の読みで範囲を切るのではなく原文の書き分けに従うもので、EMB-AT-07 の形（根拠の無い範囲の切り方）に当たらない（原則 9）。ロードマップの Phase 0 の
+    完了 gate 列（「TM-AT-12（host 部分）」）と §19.2（部分がある ID は `id` を `TM-AT-12` にし、部分を `note` に書く）とも一貫する。絞った行は根拠の原文の箇所を対応表に引く
+    （PGT-AT-04）ので、レビュー役が原文と突き合わせて確かめられる。採らなかった B（文字どおり「Phase N で」の文言だけを数える）は、threat-model §11 が Phase 1 に置く engine 部分を
+    Phase 0 の gate に数え、正本（threat-model §11・ロードマップの完了 gate 列・§19.2）と一覧が食い違う（Phase 1 の「TM-AT-20（context部分）」「TM-AT-23（error部分）」も同じ形）。
+    C（表の Phase の列も数える）は、列がどの部分がどの Phase かを言わず読み分けが推測になり、確かめていない条件を「満たした」に数えうるので、原則 9・「現在地の扱い」に反しうるとして外した。
   - 実装し直すときの材料（指示ではなく、#573 で分かっていること）: Phase 0・1 の受入 ID のうち、原文が Phase ごとに分けて書いているのは embedding-api §15 の
     EMB-AT-05（「Phase 2で」import）・EMB-AT-09・EMB-AT-13（「Phase 1で」「Phase 2で」）と、threat-model §11 の Phase 0 の見出しの下の「TM-AT-12（host部分）」である。
     EMB-AT-07・08・16・17 などは表の Phase の列（`1〜4`・`1/5` など）だけで、原文は分けていない。#573 で `tests` を残した行もすべて、要素ごとの対応表で見直す。
