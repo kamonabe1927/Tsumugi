@@ -1222,6 +1222,21 @@ issue #547 を受け入れて足した。目標は §19。§19 の一覧を Phas
 Phase 0・1 は gate の受入 ID が少なく（TM-AT と EMB-AT の 20 件前後）、形と検査の妥当性を小さく確かめられる。
 b・c はスライスの大きさを a の結果（1 Phase あたりの行数）で見積もり直して設計する。
 - **決定記録（判断役が選択（PR #558）、Q1=A）:** a を §6.7 の VM パリティのフェーズのあいだに `ready`（order 121）で置く。理由: §6.7 が絞るのは手順書 §6.2 の 5・6 だけで 4（実装）は絞らず、order 121 はフェーズのスライス（audit-vm-slice-fuel 74・audit-vm-block-end-boundary 75）より後なので、それらが `ready` になれば先に選ばれる。小節と受入基準がそろったものを `todo`（未設計）に置くと状態の読み方が崩れる（原則 9）。採らなかった B（フェーズ後まで `todo`）は、その食い違いが残り、`ready` にするだけの設計 PR が 1 本増える。
+- **blocked の解除と実装し直し（issue #560、回答箱 #492 の kamonabe の判断 A: https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247377772 ）:**
+  実装 PR #559 の審査が、`docs/phase-gates.toml` の EMB-AT-01（`tests/engine_api.rs::compile_and_execute_returns_completed` は facade の compile→execute だけで
+  `link`・`run` を呼ばない）と EMB-AT-15（`tests/integration.rs` の 3 つのテストは引数 0 個・3 個・非 UTF-8 だけ）が、範囲の一部しか確かめないテストで
+  §19.2 の「満たした」に数えられるとして原則 9 の疑いを出し、本スライスを `blocked` にした（issue #560）。kamonabe は進め方 A を選んだ: #559 の判断
+  （判断役が選択（PR #559、Q1=A）。範囲の一部しか確かめないテストは `tests = []` にして部分を `note` に書き、残りに数える）を EMB-AT-01・15 にも当てて
+  実装し直す。これを実装範囲 2 の基準（全行に同じく当てる）と PGT-AT-04 に書き、`blocked` を解いて `ready` に戻した。範囲・範囲外・受入 ID の数は変えない。
+  - #559 の Q1=A の理由（PR #559 の判断のコメントから）: §19.2 は `tests` を「満たすテスト」、「満たした」を「`tests` が空でなく `open` が空」と定めるので、
+    範囲の一部しか確かめないテストを `tests` に置くと、確かめていない条件まで「満たした」に数えられる（原則 9、マニフェスト「現在地の扱い」）。
+    採らなかった B（部分のテストを `tests` に残して「満たした」に数える）は原則 9 に反しうる。C（足りない部分のテストを書く fix スライスを足して `open` に書く）は、
+    `open` が逸脱一覧の行が残る部分実装を直すスライスを指すもので、実装 PR に範囲外のスライス追加が混ざる。
+  - 実装し直すときの材料（指示ではなく、#559 以後に分かっていること）: EMB-AT-01 は、embed-host-example（`done`、PR #569）の
+    `tests/embed_host_example.rs` が compile→link→run の public example を確かめる（同スライスの実装範囲 4 で、本スライスが EMB-AT-01 の行を作るときに
+    紐づける材料とした）。これが範囲を覆うかを実装範囲 2 の基準で見る。#559 のレビュー 1 周目の機械的な指摘（EMB-AT-17 の `open` に
+    `fix-cli-repl-compile-diagnostics`、EMB-AT-13 の `tests` に `src/embedding.rs` の 2 つのテスト）と、#559 で `tests = []` にした EMB-AT-05・16 も、
+    同じ基準で見直す。
 
 - **実装範囲**:
   1. `docs/phase-gates.toml` を作り、冒頭のコメントに §19.2 のフィールドの定義を置く。
@@ -1229,6 +1244,9 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
      Phase 1（[組み込みAPI仕様](embedding-api.md) 第14〜15節 E1〜E6・E8a、EMB-AT-01〜09・13・15〜17）で、§19.2 のとおり受入 ID に開く。
      各行の `tests` は、既存のテストを `grep` で受入 ID・テスト名から探して紐づけ、見つからなければ `[]` にする。
      逸脱一覧に行が残る ID は、その行を直すスライスを `open` に書く（直すスライスが無ければ `open` を空にし、`note` に逸脱一覧の行を指す）。
+     `tests` に置くのは、受入 ID の Phase の範囲（その Phase の完了 gate が求める部分）を全体として確かめるテストだけにする。範囲を覆う既存テストを探して
+     `tests` に足し、それでも覆えない部分が残る ID は `tests = []` にして、部分を確かめるテストの名前と確かめていない部分を `note` に書く（残りに数える）。
+     この基準は Phase 0・1 の全行（`[[gate]]` のすべての受入 ID）に同じく当て、行ごとに範囲を覆うかを実装 PR の本文の対応表（PGT-AT-04）に書く。
   3. `tests/phase_gates_contract.rs` を足し、§19.3 の 1〜4 を確かめる。TOML の部分集合パーサは `tests/slices_contract.rs` から
      `tests/support/toml_subset.rs` へ移し、両方のテストから `#[path = "support/toml_subset.rs"] mod toml_subset;` で取り込む（`[[slice]]` 以外の表名 `[[gate]]`・`[[unnumbered]]` も読めるようにする。
      読める書き方の範囲は変えず、部分集合の外は今までどおり失敗させる）。`slices_contract.rs` の検査の中身は変えない。
@@ -1245,7 +1263,9 @@ b・c はスライスの大きさを a の結果（1 Phase あたりの行数）
   - **PGT-AT-03**（数）: `cargo test --test phase_gates_contract -- --nocapture` が Phase 0〜7 の 8 行（Phase 2〜7 は `一覧なし`）を出し、
     数によって失敗しない。確かめ方: 出力を実装 PR の本文に貼る。
   - **PGT-AT-04**（Phase 0・1 の行）: ロードマップの Phase 0・1 の「完了 gate」列に挙がる受入 ID がすべて一覧にあり、受入 ID の無い条件は
-    `[[unnumbered]]` にある。`cargo test`（`slices_contract` を含む）がすべて通る。確かめ方: 列と一覧の対応表を実装 PR の本文に書き、レビュー役が見る。
+    `[[unnumbered]]` にある。`tests` が空でない `[[gate]]` の行は、紐づけたテストが受入 ID の Phase の範囲を全体として確かめる（実装範囲 2 の基準）。
+    `cargo test`（`slices_contract` を含む）がすべて通る。確かめ方: 列と一覧の対応表（行ごとに、紐づけたテストと、範囲を覆うか・覆わない部分）を
+    実装 PR の本文に書き、レビュー役が受入 ID の原文と突き合わせて見る。
 - **想定の変更規模**: `src/` の差分は 0 行。テストは `tests/phase_gates_contract.rs` +200〜350 行と、パーサの移動（`tests/slices_contract.rs` −160 行程度・
   `tests/support/toml_subset.rs` +170 行程度）。`docs/phase-gates.toml` は Phase 0・1 で 25〜40 行のエントリ。触る仕組みは文書の契約テスト 1 つ、
   受入基準は 4 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
