@@ -6,7 +6,7 @@ use crate::ast::{
     BinOpKind, Expr, FStrExprPart, Program, Stmt, UnaryOpKind, validate_program_depth,
 };
 use crate::budget::ChargeKind;
-use crate::chunk::{Chunk, ChunkBuildError, FunctionPrototype};
+use crate::chunk::{Chunk, ChunkBuildError, FunctionPrototype, YieldArrival, YieldPointKind};
 use crate::error::TsumugiError;
 use crate::opcode::{CaptureDesc, MutationTarget, OpCode};
 use crate::value::Value;
@@ -169,6 +169,7 @@ impl Compiler {
         for stmt in program {
             self.compile_stmt(stmt)?;
         }
+        self.chunk.mark_yield_point(YieldPointKind::BlockEnd);
         self.chunk.emit(OpCode::Return, 0);
         self.chunk.max_locals = self.max_locals;
         Ok(VerifiedChunk::from_trusted(self.chunk))
@@ -192,7 +193,8 @@ impl Compiler {
             for stmt in program {
                 self.compile_stmt(stmt)?;
             }
-            self.chunk.emit(OpCode::Return, 0);
+            self.chunk.mark_yield_point(YieldPointKind::BlockEnd);
+        self.chunk.emit(OpCode::Return, 0);
             self.chunk.max_locals = self.max_locals;
 
             // 今回のチャンクを取り出して返す（次回用に空チャンクをセット）。
@@ -218,9 +220,22 @@ impl Compiler {
         self.locals.truncate(count);
     }
 
+    /// ループの本体の末尾の yield 可能点（audit-vm-slice-fuel-a）。
+    fn mark_loop_body_end(&mut self) {
+        self.chunk.mark_yield_point_with(
+            YieldPointKind::BlockEnd,
+            YieldArrival::Counted {
+                fallthrough: true,
+                sources: Vec::new(),
+            },
+        );
+    }
+
     /// 文をコンパイル
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), TsumugiError> {
-        // statement へ入る（§4.1、F-2c Q3 = A 規則 1）。ブロックは数えない。
+        // statement へ入る（§4.1、F-2c Q3 = A 規則 1）。ブロックは数えない。文の境界は slice fuel の
+        // yield 可能点（audit-vm-slice-fuel-a）。
+        self.chunk.mark_yield_point(YieldPointKind::Statement);
         self.chunk
             .emit(OpCode::Charge(ChargeKind::Statement), stmt.line());
         match stmt {
@@ -462,9 +477,13 @@ impl Compiler {
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。本体を
+        // 最後まで実行したとき（fallthrough）だけ効き、`continue`・`break` の飛び先では効かない。
+        self.mark_loop_body_end();
         self.end_scope(line);
 
         // ループ先頭に戻る
+        self.chunk.mark_yield_point(YieldPointKind::BackEdge);
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // ループ脱出先をパッチ
@@ -507,7 +526,16 @@ impl Compiler {
         self.chunk.emit_constant(Value::Null, line);
         self.add_local(var.to_string());
 
-        // ループ先頭
+        // ループ先頭。最初の反復へ入る前（tree の for の frame の最初の周）も yield 可能点で、
+        // back-edge の `Loop` で戻って来たとき（反復の境界は `Loop` の前で判定済み）は効かない
+        // （audit-vm-slice-fuel-a）。
+        self.chunk.mark_yield_point_with(
+            YieldPointKind::BackEdge,
+            YieldArrival::Counted {
+                fallthrough: true,
+                sources: Vec::new(),
+            },
+        );
         let loop_start = self.chunk.len();
         // for では continue_target を後で設定する（インクリメント位置）
         self.loops.push(LoopState {
@@ -543,6 +571,9 @@ impl Compiler {
         for stmt in body {
             self.compile_stmt(stmt)?;
         }
+        // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。本体を
+        // 最後まで実行したとき（fallthrough）だけ効き、`continue`・`break` の飛び先では効かない。
+        self.mark_loop_body_end();
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -563,6 +594,7 @@ impl Compiler {
         self.chunk.emit(OpCode::Pop, line);
 
         // ループ先頭に戻る
+        self.chunk.mark_yield_point(YieldPointKind::BackEdge);
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // 脱出先パッチ
@@ -640,6 +672,7 @@ impl Compiler {
         if continue_resolved {
             // while: 飛び先が確定している。loop iteration は次の反復の開始で課金する
             // （F-2c Q3 = A 規則 5）。
+            self.chunk.mark_yield_point(YieldPointKind::BackEdge);
             self.chunk.emit(OpCode::Loop(continue_target), loop_line);
         } else {
             // for: 飛び先（インクリメント位置）は前方なので、前方 Jump を仮で発行して後でパッチ
@@ -1162,7 +1195,9 @@ impl Compiler {
             fn_compiler.compile_stmt(stmt)?;
         }
 
-        // 明示的な return がない場合のフォールバック: null を返す
+        // 明示的な return がない場合のフォールバック: null を返す。本体の末尾は slice fuel の
+        // yield 可能点（audit-vm-slice-fuel-a。tree の関数本体の frame を畳む前の周）。
+        fn_compiler.chunk.mark_yield_point(YieldPointKind::BlockEnd);
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 
@@ -1216,6 +1251,8 @@ impl Compiler {
             fn_compiler.compile_stmt(stmt)?;
         }
 
+        // 本体の末尾は slice fuel の yield 可能点（audit-vm-slice-fuel-a）。
+        fn_compiler.chunk.mark_yield_point(YieldPointKind::BlockEnd);
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 

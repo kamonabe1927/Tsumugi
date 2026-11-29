@@ -243,6 +243,39 @@ impl ChargeKind {
     }
 }
 
+/// slice fuel の計器（execution-control §4.2、audit-vm-slice-fuel-a）。tree の `Evaluator` と VM の
+/// `Vm` が同じ型・同じ関数で持つ。使用量は slice 開始時からの台帳の committed fuel の差で数え
+/// （fuel-bulk-chunk-yield Q1 = A）、上限以上なら使い切ったとする。上限が無い（`None`）ときは
+/// 使い切らない（同期 `run`・テスト・sink の無い経路）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SliceFuelMeter {
+    /// この slice の開始時の committed fuel。
+    base: u64,
+    /// この slice で消費を許す fuel の上限。
+    limit: Option<u64>,
+}
+
+impl SliceFuelMeter {
+    /// slice を張る（slice ごとに 0 から数える）。
+    pub(crate) fn start(&mut self, committed_fuel: u64, limit: u64) {
+        self.base = committed_fuel;
+        self.limit = Some(limit);
+    }
+
+    /// slice の上限を外す（同期経路が影響を受けないように）。
+    pub(crate) fn clear(&mut self) {
+        self.limit = None;
+    }
+
+    /// この slice の fuel を使い切ったか。
+    pub(crate) fn exhausted(&self, committed_fuel: u64) -> bool {
+        match self.limit {
+            Some(limit) => committed_fuel.saturating_sub(self.base) >= limit,
+            None => false,
+        }
+    }
+}
+
 /// fuel の課金値の表（§4.1）。tree と VM が同じ表から課金する共有 API。
 ///
 /// 現在の表は `fuel_accounting_revision = 3`。

@@ -572,13 +572,12 @@ pub struct Evaluator {
     /// suspend / resume できる（PR-d-2）。関数呼び出しの再入（`drive_call_body`）はこの共有
     /// スタックへ Call frame を積み、`run_driver(stop_depth)` が自分より上だけを回す。
     frames: Vec<Frame>,
-    /// この slice（1 回の `poll`）の開始時の台帳の commit 済み fuel（fuel-bulk-chunk-yield Q1 = A、§4.2）。
-    /// slice の使用量は「現在の commit 済み fuel − この値」で数える。`charge` の 1 だけでなく、
-    /// builtin が台帳へ直接課金する per-element fuel も slice の使用量に入る。
-    slice_fuel_base: u64,
-    /// この slice で消費を許す fuel 上限（§4.2）。`None` は slice 制限なし（同期 `run` /
-    /// テスト経路）で、この場合 yield しない。`Some(limit)` は `poll` が 1 slice ぶんを設定。
-    slice_fuel_limit: Option<u64>,
+    /// この slice（1 回の `poll`）の fuel の計器（§4.2。開始時の台帳の commit 済み fuel と上限）。
+    /// slice の使用量は「現在の commit 済み fuel − 開始時の値」で数える（fuel-bulk-chunk-yield Q1 = A）。
+    /// `charge` の 1 だけでなく、builtin が台帳へ直接課金する per-element fuel も slice の使用量に入る。
+    /// 上限が無い（同期 `run` / テスト経路）ときは yield しない。VM と同じ型
+    /// （[`crate::budget::SliceFuelMeter`]、audit-vm-slice-fuel-a）。
+    slice_fuel: crate::budget::SliceFuelMeter,
     /// suspend / resume する実行セッション（REV-015 Slice 3 PR-d-2）。`begin_execution` で
     /// 張り、terminal で畳む。yield を跨いで module の解決マーカーと transaction 境界を保つ。
     session: Option<RunSession>,
@@ -734,8 +733,7 @@ impl Evaluator {
             body_tokens: Vec::new(),
             retain_token_table: std::collections::HashMap::new(),
             frames: Vec::new(),
-            slice_fuel_base: 0,
-            slice_fuel_limit: None,
+            slice_fuel: crate::budget::SliceFuelMeter::default(),
             session: None,
             // C10: library 既定は deny-by-default（empty）。CLI は safe/legacy profile builder が
             // 組んだ frozen set を各経路で set_capabilities で注入し、埋め込み Engine::run も同様。
@@ -1039,15 +1037,7 @@ impl Evaluator {
     /// （`run` / テスト）では常に false で、yield しない。使用量は slice 開始時からの台帳の
     /// commit 済み fuel の差分（fuel-bulk-chunk-yield Q1 = A）。
     fn slice_exhausted(&self) -> bool {
-        match self.slice_fuel_limit {
-            Some(limit) => {
-                self.budget
-                    .committed_fuel()
-                    .saturating_sub(self.slice_fuel_base)
-                    >= limit
-            }
-            None => false,
-        }
+        self.slice_fuel.exhausted(self.budget.committed_fuel())
     }
 
     /// 変数 cell を作って現在スコープへ束縛する（REV-015 PR-c）。
@@ -1562,8 +1552,8 @@ impl Evaluator {
         }
 
         // この slice の fuel 予算を張り直す（slice ごとに 0 から数える）。
-        self.slice_fuel_base = self.budget.committed_fuel();
-        self.slice_fuel_limit = Some(slice_fuel);
+        self.slice_fuel
+            .start(self.budget.committed_fuel(), slice_fuel);
         // B-2 の前進保証: この slice ではまだ 1 文も実行していない。resume 直後の境界では
         // queue 上限を判定しない（Resumed を積んだだけで再 yield する livelock を防ぐ）。
         self.audit_queue_progress = false;
@@ -1572,7 +1562,7 @@ impl Evaluator {
         let outcome = self.run_driver(base_depth, true);
 
         // slice 中だけ有効な制限を解除する（同期経路が影響を受けないように）。
-        self.slice_fuel_limit = None;
+        self.slice_fuel.clear();
 
         match outcome {
             // yield は transaction 境界ではない（§10 規則7）。ここで `finalize_session` を
@@ -1715,7 +1705,7 @@ impl Evaluator {
         self.yield_for_host_call = false;
         self.yield_for_audit_queue = false;
         // slice 制限を解除し、再利用 context が影響を受けないようにする。
-        self.slice_fuel_limit = None;
+        self.slice_fuel.clear();
     }
 
     /// セッションを畳む（REV-015 Slice 3 PR-d-2）。commit なら transaction を確定、失敗なら

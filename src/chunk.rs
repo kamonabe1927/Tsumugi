@@ -58,6 +58,108 @@ pub struct Chunk {
     /// compiler の local テーブルが到達した最大長。local slot を operand に持つ命令の
     /// slot はすべてこの値未満でなければならない。
     pub max_locals: usize,
+
+    /// slice fuel の yield 可能点の side table（audit-vm-slice-fuel-a、determinism-and-audit の
+    /// 同名の小節）。ip の昇順で、同じ ip の要素は tree が周を通る順に並ぶ。VM はその ip の命令を
+    /// 実行する前に、列の順に 1 つずつ判定する。opcode の列は変えない。chunk の heap の課金
+    /// （`heap_size::bytecode_chunk`）に要素の数と飛び元の数を含める（issue #565 の B）。
+    pub(crate) yield_points: Vec<YieldPoint>,
+}
+
+/// slice fuel の yield 可能点の種類（audit-vm-slice-fuel-a）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YieldPointKind {
+    /// 文の境界（`Charge(Statement)` の前）。
+    Statement,
+    /// 反復の境界（back-edge の `Loop` の前）。
+    BackEdge,
+    /// block の末尾（root・関数本体の末尾）。
+    BlockEnd,
+}
+
+/// side table の要素 1 つ（audit-vm-slice-fuel-a）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct YieldPoint {
+    /// 判定する命令の位置。
+    pub(crate) ip: usize,
+    /// 判定点の種類。
+    pub(crate) kind: YieldPointKind,
+    /// 効く到着（`BlockEnd` の数える到着。ほかの種類は到着を問わない）。
+    pub(crate) arrival: YieldArrival,
+}
+
+/// yield 可能点に効く到着（audit-vm-slice-fuel-a の「数える到着」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YieldArrival {
+    /// 到着を問わない（文/反復境界、root・関数本体の末尾）。
+    Any,
+    /// 前の命令から順に進んで来たとき（fallthrough）に効くかと、効く飛び元の ip の列。
+    Counted {
+        fallthrough: bool,
+        sources: Vec<usize>,
+    },
+}
+
+/// VM が frame の ip の命令を実行する前の、直前の到着（audit-vm-slice-fuel-a）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// 前の命令から順に進んで来た（callee から戻った後も含む）。
+    Fallthrough,
+    /// 飛ぶ命令（ip）で飛んで来た。
+    Jump(usize),
+    /// 例外の配送（try handler への切り替え）で来た。
+    Exception,
+}
+
+impl YieldPoint {
+    /// この到着で効くか。
+    pub(crate) fn effective(&self, arrival: Arrival) -> bool {
+        match &self.arrival {
+            YieldArrival::Any => true,
+            YieldArrival::Counted {
+                fallthrough,
+                sources,
+            } => match arrival {
+                Arrival::Fallthrough => *fallthrough,
+                Arrival::Jump(from) => sources.contains(&from),
+                Arrival::Exception => false,
+            },
+        }
+    }
+}
+
+impl Chunk {
+    /// 次に出す命令の位置に yield 可能点を記録する（audit-vm-slice-fuel-a）。
+    pub(crate) fn mark_yield_point(&mut self, kind: YieldPointKind) {
+        self.mark_yield_point_with(kind, YieldArrival::Any);
+    }
+
+    /// 到着を指定して yield 可能点を記録する（audit-vm-slice-fuel-a）。
+    pub(crate) fn mark_yield_point_with(&mut self, kind: YieldPointKind, arrival: YieldArrival) {
+        self.yield_points.push(YieldPoint {
+            ip: self.code.len(),
+            kind,
+            arrival,
+        });
+    }
+
+    /// `ip` の yield 可能点の列（ip の昇順に並んでいるので二分探索で引く）。
+    pub(crate) fn yield_points_at(&self, ip: usize) -> &[YieldPoint] {
+        let start = self.yield_points.partition_point(|point| point.ip < ip);
+        let end = start + self.yield_points[start..].partition_point(|point| point.ip == ip);
+        &self.yield_points[start..end]
+    }
+
+    /// heap の課金に含める飛び元の数（`BlockEnd` の数える到着の飛び元の合計）。
+    pub(crate) fn yield_jump_source_count(&self) -> usize {
+        self.yield_points
+            .iter()
+            .map(|point| match &point.arrival {
+                YieldArrival::Any => 0,
+                YieldArrival::Counted { sources, .. } => sources.len(),
+            })
+            .sum()
+    }
 }
 
 impl Chunk {
@@ -69,6 +171,7 @@ impl Chunk {
             lines: Vec::new(),
             prototypes: Vec::new(),
             max_locals: 0,
+            yield_points: Vec::new(),
         }
     }
 

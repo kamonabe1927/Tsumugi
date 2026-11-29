@@ -230,6 +230,34 @@ pub struct Vm {
     /// queue 上限の yield で中断している入力の rollback checkpoint（audit-vm-triple-c）。中断を
     /// またいでも 1 回の実行として commit・rollback するため、`run_repl_chunk` のローカルをここへ移す。
     suspended_repl: Option<ReplRunCheckpoint>,
+
+    /// slice fuel の計器（audit-vm-slice-fuel-a。tree の `Evaluator` と同じ型
+    /// [`crate::budget::SliceFuelMeter`]）。監査付き実行が [`Self::set_slice_fuel`] で上限を渡し、
+    /// 実行の開始と resume で張り直す。上限が無いときは使い切らない。
+    slice_fuel: crate::budget::SliceFuelMeter,
+
+    /// 監査付き実行が渡した slice の上限（`None` は slice fuel の yield なし）。
+    slice_fuel_limit: Option<u64>,
+
+    /// テスト専用の強制 yield フック（audit-vm-slice-fuel-a。tree の
+    /// `Evaluator::force_yield_every_boundary` と同じ意味）。
+    force_yield_every_boundary: bool,
+
+    /// この区切り（実行の開始か直前の resume から）で命令を 1 つ以上実行したか、効く yield 可能点を
+    /// 1 つ以上通ったか（強制 yield フックの前進保証。tree の `audit_queue_progress || expr_progress`
+    /// に当たる）。
+    slice_progress: bool,
+
+    /// slice fuel の yield をして `run_frames` から戻ったか（audit-vm-slice-fuel-a）。
+    yield_for_slice_fuel: bool,
+
+    /// yield で戻ったときの位置（frame の深さ・ip・その ip の yield 可能点の列の中の位置）。resume は
+    /// この位置の要素から判定し直す（audit-vm-slice-fuel-a）。
+    slice_resume_point: Option<(usize, usize, usize)>,
+
+    /// 直前の到着（audit-vm-slice-fuel-a の「数える到着」）。飛ぶ命令で飛んだら飛び元の ip、try
+    /// handler へ切り替えたら例外の配送、それ以外の命令の後は fallthrough。
+    arrival: crate::chunk::Arrival,
 }
 
 /// REPL の入力 1 回の構造状態の checkpoint（`run_repl_chunk` の rollback 用。audit-vm-triple-c で
@@ -241,11 +269,12 @@ struct ReplRunCheckpoint {
     steps: u64,
 }
 
-/// queue 上限の yield で中断できる VM の実行の 1 区切りの結果（audit-vm-triple-c）。
+/// queue 上限・slice fuel の yield で中断できる VM の実行の 1 区切りの結果（audit-vm-triple-c・
+/// audit-vm-slice-fuel-a）。
 pub(crate) enum VmRunStep {
-    /// トップレベル境界で `Yielded(AuditBackpressure)` を buffer へ積んで中断した。driver が buffer
-    /// を配送してから [`Vm::resume_repl_chunk`] で続きを回す。
-    Yielded,
+    /// yield 可能点で `Yielded(reason)` を buffer へ積んで中断した（事由は `AuditBackpressure` か
+    /// `SliceFuelExhausted`）。driver が buffer を配送してから [`Vm::resume_repl_chunk`] で続きを回す。
+    Yielded(crate::audit::AuditYieldReason),
     /// 入力を最後まで回した（commit・rollback 済み）。
     Done(Result<(), TsumugiError>),
 }
@@ -303,6 +332,13 @@ impl Vm {
             audit_queue_progress: false,
             yield_for_audit_queue: false,
             suspended_repl: None,
+            slice_fuel: crate::budget::SliceFuelMeter::default(),
+            slice_fuel_limit: None,
+            force_yield_every_boundary: false,
+            slice_progress: false,
+            yield_for_slice_fuel: false,
+            slice_resume_point: None,
+            arrival: crate::chunk::Arrival::Fallthrough,
         }
     }
 
@@ -347,6 +383,13 @@ impl Vm {
             audit_queue_progress: false,
             yield_for_audit_queue: false,
             suspended_repl: None,
+            slice_fuel: crate::budget::SliceFuelMeter::default(),
+            slice_fuel_limit: None,
+            force_yield_every_boundary: false,
+            slice_progress: false,
+            yield_for_slice_fuel: false,
+            slice_resume_point: None,
+            arrival: crate::chunk::Arrival::Fallthrough,
         }
     }
 
@@ -705,6 +748,74 @@ impl Vm {
         self.budget.checkpoint_deadline()
     }
 
+    /// 監査付き実行の slice fuel の上限を渡す（audit-vm-slice-fuel-a。tree の `run_slice` の引数に
+    /// 当たる）。`None` で外す（sink の無い経路・CLI・REPL は yield しない）。
+    pub(crate) fn set_slice_fuel(&mut self, limit: Option<u64>) {
+        self.slice_fuel_limit = limit;
+        self.slice_fuel.clear();
+    }
+
+    /// テスト専用の強制 yield フックを設定する（audit-vm-slice-fuel-a）。
+    pub(crate) fn set_force_yield_every_boundary(&mut self, enabled: bool) {
+        self.force_yield_every_boundary = enabled;
+    }
+
+    /// slice を張る（実行の開始と resume。tree の `run_slice` の先頭と同じ）。前進の記録も戻す。
+    fn arm_slice(&mut self) {
+        match self.slice_fuel_limit {
+            Some(limit) => self.slice_fuel.start(self.budget.committed_fuel(), limit),
+            None => self.slice_fuel.clear(),
+        }
+        self.slice_progress = false;
+    }
+
+    /// slice fuel の yield 可能点を判定する（audit-vm-slice-fuel-a）。`ip` の命令を実行する前に、
+    /// その ip の列の要素を順に判定し、slice を使い切っている（または強制 yield フックが効いていて
+    /// 前進がある）要素で `Yielded(SliceFuelExhausted)` を積んで `Ok(true)` を返す。ip と列の中の
+    /// 位置を残し、resume はその要素から判定し直す（slice を張り直し前進が無いので、その要素では
+    /// yield しない）。callback の再入（`stop_depth > 0`）の中では呼ばない（b の範囲）。
+    fn slice_fuel_boundary(&mut self, ip: usize) -> Result<bool, TsumugiError> {
+        if self.slice_fuel_limit.is_none() && !self.force_yield_every_boundary {
+            return Ok(false);
+        }
+        let depth = self.frames.len();
+        let Some(chunk) = self.frames.last().map(|frame| Rc::clone(&frame.chunk)) else {
+            return Ok(false);
+        };
+        let points = chunk.yield_points_at(ip);
+        let mut index = match self.slice_resume_point.take() {
+            Some((resume_depth, resume_ip, resume_index))
+                if resume_depth == depth && resume_ip == ip =>
+            {
+                resume_index
+            }
+            _ => 0,
+        };
+        while index < points.len() {
+            if !points[index].effective(self.arrival) {
+                index += 1;
+                continue;
+            }
+            let forced = self.force_yield_every_boundary && self.slice_progress;
+            if self.slice_fuel.exhausted(self.budget.committed_fuel()) || forced {
+                // §8 規則7: yield の前に accumulator を flush する。poll_index の枯渇は internal error。
+                self.flush_charges_into_audit_events();
+                let event = self.yield_pairs.record_yield(
+                    crate::audit::AuditYieldReason::SliceFuelExhausted,
+                    self.budget.usage(),
+                )?;
+                self.push_audit_event(event);
+                self.slice_resume_point = Some((depth, ip, index));
+                self.yield_for_slice_fuel = true;
+                return Ok(true);
+            }
+            // 効く要素を通った（tree は block を畳む周で前進を立てる）。
+            self.slice_progress = true;
+            index += 1;
+        }
+        Ok(false)
+    }
+
     /// トップレベル境界で queue 上限を判定し、必要なら `Yielded(AuditBackpressure)` を積む
     /// （audit-vm-triple-c）。yield したら `Ok(true)`。しなかったらこの境界を前進として数える。
     ///
@@ -719,6 +830,13 @@ impl Vm {
             )?;
             self.push_audit_event(event);
             self.yield_for_audit_queue = true;
+            // resume は同じ ip の slice fuel の要素を判定し直さない（前進が無いので yield しない
+            // 判定を省くだけで、tree の resume 直後の周と同じ）。
+            if let Some(frame) = self.frames.last() {
+                let ip = frame.ip;
+                let len = frame.chunk.yield_points_at(ip).len();
+                self.slice_resume_point = Some((self.frames.len(), ip, len));
+            }
             return Ok(true);
         }
         self.audit_queue_progress = true;
@@ -781,7 +899,7 @@ impl Vm {
         loop {
             match step {
                 VmRunStep::Done(result) => return result,
-                VmRunStep::Yielded => step = self.resume_repl_chunk(),
+                VmRunStep::Yielded(_) => step = self.resume_repl_chunk(),
             }
         }
     }
@@ -861,6 +979,9 @@ impl Vm {
         };
         self.chunk_tokens = chunk_tokens;
         self.audit_queue_progress = false;
+        self.arm_slice();
+        self.slice_resume_point = None;
+        self.arrival = crate::chunk::Arrival::Fallthrough;
         self.drive_repl_chunk(checkpoint)
     }
 
@@ -878,12 +999,15 @@ impl Vm {
             self.push_audit_event(event);
         }
         self.audit_queue_progress = false;
+        // slice を張り直す（tree の `run_slice` の先頭と同じ順: `Resumed` → slice → 前進の記録）。
+        self.arm_slice();
         self.drive_repl_chunk(checkpoint)
     }
 
     /// queue 上限の yield で中断した入力を、実行の開始時点へ畳む（audit-vm-triple-c）。yield の配送で
     /// 監査が失敗したときに使う（tree の `abort_session` と同じく rollback する）。
     pub(crate) fn abort_suspended_repl_chunk(&mut self) {
+        self.slice_resume_point = None;
         if let Some(checkpoint) = self.suspended_repl.take() {
             self.rollback_repl_chunk(checkpoint);
         }
@@ -907,9 +1031,13 @@ impl Vm {
     /// `suspended_repl` へ移して中断する。
     fn drive_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) -> VmRunStep {
         let result = self.run_frames(0);
+        if std::mem::take(&mut self.yield_for_slice_fuel) {
+            self.suspended_repl = Some(checkpoint);
+            return VmRunStep::Yielded(crate::audit::AuditYieldReason::SliceFuelExhausted);
+        }
         if std::mem::take(&mut self.yield_for_audit_queue) {
             self.suspended_repl = Some(checkpoint);
-            return VmRunStep::Yielded;
+            return VmRunStep::Yielded(crate::audit::AuditYieldReason::AuditBackpressure);
         }
         VmRunStep::Done(match result {
             Ok(_) => {
@@ -960,6 +1088,9 @@ impl Vm {
                 // フレームの命令が尽きた = 暗黙 null return
                 if self.frames.len() <= stop_depth + 1 {
                     // トップレベルの末尾も queue 上限の判定点（tree の root frame の末尾と同じ）。
+                    if stop_depth == 0 && self.slice_fuel_boundary(ip_before)? {
+                        return Ok(Value::Null);
+                    }
                     if self.at_audit_queue_top_level(stop_depth) && self.audit_queue_boundary()? {
                         return Ok(Value::Null);
                     }
@@ -993,6 +1124,12 @@ impl Vm {
             // （frame 1 段で callback の再入の中ではない）の文の境界（`Charge(Statement)` の前）と反復の
             // 境界（back-edge の `Loop` の前）と末尾（`Return` の前）でだけ判定する。yield するときは ip を
             // 進めずに戻り、resume でこの命令から続ける（前進保証で同じ境界では再 yield しない）。
+            // slice fuel の yield 可能点（audit-vm-slice-fuel-a）。同じ位置で queue の上限にも当たれば
+            // slice fuel を先に判定する（tree の `run_driver_inner` と同じ順）。callback の再入
+            // （`stop_depth > 0`）の中では判定しない（audit-vm-slice-fuel-b の範囲）。
+            if stop_depth == 0 && self.slice_fuel_boundary(ip_before)? {
+                return Ok(Value::Null);
+            }
             if self.at_audit_queue_top_level(stop_depth)
                 && matches!(
                     instruction,
@@ -1003,6 +1140,8 @@ impl Vm {
                 return Ok(Value::Null);
             }
             self.frame_mut(line)?.ip += 1;
+            // 命令を 1 つ実行する（強制 yield フックの前進保証）。
+            self.slice_progress = true;
 
             // fuel は論理課金点（Loop の back-edge・PrepareCall の直前の Charge と callback）でだけ課金する
             // （execution-control §14 F-1）。全命令ごとには、保留中の heap 超過を表に出す
@@ -1075,6 +1214,7 @@ impl Vm {
                 },
             };
 
+            let result_is_ok = result.is_ok();
             if let Err(e) = result {
                 // catch 不能な terminal 信号（script から try/catch で捕捉できない）は、try
                 // handler を探さずそのまま伝播する（tree の handle_error と parity。判定は
@@ -1111,6 +1251,7 @@ impl Vm {
                         self.stack.push(error_value);
                         // catch ブロックへジャンプ
                         self.set_ip(handler.catch_ip, line)?;
+                        self.arrival = crate::chunk::Arrival::Exception;
                     } else {
                         // このハンドラは呼び出し元のもの → 戻してからエラーを伝播
                         self.try_handlers.push(handler);
@@ -1119,6 +1260,16 @@ impl Vm {
                 } else {
                     return Err(self.attach_trace(e));
                 }
+            }
+
+            // 直前の到着を記録する（audit-vm-slice-fuel-a）。例外の配送は上で書き換え済み。
+            if self.arrival != crate::chunk::Arrival::Exception || result_is_ok {
+                self.arrival = match self.frames.last() {
+                    Some(frame) if self.frames.len() == depth_before && frame.ip != ip_before + 1 => {
+                        crate::chunk::Arrival::Jump(ip_before)
+                    }
+                    _ => crate::chunk::Arrival::Fallthrough,
+                };
             }
 
             // (W1) 同じ frame のまま ip が dispatch 前以下になった（後退・停滞）。命令の種類は
