@@ -382,7 +382,7 @@ heap quotaはallocator、platform、Rust compilerに依存しない論理サイ�
 | exception handler / loop handler | 32 |
 | rollback journal entry | 48 + 保持する旧valueの到達payload |
 
-bytecode chunkの side table は、VM の compiler が chunk ごとに作る slice fuel の yield 可能点の表（ip ごとの判定点の列と、block の末尾の要素が持つ飛び元の ip の列）で、chunk と同じ token で課金し同じ寿命で release する。監査の設定にかかわらずすべての chunk に作る。compiler は積むたびに数を数え、呼び出し側が渡した上限（`HeapBytes`の残り ÷ 16）を超えたら積まずに止め、`BudgetExceeded(HeapBytes)`（Compile フェーズ）とする（[決定性・実行時監査仕様](determinism-and-audit.md)「audit-vm-slice-fuel-a 実装スライス」の決定記録 Q1=A・Q2=A。判断役が選択（PR #576））。
+bytecode chunkの side table は、VM の compiler が chunk ごとに作る slice fuel の yield 可能点の表（ip ごとの判定点の列と、block の末尾の要素が持つ飛び元の ip の列）で、chunk と同じ token で課金し同じ寿命で release する。監査の設定にかかわらずすべての chunk に作る。compiler は積むたびに 1 回の compile の全 chunk の合計の数を数え、呼び出し側が渡した上限（`HeapBytes`の残り ÷ 16）を超えたら積まずに止め、`BudgetExceeded(HeapBytes)`（Compile フェーズ）とする（[決定性・実行時監査仕様](determinism-and-audit.md)「audit-vm-slice-fuel-a 実装スライス」の決定記録 Q1=A・Q2=A。判断役が選択（PR #576））。
 
 continuation frameの課金対象は、スコープを作るframe（96 + local slot 32 × count）だけである。Call frame・ループ制御frame・式frameは、同期経路のRust再帰が持つ状態をheapへ移したものなので課金しない（0）。
 
