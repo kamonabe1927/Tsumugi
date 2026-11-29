@@ -1584,7 +1584,7 @@ parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
 acceptance = ["DRK-AT-01..05"]
 design_pr  = 585
-impl_pr    = PRNUM
+impl_pr    = 588
 order      = 114
 issues     = [584]
 

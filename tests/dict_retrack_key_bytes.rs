@@ -3,6 +3,8 @@
 //! （docs/execution-control.md の同名スライス小節、規範は同 §5.1 の Dict body の行）。
 //! delta の計算が読む key の数（counter）と、数え直しとの一致の primitive 単位の確認は `src/value.rs` の
 //! unit test。DRK-AT-04 は `tests/vm_parity.rs` の `dict_retrack/*`。
+//! DRK-AT-05（ほかの観測は不変）は、既存のテスト一式（VDS-AT-01..04、VND-AT-01..05、`tests/scaling.rs`、
+//! golden fixture を含む）が期待値の変更なしで通ることで確かめる（このスライスは既存テストの期待値を変えない）。
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
