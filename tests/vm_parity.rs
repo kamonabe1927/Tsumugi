@@ -917,6 +917,57 @@ fn repl_cases() -> Vec<Case> {
 }
 
 // -----------------------------------------------------------------------------
+// Dict の heap の delta 課金（fix-dict-retrack-key-bytes、DRK-AT-04）
+// -----------------------------------------------------------------------------
+
+/// index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラル。基準のケースは
+/// matrix と同じく、変数の宣言（`decl`）はそのままに本体を `if on` で囲み、`on` を false にした同じ形の
+/// program（heap の差の比較に使う。宣言を `if` の外に置くのは、tree の binding の slot を差に入れないため）。
+fn dict_retrack_cases() -> Vec<Case> {
+    let program = |decl: &str, body: &str, enabled: bool| {
+        let indented: String = body.lines().map(|line| format!("  {line}\n")).collect();
+        format!("let on = {enabled}\n{decl}if on\n{indented}end\n")
+    };
+    let case = |name: &str, decl: &str, body: String| Case {
+        name: format!("dict_retrack/{name}"),
+        mode: Mode::Single,
+        inputs: vec![program(decl, &body, true)],
+        baseline: Some(vec![program(decl, &body, false)]),
+    };
+    // 重複した key（スカラーの上書き）を先に置く。VM の `DictInsert` は上書きの間 key の文字列を
+    // 持ったまま挿入するので、Dict がほぼ作り終わった後の上書きでは peak_heap が tree より key の
+    // 文字列 1 つぶん大きくなる（main でも同じ、このスライスの範囲外の lowering の差）。リテラルの評価を
+    // `while` で繰り返さないのも、tree の `while` の本体の scope の peak_heap が VM と違う（main でも同じ）ため。
+    let literal: Vec<String> = (0..50)
+        .map(|j| format!("\"k0\": {j}"))
+        .chain([
+            "\"\": 1".to_string(),
+            "\"\": 2".to_string(),
+            "\"あい\": 2".to_string(),
+            "\"あい\": 3".to_string(),
+        ])
+        .chain((1..50).map(|i| format!("\"k{i}\": {i}")))
+        .collect();
+    let literal = literal.join(", ");
+    vec![
+        case(
+            "index_set_overwrite",
+            "let d = {}\nlet e = null\nlet i = 0\nlet j = 0\n",
+            String::from(
+                "while i < 100\n  d[\"k\" + to_str(i)] = i\n  i = i + 1\nend\nwhile j < 30\n  d[\"k7\"] = j\n  d[\"\"] = j\n  d[\"あい\"] = [j]\n  j = j + 1\nend\ne = d\ne[\"k7\"] = \"shared\"\ne[\"new\"] = 1\nprint(len(d))\nprint(len(e))\nprint(d[\"k7\"])\nprint(e[\"k7\"])\nprint(d[\"あい\"])\n",
+            ),
+        ),
+        case(
+            "duplicate_key_literal",
+            "let d = null\n",
+            format!(
+                "d = {{{literal}}}\nd = {{{literal}}}\nd = {{{literal}}}\nprint(len(d))\nprint(d[\"k0\"])\nprint(d[\"あい\"])\n"
+            ),
+        ),
+    ]
+}
+
+// -----------------------------------------------------------------------------
 // 埋め込み API の context の継続（vm-engine-run-route、VRR-AT-03・04）
 // -----------------------------------------------------------------------------
 
@@ -1988,6 +2039,24 @@ fn vpd_at_03_repl_continuation_matches_known_diffs() {
             .any(|c| c.name == "repl/rewrite_previous_bindings")
     );
     assert_gate("repl/", repl_cases);
+}
+
+/// DRK-AT-04: index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラルで、
+/// 値・出力・fuel・budget の各カウンタ・heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は増やさない）。
+#[test]
+fn drk_at_04_dict_retrack_matches_known_diffs() {
+    let cases = dict_retrack_cases();
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.name == "dict_retrack/index_set_overwrite")
+    );
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.name == "dict_retrack/duplicate_key_literal")
+    );
+    assert_gate("dict_retrack/", dict_retrack_cases);
 }
 
 /// VPD-AT-04: 外す一覧はすべて実在する fixture を指し、外した理由（要る capability）を持つ。
