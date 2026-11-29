@@ -4,13 +4,10 @@
 //! delta の計算が読む key の数（counter）と、数え直しとの一致の primitive 単位の確認は `src/value.rs` の
 //! unit test。DRK-AT-04 は `tests/vm_parity.rs` の `dict_retrack/*`。
 
-use std::io::Read as _;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use tsumugi::budget::{BudgetConfig, BudgetUsage};
+use tsumugi::budget::{BudgetConfig, BudgetUsage, FakeClock};
 use tsumugi::compiler::Compiler;
 use tsumugi::error::TsumugiError;
 use tsumugi::eval::Evaluator;
@@ -18,116 +15,83 @@ use tsumugi::lexer::Lexer;
 use tsumugi::parser::Parser;
 use tsumugi::vm::Vm;
 
-struct TestDir {
-    path: PathBuf,
-}
+/// 壁時計の確かめの budget（DRK-AT-02・03、判断役が選択（issue #584）、Q1=A）: §3.1 の既定の予算
+/// （`BudgetConfig::standard`）から fuel の総量だけを 2,000,000 に下げ、他の上限は既定のままにする。
+const CHECK_TOTAL_FUEL: u64 = 2_000_000;
 
-impl TestDir {
-    fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
-        path.push(format!("tsumugi-drk-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-struct CliResult {
-    stdout: String,
-    stderr: String,
-    code: Option<i32>,
-}
-
-/// CLI（既定の budget）で script を実行する。`limit` を超えたら kill して panic する。
-fn run_cli(source: &str, use_vm: bool, limit: Duration) -> CliResult {
-    let dir = TestDir::new();
-    let script = dir.path.join("s.tsg");
-    std::fs::write(&script, source).expect("write script");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tsumugi"));
-    if use_vm {
-        command.arg("--vm");
-    }
-    command
-        .arg(&script)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let start = Instant::now();
-    let mut child = command.spawn().expect("spawn");
-    let mut out = child.stdout.take().expect("stdout");
-    let mut err = child.stderr.take().expect("stderr");
-    let out_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break status;
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{limit:?} 以内に終わらなかった（vm={use_vm}）");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    CliResult {
-        stdout: out_thread.join().expect("join").replace("\r\n", "\n"),
-        stderr: err_thread.join().expect("join").replace("\r\n", "\n"),
-        code: status.code(),
-    }
+fn check_budget() -> BudgetConfig {
+    let mut config = BudgetConfig::standard(&FakeClock::new()).expect("standard budget");
+    config.total_fuel = CHECK_TOTAL_FUEL;
+    config
 }
 
 const STOPPED: &str = "ステップ上限に達しました";
 
-/// 既定の budget で fuel 超過の terminal になり、`try` / `catch` で catch されず、10 秒以内に終わる。
+/// 確かめ用の budget を in-process（`Evaluator::with_budget` / `Vm::with_budget`）で与えて script を
+/// 実行し、`(結果の error の文言, committed の fuel)` を返す（成功なら文言は空）。`limit` を超えても終わらなければ
+/// panic する（実行は別の thread で行い、待つのを打ち切る）。
+fn run_in_process(source: &str, use_vm: bool, limit: Duration) -> (String, u64) {
+    let (tx, rx) = mpsc::channel();
+    let source = source.to_string();
+    std::thread::spawn(move || {
+        let tokens = Lexer::new(&source).tokenize();
+        let program = Parser::new(tokens).parse().expect("parse");
+        let (r, usage) = if use_vm {
+            let chunk = Compiler::new().compile(&program).expect("compile");
+            let mut vm = Vm::with_budget(chunk, check_budget());
+            let r = vm.run();
+            (r, vm.budget_usage())
+        } else {
+            let mut evaluator = Evaluator::with_budget(check_budget());
+            let r = evaluator.run(&program, source.len() as u64);
+            (r, evaluator.budget_usage())
+        };
+        let message = match r {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        };
+        let _ = tx.send((message, usage.committed.fuel));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(_) => panic!("{limit:?} 以内に終わらなかった（vm={use_vm}）"),
+    }
+}
+
+/// 確かめ用の budget で `BudgetExceeded(Fuel)` の terminal になり、10 秒以内に終わる（両 backend）。
+/// script は `while true` を `try` で囲む。fuel 超過が catch されれば run は成功で終わるので、run が
+/// ステップ上限の error を返すことが terminal で止まったことの確かめになる。
 fn assert_stops_on_fuel(label: &str, source: &str) {
     for use_vm in [false, true] {
         let start = Instant::now();
-        let r = run_cli(source, use_vm, Duration::from_secs(10));
+        let (message, fuel) = run_in_process(source, use_vm, Duration::from_secs(10));
+        let elapsed = start.elapsed();
         assert!(
-            r.stderr.contains(STOPPED),
-            "[vm={use_vm}] {label}: fuel 超過で止まっていない: stdout={} stderr={}",
-            r.stdout,
-            r.stderr
-        );
-        assert_ne!(r.code, Some(0), "[vm={use_vm}] {label}: 成功してしまった");
-        assert!(
-            !r.stdout.contains("caught") && !r.stdout.contains("after"),
-            "[vm={use_vm}] {label}: fuel 超過が catch された: {}",
-            r.stdout
+            message.contains(STOPPED),
+            "[vm={use_vm}] {label}: fuel 超過の terminal で止まっていない: {message:?}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "[vm={use_vm}] {label}"
+            fuel <= CHECK_TOTAL_FUEL && fuel + 1_000 >= CHECK_TOTAL_FUEL,
+            "[vm={use_vm}] {label}: fuel を使い切っていない: {fuel}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "[vm={use_vm}] {label}: {elapsed:?}"
         );
     }
 }
 
 /// DRK-AT-02: entry 数 50,000 の Dict の 1 つの key をスカラーで上書きし続ける `while true` の script が、
-/// 既定の budget で fuel 超過の terminal で止まり、10 秒以内に終わる（両 backend）。key は変数に入れて
+/// 確かめ用の budget で fuel 超過の terminal で止まり、10 秒以内に終わる（両 backend）。key は変数に入れて
 /// おく（key の文字列リテラルを反復ごとに評価すると、fuel より先に文字列の生成数の上限に届くため）。
 #[test]
 fn drk_at_02_overwrite_loop_on_large_dict_stops_on_fuel() {
-    let source = "let d = {}\nlet i = 0\nwhile i < 50000\n  d[\"k\" + to_str(i)] = 0\n  i = i + 1\nend\nlet k = \"k7\"\ntry\n  while true\n    d[k] = 1\n  end\ncatch e\n  print(\"caught\")\nend\nprint(\"after\")\n";
+    let source = "let d = {}\nlet i = 0\nwhile i < 50000\n  d[\"k\" + to_str(i)] = 0\n  i = i + 1\nend\nlet k = \"k7\"\ntry\n  while true\n    d[k] = 1\n  end\ncatch e\n  let caught = 1\nend\nlet after = 1\n";
     assert_stops_on_fuel("50,000 entry の Dict の上書き", source);
 }
 
 /// DRK-AT-03: 1,000 個の key と、同じ key をスカラーで 1,000 回上書きする組を持つ Dict リテラルを
-/// `while true` で評価し続ける script が、既定の budget で fuel 超過の terminal で止まり、10 秒以内に
+/// `while true` で評価し続ける script が、確かめ用の budget で fuel 超過の terminal で止まり、10 秒以内に
 /// 終わる（両 backend）。key は List `ks` の要素で書く（key の文字列リテラルはリテラルの評価ごとに
 /// 文字列を作り、fuel より先に文字列の生成数の上限に届くため）。
 #[test]
@@ -137,7 +101,7 @@ fn drk_at_03_duplicate_key_literal_loop_stops_on_fuel() {
         .chain((0..1_000).map(|j| format!("ks[0]: {j}")))
         .collect();
     let source = format!(
-        "let ks = []\nlet i = 0\nwhile i < 1000\n  push(ks, \"k\" + to_str(i))\n  i = i + 1\nend\ntry\n  while true\n    let d = {{{}}}\n  end\ncatch e\n  print(\"caught\")\nend\nprint(\"after\")\n",
+        "let ks = []\nlet i = 0\nwhile i < 1000\n  push(ks, \"k\" + to_str(i))\n  i = i + 1\nend\ntry\n  while true\n    let d = {{{}}}\n  end\ncatch e\n  let caught = 1\nend\nlet after = 1\n",
         entries.join(", ")
     );
     assert_stops_on_fuel("重複した key を含むリテラル", &source);

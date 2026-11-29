@@ -1579,11 +1579,12 @@ order      = 113
 [[slice]]
 id         = "fix-dict-retrack-key-bytes"
 title      = "retrack_dict が挿入のたびに全 key の byte 長を数え直し、Dict の構築が entry 数の 2 乗の時間になるのを、新しい key の分だけの delta にして直す（execution-control §5.1、issue #374）"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
 acceptance = ["DRK-AT-01..05"]
 design_pr  = 585
+impl_pr    = PRNUM
 order      = 114
 issues     = [584]
 
