@@ -34,7 +34,7 @@ DECISION_HEAD = "🤖 Claude Code 判断:"
 JST = timezone(timedelta(hours=9))
 RUNNING_STALE = timedelta(hours=2)
 MERGE_WAIT = timedelta(minutes=90)  # loop-guard §6 の 6
-DAILY_MERGES = 9  # loop-guard §7
+DAILY_MERGES = {"impl": 9, "design": 12}  # loop-guard §7（種類ごと。loop:revert は数えない）
 
 
 # ---------------------------------------------------------------- 判定（純粋関数）
@@ -233,15 +233,29 @@ def wait_from(commits: list[dict], head_sha: str | None, is_clean) -> str | None
     return head_sha
 
 
-def merged_today(merged: list[dict], now: datetime) -> int:
-    """JST の今日にマージされたループの PR の数（loop:revert は数えない）。"""
+def merge_kind(labels: set[str]) -> str | None:
+    """1 日の上限と 1 回の上限を数える種類（loop-guard §6・§7）。
+
+    loop:impl が付いていれば impl、それ以外のループの PR は design とする（形を満たさない loop:revert は
+    通常の PR として扱うので design に数える。loop-guard §4.4）。ループの PR でなければ None。
+    """
+    if "loop:impl" in labels:
+        return "impl"
+    if labels & LOOP_LABELS:
+        return "design"
+    return None
+
+
+def merged_today(merged: list[dict], now: datetime) -> dict[str, int]:
+    """JST の今日にマージされたループの PR の数を種類ごとに数える（loop:revert は数えない）。"""
     today = now.astimezone(JST).date()
-    n = 0
+    n = {k: 0 for k in DAILY_MERGES}
     for pr in merged:
         at = parse_time(pr.get("merged_at"))
         labels = {lb["name"] for lb in pr.get("labels", [])}
-        if at and at.astimezone(JST).date() == today and labels & LOOP_LABELS and "loop:revert" not in labels:
-            n += 1
+        kind = merge_kind(labels)
+        if at and at.astimezone(JST).date() == today and kind and "loop:revert" not in labels:
+            n[kind] += 1
     return n
 
 
@@ -267,6 +281,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
         is_revert = ("loop:revert" in labels
                      and (pr.get("head") or {}).get("ref", "").startswith("revert/")
                      and pr.get("commit_count") == 1)
+        kind = merge_kind(labels)
         waited = pushed_at is not None and now - pushed_at >= MERGE_WAIT
         candidate = (
             not labels & BLOCK_LABELS
@@ -276,7 +291,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
             and not new_owner
             and not pending
             and (is_revert or waited)
-            and (is_revert or today < DAILY_MERGES)
+            and (is_revert or today[kind] < DAILY_MERGES[kind])
         )
         out_prs.append({
             "number": pr["number"],
@@ -286,6 +301,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
             "head_pushed_at": pr.get("head_pushed_at"),
             "wait_from_sha": pr.get("wait_from_sha") or head_sha,
             "wait_from_pushed_at": pr.get("wait_from_pushed_at") or pr.get("head_pushed_at"),
+            "merge_kind": kind,  # 上限を数える種類（impl / design。loop-guard §6・§7）
             "revert_exempt": is_revert,
             "pending_decision": pending,
             "running_stale": "loop:running" in labels and (running_at is None or now - running_at >= RUNNING_STALE),
@@ -318,7 +334,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
     return {
         "halt": halt,
         "merged_today": today,
-        "daily_limit_reached": today >= DAILY_MERGES,
+        "daily_limit_reached": {k: today[k] >= DAILY_MERGES[k] for k in DAILY_MERGES},
         "open_loop_prs": out_prs,
         "owner_writes_to_handle": owner_new,
         "issues_to_triage": triage,
