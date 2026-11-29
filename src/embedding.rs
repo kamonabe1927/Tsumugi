@@ -3055,14 +3055,31 @@ impl Engine {
         };
         // 5. compile して実行する。失敗した実行は compiler の状態も開始時点へ戻す。
         let compiler_checkpoint = state.compiler.clone();
-        let mut step = match state.compiler.compile_repl_line(program) {
+        // compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+        let limit_units = state.vm.side_table_compile_limit();
+        let mut step = match state
+            .compiler
+            .compile_repl_line_limited(program, limit_units)
+        {
             Ok(chunk) => state.vm.run_repl_chunk_resumable(chunk),
-            Err(error) => VmRunStep::Done(Err(error)),
+            Err(crate::compiler::LimitedCompileError::Compile(error)) => {
+                VmRunStep::Done(Err(error))
+            }
+            Err(crate::compiler::LimitedCompileError::SideTableExceeded { units }) => {
+                VmRunStep::Done(Err(state.vm.side_table_exceeded_error(units)))
+            }
         };
         let result = loop {
             match step {
                 VmRunStep::Done(result) => break result,
-                VmRunStep::Yielded(_) => {
+                VmRunStep::Yielded(reason) => {
+                    // yield の事由は queue の上限か slice fuel（audit-vm-slice-fuel-a）。どちらも buffer を
+                    // 配送してから続きを回す（tree の `YieldedAuditQueue`・`YieldedSliceFuel` と同じ順）。
+                    debug_assert!(matches!(
+                        reason,
+                        crate::audit::AuditYieldReason::AuditBackpressure
+                            | crate::audit::AuditYieldReason::SliceFuelExhausted
+                    ));
                     let delivered = on_yield(context);
                     let Some(state) = context.vm.as_deref_mut() else {
                         return Ok(internal_failure("VM の状態を持たない実行コンテキストです"));
@@ -9762,7 +9779,12 @@ let y = 2
             // audit_slice_fuel を設定しない実行は SliceFuelExhausted の yield を出さない。
             let mut vm = slice_side(Backend::VmExperimental, None, false);
             let clock = Arc::new(FakeClock::new());
-            let (envs, _) = run(&mut vm, &input(STATEMENT_SOURCES[1], Grant::None), 603, &clock);
+            let (envs, _) = run(
+                &mut vm,
+                &input(STATEMENT_SOURCES[1], Grant::None),
+                603,
+                &clock,
+            );
             assert_eq!(count_slice_yields(&envs), 0);
         }
 
@@ -9774,8 +9796,13 @@ let y = 2
             let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, Some(plan()), None);
             let mut vm =
                 slice_side_full(Backend::VmExperimental, Some(1), false, Some(plan()), None);
-            let (_, outcome) =
-                assert_parity_on("failed", &mut tree, &mut vm, &input(source, Grant::None), 604);
+            let (_, outcome) = assert_parity_on(
+                "failed",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::None),
+                604,
+            );
             assert!(
                 matches!(outcome, AuditedOutcome::AuditFailed { .. }),
                 "{outcome:?}"

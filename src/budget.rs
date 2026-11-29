@@ -866,8 +866,8 @@ pub mod heap_size {
         64u64.saturating_add(owned_bytes)
     }
 
-    /// bytecode chunk（64 + 16 × opcode 数 + 32 × constant slot 数 + 16 × yield 可能点の判定点の要素の数
-    /// + 16 × 記録した飛び元の数）。後ろの 2 項は slice fuel の yield 可能点の side table
+    /// bytecode chunk（64 + 16 × opcode 数 + 32 × constant slot 数 + 16 × yield 可能点の判定点の要素の数 +
+    /// 16 × 記録した飛び元の数）。後ろの 2 項は slice fuel の yield 可能点の side table
     /// （audit-vm-slice-fuel-a、決定記録 Q1=A（PR #576））。
     pub fn bytecode_chunk(
         opcode_count: u64,
@@ -2443,6 +2443,11 @@ impl BudgetLedger {
         self.accumulator.finalized_queue_bytes(envelope_overhead)
     }
 
+    /// live heap の上限（`BudgetConfig::max_live_heap_bytes`。audit-vm-slice-fuel-a の compile の途中の上限）。
+    pub(crate) fn heap_limit(&self) -> u64 {
+        self.config.max_live_heap_bytes
+    }
+
     /// 現在の live heap byte 数（REPL rollback の snapshot 用）。
     pub fn live_heap_bytes(&self) -> u64 {
         self.heap.borrow().live_bytes()
@@ -2711,9 +2716,9 @@ mod tests {
     #[test]
     fn standard_config_sets_documented_defaults() {
         let clock = FakeClock::new();
+        let config = BudgetConfig::standard(&clock).unwrap();
         // AVSF-AT-05: heap の会計版の既定は 2（決定記録 Q3=A（PR #576））。
         assert_eq!(config.heap_accounting_revision, 2);
-        assert_eq!(config.heap_accounting_revision, 1);
         // FBCa-AT-05: fuel の会計版の既定は 3、既定 total_fuel は版 3 で測った値。
         assert_eq!(config.fuel_accounting_revision, 3);
         assert_eq!(config.total_fuel, 20_000_000);

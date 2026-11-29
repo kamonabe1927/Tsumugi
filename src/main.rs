@@ -16,8 +16,14 @@ use tsumugi::{
     BudgetConfig, CancellationToken, CapabilitySet, CompileErrors, EmbeddingContext,
     EmbeddingEngine, EmbeddingOutcome, EmbeddingRequest, EmbeddingTraceFrame, ExecutionError,
     ExecutionId, LinkError, LinkRequest, Source as EmbeddingSource, SourceId, SystemMonotonicClock,
-    compiler::Compiler, embedding::CompileOptions, error::TsumugiError, lexer::Lexer,
-    parser::Parser, token::Token, value::HeapToken, vm::Vm,
+    compiler::{Compiler, LimitedCompileError},
+    embedding::CompileOptions,
+    error::TsumugiError,
+    lexer::Lexer,
+    parser::Parser,
+    token::Token,
+    value::HeapToken,
+    vm::Vm,
 };
 
 fn main() {
@@ -850,7 +856,15 @@ fn execute_repl_submission_vm(
             return;
         }
     }
-    match compiler.compile_repl_line(&program) {
+    // compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    let limit_units = vm.side_table_compile_limit();
+    let compiled = compiler
+        .compile_repl_line_limited(&program, limit_units)
+        .map_err(|error| match error {
+            LimitedCompileError::Compile(error) => error,
+            LimitedCompileError::SideTableExceeded { units } => vm.side_table_exceeded_error(units),
+        });
+    match compiled {
         Ok(chunk) => {
             if let Err(e) = vm.run_repl_chunk(chunk) {
                 // C7（REV-023）: exit() は REPL を終了コード付きで終える。
@@ -929,8 +943,21 @@ fn execute_vm_with_path(
     let (linked_program, expanded) = linked.expand_for_cli().map_err(|e| vec![e])?;
 
     let compiler = Compiler::new();
-    let chunk = compiler.compile(&linked_program).map_err(|e| vec![e])?;
-    let mut vm = Vm::with_budget(chunk, budget_env.vm_budget());
+    // compile の途中の side table の上限（audit-vm-slice-fuel-a）。ledger を作る前なので、config の
+    // `max_live_heap_bytes` を残りとし、`used`・`reserved` を 0 とする。
+    let vm_budget = budget_env.vm_budget();
+    let chunk = compiler
+        .compile_limited(
+            &linked_program,
+            Vm::side_table_compile_limit_for(&vm_budget),
+        )
+        .map_err(|error| match error {
+            LimitedCompileError::Compile(error) => vec![error],
+            LimitedCompileError::SideTableExceeded { units } => {
+                vec![Vm::side_table_exceeded_error_for(&vm_budget, units)]
+            }
+        })?;
+    let mut vm = Vm::with_budget(chunk, vm_budget);
     // C9/C10: VM 経路へ frozen set を注入する（Vm::set_capabilities）。
     vm.set_capabilities(frozen);
     vm.set_script_args(script_args);

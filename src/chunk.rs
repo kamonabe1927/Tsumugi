@@ -118,6 +118,14 @@ pub(crate) enum Arrival {
 }
 
 impl YieldPoint {
+    /// heap の課金と compile の途中の上限で数える単位の数（要素 1 つと飛び元の数）。
+    pub(crate) fn units(&self) -> u64 {
+        1 + match &self.arrival {
+            YieldArrival::Any => 0,
+            YieldArrival::Counted { sources, .. } => sources.len() as u64,
+        }
+    }
+
     /// この到着で効くか。
     pub(crate) fn effective(&self, arrival: Arrival) -> bool {
         match &self.arrival {
@@ -136,18 +144,17 @@ impl YieldPoint {
 }
 
 impl Chunk {
-    /// 次に出す命令の位置に yield 可能点を記録する（audit-vm-slice-fuel-a）。
-    pub(crate) fn mark_yield_point(&mut self, kind: YieldPointKind) {
-        self.mark_yield_point_with(kind, YieldArrival::Any);
-    }
-
-    /// 到着を指定して yield 可能点を記録する（audit-vm-slice-fuel-a）。
-    pub(crate) fn mark_yield_point_with(&mut self, kind: YieldPointKind, arrival: YieldArrival) {
-        self.yield_points.push(YieldPoint {
+    /// 次に出す命令の位置の yield 可能点を作る（積まない）。
+    pub(crate) fn yield_point_here(
+        &self,
+        kind: YieldPointKind,
+        arrival: YieldArrival,
+    ) -> YieldPoint {
+        YieldPoint {
             ip: self.code.len(),
             kind,
             arrival,
-        });
+        }
     }
 
     /// `ip` の yield 可能点の列（ip の昇順に並んでいるので二分探索で引く）。
@@ -157,35 +164,26 @@ impl Chunk {
         &self.yield_points[start..end]
     }
 
-    /// block の本体（`body_start` から今の位置の前まで）の末尾に `BlockEnd` を記録する
-    /// （audit-vm-slice-fuel-a の「数える到着」）。飛び元は、飛び先が今の位置で、本体の命令の範囲に
-    /// ある飛ぶ命令すべてである。その block を外側から囲むループの `break`・`continue` の `Jump` は
-    /// この時点ではまだ patch されていない（飛び先が今の位置ではない）ので入らない。
-    pub(crate) fn mark_block_end(&mut self, body_start: usize, fallthrough: bool, exception: bool) {
-        self.mark_counted(YieldPointKind::BlockEnd, body_start, fallthrough, exception);
-    }
-
-    /// 範囲（`start` から今の位置の前まで）の末尾に、数える到着つきの yield 可能点を記録する。
-    pub(crate) fn mark_counted(
-        &mut self,
+    /// 範囲の末尾の、数える到着つきの yield 可能点を作る（積まない）。
+    pub(crate) fn counted_point_here(
+        &self,
         kind: YieldPointKind,
         start: usize,
         fallthrough: bool,
         exception: bool,
-    ) {
-        let body_start = start;
+    ) -> YieldPoint {
         let end = self.code.len();
-        let sources = (body_start..end)
+        let sources = (start..end)
             .filter(|&ip| self.code.get(ip).and_then(jump_target) == Some(end))
             .collect();
-        self.mark_yield_point_with(
+        self.yield_point_here(
             kind,
             YieldArrival::Counted {
                 fallthrough,
                 sources,
                 exception,
             },
-        );
+        )
     }
 
     /// heap の課金に含める飛び元の数（`BlockEnd` の数える到着の飛び元の合計）。

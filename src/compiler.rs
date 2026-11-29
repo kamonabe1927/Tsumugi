@@ -87,6 +87,35 @@ pub struct Compiler {
     /// 次に compile する式が tree の式 frame で段階評価される式か（audit-vm-slice-fuel-a）。
     /// [`Self::compile_expr`] が入口で取り出し、その式の入口と operand の末尾を yield 可能点にする。
     frame_next: bool,
+    /// compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    /// [`Self::compile_limited`]・[`Self::compile_repl_line_limited`] だけが張り、子の compiler
+    /// （関数本体・lambda）と共有して 1 回の compile の全 chunk の合計で数える。
+    side_table_budget: Option<std::rc::Rc<SideTableBudget>>,
+}
+
+/// compile の途中の side table の上限と、積んだ数（要素と飛び元の合計。audit-vm-slice-fuel-a）。
+#[derive(Debug)]
+pub(crate) struct SideTableBudget {
+    /// 積んでよい数の上限。
+    limit: u64,
+    /// 積んだ数。
+    used: std::cell::Cell<u64>,
+    /// 上限を超えた時点の数（積まなかった分を含む）。
+    exceeded: std::cell::Cell<Option<u64>>,
+}
+
+/// 上限つきの compile の失敗（audit-vm-slice-fuel-a）。
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum LimitedCompileError {
+    /// 通常の compile の失敗。
+    Compile(TsumugiError),
+    /// side table の要素と飛び元の合計が上限を超えた。`units` は超えた時点の合計（呼び出し側が
+    /// `requested = 16 × units` の `BudgetExceeded(HeapBytes)` へ写す）。
+    SideTableExceeded {
+        /// 超えた時点の要素と飛び元の数の合計。
+        units: u64,
+    },
 }
 
 impl Compiler {
@@ -102,6 +131,7 @@ impl Compiler {
             enclosing_upvalues: None,
             max_locals: 0,
             frame_next: false,
+            side_table_budget: None,
         }
     }
 
@@ -118,6 +148,7 @@ impl Compiler {
             enclosing_upvalues: Some(enclosing_upvalues),
             max_locals: 0,
             frame_next: false,
+            side_table_budget: None,
         }
     }
 
@@ -165,6 +196,101 @@ impl Compiler {
         })
     }
 
+    /// side table に yield 可能点を 1 つ積む（audit-vm-slice-fuel-a）。上限つきの compile では、積む前に
+    /// 合計を上限と比べ、超えるなら積まずに止める。
+    fn push_yield_point(&mut self, point: crate::chunk::YieldPoint) -> Result<(), TsumugiError> {
+        if let Some(budget) = &self.side_table_budget {
+            let next = budget.used.get().saturating_add(point.units());
+            if next > budget.limit {
+                budget.exceeded.set(Some(next));
+                return Err(TsumugiError::internal_control(
+                    0,
+                    "compile の途中で side table の上限を超えました",
+                ));
+            }
+            budget.used.set(next);
+        }
+        self.chunk.yield_points.push(point);
+        Ok(())
+    }
+
+    fn mark_yield_point(&mut self, kind: YieldPointKind) -> Result<(), TsumugiError> {
+        self.mark_yield_point_with(kind, YieldArrival::Any)
+    }
+
+    fn mark_yield_point_with(
+        &mut self,
+        kind: YieldPointKind,
+        arrival: YieldArrival,
+    ) -> Result<(), TsumugiError> {
+        let point = self.chunk.yield_point_here(kind, arrival);
+        self.push_yield_point(point)
+    }
+
+    fn mark_counted(
+        &mut self,
+        kind: YieldPointKind,
+        start: usize,
+        fallthrough: bool,
+        exception: bool,
+    ) -> Result<(), TsumugiError> {
+        let point = self
+            .chunk
+            .counted_point_here(kind, start, fallthrough, exception);
+        self.push_yield_point(point)
+    }
+
+    /// block の本体の末尾に `BlockEnd` を積む（[`crate::chunk::Chunk::counted_point_here`] の数える到着）。
+    fn mark_block_end(
+        &mut self,
+        start: usize,
+        fallthrough: bool,
+        exception: bool,
+    ) -> Result<(), TsumugiError> {
+        self.mark_counted(YieldPointKind::BlockEnd, start, fallthrough, exception)
+    }
+
+    /// 上限つきで compile する間だけ side table の上限を張り、失敗を写す（audit-vm-slice-fuel-a）。
+    fn with_side_table_limit<T>(
+        &mut self,
+        limit_units: u64,
+        run: impl FnOnce(&mut Self) -> Result<T, TsumugiError>,
+    ) -> Result<T, LimitedCompileError> {
+        let budget = std::rc::Rc::new(SideTableBudget {
+            limit: limit_units,
+            used: std::cell::Cell::new(0),
+            exceeded: std::cell::Cell::new(None),
+        });
+        self.side_table_budget = Some(std::rc::Rc::clone(&budget));
+        let result = run(self);
+        self.side_table_budget = None;
+        result.map_err(|error| match budget.exceeded.get() {
+            Some(units) => LimitedCompileError::SideTableExceeded { units },
+            None => LimitedCompileError::Compile(error),
+        })
+    }
+
+    /// [`Self::compile`] の上限つきの入口（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    /// side table の要素と飛び元の合計（全 chunk）が `limit_units` を超えたら、それ以上積まずに止める。
+    #[doc(hidden)]
+    pub fn compile_limited(
+        mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> Result<VerifiedChunk, LimitedCompileError> {
+        self.with_side_table_limit(limit_units, |compiler| compiler.clone().compile(program))
+    }
+
+    /// [`Self::compile_repl_line`] の上限つきの入口（audit-vm-slice-fuel-a）。
+    #[doc(hidden)]
+    pub fn compile_repl_line_limited(
+        &mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> Result<VerifiedChunk, LimitedCompileError> {
+        self.with_side_table_limit(limit_units, |compiler| compiler.compile_repl_line(program))
+    }
+
     /// プログラム全体をコンパイルして検証済みチャンクを返す（REV-006）。
     ///
     /// compiler 出力は構造的に不変条件を満たすため、`verify` を再走せず
@@ -174,7 +300,7 @@ impl Compiler {
         for stmt in program {
             self.compile_stmt(stmt)?;
         }
-        self.chunk.mark_yield_point(YieldPointKind::BlockEnd);
+        self.mark_yield_point(YieldPointKind::BlockEnd)?;
         self.chunk.emit(OpCode::Return, 0);
         self.chunk.max_locals = self.max_locals;
         Ok(VerifiedChunk::from_trusted(self.chunk))
@@ -198,8 +324,8 @@ impl Compiler {
             for stmt in program {
                 self.compile_stmt(stmt)?;
             }
-            self.chunk.mark_yield_point(YieldPointKind::BlockEnd);
-        self.chunk.emit(OpCode::Return, 0);
+            self.mark_yield_point(YieldPointKind::BlockEnd)?;
+            self.chunk.emit(OpCode::Return, 0);
             self.chunk.max_locals = self.max_locals;
 
             // 今回のチャンクを取り出して返す（次回用に空チャンクをセット）。
@@ -225,12 +351,11 @@ impl Compiler {
         self.locals.truncate(count);
     }
 
-
     /// 文をコンパイル
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), TsumugiError> {
         // statement へ入る（§4.1、F-2c Q3 = A 規則 1）。ブロックは数えない。文の境界は slice fuel の
         // yield 可能点（audit-vm-slice-fuel-a）。
-        self.chunk.mark_yield_point(YieldPointKind::Statement);
+        self.mark_yield_point(YieldPointKind::Statement)?;
         self.chunk
             .emit(OpCode::Charge(ChargeKind::Statement), stmt.line());
         match stmt {
@@ -368,7 +493,7 @@ impl Compiler {
             self.compile_stmt(stmt)?;
         }
         // try の本体の末尾（audit-vm-slice-fuel-a。例外で途中から抜けた経路では通らない）。
-        self.chunk.mark_block_end(try_start, true, false);
+        self.mark_block_end(try_start, true, false)?;
         self.end_scope(line);
 
         // try 正常完了: ハンドラを解除して catch をスキップ
@@ -396,7 +521,7 @@ impl Compiler {
             self.compile_stmt(stmt)?;
         }
         // catch の本体の末尾（audit-vm-slice-fuel-a）。本体が空なら例外の配送で直接着く。
-        self.chunk.mark_block_end(catch_start, true, true);
+        self.mark_block_end(catch_start, true, true)?;
         self.end_scope(line);
 
         // catch 後への合流点
@@ -425,7 +550,7 @@ impl Compiler {
             self.compile_stmt(stmt)?;
         }
         // then の本体の末尾（audit-vm-slice-fuel-a）。この if 自身の `JumpIfFalse` は本体の範囲の外。
-        self.chunk.mark_block_end(then_start, true, false);
+        self.mark_block_end(then_start, true, false)?;
         self.end_scope(line);
 
         // then の末尾で else の後ろへジャンプ（else がある場合のみ）
@@ -440,7 +565,7 @@ impl Compiler {
                 self.compile_stmt(stmt)?;
             }
             // else の本体の末尾（audit-vm-slice-fuel-a）。
-            self.chunk.mark_block_end(else_start, true, false);
+            self.mark_block_end(else_start, true, false)?;
             self.end_scope(line);
 
             self.patch_jump(jump_over_else)?;
@@ -448,14 +573,14 @@ impl Compiler {
             self.patch_jump(jump_to_else)?;
             // else の無い if の空の else の末尾（tree は偽の経路で空の else の frame を積む。
             // audit-vm-slice-fuel-a）。この if の `JumpIfFalse` で飛んで来たときだけ効く。
-            self.chunk.mark_yield_point_with(
+            self.mark_yield_point_with(
                 YieldPointKind::BlockEnd,
                 YieldArrival::Counted {
                     fallthrough: false,
                     sources: vec![jump_to_else],
                     exception: false,
                 },
-            );
+            )?;
         }
 
         Ok(())
@@ -496,11 +621,11 @@ impl Compiler {
         }
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
-        self.chunk.mark_block_end(body_start, true, false);
+        self.mark_block_end(body_start, true, false)?;
         self.end_scope(line);
 
         // ループ先頭に戻る
-        self.chunk.mark_yield_point(YieldPointKind::BackEdge);
+        self.mark_yield_point(YieldPointKind::BackEdge)?;
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // ループ脱出先をパッチ
@@ -546,14 +671,14 @@ impl Compiler {
         // ループ先頭。最初の反復へ入る前（tree の for の frame の最初の周）も yield 可能点で、
         // back-edge の `Loop` で戻って来たとき（反復の境界は `Loop` の前で判定済み）は効かない
         // （audit-vm-slice-fuel-a）。
-        self.chunk.mark_yield_point_with(
+        self.mark_yield_point_with(
             YieldPointKind::BackEdge,
             YieldArrival::Counted {
                 fallthrough: true,
                 sources: Vec::new(),
                 exception: false,
             },
-        );
+        )?;
         let loop_start = self.chunk.len();
         // for では continue_target を後で設定する（インクリメント位置）
         self.loops.push(LoopState {
@@ -592,7 +717,7 @@ impl Compiler {
         }
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
-        self.chunk.mark_block_end(body_start, true, false);
+        self.mark_block_end(body_start, true, false)?;
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -613,7 +738,7 @@ impl Compiler {
         self.chunk.emit(OpCode::Pop, line);
 
         // ループ先頭に戻る
-        self.chunk.mark_yield_point(YieldPointKind::BackEdge);
+        self.mark_yield_point(YieldPointKind::BackEdge)?;
         self.chunk.emit(OpCode::Loop(loop_start), line);
 
         // 脱出先パッチ
@@ -691,7 +816,7 @@ impl Compiler {
         if continue_resolved {
             // while: 飛び先が確定している。loop iteration は次の反復の開始で課金する
             // （F-2c Q3 = A 規則 5）。
-            self.chunk.mark_yield_point(YieldPointKind::BackEdge);
+            self.mark_yield_point(YieldPointKind::BackEdge)?;
             self.chunk.emit(OpCode::Loop(continue_target), loop_line);
         } else {
             // for: 飛び先（インクリメント位置）は前方なので、前方 Jump を仮で発行して後でパッチ
@@ -708,7 +833,7 @@ impl Compiler {
         // yield 可能点にする（audit-vm-slice-fuel-a の `ExprEntry`）。
         let framed = std::mem::take(&mut self.frame_next);
         if framed {
-            self.chunk.mark_yield_point(YieldPointKind::ExprEntry);
+            self.mark_yield_point(YieldPointKind::ExprEntry)?;
         }
         self.compile_expr_body(expr, line, framed)
     }
@@ -745,8 +870,7 @@ impl Compiler {
         self.frame_next = framed && self.needs_expr_frame(child);
         self.compile_expr(child, line)?;
         if framed {
-            self.chunk
-                .mark_counted(YieldPointKind::Operand, start, true, false);
+            self.mark_counted(YieldPointKind::Operand, start, true, false)?;
         }
         Ok(())
     }
@@ -950,12 +1074,12 @@ impl Compiler {
                     // tree の Dict の式 frame は key の型検査を 1 段、挿入（最後の組でなければ）を
                     // 1 段として進めるので、その段の間も yield 可能点（audit-vm-slice-fuel-a）。
                     if framed {
-                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                        self.mark_yield_point(YieldPointKind::Operand)?;
                     }
                     self.compile_operand(val, line, framed)?;
                     self.chunk.emit(OpCode::DictInsert, line);
                     if framed && i + 1 < pairs.len() {
-                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                        self.mark_yield_point(YieldPointKind::Operand)?;
                     }
                 }
             }
@@ -969,7 +1093,7 @@ impl Compiler {
                     // object の識別子は読み取りを出さないが、expression 1 は払う。
                     self.emit_expression(line);
                     if framed {
-                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                        self.mark_yield_point(YieldPointKind::Operand)?;
                     }
                     self.compile_operand(index, line, framed)?;
                     self.emit_operation(line);
@@ -1317,6 +1441,7 @@ impl Compiler {
         // （親の enclosing_locals + 親の enclosing_upvalues を合成）
         let ancestor_vars = self.build_ancestor_vars();
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
+        fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = name.to_string();
 
         // 再帰呼び出し用に関数自身の名前を slot 0 として登録
@@ -1334,7 +1459,7 @@ impl Compiler {
 
         // 明示的な return がない場合のフォールバック: null を返す。本体の末尾は slice fuel の
         // yield 可能点（audit-vm-slice-fuel-a。tree の関数本体の frame を畳む前の周）。
-        fn_compiler.chunk.mark_yield_point(YieldPointKind::BlockEnd);
+        fn_compiler.mark_yield_point(YieldPointKind::BlockEnd)?;
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 
@@ -1375,6 +1500,7 @@ impl Compiler {
     ) -> Result<(), TsumugiError> {
         let ancestor_vars = self.build_ancestor_vars();
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
+        fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = "<lambda>".to_string();
 
         // ラムダ自身は物理slot 0を使うが、sourceから参照できない内部名にする。
@@ -1389,7 +1515,7 @@ impl Compiler {
         }
 
         // 本体の末尾は slice fuel の yield 可能点（audit-vm-slice-fuel-a）。
-        fn_compiler.chunk.mark_yield_point(YieldPointKind::BlockEnd);
+        fn_compiler.mark_yield_point(YieldPointKind::BlockEnd)?;
         fn_compiler.chunk.emit_constant(Value::Null, line);
         fn_compiler.chunk.emit(OpCode::ReturnValue, line);
 

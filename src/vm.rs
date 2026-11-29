@@ -272,6 +272,25 @@ struct ReplRunCheckpoint {
     steps: u64,
 }
 
+/// side table の上限（`HeapBytes` の残り ÷ 単価。audit-vm-slice-fuel-a）。
+fn side_table_limit_units(limit: u64, used: u64, reserved: u64) -> u64 {
+    limit.saturating_sub(used).saturating_sub(reserved)
+        / crate::budget::heap_size::YIELD_SIDE_TABLE_UNIT
+}
+
+/// compile の途中で side table の上限を超えたときの停止（audit-vm-slice-fuel-a）。
+fn side_table_exceeded_stop(limit: u64, used: u64, reserved: u64, units: u64) -> ControlStop {
+    ControlStop::BudgetExceeded(crate::budget::BudgetExceeded {
+        resource: crate::budget::BudgetResource::HeapBytes,
+        limit,
+        used,
+        reserved,
+        requested: units.saturating_mul(crate::budget::heap_size::YIELD_SIDE_TABLE_UNIT),
+        unit: crate::budget::BudgetUnit::Bytes,
+        phase: ExecutionPhase::Compile,
+    })
+}
+
 /// queue 上限・slice fuel の yield で中断できる VM の実行の 1 区切りの結果（audit-vm-triple-c・
 /// audit-vm-slice-fuel-a）。
 pub(crate) enum VmRunStep {
@@ -452,6 +471,49 @@ impl Vm {
     /// Slice 6 VM charge parity）ために使う。
     pub fn budget_usage(&self) -> crate::budget::BudgetUsage {
         self.budget.usage()
+    }
+
+    /// compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
+    ///
+    /// compile を呼ぶ時点の `HeapBytes` の残り（上限 − live − reserved）を side table の単価（16）で
+    /// 割った数。[`crate::compiler::Compiler::compile_repl_line_limited`] へ渡す。
+    #[doc(hidden)]
+    pub fn side_table_compile_limit(&self) -> u64 {
+        let usage = self.budget.usage();
+        side_table_limit_units(
+            self.budget.heap_limit(),
+            usage.live_heap_bytes,
+            usage.reserved_heap_bytes,
+        )
+    }
+
+    /// compile の途中で side table の上限を超えたときの `BudgetExceeded(HeapBytes)`（`ExecutionPhase::Compile`）
+    /// を作る（audit-vm-slice-fuel-a、決定記録 Q1=A（PR #576 のレビュー 03c977d の指摘 2））。
+    /// `used`・`reserved` は compile を呼ぶ時点の ledger の値、`requested = 16 × units`。
+    #[doc(hidden)]
+    pub fn side_table_exceeded_error(&self, units: u64) -> TsumugiError {
+        let usage = self.budget.usage();
+        let stop = side_table_exceeded_stop(
+            self.budget.heap_limit(),
+            usage.live_heap_bytes,
+            usage.reserved_heap_bytes,
+            units,
+        );
+        Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, 0)
+    }
+
+    /// ledger を作る前に compile する呼び出し元（CLI のファイル実行）の side table の上限
+    /// （config の `max_live_heap_bytes` を残りとし、`used`・`reserved` を 0 とする）。
+    #[doc(hidden)]
+    pub fn side_table_compile_limit_for(config: &BudgetConfig) -> u64 {
+        side_table_limit_units(config.max_live_heap_bytes, 0, 0)
+    }
+
+    /// [`Self::side_table_compile_limit_for`] の上限を超えたときの `BudgetExceeded(HeapBytes)`。
+    #[doc(hidden)]
+    pub fn side_table_exceeded_error_for(config: &BudgetConfig, units: u64) -> TsumugiError {
+        let stop = side_table_exceeded_stop(config.max_live_heap_bytes, 0, 0, units);
+        crate::budget::control_stop_to_error(stop, 0, 0)
     }
 
     /// 関数値へ新しい FunctionId を発番する（AUD-048）。
