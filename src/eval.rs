@@ -1336,6 +1336,15 @@ impl Evaluator {
         }
     }
 
+    /// host call の開始前の flush（§7.3、fix-audit-flush-before-host-call）。
+    /// [`Self::flush_charges_into_audit_events`] と同じだが、live heap（`HeapBytes`）のグループは
+    /// accumulator に残し、yield 前・terminal 前の flush で出す（fix-audit-vm-heap-queue-kd5）。
+    pub(crate) fn flush_charges_before_host_call(&mut self) {
+        for charge in self.budget.drain_budget_charges_before_host_call() {
+            self.push_audit_event(charge);
+        }
+    }
+
     /// 監査付き実行の audit drain queue 上限を設定する（Phase 6 B-2、§10.2）。
     ///
     /// `limit` は `AuditBudget.max_pending_bytes`、`envelope_overhead` はこの実行の envelope

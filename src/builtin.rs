@@ -239,8 +239,9 @@ impl Evaluator {
             if emits_triple {
                 // §7.3: host call の開始前に accumulator を flush する。host call より前の消費の
                 // `BudgetCharged` が、この host call の `HostCallStarted` より前に出る。host call
-                // 自身の課金（以降の request・response）は次の flush 点で出る。
-                self.flush_charges_into_audit_events();
+                // 自身の課金（以降の request・response）は次の flush 点で出る。live heap
+                // （`HeapBytes`）のグループは残し、yield 前・terminal 前に出す（§7.3）。
+                self.flush_charges_before_host_call();
             }
             // write/append の非 Str 内容は予算付きで 1 回だけ描画し、request bytes・書き込み内容・
             // 監査の body で共有する。描画の fuel は host call 自身の課金（flush の後）。
