@@ -1570,6 +1570,7 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
 acceptance = ["DRK-AT-01..05"]
+design_pr  = 582
 order      = 114
 
 # issue #400（kamonabe、issue #393 の不具合の取り込み。§8 の仕分けで「受け入れ」）から作った fix。原因は tree の `while` が初回の条件が
