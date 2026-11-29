@@ -2730,7 +2730,7 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 
 ##### chunk の heap の課金の再設計（main `b8beed1`。kamonabe の決定、issue #565 は B）
 
-上の再設計（issue #563 の判断の反映）を出した設計 PR #564 は、審査（manifesto-gate 382562d、https://github.com/kamonabe1927/Tsumugi/pull/564#issuecomment-7241659921 ）で原則 3 の疑いが出て閉じ、本スライスは `blocked` になった（issue #565）。疑いは、side table を「ip ごとの判定点の列」にし `BlockEnd` ごとに飛び元を記録する形にしたのに、heap の課金に含めないままで、大きさの上限と課金に含めない根拠が書かれていないことだった。kamonabe は回答箱 #492 で issue #565 の進め方 B（side table を chunk の heap の課金 `bytecode_chunk` に含める形で設計し直す）を選んだ（https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247377772 ）。ここではその形を書く。上の再設計の yield 可能点・数える到着・列の順・判定の順・中断の状態は変えず、PR #562 の決定記録 Q3=A と issue #563 の決定記録 Q1=A のうち「side table は heap の課金に含めない」の部分だけをここで置き換える（上の決定記録は書き換えず、設計時点の記録として残す）。判断の候補 Q1〜Q3 は推奨案 A で書いた（下）。
+上の再設計（issue #563 の判断の反映）を出した設計 PR #564 は、審査（manifesto-gate 382562d、https://github.com/kamonabe1927/Tsumugi/pull/564#issuecomment-7241659921 ）で原則 3 の疑いが出て閉じ、本スライスは `blocked` になった（issue #565）。疑いは、side table を「ip ごとの判定点の列」にし `BlockEnd` ごとに飛び元を記録する形にしたのに、heap の課金に含めないままで、大きさの上限と課金に含めない根拠が書かれていないことだった。kamonabe は回答箱 #492 で issue #565 の進め方 B（side table を chunk の heap の課金 `bytecode_chunk` に含める形で設計し直す）を選んだ（https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247377772 ）。ここではその形を書く。上の再設計の yield 可能点・数える到着・列の順・判定の順・中断の状態は変えず、PR #562 の決定記録 Q3=A と issue #563 の決定記録 Q1=A のうち「side table は heap の課金に含めない」の部分だけをここで置き換える（上の決定記録は書き換えず、設計時点の記録として残す）。判断の候補 Q1〜Q3 は推奨案 A で書き、判断役が Q1=A・Q2=A・Q3=A を選んだ（PR #576。下の決定記録）。
 
 設計時点（main `b8beed1`。`src/` は `16038ae` から変わっていない）の事実（原文で確かめたもの）:
 
@@ -2741,24 +2741,24 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 
 追加・置き換える実装範囲:
 
-- **side table を chunk の課金に含める（kamonabe の決定、issue #565 の B）**: chunk の論理サイズを、opcode と定数に加えて side table の判定点の要素の数と、`BlockEnd` の要素が持つ飛び元の数で決める。推奨案（判断の候補 Q1 の A）は `64 + 16 × opcode count + 32 × constant slot count + 16 × 判定点の要素の数 + 16 × 記録した飛び元の数` で、`heap_size::bytecode_chunk` の引数に 2 つの数を足し、`charge_chunk_tree_into` が chunk ごとに渡す。別の token・別の行にはしない（chunk の token の寿命と A-1 の retain をそのまま使い、side table の課金が chunk と同じ寿命で release される）。prototype chunk の side table はその chunk の課金に入れる。
+- **side table を chunk の課金に含める（kamonabe の決定、issue #565 の B）**: chunk の論理サイズを、opcode と定数に加えて side table の判定点の要素の数と、`BlockEnd` の要素が持つ飛び元の数で決める。判断役が選んだ式（Q1=A）は `64 + 16 × opcode count + 32 × constant slot count + 16 × 判定点の要素の数 + 16 × 記録した飛び元の数` で、`heap_size::bytecode_chunk` の引数に 2 つの数を足し、`charge_chunk_tree_into` が chunk ごとに渡す。別の token・別の行にはしない（chunk の token の寿命と A-1 の retain をそのまま使い、side table の課金が chunk と同じ寿命で release される）。prototype chunk の side table はその chunk の課金に入れる。
 - **常に作り、常に課金する**: compiler は実行の設定を知らないので、side table は監査付き実行かどうかにかかわらずすべての chunk に作り、adopt で課金する。設定によって同じ script の chunk の課金値が変わらない（[マニフェスト](manifesto.md) 原則 5）。このため、監査を使わない VM の実行でも chunk の課金値は side table の分だけ増える（下の「比べ方と既存の期待値への影響」）。
-- **compile の途中の大きさの上限（判断の候補 Q2 の推奨案 A）**: compiler は side table の要素と飛び元を積むたびに数を数え、呼び出し側が渡した上限（VM の run の経路では、compile を呼ぶ時点の `HeapBytes` の残り（`max_live_heap_bytes` − live heap）を Q1 の単価で割った数）を超えたら、それ以上積まずに compile を止める。VM はそれを adopt の chunk の課金と同じ `BudgetExceeded(HeapBytes)`（`ExecutionPhase::Compile`）として返す。課金を通る前のホストのメモリが `HeapBytes` の上限を超えて膨らまない（原則 1・原則 3）。上限を渡さない compile（crate 内の test・disassembly）は今のまま上限なし。
+- **compile の途中の大きさの上限（判断役が Q2=A を選んだ（PR #576））**: compiler は side table の要素と飛び元を積むたびに数を数え、呼び出し側が渡した上限（VM の run の経路では、compile を呼ぶ時点の `HeapBytes` の残り（`max_live_heap_bytes` − live heap）を Q1 の単価で割った数）を超えたら、それ以上積まずに compile を止める。VM はそれを adopt の chunk の課金と同じ `BudgetExceeded(HeapBytes)`（`ExecutionPhase::Compile`）として返す。課金を通る前のホストのメモリが `HeapBytes` の上限を超えて膨らまない（原則 1・原則 3）。上限を渡さない compile（crate 内の test・disassembly）は今のまま上限なし。
 - **到着の状態**: 上の再設計の「数える到着」のとおり、call frame ごとに固定長の値 1 つで、課金しない（§5.1 の call frame と同じ。数は `MAX_USER_CALL_DEPTH` で有界）。
-- **会計の版（判断の候補 Q3 の推奨案 A）**: §5.1 の bytecode chunk の行を変えるので、`HEAP_ACCOUNTING_REVISION` を 2 に上げ、`BudgetConfig::validate` が受理する版を 2 だけにする（§3.1 の規則）。tree の課金値は変わらず、tree で変わるのは `ExecutionStarted` の `heap_accounting_revision` の値と、版 1 を指定した config が `ConfigError::UnsupportedHeapAccountingRevision(1)` になることだけである。
-- **目標の章の更新**（判断の反映の後、この設計 PR で行う）: execution-control §5.1 の表の bytecode chunk の行（Q1 の式）と版の値、§3.1 の既定値の表と本文の版の値（Q3=A のとき）。本書の `ExecutionStarted` の説明に版の値が出ていればそれも直す。
+- **会計の版（判断役が Q3=A を選んだ（PR #576））**: §5.1 の bytecode chunk の行を変えるので、`HEAP_ACCOUNTING_REVISION` を 2 に上げ、`BudgetConfig::validate` が受理する版を 2 だけにする（§3.1 の規則）。tree の課金値は変わらず、tree で変わるのは `ExecutionStarted` の `heap_accounting_revision` の値と、版 1 を指定した config が `ConfigError::UnsupportedHeapAccountingRevision(1)` になることだけである。
+- **目標の章の更新**（この設計 PR で行った）: execution-control §5.1 の表の bytecode chunk の行（Q1 の式）・side table の課金の説明・版の値、§3.1 の既定値の表と受理する版、[検証・リリース運用](verification-release-operations.md) §6.2 の受理する版。実装との差は execution-control の未実装範囲と verification-release-operations の逸脱一覧に行を足した（本スライスの実装 PR で消す）。本書の `ExecutionStarted` の説明は版の値を書いていないので変えない。
 
 大きさの上限（審査の疑いへの答え）: 判定点の要素は、AST の 1 つの構造（文・反復・`needs_expr_frame` が真の式・その operand・block）につき定数個（高々 2）なので、要素の数は AST node の数の定数倍で有界である。飛び元は、飛ぶ命令 1 つにつき、その命令を本体に含み末尾の ip が飛び先と同じ block の数だけ記録されるので、1 つにつき高々 `MAX_AST_DEPTH`（256）個、合計は飛ぶ命令の数 × 256 以下である。審査が挙げた入れ子（local を作らない else の無い if を d 段）では飛び元が d(d+1)/2 個になり、code の長さの定数倍には収まらない。この形を課金に含めるので、script の書き方で増える side table は `HeapBytes` の上限で止まる（原則 3）。compile の途中で上限を超えて積まないこと（上の Q2 の A）で、課金の前のホストのメモリも上限で抑える（原則 1）。
 
 比べ方と既存の期待値への影響:
 
 - VM の chunk の課金値は、side table の分だけすべての VM の実行で増える。tree の課金値は変わらない。§15.5 のとおり code artifact の数値は engine 固有なので、tree と VM の比べ方は変えない。`tests/vm_parity.rs` の `Axis::Heap` は、基準のケースと同じ code（side table も同じ）なので差で打ち消し、基準の無いケースは向きだけなので、`KNOWN_DIFFS` は変わらない見込みである。監査の比較は heap の数値を除くので変わらない。
-- `tests/` の既存の期待値で変わってよいのは、Q3=A のときの版の値（`tests/audit_core.rs` の `heap_accounting_revision` が 1 であることの確かめ）と、crate 内の test の版の値・不正な版の例（`src/budget.rs`・`src/embedding.rs` の版 1・2 を使う test）だけとする。それ以外の既存の期待値（VM の heap の数値に依る test を含む）が変わるなら、実装役は止めて報告する。
+- `tests/` の既存の期待値で変わってよいのは、版の値（`tests/audit_core.rs` の `heap_accounting_revision` が 1 であることの確かめ）と、crate 内の test の版の値・不正な版の例（`src/budget.rs`・`src/embedding.rs` の版 1・2 を使う test）だけとする。それ以外の既存の期待値（VM の heap の数値に依る test を含む）が変わるなら、実装役は止めて報告する。
 - `fix-audit-vm-heap-queue-kd5`（todo、KD-5 を消す）との関係: VM が `HeapBytes` の `BudgetCharged` を出すようにする設計になれば、その event の値に chunk の課金値（side table の分を含む）が載る。tree の AST の課金値とはもともと違う（§15.5）ので、そのスライスが event の byte 数を tree と揃える方法を決めるときに、chunk の課金値が side table の分だけ大きいことを前提にする。本スライスはそのスライスの範囲を変えない。
 
 変えないもの・受入基準の書き足し:
 
-- 上の「変えないもの」の「tree の観測挙動」から、Q3=A のときの `heap_accounting_revision` の値と版 1 の拒否を除く。「bytecode の opcode の列と verifier」は変えない。
+- 上の「変えないもの」の「tree の観測挙動」から、`heap_accounting_revision` の値と版 1 の拒否を除く。「bytecode の opcode の列と verifier」は変えない。
 - **AVSF-AT-05（非破壊）に足す確かめ**（受入基準の数は 5 のまま）: (1) `heap_size::bytecode_chunk` が Q1 の式どおりの値を返す（要素・飛び元が 0 なら今と同じ値）。(2) local を作らない else の無い if を d 段（d = 1・16・200 など）入れ子にした source で、VM の adopt の直後の live heap が chunk ごとの要素と飛び元の数から Q1 の式で計算した値と一致し、d について単調に増える。(3) その source を `max_live_heap_bytes` を小さくして VM で流すと、実行の前に `BudgetExceeded(HeapBytes)` で止まり、compile が上限を超えて side table を積まない（Q2=A。積んだ数が上限以下であることを crate 内の test で確かめる）。(4) 上の「既存の期待値への影響」の例外の外で、`tests/` の既存ファイルの期待値と golden fixture を変えずに `cargo test` が緑。確かめ方: crate 内の `#[cfg(test)]` の test、`cargo test`、`git diff`。
 
 想定の変更規模（上の再設計の「想定の変更規模」を置き換える）: `src/` 約 360〜660 行（上の再設計の 300〜560 に、`bytecode_chunk` の式と `charge_chunk_tree_into` の受け渡し 15〜30、compile の途中の上限（compiler の数え方と呼び出し側の上限の受け渡し、`BudgetExceeded(HeapBytes)` への写し）30〜50、会計の版 10〜20 を足す）。test は約 470〜730 行（上の 420〜650 に、AVSF-AT-05 の (1)〜(3) 50〜80 を足す）。触る仕組みは VM の slice fuel の yield 可能点 1 つ（side table の課金はその side table の一部として数える）、受入基準は 5 項目。§6.7 のとおり §14.1 の上限は当てない。90 分に収まる根拠: 足すのは、すでに chunk ごとに 1 回呼んでいる `bytecode_chunk` の引数 2 つと、compiler が side table に積む箇所（上の再設計で決めた `BlockEnd`・飛び元の記録の箇所）の数え上げと上限の比較である。課金の寿命・retain・release は既存の chunk の token のままで、新しい token や経路を作らない。ただし上の再設計よりさらに上振れするので、実装役は §14.3 の区切りで経過時間を確かめ、収まらなければ機械チェックの前に止めて報告する。
@@ -2768,6 +2768,11 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 - **Q1**: side table を chunk の課金に含める単価（論理サイズの式）。A（推奨）: `64 + 16 × opcode + 32 × constant + 16 × 判定点の要素の数 + 16 × 記録した飛び元の数`。B: `… + 32 × 判定点の要素の数 + 16 × 記録した飛び元の数`（要素を、列の位置と到着の印を持つ構造として value slot と同じ 32 で数える）。
 - **Q2**: compile の途中で side table が課金の前に膨らむことをどう抑えるか。A（推奨）: compiler が積むたびに数え、呼び出し側が渡した上限（`HeapBytes` の残りから決める）を超えたら止め、`BudgetExceeded(HeapBytes)` として返す。B: 今の chunk と同じく adopt の課金だけに任せる（compile の途中には上限を置かない）。
 - **Q3**: §5.1 の bytecode chunk の行を変えることと `HEAP_ACCOUNTING_REVISION` の扱い。A（推奨）: 版を 2 に上げ、受理する版を 2 だけにする。B: 版を 1 のままにする。
+
+- **決定記録（判断役が選択（PR #576）。Q1=A・Q2=A・Q3=A）**:
+  - **Q1（side table を chunk の課金に含める単価）= A**: `64 + 16 × opcode + 32 × constant + 16 × 判定点の要素の数 + 16 × 記録した飛び元の数`。理由: execution-control §5.1 の表では、参照 1 つ（tree の captured cell reference、VM の upvalue reference）と opcode 1 つが 16、32 は値そのものを持つ `Value` slot / captured cell である。判定点の要素は種類と到着の印で値を持たないので、16 の行と同じ粒度に置くと表と揃う。`BlockEnd` の要素の飛び元の列の中身は飛び元の項で別に数える。論理サイズは allocator・platform に依らない数え方（§5.1 冒頭）で、実メモリを写す必要はない（[マニフェスト](manifesto.md) 原則 3、原則 5（表の一貫性））。採らなかった案: B（要素を 32）は、マニフェストには反しないが、要素だけを 32 にする根拠の行が §5.1 に無く、最悪時に効く項（飛び元）は A と同じなので守りは強くならない。
+  - **Q2（compile の途中で side table が課金の前に膨らむことの抑え方）= A**: compiler が積むたびに数え、呼び出し側が渡した上限（`HeapBytes` の残り ÷ 単価）を超えたら止め、`BudgetExceeded(HeapBytes)`（`ExecutionPhase::Compile`）として返す。理由: 飛び元は入れ子 d 段で d(d+1)/2 個になり（上の「大きさの上限」）、adopt の課金だけに任せると課金を通る前の host のメモリが `HeapBytes` の上限と無関係に膨らむ（PR #564 の審査の疑いを compile の間に残す）。A は超過を構造化された停止で返し、上限が「残りの `HeapBytes` ÷ 単価」なので compile で止まる script は adopt の課金でも必ず止まる（新しく落ちる script は増えず、止まる時点が早まるだけ）（原則 1・原則 3・原則 6、優先順位の表「制御可能な最悪時負荷」「構造化された停止・失敗」）。採らなかった案: B（adopt の課金だけ）はマニフェストに反しうる（原則 1・原則 3）。変更の小ささ（原則 8）は表の上位の行に優先しない。
+  - **Q3（`HEAP_ACCOUNTING_REVISION` の扱い）= A**: 版を 2 に上げ、受理する版を 2 だけにする。理由: execution-control §5.1 は表を版として「固定する」と書き、§3.1 は課金表を変えたら版を 1 つ上げて受理する版を新版だけにする規則を heap の版と対称に書いている。版 1 のまま VM の chunk の課金値を変えると、`ExecutionStarted` の `heap_accounting_revision` から heap の数値がどの表で数えられたかを読み取れない。fuel の版の前例（1→2→3、PR #470 ほか）と同じ扱いで、tree で変わるのは版の値と版 1 の拒否だけである（alpha の後方互換は目指さない）（原則 5・原則 7、execution-control §3.1・§5.1）。採らなかった案: B（版 1 のまま）はマニフェストに反しうる（原則 5・原則 7）。
 
 ## 15. 受入基準
 
