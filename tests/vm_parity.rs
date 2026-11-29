@@ -1834,13 +1834,6 @@ const KNOWN_DIFFS: &[KnownDiff] = &[
         pattern: "repl/*",
         description: "REPL で error で終わった入力の committed.fuel が、VM は 0（run_repl_chunk が入力開始時点へ戻す。compile error は実行しない）、tree は消費した分を残す",
     },
-    // audit-vm-triple-c（決定記録 Q1=A、PR #556）。heap の通知が揃ったら消す。
-    KnownDiff {
-        id: "KD-5",
-        axis: Axis::Audit,
-        pattern: "audit/queue_medium_limit",
-        description: "中くらいの queue の上限で、tree だけが出す HeapBytes の BudgetCharged の byte 数が queue に入る分だけ、tree の方が早く（多く）AuditBackpressure の yield をする（各 backend は自分が積んだ event を同じ関数で数える）",
-    },
 ];
 
 /// `diffs` を `known` と突き合わせ、問題（一覧に無い差・差の出ない項目）を返す。
@@ -2457,6 +2450,8 @@ struct AuditCase {
 struct AuditRun {
     envelopes: Vec<String>,
     outcome: String,
+    /// 比較の除外を当てる前の envelope 列（HQK-AT-02・03 の確かめ用）。
+    raw: Vec<tsumugi::AuditEnvelope>,
 }
 
 /// 監査の軸の比較の除外（上の節の説明のとおり）を当てた envelope 列。
@@ -2631,9 +2626,11 @@ fn run_audited_case(
         .with_execution_id(ExecutionId::new(policy(77)));
     let mut context = EmbeddingContext::new(&engine);
     let outcome = engine.run_audited(&linked, &mut context, request);
+    let raw = sink.snapshot();
     AuditRun {
-        envelopes: comparable_audit(&sink.snapshot()),
+        envelopes: comparable_audit(&raw),
         outcome: comparable_audited(&outcome),
+        raw,
     }
 }
 
@@ -2671,6 +2668,8 @@ fn compare_audit(name: &str, tree: &AuditRun, vm: &AuditRun) -> Vec<Diff> {
 const AUDIT_TINY_LIMIT: u64 = 400;
 /// 数回の host call で上限に達する queue の上限（AVT-AT-13 の中くらいの上限）。
 const AUDIT_MEDIUM_LIMIT: u64 = 1000;
+/// 中くらいの上限を数段階に変えたケースの上限（HQK-AT-02 の (1)。`AUDIT_MEDIUM_LIMIT` を含む）。
+const AUDIT_MEDIUM_LIMITS: [u64; 3] = [600, AUDIT_MEDIUM_LIMIT, 2000];
 
 const AUDIT_FS_SOURCE: &str = "write_file(\"@data/a.txt\", \"hello\")\n\
 append_file(\"@data/a.txt\", 12)\n\
@@ -2688,6 +2687,17 @@ for x in [1, 2, 3]\n    append_file(\"@data/a.txt\", \"y\")\n    if x == 2\n    
 if true\n    append_file(\"@data/a.txt\", \"z\")\nend\n\
 try\n    read_file(\"@data/missing.txt\")\ncatch e\n    let m = 2\nend\n\
 while read_file(\"@data/a.txt\") == \"\"\n    let q = 1\nend\n\
+let done = 1\n";
+
+/// host call と host call のあいだのトップレベルで、tree の `HeapBytes` のグループが 256 charge を
+/// 超える source（HQK-AT-02 の (2)。`pop` の縮小が tree の live heap の release を通知する）。
+const AUDIT_HEAP_CHURN_SOURCE: &str = "let xs = []\n\
+append_file(\"@data/a.txt\", \"a\")\n\
+for k in range(0, 300)\n    push(xs, k)\n    pop(xs)\nend\n\
+append_file(\"@data/a.txt\", \"b\")\n\
+for k in range(0, 300)\n    push(xs, k)\n    pop(xs)\nend\n\
+append_file(\"@data/a.txt\", \"c\")\n\
+append_file(\"@data/a.txt\", \"d\")\n\
 let done = 1\n";
 
 fn audit_case(
@@ -2789,6 +2799,24 @@ fn audit_cases() -> Vec<AuditCase> {
             Some(AUDIT_MEDIUM_LIMIT),
         ),
     ];
+    // HQK-AT-02 (1): 中くらいの上限を数段階に変える（KD-5 の解消を resume の後の位置まで確かめる）。
+    for limit in AUDIT_MEDIUM_LIMITS {
+        cases.push(audit_case(
+            &format!("queue_medium_limit_{limit}"),
+            AUDIT_LOOP_SOURCE,
+            AuditGrant::ReadWrite,
+            Vec::new(),
+            Some(limit),
+        ));
+    }
+    // HQK-AT-02 (2): host call のあいだで tree の HeapBytes のグループが 256 charge を超える。
+    cases.push(audit_case(
+        "queue_medium_heap_churn",
+        AUDIT_HEAP_CHURN_SOURCE,
+        AuditGrant::ReadWrite,
+        Vec::new(),
+        Some(AUDIT_MEDIUM_LIMIT),
+    ));
     cases.push(AuditCase {
         import: true,
         ..audit_case(
@@ -2868,6 +2896,192 @@ fn avt_at_13_tiny_limit_case_yields_on_both_backends() {
     assert!(yields(&tree) >= 10, "tree の yield: {}", yields(&tree));
     assert_eq!(yields(&tree), yields(&vm));
     assert_eq!(tree.envelopes, vm.envelopes);
+}
+
+/// `Yielded(AuditBackpressure)` の件数。
+fn audit_backpressure_yields(run: &AuditRun) -> usize {
+    run.envelopes
+        .iter()
+        .filter(|e| e.contains("Yielded { reason: AuditBackpressure"))
+        .count()
+}
+
+/// 比較の除外の前の列にある `HeapBytes` の `BudgetCharged` の (位置, released_delta, charge_count)。
+fn raw_heap_charges(run: &AuditRun) -> Vec<(usize, u64, u64)> {
+    use tsumugi::{AuditEvent, BudgetResource};
+    run.raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, env)| match env.event {
+            AuditEvent::BudgetCharged {
+                resource: BudgetResource::HeapBytes,
+                released_delta,
+                charge_count,
+                ..
+            } => Some((i, released_delta, charge_count)),
+            _ => None,
+        })
+        .collect()
+}
+
+// fix-audit-vm-heap-queue-kd5（HQK-AT-01..04）。HQK-AT-04（非破壊）は、`tests/` の既存の期待値と
+// golden fixture を変えずに `cargo test` 全体が緑であること（このファイルの変更は KD-5 の削除と
+// ケース・test の追加だけ）で確かめる。
+
+/// HQK-AT-01: 既知の差分一覧に KD-5 が無く、KD-5 の対象だった `audit/queue_medium_limit` が
+/// 監査の軸のケースに残ったまま tree と VM で一致する（一覧との完全一致は AVT-AT-15 の gate）。
+#[test]
+fn hqk_at_01_kd5_removed_and_medium_limit_matches() {
+    assert!(
+        KNOWN_DIFFS.iter().all(|k| k.id != "KD-5"),
+        "既知の差分一覧に KD-5 が残っている"
+    );
+    assert!(
+        KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit),
+        "監査の軸の既知の差が残っている"
+    );
+    let case = audit_cases()
+        .into_iter()
+        .find(|c| c.name == "audit/queue_medium_limit")
+        .expect("case");
+    let diffs = with_stack(move || audit_diffs(vec![case]));
+    assert!(diffs.is_empty(), "audit/queue_medium_limit の差: {diffs:?}");
+}
+
+/// HQK-AT-02: 中くらいの上限の (1) 数段階の上限・(2) heap の churn のケースで、
+/// `Yielded`/`Resumed(AuditBackpressure)` の位置と数を含む列と outcome が tree と一致し、
+/// tree の `Yielded(AuditBackpressure)` が 1 回以上ある。(2) では tree の `HeapBytes` の
+/// `BudgetCharged` の `charge_count` が 256 を超える（256 charge で切り出していない）。
+#[test]
+fn hqk_at_02_medium_limits_match_with_yields() {
+    let names: Vec<String> = AUDIT_MEDIUM_LIMITS
+        .iter()
+        .map(|limit| format!("audit/queue_medium_limit_{limit}"))
+        .chain(["audit/queue_medium_heap_churn".to_string()])
+        .collect();
+    let cases: Vec<AuditCase> = audit_cases()
+        .into_iter()
+        .filter(|c| names.contains(&c.name))
+        .collect();
+    assert_eq!(cases.len(), names.len(), "ケースが足りない");
+    let runs = with_stack(move || {
+        cases
+            .iter()
+            .map(|case| {
+                let clock = fake_clock();
+                let tree = run_audited_case(case, tsumugi::Backend::TreeWalk, "tree-h", &clock);
+                let vm = run_audited_case(case, tsumugi::Backend::VmExperimental, "vm-h", &clock);
+                (case.name.clone(), tree, vm)
+            })
+            .collect::<Vec<_>>()
+    });
+    for (name, tree, vm) in &runs {
+        assert!(
+            audit_backpressure_yields(tree) >= 1,
+            "{name}: tree が AuditBackpressure で yield していない"
+        );
+        assert_eq!(
+            audit_backpressure_yields(tree),
+            audit_backpressure_yields(vm),
+            "{name}: yield の数"
+        );
+        assert_eq!(tree.envelopes, vm.envelopes, "{name}: envelope 列");
+        assert_eq!(tree.outcome, vm.outcome, "{name}: outcome");
+    }
+    let (_, churn, _) = runs
+        .iter()
+        .find(|(name, _, _)| name == "audit/queue_medium_heap_churn")
+        .expect("churn");
+    let heap = raw_heap_charges(churn);
+    assert!(
+        heap.iter().any(|&(_, _, count)| count > 256),
+        "tree の HeapBytes の charge_count が 256 を超えていない: {heap:?}"
+    );
+}
+
+/// HQK-AT-03（tree の列）: host call の `HostCallStarted` の直前に `HeapBytes` の `BudgetCharged`
+/// が無い（host call の開始前の flush で heap のグループを出さない）。
+#[test]
+fn hqk_at_03_no_heap_charge_right_before_host_call_started() {
+    use tsumugi::AuditEvent;
+    let names = ["audit/queue_medium_heap_churn", "audit/queue_medium_limit"];
+    let cases: Vec<AuditCase> = audit_cases()
+        .into_iter()
+        .filter(|c| names.contains(&c.name.as_str()))
+        .collect();
+    let runs = with_stack(move || {
+        cases
+            .iter()
+            .map(|case| {
+                let clock = fake_clock();
+                let run = run_audited_case(case, tsumugi::Backend::TreeWalk, "tree-s", &clock);
+                (case.name.clone(), run)
+            })
+            .collect::<Vec<_>>()
+    });
+    for (name, run) in &runs {
+        let heap = raw_heap_charges(run);
+        assert!(
+            !heap.is_empty(),
+            "{name}: tree に HeapBytes の event が無い"
+        );
+        for (i, env) in run.raw.iter().enumerate() {
+            if matches!(env.event, AuditEvent::HostCallStarted { .. }) {
+                // 直前の BudgetCharged の並び（host call の開始前の flush の出力）に heap が無い。
+                let mut j = i;
+                while j > 0 && matches!(run.raw[j - 1].event, AuditEvent::BudgetCharged { .. }) {
+                    j -= 1;
+                    assert!(
+                        heap.iter().all(|&(pos, _, _)| pos != j),
+                        "{name}: envelope {j} の HeapBytes が HostCallStarted（{i}）の直前にある"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// HQK-AT-03（tree の列の突合）: flush の時点が変わっても、Terminal より前の列の `HeapBytes` の
+/// `released_delta` の合計は変わらない（heap の event は捨てず、yield 前・terminal 前に出るだけ）。
+/// 上限を変えて flush の回数が違う run（既定の上限・中くらいの上限の各段階）で合計が一致する。
+#[test]
+fn hqk_at_03_tree_heap_released_total_is_flush_independent() {
+    use tsumugi::AuditEvent;
+    let limits: Vec<Option<u64>> = std::iter::once(None)
+        .chain(AUDIT_MEDIUM_LIMITS.iter().copied().map(Some))
+        .collect();
+    let totals = with_stack(move || {
+        limits
+            .iter()
+            .map(|&limit| {
+                let case = audit_case(
+                    "heap_total",
+                    AUDIT_HEAP_CHURN_SOURCE,
+                    AuditGrant::ReadWrite,
+                    Vec::new(),
+                    limit,
+                );
+                let run =
+                    run_audited_case(&case, tsumugi::Backend::TreeWalk, "tree-t", &fake_clock());
+                let terminal = run
+                    .raw
+                    .iter()
+                    .position(|env| matches!(env.event, AuditEvent::Terminal { .. }))
+                    .expect("Terminal");
+                let total: u64 = raw_heap_charges(&run)
+                    .iter()
+                    .filter(|&&(pos, _, _)| pos < terminal)
+                    .map(|&(_, released, _)| released)
+                    .sum();
+                (limit, total)
+            })
+            .collect::<Vec<_>>()
+    });
+    assert!(totals[0].1 > 0, "heap の release が無い: {totals:?}");
+    assert!(
+        totals.iter().all(|&(_, total)| total == totals[0].1),
+        "HeapBytes の released_delta の合計が上限で変わる: {totals:?}"
+    );
 }
 
 /// VPD-AT-01（監査の軸の自己検査）: わざと差を作った組（tree と VM に違う source を渡す）で、
