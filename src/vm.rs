@@ -772,6 +772,14 @@ impl Vm {
         }
     }
 
+    /// host call の開始前の flush（tree の `Evaluator::flush_charges_before_host_call` と同じ。
+    /// live heap（`HeapBytes`）のグループは accumulator に残す、fix-audit-vm-heap-queue-kd5）。
+    fn flush_charges_before_host_call(&mut self) {
+        for charge in self.budget.drain_budget_charges_before_host_call() {
+            self.push_audit_event(charge);
+        }
+    }
+
     /// REPL 用: 既存のスタック（ローカル変数）を保持したまま新しいチャンクを実行する。
     /// 前回のフレームを差し替えて実行し、終了後もスタック上の値を保持する。
     pub fn run_repl_chunk(&mut self, chunk: VerifiedChunk) -> Result<(), TsumugiError> {
@@ -2728,8 +2736,8 @@ impl Vm {
                 // §7.3: host call の開始前に accumulator を flush する（tree の builtin.rs と同じ位置、
                 // fix-audit-flush-before-host-call）。host call より前の消費の `BudgetCharged` が
                 // この host call の `HostCallStarted` より前に出て、host call 自身の課金（以降の描画・
-                // attempt・request・response）は次の flush 点で出る。
-                self.flush_charges_into_audit_events();
+                // attempt・request・response）は次の flush 点で出る。live heap のグループは残す。
+                self.flush_charges_before_host_call();
             }
             // write/append の非 Str 内容は予算付きで 1 回だけ描画してから request を課金する
             // （tree engine の builtin.rs と同じ順序、issue #356）。

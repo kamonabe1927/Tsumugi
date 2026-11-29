@@ -909,8 +909,10 @@ pub fn budget_resource_from_error_kind(kind: crate::error::ErrorKind) -> Option<
 ///
 /// 仕様の flush 点（host call 前・yield 前・pause 前・terminal 前・256 charge ごと）のうち、
 /// 「256 charge ごと」はグループ内部で [`Self::note_charge`] が確定 buffer へ切り出すことで、
-/// 残りの点は呼び出し側が [`Self::flush`] を呼ぶことで満たす。A-1 同期経路では embedding が
-/// Terminal 直前に 1 回 flush する（§8 規則 7）。
+/// host call 前は呼び出し側が [`Self::flush_before_host_call`] を、残りの点は [`Self::flush`] を
+/// 呼ぶことで満たす。A-1 同期経路では embedding が Terminal 直前に 1 回 flush する（§8 規則 7）。
+/// live heap（`HeapBytes`）のグループは 256 charge ごと・host call 前には切り出さず、
+/// yield 前・pause 前・terminal 前の [`Self::flush`] でだけ出す（[`cuts_at_threshold`]）。
 ///
 /// # 決定論的順序
 ///
@@ -944,6 +946,17 @@ struct ChargeGroup {
 
 /// §7.3「256 charge ごとに flush」の閾値。
 const CHARGE_FLUSH_THRESHOLD: u64 = 256;
+
+/// グループを 256 charge ごと・host call の開始前に確定させる resource か（§7.3）。
+///
+/// live heap（`HeapBytes`）のグループは対象外で、yield 前・pause 前・terminal 前の
+/// [`BudgetChargeAccumulator::flush`] でだけ出す。heap の数値は backend ごとに違い（§15.5）、
+/// audit drain queue（§10.2）の判定に入ると yield の位置が backend で変わるためである。
+/// heap のグループは (resource, reason) で 1 件の集約なので、queue に入らない間も memory は一定
+/// （fix-audit-vm-heap-queue-kd5 の決定記録 Q1=A）。
+fn cuts_at_threshold(resource: BudgetResource) -> bool {
+    resource != BudgetResource::HeapBytes
+}
 
 impl ChargeGroup {
     fn into_event(self) -> AuditEvent {
@@ -982,7 +995,7 @@ impl BudgetChargeAccumulator {
     /// 同 `(resource, reason)` グループへ `committed_delta` を加算し `charge_count` を +1、
     /// `usage_after` を最新 committed 値で上書きする。グループの `charge_count` が
     /// [`CHARGE_FLUSH_THRESHOLD`] に達したらそのグループを確定 buffer へ切り出す
-    /// （§7.3「256 charge ごと flush」）。
+    /// （§7.3「256 charge ごと flush」。`HeapBytes` は切り出さない、[`cuts_at_threshold`]）。
     pub fn note_charge(
         &mut self,
         resource: BudgetResource,
@@ -996,7 +1009,7 @@ impl BudgetChargeAccumulator {
                 g.committed_delta = g.committed_delta.saturating_add(committed_delta);
                 g.usage_after = usage_after;
                 g.charge_count = g.charge_count.saturating_add(1);
-                if g.charge_count >= CHARGE_FLUSH_THRESHOLD {
+                if cuts_at_threshold(g.resource) && g.charge_count >= CHARGE_FLUSH_THRESHOLD {
                     let group = self.groups.remove(idx);
                     self.push_finalized(group.into_event());
                 }
@@ -1019,7 +1032,8 @@ impl BudgetChargeAccumulator {
     ///
     /// 同 `(resource, reason)` グループへ `released_delta` を加算し、`usage_after` を live、
     /// `peak_after` を `Some(peak)` で記録する（live heap 系）。release も 1 論理 charge として
-    /// `charge_count` を +1 する。
+    /// `charge_count` を +1 する。`HeapBytes` のグループは 256 charge に達しても切り出さず、
+    /// `charge_count` を数え続ける（[`cuts_at_threshold`]）。
     pub fn note_release(
         &mut self,
         resource: BudgetResource,
@@ -1035,7 +1049,7 @@ impl BudgetChargeAccumulator {
                 g.usage_after = usage_after;
                 g.peak_after = Some(peak_after);
                 g.charge_count = g.charge_count.saturating_add(1);
-                if g.charge_count >= CHARGE_FLUSH_THRESHOLD {
+                if cuts_at_threshold(g.resource) && g.charge_count >= CHARGE_FLUSH_THRESHOLD {
                     let group = self.groups.remove(idx);
                     self.push_finalized(group.into_event());
                 }
@@ -1080,9 +1094,26 @@ impl BudgetChargeAccumulator {
     /// 残り進行中グループを `(resource 優先順位, reason 宣言順)` の安定キー順で並べる。返した後は
     /// 内部状態を空にする。
     pub fn flush(&mut self) -> Vec<AuditEvent> {
+        self.flush_where(|_| true)
+    }
+
+    /// host call の開始前の flush（§7.3）。[`Self::flush`] と同じ順序で返すが、
+    /// `HeapBytes` のグループ（[`cuts_at_threshold`] が偽のもの）は畳まずに残す。
+    ///
+    /// tree（`src/builtin.rs`）と VM（`src/vm.rs`）の host call の開始前の flush はどちらも
+    /// この入口を通す（fix-audit-vm-heap-queue-kd5）。
+    pub fn flush_before_host_call(&mut self) -> Vec<AuditEvent> {
+        self.flush_where(cuts_at_threshold)
+    }
+
+    /// 確定 buffer と、`take` が真の resource の進行中グループを決定的順序で返す。
+    fn flush_where(&mut self, take: impl Fn(BudgetResource) -> bool) -> Vec<AuditEvent> {
         let mut events = std::mem::take(&mut self.finalized);
         self.finalized_event_bytes = 0;
-        let mut groups = std::mem::take(&mut self.groups);
+        let (mut groups, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.groups)
+            .into_iter()
+            .partition(|g| take(g.resource));
+        self.groups = kept;
         groups.sort_by_key(|g| (resource_sort_key(g.resource), reason_sort_key(g.reason)));
         events.extend(groups.into_iter().map(ChargeGroup::into_event));
         events
@@ -3222,6 +3253,65 @@ mod tests {
         );
         let _ = acc.flush();
         assert_eq!(acc.finalized_queue_bytes(overhead), 0);
+    }
+
+    /// HQK-AT-03（fix-audit-vm-heap-queue-kd5）: `HeapBytes` は 256 charge で確定 buffer へ切り出さず、
+    /// host call の開始前用の flush でも残る。全グループ用の flush は `charge_count` 300 の 1 件で返す。
+    /// `Fuel` は今までどおり 256 charge で切り出す。
+    #[test]
+    fn hqk_at_03_heap_group_flushes_only_at_full_flush() {
+        let overhead = queue_envelope_overhead_bytes("0.21");
+        let heap = |acc: &mut BudgetChargeAccumulator, n: u64| {
+            acc.note_release(
+                BudgetResource::HeapBytes,
+                BudgetChargeReason::Allocation,
+                8,
+                1000 - n,
+                2000,
+            );
+        };
+        let mut acc = BudgetChargeAccumulator::new();
+        for n in 0..300 {
+            heap(&mut acc, n);
+        }
+        assert_eq!(acc.finalized_queue_bytes(overhead), 0, "heap は確定しない");
+        // Fuel は 256 charge で切り出す（256 回目で確定、残り 44 回は進行中）。
+        for n in 1..=300 {
+            acc.note_charge(BudgetResource::Fuel, BudgetChargeReason::Operation, 1, n);
+        }
+        assert_eq!(acc.finalized.len(), 1);
+        assert!(acc.finalized_queue_bytes(overhead) > 0);
+        // host call の開始前用: HeapBytes 以外（確定済みの Fuel 256 件と進行中の 44 件）だけを返す。
+        let before_host = acc.flush_before_host_call();
+        let fuel_counts: Vec<u64> = before_host
+            .iter()
+            .map(|event| match event {
+                AuditEvent::BudgetCharged {
+                    resource: BudgetResource::Fuel,
+                    charge_count,
+                    ..
+                } => *charge_count,
+                other => panic!("Fuel 以外が出た: {other:?}"),
+            })
+            .collect();
+        assert_eq!(fuel_counts, vec![256, 44]);
+        assert_eq!(acc.finalized_queue_bytes(overhead), 0);
+        assert!(!acc.is_empty(), "heap のグループが残る");
+        // 全グループ用（yield 前・terminal 前）: HeapBytes を charge_count 300 の 1 件で返す。
+        let full = acc.flush();
+        assert_eq!(
+            full,
+            vec![AuditEvent::BudgetCharged {
+                resource: BudgetResource::HeapBytes,
+                committed_delta: 0,
+                released_delta: 8 * 300,
+                usage_after: 1000 - 299,
+                peak_after: Some(2000),
+                charge_count: 300,
+                reason: BudgetChargeReason::Allocation,
+            }]
+        );
+        assert!(acc.is_empty());
     }
 
     // --- (a) schema / mapping: ExecutionOutcome -> TerminalOutcome の 1:1 ---

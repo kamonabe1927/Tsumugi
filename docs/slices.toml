@@ -931,9 +931,13 @@ order      = 76
 [[slice]]
 id         = "fix-audit-vm-heap-queue-kd5"
 title      = "監査付きの VM 実行で、中くらいの audit drain queue の上限でも Yielded/Resumed(AuditBackpressure) の位置を tree と一致させ、既知の差分一覧の KD-5 を消す"
-status     = "todo"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "fix-audit-vm-heap-queue-kd5 実装スライス（`HeapBytes` の `BudgetCharged` を audit drain queue の判定に入れず、既知の差分一覧の KD-5 を消す）" }
+acceptance = ["HQK-AT-01..04"]
+design_pr  = 583
+impl_pr    = 586
 depends_on = ["audit-vm-triple-c"]
 order      = 69
 
@@ -1568,6 +1572,10 @@ depends_on = ["fix-value-depth-settle-quadratic"]
 design_pr  = 447
 order      = 113
 
+# fix-dict-retrack-key-bytes: needs-design issue #584（実装役が止まった件。DRK-AT-02・03 の「既定の budget の CLI で 10 秒以内」が
+#   debug build で修正の有無によらず満たせない）の Q1=A を反映した設計 PR で、DRK-AT-02・03 の壁時計の確かめを、fuel だけを
+#   2,000,000 に下げた budget を in-process で両 backend に与える形に直し、design_pr をその PR（#585）にした（初版の設計 PR は #582）。
+#   status・order・acceptance は変えない。
 [[slice]]
 id         = "fix-dict-retrack-key-bytes"
 title      = "retrack_dict が挿入のたびに全 key の byte 長を数え直し、Dict の構築が entry 数の 2 乗の時間になるのを、新しい key の分だけの delta にして直す（execution-control §5.1、issue #374）"
@@ -1575,8 +1583,9 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-dict-retrack-key-bytes 実装スライス（Dict の heap の delta 課金を新しい key の分だけにする）" }
 acceptance = ["DRK-AT-01..05"]
-design_pr  = 582
+design_pr  = 585
 order      = 114
+issues     = [584]
 
 # issue #400（kamonabe、issue #393 の不具合の取り込み。§8 の仕分けで「受け入れ」）から作った fix。原因は tree の `while` が初回の条件が
 #   真のとき条件を 2 回評価すること（条件の副作用・fuel が VM と食い違い、ステップ上限の行がずれる）。見積もり: src/ 15〜60 行、触る仕組みは
