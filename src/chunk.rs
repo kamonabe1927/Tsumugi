@@ -164,7 +164,12 @@ impl Chunk {
         &self.yield_points[start..end]
     }
 
-    /// 範囲の末尾の、数える到着つきの yield 可能点を作る（積まない）。
+    /// 範囲（`start` から今の位置の前まで）の末尾の、数える到着つきの yield 可能点を作る（積まない。
+    /// audit-vm-slice-fuel-a の「数える到着」）。飛び元は、飛び先が今の位置で、範囲の中にある飛ぶ命令
+    /// すべてである（入れ子の if の `JumpIfFalse`・else を飛ぶ `Jump`、範囲の中で始まるループの脱出と
+    /// `break`、短絡の `JumpIfFalseKeep`・`JumpIfTrueKeep` を含む）。範囲を外側から囲むループの
+    /// `break`・`continue` の `Jump` はこの時点ではまだ patch されていない（飛び先が今の位置ではない）ので
+    /// 入らない。
     pub(crate) fn counted_point_here(
         &self,
         kind: YieldPointKind,
