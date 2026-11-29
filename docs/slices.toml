@@ -931,9 +931,12 @@ order      = 76
 [[slice]]
 id         = "fix-audit-vm-heap-queue-kd5"
 title      = "監査付きの VM 実行で、中くらいの audit drain queue の上限でも Yielded/Resumed(AuditBackpressure) の位置を tree と一致させ、既知の差分一覧の KD-5 を消す"
-status     = "todo"
+status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "fix-audit-vm-heap-queue-kd5 実装スライス（`HeapBytes` の `BudgetCharged` を audit drain queue の判定に入れず、既知の差分一覧の KD-5 を消す）" }
+acceptance = ["HQK-AT-01..04"]
+design_pr  = 583
 depends_on = ["audit-vm-triple-c"]
 order      = 69
 
