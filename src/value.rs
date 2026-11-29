@@ -1197,18 +1197,28 @@ impl Value {
     }
 
     /// 一意所有 Dict backing の delta 課金（[`Value::retrack_list`] の Dict 版）。
+    ///
+    /// 全 key を読み直さずに新しいサイズを求める（fix-dict-retrack-key-bytes、issue #374）。
+    /// §5.1 の Dict body は 24 + 64 × entry 数 + 各 key の byte 長の合計なので、挿入の前後の差は
+    /// 新しい key なら `64 + その key の UTF-8 byte 長`、既存の key の上書きなら 0 である。
+    /// `inserted_key_bytes` は新しい key を挿入したときその key の byte 長（上書きなら `None`）。
+    /// `old_bytes`（detach 後の `Tracked.bytes`）は §5.1 の式どおりの値なので、そこへ差を飽和加算
+    /// した値は数え直した `heap_size::dict_body` と一致する（飽和加算は足す順に依らない）。
     fn retrack_dict(
         dict: &mut Rc<TrackedDict>,
         old_bytes: u64,
+        inserted_key_bytes: Option<u64>,
         budget: &mut crate::budget::BudgetLedger,
         phase: ExecutionPhase,
     ) -> Result<(), ControlStop> {
-        let key_bytes_total: u64 = dict
-            .data
-            .keys()
-            .map(|k| k.len() as u64)
-            .fold(0u64, u64::saturating_add);
-        let new_bytes = heap_size::dict_body(dict.data.len() as u64, key_bytes_total);
+        // delta の計算は backing の key を 1 つも読まない（DRK-AT-02 の counter）。
+        #[cfg(test)]
+        retrack_dict_probe::note(0);
+        let new_bytes = match inserted_key_bytes {
+            // §5.1 の entry 1 個ぶんの 64 と、新しい key の byte 長。
+            Some(key_bytes) => old_bytes.saturating_add(64).saturating_add(key_bytes),
+            None => old_bytes,
+        };
         if new_bytes > old_bytes {
             budget.charge_heap(new_bytes - old_bytes, phase)?;
         } else if new_bytes < old_bytes {
@@ -1378,16 +1388,22 @@ impl Value {
                 }
                 Value::detach_dict(dict, budget, phase)?;
                 let old_bytes = dict.bytes;
-                {
+                let key_bytes = key.len() as u64;
+                let inserted_key_bytes = {
                     let tracked = Rc::get_mut(dict).expect("detach 後は一意所有");
                     let old = tracked.data_mut().insert(key, value);
-                    if let Some(old) = old {
-                        tracked.note_child_removed(old.depth());
-                    }
+                    let inserted = match old {
+                        Some(old) => {
+                            tracked.note_child_removed(old.depth());
+                            None
+                        }
+                        None => Some(key_bytes),
+                    };
                     tracked.note_child_added(new_depth);
                     tracked.settle_child_depth(needed);
-                }
-                Value::retrack_dict(dict, old_bytes, budget, phase)?;
+                    inserted
+                };
+                Value::retrack_dict(dict, old_bytes, inserted_key_bytes, budget, phase)?;
             }
             _ => {}
         }
@@ -1449,6 +1465,34 @@ fn format_value_repr(v: &Value) -> String {
     match v {
         Value::Str(s) => format!("\"{}\"", s.as_str()),
         other => other.to_string(),
+    }
+}
+
+/// `retrack_dict` の delta の計算が backing の key をいくつ読んだかを数える、テスト専用の counter
+/// （fix-dict-retrack-key-bytes の DRK-AT-02・03）。呼び出しの回数と読んだ key の数を thread ごとに持つ。
+#[cfg(test)]
+pub(crate) mod retrack_dict_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+        static KEYS_READ: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note(keys_read: u64) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        KEYS_READ.with(|c| c.set(c.get() + keys_read));
+    }
+
+    /// counter を 0 に戻す。
+    pub(crate) fn reset() {
+        CALLS.with(|c| c.set(0));
+        KEYS_READ.with(|c| c.set(0));
+    }
+
+    /// `(呼び出しの回数, 読んだ key の数)`。
+    pub(crate) fn snapshot() -> (u64, u64) {
+        (CALLS.with(Cell::get), KEYS_READ.with(Cell::get))
     }
 }
 
@@ -2617,5 +2661,250 @@ mod tests {
             .expect("List でない値への pop が失敗した");
         assert!(matches!(scalar, Value::Int(5)));
         assert_eq!(budget.live_heap_bytes(), before);
+    }
+
+    // ---- fix-dict-retrack-key-bytes: Dict の heap の delta 課金を新しい key の分だけにする ----
+
+    /// backing の全 key から数え直した §5.1 の Dict body。
+    fn recount_dict_body(v: &Value) -> u64 {
+        let Value::Dict(dict) = v else {
+            panic!("Dict ではない")
+        };
+        let key_bytes_total = dict
+            .data
+            .keys()
+            .map(|k| k.len() as u64)
+            .fold(0u64, u64::saturating_add);
+        heap_size::dict_body(dict.data.len() as u64, key_bytes_total)
+    }
+
+    fn tracked_dict_bytes(v: &Value) -> u64 {
+        let Value::Dict(dict) = v else {
+            panic!("Dict ではない")
+        };
+        dict.bytes
+    }
+
+    fn set_key(v: &mut Value, key: &str, item: Value, budget: &mut BudgetLedger) {
+        v.index_set_tracked(
+            IndexTarget::DictKey(key.to_string()),
+            item,
+            budget,
+            ExecutionPhase::Run,
+        )
+        .unwrap();
+    }
+
+    /// DRK-AT-01: 新しい key の挿入・既存の key の上書き（同じ key の繰り返し、空文字列、多 byte の
+    /// UTF-8 を含む）の列の後で、`Tracked.bytes` と live heap が全 key から数え直した値と一致する。
+    #[test]
+    fn drk_at_01_delta_matches_recount_over_insert_overwrite_sequence() {
+        let mut budget = heap_ledger(10_000_000);
+        let mut d = Value::new_dict(BTreeMap::new(), &mut budget, ExecutionPhase::Run).unwrap();
+        let keys = [
+            "a",
+            "a",
+            "",
+            "",
+            "あい",
+            "bc",
+            "あい",
+            "😀x",
+            "a",
+            "",
+            "bc",
+            "longer-key",
+            "😀x",
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            set_key(&mut d, key, Value::Int(i as i64), &mut budget);
+            assert_eq!(tracked_dict_bytes(&d), recount_dict_body(&d), "key={key:?}");
+            assert_eq!(
+                budget.live_heap_bytes(),
+                recount_dict_body(&d),
+                "key={key:?}"
+            );
+        }
+        // 共有中の backing への挿入（COW の複製の後）でも一致する。
+        let alias = d.clone();
+        set_key(&mut d, "ã", Value::Int(1), &mut budget);
+        assert_eq!(tracked_dict_bytes(&d), recount_dict_body(&d));
+        assert_eq!(
+            budget.live_heap_bytes(),
+            recount_dict_body(&d) + recount_dict_body(&alias)
+        );
+        let mut d2 = alias.clone();
+        set_key(&mut d2, "a", Value::Int(9), &mut budget);
+        assert_eq!(tracked_dict_bytes(&d2), recount_dict_body(&d2));
+        drop((d, d2, alias));
+        assert_eq!(budget.live_heap_bytes(), 0);
+    }
+
+    /// DRK-AT-01: heap の上限ちょうどなら新しい key の挿入が通り、1 byte 少ない上限なら今と同じ位置で
+    /// `BudgetExceeded(HeapBytes)` になる。既存の key の上書きは上限ちょうどでも課金しない。
+    #[test]
+    fn drk_at_01_heap_limit_boundary_on_new_key() {
+        use crate::budget::BudgetResource;
+        let base = heap_size::dict_body(1, 1);
+        let after = heap_size::dict_body(2, 1 + "あい".len() as u64);
+        for (limit, ok) in [(after, true), (after - 1, false)] {
+            let mut budget = heap_ledger(limit);
+            let mut map = BTreeMap::new();
+            map.insert("a".to_string(), Value::Int(0));
+            let mut d = Value::new_dict(map, &mut budget, ExecutionPhase::Run).unwrap();
+            assert_eq!(budget.live_heap_bytes(), base);
+            let r = d.index_set_tracked(
+                IndexTarget::DictKey("あい".to_string()),
+                Value::Int(1),
+                &mut budget,
+                ExecutionPhase::Run,
+            );
+            if ok {
+                r.unwrap();
+                assert_eq!(budget.live_heap_bytes(), after);
+                // 上限ちょうどでも既存の key の上書きは課金しない。
+                set_key(&mut d, "あい", Value::Int(2), &mut budget);
+                set_key(&mut d, "a", Value::Int(3), &mut budget);
+                assert_eq!(budget.live_heap_bytes(), after);
+                assert_eq!(budget.usage().peak_heap_bytes, after);
+            } else {
+                match r {
+                    Err(ControlStop::BudgetExceeded(e)) => {
+                        assert_eq!(e.resource, BudgetResource::HeapBytes);
+                        assert_eq!(e.limit, after - 1);
+                        assert_eq!(e.requested, after - base);
+                    }
+                    other => panic!("HeapBytes の超過ではない: {other:?}"),
+                }
+                assert_eq!(budget.usage().peak_heap_bytes, base);
+            }
+        }
+    }
+
+    /// DRK-AT-01: `u64::MAX` の境界でも、差の飽和加算が数え直した `dict_body` と一致する。
+    #[test]
+    fn drk_at_01_saturating_delta_matches_dict_body() {
+        for (n, k, add) in [
+            (0u64, 0u64, 0u64),
+            (3, 10, 4),
+            (u64::MAX / 64, 0, 5),
+            (1, u64::MAX - 100, 50),
+            (1, u64::MAX, 0),
+        ] {
+            let old = heap_size::dict_body(n, k);
+            let delta = old.saturating_add(64).saturating_add(add);
+            assert_eq!(
+                delta,
+                heap_size::dict_body(n + 1, k.saturating_add(add)),
+                "n={n} k={k} add={add}"
+            );
+        }
+    }
+
+    /// Dict を `n` 個の key で作り、`retrack_dict` の counter を 0 にしてから `op` を 1 回行い、
+    /// `(呼び出しの回数, 読んだ key の数)` を返す。
+    fn probe_dict_op(n: usize, op: impl FnOnce(&mut Value, &mut BudgetLedger)) -> (u64, u64) {
+        let mut budget = heap_ledger(u64::MAX);
+        let map: BTreeMap<String, Value> =
+            (0..n).map(|i| (format!("k{i}"), Value::Int(0))).collect();
+        let mut d = Value::new_dict(map, &mut budget, ExecutionPhase::Run).unwrap();
+        retrack_dict_probe::reset();
+        op(&mut d, &mut budget);
+        assert_eq!(tracked_dict_bytes(&d), recount_dict_body(&d));
+        retrack_dict_probe::snapshot()
+    }
+
+    /// DRK-AT-02: 1 回の上書き・挿入で delta の計算が読む key の数は、entry 数 10 と 10,000 で
+    /// どちらも 0（primitive 単位）。
+    #[test]
+    fn drk_at_02_primitive_reads_no_keys() {
+        for n in [10, 10_000] {
+            let overwrite = probe_dict_op(n, |d, b| set_key(d, "k3", Value::Int(1), b));
+            assert_eq!(overwrite, (1, 0), "n={n} 上書き");
+            let insert = probe_dict_op(n, |d, b| set_key(d, "new", Value::Int(1), b));
+            assert_eq!(insert, (1, 0), "n={n} 挿入");
+        }
+    }
+
+    fn dict_prelude(n: usize) -> String {
+        format!(
+            "let d = {{}}\nlet i = 0\nwhile i < {n}\n  d[\"k\" + to_str(i)] = 0\n  i = i + 1\nend\n"
+        )
+    }
+
+    /// `op` 1 つぶんの `(呼び出しの回数, 読んだ key の数)` を返す。`prelude` だけの実行と
+    /// `prelude` + `op` の実行の counter の差を取る（`backend` は `use_vm` で選ぶ）。
+    fn probe_script(prelude: &str, op: &str, use_vm: bool) -> (u64, u64) {
+        let run = |source: &str| -> (u64, u64) {
+            let tokens = crate::lexer::Lexer::new(source).tokenize();
+            let program = crate::parser::Parser::new(tokens).parse().expect("parse");
+            retrack_dict_probe::reset();
+            if use_vm {
+                let chunk = crate::compiler::Compiler::new()
+                    .compile(&program)
+                    .expect("compile");
+                let mut vm = crate::vm::Vm::new(chunk);
+                vm.set_max_steps(100_000_000);
+                vm.run().expect("vm run");
+            } else {
+                let mut evaluator = crate::eval::Evaluator::with_budget(BudgetConfig::for_legacy(
+                    100_000_000,
+                    1_000_000,
+                ));
+                evaluator
+                    .run(&program, source.len() as u64)
+                    .expect("tree run");
+            }
+            retrack_dict_probe::snapshot()
+        };
+        let base = run(prelude);
+        let full = run(&format!("{prelude}{op}"));
+        (full.0 - base.0, full.1 - base.1)
+    }
+
+    /// DRK-AT-02: tree の index 代入・VM の `SetIndex` で、entry 数 10 と 10,000 の Dict への 1 回の上書き・
+    /// 挿入が delta の計算で読む key の数は 0 で同じ。VM の `DictInsert`（Dict リテラル）も同じ。
+    #[test]
+    fn drk_at_02_index_set_and_dict_insert_read_no_keys() {
+        for use_vm in [false, true] {
+            for n in [10, 10_000] {
+                let prelude = dict_prelude(n);
+                assert_eq!(
+                    probe_script(&prelude, "d[\"k3\"] = 1\n", use_vm),
+                    (1, 0),
+                    "vm={use_vm} n={n} 上書き"
+                );
+                assert_eq!(
+                    probe_script(&prelude, "d[\"new\"] = 1\n", use_vm),
+                    (1, 0),
+                    "vm={use_vm} n={n} 挿入"
+                );
+            }
+        }
+        // VM の DictInsert: entry 数 10 と 10,000 のリテラルで、1 つの挿入あたり読む key の数は 0。
+        for n in [10, 10_000] {
+            let body: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+            let literal = format!("let e = {{{}}}\n", body.join(", "));
+            let (calls, keys_read) = probe_script("let x = 0\n", &literal, true);
+            assert_eq!(calls, n as u64, "n={n} DictInsert の呼び出し");
+            assert_eq!(keys_read, 0, "n={n} DictInsert");
+        }
+    }
+
+    /// DRK-AT-03: 重複した key をスカラーで上書きするリテラル 1 つの評価で、VM の delta の計算が読む
+    /// key の数は 0（1,000 個の key と、同じ key の 1,000 回の上書き）。
+    #[test]
+    fn drk_at_03_duplicate_key_literal_reads_no_keys() {
+        let literal = duplicate_key_literal(1_000, 1_000);
+        let (calls, keys_read) = probe_script("let x = 0\n", &format!("let e = {literal}\n"), true);
+        assert_eq!(calls, 2_000);
+        assert_eq!(keys_read, 0);
+    }
+
+    /// `n` 個の key と、key `"k0"` をスカラーで `dup` 回上書きする組を持つ Dict リテラル。
+    fn duplicate_key_literal(n: usize, dup: usize) -> String {
+        let mut entries: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+        entries.extend((0..dup).map(|j| format!("\"k0\": {j}")));
+        format!("{{{}}}", entries.join(", "))
     }
 }
