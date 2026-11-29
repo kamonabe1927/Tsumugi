@@ -890,18 +890,24 @@ order      = 72
 #   tests 約 350〜550 行、受入基準 5（AVSF-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 # b: callback（map・filter・each）と bulk builtin（join・contains・sort）の chunk 境界の yield 可能点、
 #   ConfigError::AuditSliceFuelWithExperimentalBackend の撤去、tests/vm_parity.rs の Axis::Audit のケース。a の done の後に設計する。
+# a は実装役が needs-design #563 で止まり（tree は block の末尾でも slice fuel を判定する）、判断役が Q1=A・Q2=A を選んだ。
+#   その反映の設計 PR #564 は審査で原則 3 の疑い（side table を heap の課金に含めないまま、入れ子の深さ倍に膨らみうる）が出て閉じ、
+#   a を blocked にした（issue #565）。kamonabe が回答箱 #492 で #565 の B（side table を chunk の heap の課金に含める）を選んだ
+#   （https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247377772 ）ので、blocked を解き（loop-guard §4.3）、
+#   設計 PR で spec の a の小節に #564 の「再設計（main 16038ae。issue #563 の判断の反映）」と「chunk の heap の課金の再設計」を足して
+#   ready にし、design_pr をその PR にした（初版の設計 PR は #562、閉じた #564 は design_pr にしない）。見積もりは src/ 約 360〜660 行・
+#   tests 約 470〜730 行。order・acceptance は変えない。
 [[slice]]
 id         = "audit-vm-slice-fuel-a"
 title      = "監査付きの VM 実行で、実行ループ（トップレベル・関数本体・式の operand 境界）の slice fuel の yield 可能点に Yielded/Resumed(SliceFuelExhausted) を tree と同じ位置で出す"
-status     = "blocked"
+status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-a 実装スライス（VM の実行ループの slice fuel の yield 可能点と `Yielded`/`Resumed(SliceFuelExhausted)`）" }
 acceptance = ["AVSF-AT-01..05"]
-design_pr  = 562
+design_pr  = 576
 depends_on = ["audit-vm-triple-c"]
 order      = 74
-blocked_reason = "manifesto: 原則3（すべての実行に予算）— issue #563 の判断（block の末尾・式 frame の入口を判定点に入れる）を反映した設計 PR #564 で、side table を「ip ごとの判定点の列」にし BlockEnd ごとに本体の範囲の飛ぶ命令すべてを飛び元として記録する形にしたが、heap の課金に含めないままで、入れ子の深さ倍に膨らみうる大きさの上限と課金に含めない根拠が書かれていない（設計 PR #564 の審査、issue #565）"
 issues     = [563, 565]
 
 [[slice]]
@@ -935,13 +941,15 @@ order      = 69
 #   tree の run_driver と同じ block（if・else・try・catch の本体）の末尾を足し、上限が Resumed 1 件の計上 byte 数より小さいときも
 #   Yielded/Resumed(AuditBackpressure) の数を tree と一致させる。受入基準の候補: その上限のケースを tests/vm_parity.rs の
 #   Axis::Audit に入れて一致を gate する。§6.7 のフェーズのスライス。未設計。order は audit-vm-slice-fuel（74）の後で空いている 75。
+#   issue #563 の判断の反映の設計 PR で depends_on に audit-vm-slice-fuel-a を足した（a が VM の side table に block の末尾の
+#   判定点と到着を入れ、このスライスはそれを queue の上限の判定にも使う。spec の a の小節の再設計に関係を書いた）。範囲は変えない。
 [[slice]]
 id         = "audit-vm-block-end-boundary"
 title      = "VM の audit drain queue の上限の判定点に block の末尾を足し、Resumed より小さい上限でも AuditBackpressure の yield の数を tree と一致させる"
 status     = "todo"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
-depends_on = ["audit-vm-triple-c"]
+depends_on = ["audit-vm-triple-c", "audit-vm-slice-fuel-a"]
 order      = 75
 
 [[slice]]
