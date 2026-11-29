@@ -132,8 +132,8 @@ fn check(text: &str, statuses: &BTreeMap<String, String>) -> (Vec<String>, BTree
         };
         let id = str_field(&f, "id").map(str::to_string);
         if gate {
-            if f.contains_key("id") && id.is_none() {
-                problems.push(format!("{at}: id は文字列"));
+            if f.contains_key("id") && id.as_deref().is_none_or(str::is_empty) {
+                problems.push(format!("{at}: id は空でない文字列"));
             }
             if let (Some(p), Some(i)) = (phase, &id)
                 && !seen.insert((p, i.clone()))
@@ -231,10 +231,12 @@ fn check(text: &str, statuses: &BTreeMap<String, String>) -> (Vec<String>, BTree
     (problems, counts)
 }
 
-/// `tests` の 1 項目 `<パス>::<関数名>` の問題（無ければ None）。
 /// `body` に受入 ID `id` がそのままの形で現れるか。一致した位置の前後が ID の続きの文字
 /// （英数字か `-`）なら、別の ID の一部（`TM-AT-0` が `TM-AT-07` に含まれるなど）として数えない。
 fn contains_id(body: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
     let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
     body.match_indices(id).any(|(start, _)| {
         let before = body[..start].chars().next_back();
@@ -243,6 +245,7 @@ fn contains_id(body: &str, id: &str) -> bool {
     })
 }
 
+/// `tests` の 1 項目 `<パス>::<関数名>` の問題（無ければ None）。
 fn check_test(item: &str) -> Option<String> {
     let Some((path, name)) = item.split_once("::") else {
         return Some("<パス>::<関数名> の形でない".into());
@@ -350,6 +353,8 @@ fn pgt_at_01_shape_violations_are_reported() {
     // 受入 ID を途中で切った id（節の TM-AT-07 の一部）も現れないと数える
     assert_reports(&good.replace("TM-AT-07", "TM-AT-0"), "TM-AT-0 が現れない");
     assert_reports(&good.replace("TM-AT-07", "AT-07"), "AT-07 が現れない");
+    // 空の id
+    assert_reports(&good.replace("\"TM-AT-07\"", "\"\""), "id は空でない文字列");
     // 重複
     assert_reports(&format!("{good}\n{good}"), "重複");
 }
