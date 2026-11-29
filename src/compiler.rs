@@ -84,6 +84,9 @@ pub struct Compiler {
     enclosing_upvalues: Option<Vec<Upvalue>>,
     /// この chunk で local テーブルが到達した最大長（REV-006 の V3 検証用の宣言 local 数）。
     max_locals: usize,
+    /// 次に compile する式が tree の式 frame で段階評価される式か（audit-vm-slice-fuel-a）。
+    /// [`Self::compile_expr`] が入口で取り出し、その式の入口と operand の末尾を yield 可能点にする。
+    frame_next: bool,
 }
 
 impl Compiler {
@@ -98,6 +101,7 @@ impl Compiler {
             enclosing_locals: None,
             enclosing_upvalues: None,
             max_locals: 0,
+            frame_next: false,
         }
     }
 
@@ -113,6 +117,7 @@ impl Compiler {
             enclosing_locals: Some(enclosing_locals),
             enclosing_upvalues: Some(enclosing_upvalues),
             max_locals: 0,
+            frame_next: false,
         }
     }
 
@@ -230,7 +235,7 @@ impl Compiler {
             .emit(OpCode::Charge(ChargeKind::Statement), stmt.line());
         match stmt {
             Stmt::Let { name, value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.emit_operation(*line);
                 // AUD-016: 同一scopeでの再宣言も必ず新しいslot（=新しいcell）を割り当てる。
                 // 既存slotへのSetLocalはcell経由で過去のclosureへ波及するため使わない。
@@ -239,7 +244,7 @@ impl Compiler {
                 self.declare_local(name.clone(), *line);
             }
             Stmt::Assign { name, value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.emit_operation(*line);
                 if let Ok(slot) = self.resolve_local(name, *line) {
                     self.chunk.emit(OpCode::SetLocal(slot), *line);
@@ -267,13 +272,13 @@ impl Compiler {
                     self.chunk
                         .emit(OpCode::RequireGlobal(global.clone()), *line);
                 }
-                self.compile_expr(index, *line)?;
-                self.compile_expr(value, *line)?;
+                self.compile_slot_expr(index, *line)?;
+                self.compile_slot_expr(value, *line)?;
                 self.emit_operation(*line);
                 self.chunk.emit(OpCode::SetIndex(target), *line);
             }
             Stmt::ExprStmt { expr, line } => {
-                self.compile_expr(expr, *line)?;
+                self.compile_value_expr(expr, *line)?;
                 self.chunk.emit(OpCode::Pop, *line);
             }
             Stmt::If {
@@ -314,7 +319,7 @@ impl Compiler {
                 self.compile_fn_def(name, params, body, *line)?;
             }
             Stmt::Return { value, line } => {
-                self.compile_expr(value, *line)?;
+                self.compile_value_expr(value, *line)?;
                 self.chunk.emit(OpCode::ReturnValue, *line);
             }
             // import はリンク時に解決済みなので、ここへは到達しない
@@ -409,7 +414,7 @@ impl Compiler {
         line: usize,
     ) -> Result<(), TsumugiError> {
         // 条件式をコンパイル
-        self.compile_expr(condition, line)?;
+        self.compile_slot_expr(condition, line)?;
         // 偽なら else ブロックへジャンプ（飛び先は後でパッチ）
         let jump_to_else = self.chunk.emit_jump(OpCode::JumpIfFalse(0), line);
 
@@ -477,7 +482,7 @@ impl Compiler {
         });
 
         // 条件式
-        self.compile_expr(condition, line)?;
+        self.compile_slot_expr(condition, line)?;
         let exit_jump = self.chunk.emit_jump(OpCode::JumpIfFalse(0), line);
         // loop iteration 開始（§4.1、F-2c Q3 = A 規則 5）: condition が真と決まった後、body の直前。
         self.chunk
@@ -523,7 +528,7 @@ impl Compiler {
         self.begin_scope();
 
         // コレクションを評価してスタックに積む（隠しローカル変数として）
-        self.compile_expr(iter, line)?;
+        self.compile_slot_expr(iter, line)?;
         // 辞書/文字列をリストに変換（リストはそのまま）
         self.chunk.emit(OpCode::ToIterList, line);
         let collection_slot = self.locals.len();
@@ -699,6 +704,110 @@ impl Compiler {
 
     /// 式をコンパイル（結果はスタックトップに積まれる）
     fn compile_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        // tree の式 frame で段階評価される式なら、入口（その式の `Charge(Expression)` の前）を
+        // yield 可能点にする（audit-vm-slice-fuel-a の `ExprEntry`）。
+        let framed = std::mem::take(&mut self.frame_next);
+        if framed {
+            self.chunk.mark_yield_point(YieldPointKind::ExprEntry);
+        }
+        self.compile_expr_body(expr, line, framed)
+    }
+
+    /// 式 frame の根の式として compile する（tree の `exec_driver_call_stmt`・`exec_driver_slot_stmt`
+    /// が根の式 frame を積む式。audit-vm-slice-fuel-a）。
+    fn compile_slot_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        self.frame_next = self.needs_expr_frame(expr);
+        self.compile_expr(expr, line)
+    }
+
+    /// 文の値の式（式文・`let`・再代入・`return`）を compile する。tree は callee と全引数が
+    /// 呼び出しを含まない呼び出し（e1 の形）を式 frame にせず、それ以外の式 frame を要する式を
+    /// 根の式 frame にする（audit-vm-slice-fuel-a）。
+    fn compile_value_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
+        let e1_shape = matches!(
+            expr,
+            Expr::Call { callee, args }
+                if !crate::ast::contains_call(callee) && !args.iter().any(crate::ast::contains_call)
+        ) && !self.is_frame_only_builtin_call(expr, line);
+        self.frame_next = !e1_shape && self.needs_expr_frame(expr);
+        self.compile_expr(expr, line)
+    }
+
+    /// 式 frame の子を compile する。親が式 frame なら、子が式 frame を要するときだけ子も式 frame に
+    /// し、子の命令列の末尾の次を親の operand の境界（`Operand`）にする（audit-vm-slice-fuel-a）。
+    fn compile_operand(
+        &mut self,
+        child: &Expr,
+        line: usize,
+        framed: bool,
+    ) -> Result<(), TsumugiError> {
+        let start = self.chunk.len();
+        self.frame_next = framed && self.needs_expr_frame(child);
+        self.compile_expr(child, line)?;
+        if framed {
+            self.chunk
+                .mark_counted(YieldPointKind::Operand, start, true, false);
+        }
+        Ok(())
+    }
+
+    /// 識別子の名前がこの位置で静的な束縛（local・upvalue）を持つか。
+    fn has_static_binding(&mut self, name: &str, line: usize) -> bool {
+        self.resolve_local(name, line).is_ok() || self.resolve_upvalue(name).is_some()
+    }
+
+    /// `map`・`filter`・`each` と `join`・`contains`・`sort` の呼び出しか（tree の
+    /// `is_callback_call`・`is_bulk_call`。静的な束縛を持たない builtin 名）。
+    fn is_frame_only_builtin_call(&mut self, expr: &Expr, line: usize) -> bool {
+        match expr {
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name)
+                    if matches!(name.as_str(), "map" | "filter" | "each")
+                        || crate::builtin_core::is_bulk_builtin(name) =>
+                {
+                    !self.has_static_binding(name, line)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// tree の `Evaluator::needs_expr_frame` を compile 時に写したもの（audit-vm-slice-fuel-a）。
+    /// 識別子 callee の束縛は静的な束縛（local・upvalue）で判定し、静的な束縛を持たない builtin 名は
+    /// builtin として、それ以外の名前はユーザー関数として扱う。
+    fn needs_expr_frame(&mut self, expr: &Expr) -> bool {
+        if !crate::ast::contains_call(expr) {
+            return false;
+        }
+        match expr {
+            Expr::Call { callee, args } => match callee.as_ref() {
+                Expr::Ident(name) if is_builtin(name) && !self.has_static_binding(name, 0) => {
+                    match name.as_str() {
+                        "map" | "filter" | "each" => true,
+                        _ if crate::builtin_core::is_bulk_builtin(name) => true,
+                        "input" | "args" | "now" | "pop" => false,
+                        _ => args.iter().any(crate::ast::contains_call),
+                    }
+                }
+                _ => true,
+            },
+            Expr::BinOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Index { .. }
+            | Expr::List(_)
+            | Expr::Dict(_)
+            | Expr::FStr(_) => true,
+            _ => false,
+        }
+    }
+
+    fn compile_expr_body(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        framed: bool,
+    ) -> Result<(), TsumugiError> {
         // expression へ入る（§4.1、F-2c Q3 = A 規則 2、前順）。
         self.emit_expression(line);
         match expr {
@@ -725,30 +834,30 @@ impl Compiler {
                 match op {
                     // and: 短絡評価（左辺が偽なら左辺の値を返す）
                     BinOpKind::And => {
-                        self.compile_expr(left, line)?;
+                        self.compile_operand(left, line, framed)?;
                         // 右を評価するかを決める前に operation 1（F-2c Q3 = A 規則 3）
                         self.emit_operation(line);
                         // 左辺が偽ならスタックに残したままジャンプ
                         let jump = self.chunk.emit_jump(OpCode::JumpIfFalseKeep(0), line);
                         // 左辺が真 → 左辺を捨てて右辺を評価
                         self.chunk.emit(OpCode::Pop, line);
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(right, line, framed)?;
                         self.patch_jump(jump)?;
                     }
                     // or: 短絡評価（左辺が真なら左辺の値を返す）
                     BinOpKind::Or => {
-                        self.compile_expr(left, line)?;
+                        self.compile_operand(left, line, framed)?;
                         self.emit_operation(line);
                         // 左辺が真ならスタックに残したままジャンプ
                         let jump = self.chunk.emit_jump(OpCode::JumpIfTrueKeep(0), line);
                         // 左辺が偽 → 左辺を捨てて右辺を評価
                         self.chunk.emit(OpCode::Pop, line);
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(right, line, framed)?;
                         self.patch_jump(jump)?;
                     }
                     _ => {
-                        self.compile_expr(left, line)?;
-                        self.compile_expr(right, line)?;
+                        self.compile_operand(left, line, framed)?;
+                        self.compile_operand(right, line, framed)?;
                         let opcode = match op {
                             BinOpKind::Add => OpCode::Add,
                             BinOpKind::Sub => OpCode::Sub,
@@ -769,7 +878,7 @@ impl Compiler {
                 }
             }
             Expr::UnaryOp { op, expr } => {
-                self.compile_expr(expr, line)?;
+                self.compile_operand(expr, line, framed)?;
                 self.emit_operation(line);
                 match op {
                     UnaryOpKind::Neg => self.chunk.emit(OpCode::Negate, line),
@@ -783,7 +892,7 @@ impl Compiler {
                         let arg_count = args.len();
                         self.emit_invocation(line);
                         for arg in args {
-                            self.compile_expr(arg, line)?;
+                            self.compile_operand(arg, line, framed)?;
                         }
                         self.chunk.emit(OpCode::Print(arg_count), line);
                         self.chunk.emit_constant(Value::Null, line);
@@ -803,21 +912,21 @@ impl Compiler {
                                 let user_jump = self
                                     .chunk
                                     .emit_jump(OpCode::JumpIfGlobalDefined(name.clone(), 0), line);
-                                self.compile_builtin_call(name, args, line)?;
+                                self.compile_builtin_call(name, args, line, framed)?;
                                 let end_jump = self.chunk.emit_jump(OpCode::Jump(0), line);
 
                                 self.patch_jump(user_jump)?;
-                                self.compile_user_call(callee, args, line)?;
+                                self.compile_user_call(callee, args, line, framed)?;
                                 self.patch_jump(end_jump)?;
                             } else {
-                                self.compile_shared_builtin_call(callee, name, args, line)?;
+                                self.compile_shared_builtin_call(callee, name, args, line, framed)?;
                             }
                             return Ok(());
                         }
                     }
                 }
 
-                self.compile_user_call(callee, args, line)?;
+                self.compile_user_call(callee, args, line, framed)?;
             }
             Expr::List(elements) => {
                 self.chunk.emit_constant(
@@ -825,7 +934,7 @@ impl Compiler {
                     line,
                 );
                 for elem in elements {
-                    self.compile_expr(elem, line)?;
+                    self.compile_operand(elem, line, framed)?;
                     self.chunk.emit(OpCode::ListPush, line);
                 }
             }
@@ -836,10 +945,18 @@ impl Compiler {
                     )),
                     line,
                 );
-                for (key, val) in pairs {
-                    self.compile_expr(key, line)?;
-                    self.compile_expr(val, line)?;
+                for (i, (key, val)) in pairs.iter().enumerate() {
+                    self.compile_operand(key, line, framed)?;
+                    // tree の Dict の式 frame は key の型検査を 1 段、挿入（最後の組でなければ）を
+                    // 1 段として進めるので、その段の間も yield 可能点（audit-vm-slice-fuel-a）。
+                    if framed {
+                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                    }
+                    self.compile_operand(val, line, framed)?;
                     self.chunk.emit(OpCode::DictInsert, line);
+                    if framed && i + 1 < pairs.len() {
+                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                    }
                 }
             }
             Expr::Index { object, index } => {
@@ -851,12 +968,15 @@ impl Compiler {
                 {
                     // object の識別子は読み取りを出さないが、expression 1 は払う。
                     self.emit_expression(line);
-                    self.compile_expr(index, line)?;
+                    if framed {
+                        self.chunk.mark_yield_point(YieldPointKind::Operand);
+                    }
+                    self.compile_operand(index, line, framed)?;
                     self.emit_operation(line);
                     self.chunk.emit(OpCode::IndexLocal(slot), line);
                 } else {
-                    self.compile_expr(object, line)?;
-                    self.compile_expr(index, line)?;
+                    self.compile_operand(object, line, framed)?;
+                    self.compile_operand(index, line, framed)?;
                     self.emit_operation(line);
                     self.chunk.emit(OpCode::Index, line);
                 }
@@ -876,7 +996,7 @@ impl Compiler {
                             self.chunk.emit(OpCode::LoadConstRaw(idx), line);
                         }
                         FStrExprPart::Expr(expr) => {
-                            self.compile_expr(expr, line)?;
+                            self.compile_operand(expr, line, framed)?;
                         }
                     }
                 }
@@ -904,6 +1024,7 @@ impl Compiler {
         name: &str,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         self.emit_invocation(line);
         if crate::builtin_core::is_context_builtin(name) {
@@ -949,7 +1070,7 @@ impl Compiler {
 
         let arg_count = args.len();
         for arg in args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
         self.chunk
             .emit(OpCode::CallBuiltin(builtin_id, arg_count), line);
@@ -980,6 +1101,7 @@ impl Compiler {
         name: &str,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         let builtin_id = self.resolve_builtin_id(name, line)?;
         let arg_count = args.len();
@@ -1051,7 +1173,7 @@ impl Compiler {
         // --- 共有する引数 ---
         self.patch_jump(to_args)?;
         for arg in shared_args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
 
         // --- 引数の後: 印で経路を選ぶ ---
@@ -1105,6 +1227,7 @@ impl Compiler {
         callee: &Expr,
         args: &[Expr],
         line: usize,
+        framed: bool,
     ) -> Result<(), TsumugiError> {
         // step/depth検査 → callee評価 → callable/arity検査 → 引数評価 → Call
         let arg_count = args.len();
@@ -1116,11 +1239,11 @@ impl Compiler {
             // 「未定義の変数または関数」にする（AUD-019）。
             self.compile_name_read(name, line, true);
         } else {
-            self.compile_expr(callee, line)?;
+            self.compile_operand(callee, line, framed)?;
         }
         self.chunk.emit(OpCode::ValidateCall(arg_count), line);
         for arg in args {
-            self.compile_expr(arg, line)?;
+            self.compile_operand(arg, line, framed)?;
         }
         self.chunk.emit(OpCode::Call(arg_count), line);
         Ok(())
@@ -1747,19 +1870,5 @@ mod tests {
         // while と for の body の先頭 1 か所ずつ、呼び出し 2 か所。
         assert_eq!(iterations, 2);
         assert_eq!(calls, 2);
-    }
-}
-#[cfg(test)]
-mod dbg_tmp {
-    #[test]
-    fn dbg_dump() {
-        let src = "let a = 1\nif a == 1\n  for x in [1, 2]\n    a = x\n  end\nend\n";
-        let src = std::env::var("DBG_SRC").map(|s| s.replace("\\n", "\n")).unwrap_or(src.to_string());
-        let program = crate::parser::Parser::new(crate::lexer::Lexer::new(&src).tokenize()).parse().unwrap();
-        let chunk = super::Compiler::new().compile(&program).unwrap().into_inner();
-        for (i, op) in chunk.code.iter().enumerate() {
-            let pts: Vec<_> = chunk.yield_points_at(i).iter().map(|p| format!("{:?}{:?}", p.kind, p.arrival)).collect();
-            eprintln!("{i}: {op:?} {pts:?}");
-        }
     }
 }

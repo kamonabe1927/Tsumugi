@@ -73,8 +73,12 @@ pub(crate) enum YieldPointKind {
     Statement,
     /// 反復の境界（back-edge の `Loop` の前）。
     BackEdge,
-    /// block の末尾（root・関数本体の末尾）。
+    /// block の末尾（if・else・try・catch・ループの本体と、root・関数本体の末尾）。
     BlockEnd,
+    /// 式 frame の入口（その式の `Charge(Expression)` の前）。
+    ExprEntry,
+    /// 式 frame の operand の境界（operand の命令列の末尾の次）。
+    Operand,
 }
 
 /// side table の要素 1 つ（audit-vm-slice-fuel-a）。
@@ -158,12 +162,24 @@ impl Chunk {
     /// ある飛ぶ命令すべてである。その block を外側から囲むループの `break`・`continue` の `Jump` は
     /// この時点ではまだ patch されていない（飛び先が今の位置ではない）ので入らない。
     pub(crate) fn mark_block_end(&mut self, body_start: usize, fallthrough: bool, exception: bool) {
+        self.mark_counted(YieldPointKind::BlockEnd, body_start, fallthrough, exception);
+    }
+
+    /// 範囲（`start` から今の位置の前まで）の末尾に、数える到着つきの yield 可能点を記録する。
+    pub(crate) fn mark_counted(
+        &mut self,
+        kind: YieldPointKind,
+        start: usize,
+        fallthrough: bool,
+        exception: bool,
+    ) {
+        let body_start = start;
         let end = self.code.len();
         let sources = (body_start..end)
             .filter(|&ip| self.code.get(ip).and_then(jump_target) == Some(end))
             .collect();
         self.mark_yield_point_with(
-            YieldPointKind::BlockEnd,
+            kind,
             YieldArrival::Counted {
                 fallthrough,
                 sources,

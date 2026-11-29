@@ -811,7 +811,6 @@ impl Vm {
                 )?;
                 self.push_audit_event(event);
                 self.slice_resume_point = Some((depth, ip, index));
-                if std::env::var("DBG_VM").is_ok() { eprintln!("VMYIELD depth={depth} ip={ip} idx={index} fuel={}", self.budget.committed_fuel()); }
                 self.yield_for_slice_fuel = true;
                 return Ok(true);
             }
