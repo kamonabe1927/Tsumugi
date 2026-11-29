@@ -46,7 +46,7 @@ class MergeCandidate(unittest.TestCase):
         self.assertTrue(self.one(pr(head="2026-11-01T10:30:00Z", comments=com))["merge_candidate"])
 
     def test_revert_skips_wait_and_limit(self):
-        merged = [{"merged_at": "2026-11-01T0%d:00:00Z" % i, "labels": [{"name": "loop:impl"}]} for i in range(s.DAILY_MERGES)]
+        merged = [{"merged_at": "2026-11-01T00:%02d:00Z" % i, "labels": [{"name": "loop:design"}]} for i in range(s.DAILY_MERGES["design"])]
         com = [c(LOOP, REVIEW_OK, "2026-11-01T11:10:00Z"), c(LOOP, GATE_OK, "2026-11-01T11:20:00Z")]
         p = pr(labels=("loop:revert",), head="2026-11-01T11:00:00Z", comments=com, ref="revert/300", commits=1)
         self.assertTrue(self.one(p, merged)["merge_candidate"])
@@ -55,8 +55,20 @@ class MergeCandidate(unittest.TestCase):
         self.assertFalse(self.one(fake, merged)["merge_candidate"])
 
     def test_daily_limit(self):
-        merged = [{"merged_at": "2026-11-01T0%d:00:00Z" % i, "labels": [{"name": "loop:impl"}]} for i in range(s.DAILY_MERGES)]
+        merged = [{"merged_at": "2026-11-01T0%d:00:00Z" % i, "labels": [{"name": "loop:impl"}]} for i in range(s.DAILY_MERGES["impl"])]
         self.assertFalse(self.one(pr(comments=ok_comments()), merged)["merge_candidate"])
+
+    def test_daily_limit_is_per_kind(self):
+        """設計と実装は別々に数える（loop-guard §7、issue #578）。"""
+        impl_full = [{"merged_at": "2026-11-01T0%d:00:00Z" % i, "labels": [{"name": "loop:impl"}]} for i in range(s.DAILY_MERGES["impl"])]
+        design = pr(labels=("loop:design",), comments=ok_comments())
+        out = self.one(design, impl_full)
+        self.assertEqual(out["merge_kind"], "design")
+        self.assertTrue(out["merge_candidate"])
+        design_full = [{"merged_at": "2026-11-01T00:%02d:00Z" % i, "labels": [{"name": "loop:design"}]} for i in range(s.DAILY_MERGES["design"])]
+        self.assertFalse(self.one(design, design_full)["merge_candidate"])
+        impl = pr(labels=("loop:impl",), comments=ok_comments())
+        self.assertTrue(self.one(impl, design_full)["merge_candidate"])
 
     def test_review_must_name_head_commit(self):
         com = [c(LOOP, REVIEW_OK.replace("abc1234", "0000000"), "2026-11-01T07:00:00Z"),
@@ -214,7 +226,16 @@ class MergedToday(unittest.TestCase):
             {"merged_at": "2026-11-01T01:00:00Z", "labels": [{"name": "loop:revert"}]},
             {"merged_at": "2026-11-01T01:00:00Z", "labels": []},
         ]
-        self.assertEqual(s.merged_today(merged, NOW), 1)
+        self.assertEqual(s.merged_today(merged, NOW), {"impl": 1, "design": 0})
+
+    def test_counts_per_kind(self):
+        merged = [
+            {"merged_at": "2026-11-01T01:00:00Z", "labels": [{"name": "loop:impl"}]},
+            {"merged_at": "2026-11-01T02:00:00Z", "labels": [{"name": "loop:design"}]},
+            {"merged_at": "2026-11-01T03:00:00Z", "labels": [{"name": "loop:design"}]},
+            {"merged_at": "2026-11-01T04:00:00Z", "labels": [{"name": "loop:design"}, {"name": "loop:impl"}]},
+        ]
+        self.assertEqual(s.merged_today(merged, NOW), {"impl": 2, "design": 2})
 
 
 class WaitFrom(unittest.TestCase):
