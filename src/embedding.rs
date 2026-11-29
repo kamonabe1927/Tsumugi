@@ -9776,6 +9776,38 @@ let y = 2
                     );
                 }
             }
+            // host call（fs 4 builtin の allow・deny）を関数本体の中と式の operand の位置に含む source。
+            let host_sources: &[(&'static str, Grant)] = &[
+                (
+                    "fn w(n)\n  write_file(\"@data/a.txt\", \"x\")\n  return n\nend\nlet i = 0\nwhile i < 2\n  i = i + w(1)\nend\nlet c = read_file(\"@data/a.txt\") + f\"{w(2)}\"\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "fn r()\n  append_file(\"@data/a.txt\", \"y\")\n  return read_lines(\"@data/a.txt\")\nend\nwrite_file(\"@data/a.txt\", \"x\")\nlet n = len(r()) + len([r(), 1])\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "fn w()\n  try\n    write_file(\"@data/a.txt\", \"x\")\n  catch e\n    return 0\n  end\n  return 1\nend\nlet a = w() + w()\n",
+                    Grant::ReadOnly,
+                ),
+                (
+                    "fn rd()\n  return read_file(\"@data/missing.txt\")\nend\ntry\n  let a = [rd()]\ncatch e\n  let b = 1\nend\n",
+                    Grant::None,
+                ),
+            ];
+            for slice_fuel in [1, 2, 3, 5, 16, 64] {
+                for (i, (source, grant)) in host_sources.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                    let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                    assert_parity_on(
+                        &format!("host slice {slice_fuel} case {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, *grant),
+                        606,
+                    );
+                }
+            }
             // audit_slice_fuel を設定しない実行は SliceFuelExhausted の yield を出さない。
             let mut vm = slice_side(Backend::VmExperimental, None, false);
             let clock = Arc::new(FakeClock::new());
@@ -9788,9 +9820,69 @@ let y = 2
             assert_eq!(count_slice_yields(&envs), 0);
         }
 
+        /// AVSF-AT-03: queue の上限と slice fuel が同じ境界で当たると事由は `SliceFuelExhausted`。slice fuel の
+        /// yield の配送に `PendingThenAck` を返すと `Yielded`/`Resumed(AuditBackpressure)` の対が tree と同じ
+        /// 位置に入る。
+        #[test]
+        fn avsf_at_03_queue_limit_and_backpressure_with_slice_fuel_match_tree() {
+            let source = "let i = 0\nwhile i < 3\n    write_file(\"@data/a.txt\", \"x\")\n    i = i + 1\nend\nlet done = 1\n";
+            for slice_fuel in [1, 4, 32] {
+                let mut tree =
+                    slice_side_full(Backend::TreeWalk, Some(slice_fuel), false, None, Some(400));
+                let mut vm = slice_side_full(
+                    Backend::VmExperimental,
+                    Some(slice_fuel),
+                    false,
+                    None,
+                    Some(400),
+                );
+                let (envs, _) = assert_parity_on(
+                    &format!("queue slice {slice_fuel}"),
+                    &mut tree,
+                    &mut vm,
+                    &input(source, Grant::ReadWrite),
+                    607,
+                );
+                if slice_fuel < 32 {
+                    assert!(count_slice_yields(&envs) > 0, "slice {slice_fuel}");
+                }
+            }
+            // slice fuel 1 は毎文の境界で使い切るので、queue の上限にも当たる境界の事由は SliceFuelExhausted になる。
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, None, Some(400));
+            let mut vm = slice_side_full(Backend::VmExperimental, Some(1), false, None, Some(400));
+            let (envs, _) = assert_parity_on(
+                "queue same boundary",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::ReadWrite),
+                608,
+            );
+            assert_eq!(backpressure_pairs(&envs), 0, "{envs:#?}");
+            // slice fuel の yield の配送に Pending を返す。
+            let plan = || {
+                vec![
+                    ScriptedResponse::AckCorrect,
+                    ScriptedResponse::PendingThenAck { pending_times: 1 },
+                    ScriptedResponse::AckCorrect,
+                    ScriptedResponse::PendingThenAck { pending_times: 2 },
+                ]
+            };
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(3), false, Some(plan()), None);
+            let mut vm =
+                slice_side_full(Backend::VmExperimental, Some(3), false, Some(plan()), None);
+            let (envs, _) = assert_parity_on(
+                "pending",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::ReadWrite),
+                609,
+            );
+            assert!(backpressure_pairs(&envs) > 0, "{envs:#?}");
+        }
+
         #[test]
         fn avsf_at_03_audit_failure_during_slice_yield_matches_tree() {
-            // 最初の配送（Started と最初の Yielded）で sink が Failed を返す。
+            // 最初の配送（Started と最初の Yielded の batch）で sink が Failed を返す。
             let plan = || vec![ScriptedResponse::Fail];
             let source = "let i = 0\nwhile i < 3\n  i = i + 1\nend\n";
             let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, Some(plan()), None);
@@ -9807,27 +9899,106 @@ let y = 2
                 matches!(outcome, AuditedOutcome::AuditFailed { .. }),
                 "{outcome:?}"
             );
+            // 2 回目以降の配送（実行の途中の slice fuel の yield）で失敗しても、context の言語状態は実行の前と
+            // 同じ（次の実行から `i` が見えない）。
+            let plan = || vec![ScriptedResponse::AckCorrect, ScriptedResponse::Fail];
+            let mut tree = slice_side_full(Backend::TreeWalk, Some(2), false, Some(plan()), None);
+            let mut vm =
+                slice_side_full(Backend::VmExperimental, Some(2), false, Some(plan()), None);
+            let (_, outcome) = assert_parity_on(
+                "failed mid",
+                &mut tree,
+                &mut vm,
+                &input(source, Grant::None),
+                610,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    AuditedOutcome::AuditFailed {
+                        withheld: crate::audit::TerminalOutcome::Cancelled,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            let probe = input("let seen = i\n", Grant::None);
+            let (_, probe_outcome) =
+                assert_parity_on("failed probe", &mut tree, &mut vm, &probe, 611);
+            assert!(
+                comparable_outcome(&probe_outcome).contains("RuntimeError"),
+                "{probe_outcome:?}"
+            );
         }
 
         #[test]
         fn avsf_at_04_terminal_paths_match_tree_across_slice_yields() {
-            let sources: &[&str] = &[
+            fn tiny_fuel(budget: &mut BudgetConfig) {
+                budget.total_fuel = 40;
+            }
+            let mut exit = input(
+                "fn f(n)\n  return n\nend\nlet i = f(1)\nwhile i < 3\n  i = i + 1\nend\nexit(3)\nlet after = 1\n",
+                Grant::None,
+            );
+            exit.exit = true;
+            let mut fuel = input(
+                "fn f(n)\n  return n + 1\nend\nlet i = 0\nwhile i < 100\n  i = f(i)\nend\n",
+                Grant::None,
+            );
+            fuel.tweak = tiny_fuel;
+            let cases = [
                 // 未捕捉 error（rollback）
-                "let i = 0\nwhile i < 3\n  i = i + 1\nend\nlet z = 1 / 0\n",
+                input(
+                    "fn f(n)\n  return n\nend\nlet i = 0\nwhile i < 3\n  i = i + f(1)\nend\nlet z = 1 / 0\n",
+                    Grant::None,
+                ),
                 // 成功（commit）
-                "let i = 0\nwhile i < 2\n  i = i + 1\nend\n",
+                input(
+                    "fn f(n)\n  return n\nend\nlet i = 0\nwhile i < 2\n  i = i + f(1)\nend\n",
+                    Grant::None,
+                ),
+                // exit（実行済みの文まで commit）
+                exit,
+                // fuel の上限（BudgetExceeded）
+                fuel,
             ];
-            for (i, source) in sources.iter().enumerate() {
-                for slice_fuel in [1, 3] {
-                    let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
-                    let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
-                    assert_parity_on(
-                        &format!("terminal {i} slice {slice_fuel}"),
+            // 次の実行から見える context の状態。
+            let probe = input("let seen = [i]\n", Grant::None);
+            for (i, case) in cases.iter().enumerate() {
+                let mut baseline: Option<(String, String, String)> = None;
+                for slice_fuel in [None, Some(1), Some(3), Some(16)] {
+                    let mut tree = slice_side(Backend::TreeWalk, slice_fuel, false);
+                    let mut vm = slice_side(Backend::VmExperimental, slice_fuel, false);
+                    let label = format!("terminal {i} slice {slice_fuel:?}");
+                    let (envs, outcome) = assert_parity_on(&label, &mut tree, &mut vm, case, 605);
+                    if slice_fuel.is_some() && i != 3 {
+                        assert!(count_slice_yields(&envs) > 0, "{label}");
+                    }
+                    let (_, probe_outcome) = assert_parity_on(
+                        &format!("{label} probe"),
                         &mut tree,
                         &mut vm,
-                        &input(source, Grant::None),
-                        605,
+                        &probe,
+                        606,
                     );
+                    // slice fuel を設定しない実行とも（Yielded/Resumed を除いて）一致する。
+                    let terminal = envs
+                        .iter()
+                        .rev()
+                        .find_map(|env| match &env.event {
+                            AuditEvent::Terminal { .. } => Some(format!("{:?}", env.event)),
+                            _ => None,
+                        })
+                        .expect("Terminal");
+                    let observed = (
+                        terminal,
+                        comparable_outcome(&outcome),
+                        comparable_outcome(&probe_outcome),
+                    );
+                    match &baseline {
+                        None => baseline = Some(observed),
+                        Some(expected) => assert_eq!(&observed, expected, "{label}"),
+                    }
                 }
             }
         }

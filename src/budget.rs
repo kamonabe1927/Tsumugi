@@ -4048,6 +4048,11 @@ mod tests {
         assert_eq!(heap_size::ast_node(7), 71);
         assert_eq!(heap_size::bytecode_chunk(0, 0, 0, 0), 64);
         assert_eq!(heap_size::bytecode_chunk(4, 2, 0, 0), 64 + 16 * 4 + 32 * 2);
+        // AVSF-AT-05 (1): side table の判定点の要素と飛び元は 1 つ 16 byte（決定記録 Q1=A（PR #576））。
+        assert_eq!(
+            heap_size::bytecode_chunk(4, 2, 3, 5),
+            64 + 16 * 4 + 32 * 2 + 16 * 3 + 16 * 5
+        );
         assert_eq!(heap_size::imported_module_record(0), 96);
         assert_eq!(heap_size::imported_module_record(8), 104);
         assert_eq!(heap_size::continuation_frame(0), 96);

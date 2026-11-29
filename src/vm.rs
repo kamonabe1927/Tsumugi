@@ -4898,3 +4898,114 @@ mod audit_triple_parity {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// audit-vm-slice-fuel-a: side table の chunk の課金と compile の途中の上限（AVSF-AT-05 の (2)・(3)）。
+#[cfg(test)]
+mod avsf_side_table_tests {
+    use super::*;
+    use crate::compiler::{Compiler, LimitedCompileError};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn parse(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗")
+    }
+
+    /// local を作らない else の無い if を `d` 段入れ子にした source。
+    fn nested_ifs(d: usize) -> String {
+        let mut source = String::from("let a = 1\n");
+        for _ in 0..d {
+            source.push_str("if a == 1\n");
+        }
+        source.push_str("a = 2\n");
+        for _ in 0..d {
+            source.push_str("end\n");
+        }
+        source
+    }
+
+    /// chunk 木の課金値を Q1 の式で数える（root と全 prototype）。
+    fn expected_chunk_bytes(chunk: &Chunk) -> u64 {
+        let own = crate::budget::heap_size::bytecode_chunk(
+            chunk.code.len() as u64,
+            chunk.constants.len() as u64,
+            chunk.yield_points.len() as u64,
+            chunk.yield_jump_source_count() as u64,
+        );
+        own + chunk
+            .prototypes
+            .iter()
+            .map(|proto| expected_chunk_bytes(&proto.chunk))
+            .sum::<u64>()
+    }
+
+    /// AVSF-AT-05 (2): VM の adopt の直後の live heap が、chunk ごとの要素と飛び元の数から Q1 の式で
+    /// 計算した値と一致し、入れ子の段数について単調に増える。
+    #[test]
+    fn avsf_at_05_adopt_charges_side_table_by_formula() {
+        let mut previous = 0;
+        for d in [1usize, 16, 200] {
+            let chunk = Compiler::new()
+                .compile_repl_line(&parse(&nested_ifs(d)))
+                .expect("compile");
+            let expected = expected_chunk_bytes(chunk.chunk());
+            // 飛び元は入れ子の段数の 2 乗で増える（審査が挙げた形）。
+            assert!(chunk.chunk().yield_jump_source_count() >= d * (d + 1) / 2);
+            let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+            let before = vm.budget_usage().live_heap_bytes;
+            let root = Rc::new(chunk.into_inner());
+            let tokens = vm.charge_chunk_tree(&root).expect("課金");
+            let charged = vm.budget_usage().live_heap_bytes - before;
+            assert_eq!(charged, expected, "d = {d}");
+            assert!(charged > previous, "d = {d} で単調に増える");
+            previous = charged;
+            drop(tokens);
+        }
+    }
+
+    /// AVSF-AT-05 (3): 小さな `max_live_heap_bytes` では compile の途中で止まり、積んだ数は上限以下で、
+    /// VM は実行の前に `BudgetExceeded(HeapBytes)` を返す。
+    #[test]
+    fn avsf_at_05_compile_stops_at_side_table_limit() {
+        let program = parse(&nested_ifs(200));
+        let limit_units = 100;
+        let mut compiler = Compiler::new();
+        let (result, used) = compiler.compile_repl_line_limited_for_test(&program, limit_units);
+        let units = match result {
+            Err(LimitedCompileError::SideTableExceeded { units }) => units,
+            other => panic!("上限で止まる: {other:?}"),
+        };
+        assert!(units > limit_units);
+        assert!(
+            used <= limit_units,
+            "積んだ数 {used} は上限 {limit_units} 以下"
+        );
+
+        // VM の run の経路の値: limit = max_live_heap_bytes、used・reserved = ledger、requested = 16 × units。
+        let mut config = BudgetConfig::for_legacy(1_000_000, 1_000_000);
+        config.max_live_heap_bytes = 2_000;
+        let vm = Vm::new_repl_with_budget(config);
+        let limit = vm.side_table_compile_limit();
+        assert_eq!(limit, (2_000 - vm.budget_usage().live_heap_bytes) / 16);
+        let mut compiler = Compiler::new();
+        let error = match compiler.compile_repl_line_limited(&program, limit) {
+            Err(LimitedCompileError::SideTableExceeded { units }) => {
+                vm.side_table_exceeded_error(units)
+            }
+            other => panic!("上限で止まる: {other:?}"),
+        };
+        assert_eq!(error.kind(), Some(crate::error::ErrorKind::HeapLimit));
+        assert_eq!(
+            vm.take_pending_budget_resource(),
+            Some(crate::budget::BudgetResource::HeapBytes)
+        );
+        // 上限なしの compile は今までどおり通り、adopt の課金で同じく止まる（新しく落ちる script は増えない）。
+        let chunk = Compiler::new()
+            .compile_repl_line(&program)
+            .expect("上限なしの compile");
+        let mut vm = Vm::new_repl_with_budget(config);
+        assert!(vm.run_repl_chunk(chunk).is_err());
+    }
+}

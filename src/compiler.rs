@@ -281,6 +281,28 @@ impl Compiler {
         self.with_side_table_limit(limit_units, |compiler| compiler.clone().compile(program))
     }
 
+    /// test 用: 上限つきで compile し、積んだ数も返す（AVSF-AT-05 (3)）。
+    #[cfg(test)]
+    pub(crate) fn compile_repl_line_limited_for_test(
+        &mut self,
+        program: &Program,
+        limit_units: u64,
+    ) -> (Result<VerifiedChunk, LimitedCompileError>, u64) {
+        let budget = std::rc::Rc::new(SideTableBudget {
+            limit: limit_units,
+            used: std::cell::Cell::new(0),
+            exceeded: std::cell::Cell::new(None),
+        });
+        self.side_table_budget = Some(std::rc::Rc::clone(&budget));
+        let result = self.compile_repl_line(program);
+        self.side_table_budget = None;
+        let result = result.map_err(|error| match budget.exceeded.get() {
+            Some(units) => LimitedCompileError::SideTableExceeded { units },
+            None => LimitedCompileError::Compile(error),
+        });
+        (result, budget.used.get())
+    }
+
     /// [`Self::compile_repl_line`] の上限つきの入口（audit-vm-slice-fuel-a）。
     #[doc(hidden)]
     pub fn compile_repl_line_limited(
