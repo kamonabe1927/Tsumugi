@@ -40,7 +40,7 @@ D-99・D-100 で capability-model に合わせた）。
 | `tsumugi --version` の stdout が目標の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)` でなく、`tsumugi <package-version>` だけである（`src/main.rs` の `CliOutcome::Version` の分岐が `CARGO_PKG_VERSION` だけを出す） | §7.1 | — |
 | `FilesystemModuleResolver` の resolve の契約を確かめる unit test（`src/capability.rs` の C6-b の節）は、空 root・重複 mount の 2 件を除き `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する） | §4.1.1 | capability-model C6-b |
 | release workflow・release artifact・GitHub Release が無い（リポジトリに release 用の workflow が無い） | §7・§8・§17 VRO-AT-10/11 | — |
-| `tests/random_input_robustness.rs` は fuel・budget の各カウンタ・heap の軸の比較、監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列、host function の呼び出しを含まない（VM パリティのフェーズが終わるまで入れない範囲） | §5.4 | —（未実装範囲。robustness-seed-b で足す） |
+| `tests/random_input_robustness.rs` は、§5.4 の「生成器の範囲」が VM パリティのフェーズの終わりのあとに加えるとする fuel・budget の各カウンタ・heap の軸の比較と、監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列を含まない（フェーズが終わり既知の差分一覧が 0 件になるまで入れない範囲） | §5.4 | —（未実装範囲。robustness-seed-b で足す） |
 | fuzz target と stress・資源制約・failure injection の test 階層が無い（リポジトリに `fuzz/` が無い）。`ci.yml` に `fuzz-smoke` job も無い | §4.1・§5・§17 VRO-AT-04/05 | — |
 | OCI image が無い（`Dockerfile` が無い） | §9・§17 VRO-AT-12 | — |
 | Kubernetes の参照用 Job・NetworkPolicy が無い（`deploy/` が無い。§1.1 のとおり image の公開前には作らない） | §10・§11・§17 VRO-AT-13/14 | — |
@@ -355,7 +355,14 @@ issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target と�
   `import` を含む入力は使わない（外部への作用を避ける）。
 - **生成器の範囲**: [開発ループ手順書](loop-runbook.md) §6.7 の差分テスト（`tests/vm_parity.rs`）で tree と VM の値・error・出力の差が無い範囲を入れる。
   `tests/vm_parity.rs` の既知の差分一覧の項目と、tree と VM の差・host の abort が逸脱一覧に載っていて直すスライスが `done` でない範囲は、そのスライスが `done` になるまで入れない
-  （入れると、直していない既知の差で CI が落ちるため）。比べる軸は上の「確かめること」の軸で、fuel・budget の各カウンタ・heap は比べない（§6.7 の差分テストが持つ）。
+  （入れると、直していない既知の差で CI が落ちるため）。比べる軸は上の「確かめること」の軸で、fuel・budget の各カウンタ・heap は次の条件までは比べない（§6.7 の差分テストが持つ）。
+  §6.7 の VM パリティのフェーズが終わり、`tests/vm_parity.rs` の既知の差分一覧が 0 件になったら、比べる軸に fuel・budget の各カウンタ・heap を加え、
+  入力に監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列を加える（それまでは、直していない既知の差で CI が落ちるので加えない）。
+  比べる軸と入力の列をフェーズの後に加えることは、判断役が選択（issue #590 の D-161、Q1=A）した。理由: 資源消費が backend ごとに変わらないこと（[マニフェスト](manifesto.md) 原則 5）を、
+  生成した入力でも実行で確かめる目標を残すため（手順書 §6.7 の背景のとおり、COW の複製の差は heap にしか出ず、読む検査のどれにもかからなかった）。条件を目標に書くので、
+  直していない既知の差で CI を落とさないという上の理由も保たれる。足す範囲は robustness-seed-a の小節の範囲外の 1・2 で、host function の呼び出しは加えない
+  （VM に host function を呼ぶ経路が無く、その制約は[組み込みAPI仕様](embedding-api.md)の逸脱一覧の行が持つ）。§5.4 を今のまま正とし、逸脱一覧の行を消して
+  robustness-seed-b の範囲を見直す案（B）は、計画済みの検証（seed-a の設計 PR #567 が「残り」とした範囲）を目標から外し、`slices.toml` にも変更が広がるので採らなかった。
 - **シード**: 環境変数 `TSUMUGI_FUZZ_SEED` が無いときは、テストごとの固定シードで走る（CI の結果は毎回同じ）。あるときは、その値（10 進の `u64`、または `0x` で始まる 16 進）を
   元のシードにし、テストごとの固定の定数と排他的論理和を取ったものを各テストのシードにする。値が読めないときは固定シードに戻さず、テストを失敗させて理由を出す
   （渡したつもりのシードで走らなかったことを見落とさないため）。失敗のメッセージには、元のシード・テスト名・ケース番号・入力を出す。
