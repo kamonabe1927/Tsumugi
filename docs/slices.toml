@@ -962,12 +962,19 @@ order      = 77
 #   ケースを足す。host function の部分は扱わない（Q3=A。VM に host function を入れるスライスへ）。設計の材料は spec の分割小節の
 #   「b2b の設計の材料」。b2a の done の後に設計し、受入基準を採番する。order は空いている 79（vm-parity-binding-slot-heap の 78 より後、
 #   audit-record-replay の 80 より前）。既存のスライスの order は変えない。
+# 設計 PR #606（main c1aeb62）で ready。b2a（PR #605）の done の後の事実で、経路の判定が違う呼び出しを operand・根の式の位置の
+#   input・args・now・pop と引数に呼び出しを含まない builtin 名、文の値の位置の e1 の形の map・filter・each・join・contains・sort に絞り、
+#   条件を付ける要素（呼び出しの ExprEntry、共有の引数の要素、bulk_yield_calls の印）を決めた。判断の候補 Q1（条件の持ち方と heap の
+#   課金）は判断役が Q1=B を選んだ（PR #606。条件の表は課金に含めず、上限 2 × JumpIfGlobalDefined の数・固定長。決定記録は spec の小節）。見積もり src/ 約 150〜300 行、tests 約 350〜550 行、受入基準 5（VSB2B-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "audit-vm-slice-fuel-b2b"
 title      = "VM の builtin 名を上書きした呼び出しの式の yield 可能点を経路の条件で tree に合わせてから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去し、tests/vm_parity.rs の監査の軸に slice fuel のケースを足す"
-status     = "todo"
+status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b2b 実装スライス（VM の builtin 名を上書きした呼び出しの式の yield 可能点を経路の条件で tree に合わせ、`ConfigError::AuditSliceFuelWithExperimentalBackend` を撤去して `tests/vm_parity.rs` の監査の軸に slice fuel のケースを足す）" }
+acceptance = ["VSB2B-AT-01..05"]
+design_pr  = 606
 depends_on = ["audit-vm-slice-fuel-b2a"]
 order      = 79
 
