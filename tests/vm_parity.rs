@@ -1100,6 +1100,18 @@ fn repl_cases() -> Vec<Case> {
                 "print(seen)\nfor x in xs\n  let r = x\nend\nprint(xs)\n",
             ],
         ),
+        // 再宣言（判断役が選択（PR #607）、Q1=A）: REPL の入力の block の中で同じ名前を 2 回 `let` する。
+        // journal entry は同じ鍵なので 1 回、古い binding の 32 は置き換えた時点で戻る。
+        switched_case(
+            "repl/",
+            "redeclare_in_block",
+            Mode::Repl,
+            &[
+                "let xs = [1, 2, 3]\nlet out = []\n",
+                "if on\n  for x in xs\n    let a = x\n    let a = a + 1\n    let l = [a, a, a, a]\n    push(out, a)\n  end\nend\n",
+                "print(out)\n",
+            ],
+        ),
     ]
 }
 
@@ -1216,6 +1228,18 @@ fn scope_cases() -> Vec<Case> {
         // （spec の「ほかのスライスとの関係」の、後に入る方が足す戻す経路の test）。
         single("callback_unwind", callback.to_string()),
         // 捕捉の後（closure を持ったまま）と、持ち出した closure を捨てた後。
+        // 同じ block の中の同じ名前の再宣言（判断役が選択（PR #607）、Q1=A）。tree の `Env::set` は新しい cell を
+        // 課金した後に古い cell を置き換えて 32 を戻すので、VM も同じ順で戻す。再宣言の後に heap を確保して、
+        // 古い 32 を持ち続けると peak に出る形にする。捕捉されて cell へ昇格した古い binding は cell の寿命のまま
+        // （`redeclare_after_capture`。基準の側で捕捉するトップレベルの `p` は、`keep` で先に cell にしておく。
+        // トップレベルの binding の課金の差（`vm-parity-binding-slot-heap`）を差に入れないため）。
+        single("redeclare_three", "if on\n  let a = 1\n  let a = 2\n  let a = 3\n  print(a)\nend\n".to_string()),
+        single("redeclare_then_alloc", "if on\n  let a = 1\n  let a = 2\n  let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n  print(len(big) + a)\nend\n".to_string()),
+        single("redeclare_in_while", "let i = 0\nwhile i < 3\n  if on\n    let a = i\n    let a = a\n    let l = [a, a, a, a]\n  end\n  i = i + 1\nend\nprint(i)\n".to_string()),
+        single("redeclare_loop_var", "let xs = [1, 2, 3]\nif on\n  for x in xs\n    let x = x * 2\n    let l = [x, x, x]\n  end\nend\nprint(xs)\n".to_string()),
+        single("redeclare_catch_var", "if on\n  try\n    let z = 1 / 0\n  catch e\n    let e = 1\n    let l = [e, e, e]\n  end\nend\n".to_string()),
+        single("redeclare_after_capture", "let p = 0\nlet keep = fn()\n  return p\nend\nlet fs = []\nif on\n  let a = 1\n  let f = fn()\n    return a\n  end\n  push(fs, f)\n  let a = 2\n  let l = [a, a, a, a]\n  print(fs[0]() + a)\nelse\n  let g = fn()\n    return p\n  end\n  push(fs, g)\nend\nprint(len(fs))\n".to_string()),
+        single("redeclare_in_fn", "let xs = [1, 2]\nfn h()\n  if on\n    for x in xs\n      let b = x\n      let b = b + 1\n      let l = [b, b, b]\n    end\n  end\n  return 0\nend\nh()\nprint(h())\n".to_string()),
         single("capture_keep", capture.to_string()),
         single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
         switched_case(
@@ -2366,6 +2390,13 @@ fn fih_at_03_04_scope_unwind_and_capture() {
         "scope/unwind",
         "scope/unwind_in_fn",
         "scope/callback_unwind",
+        "scope/redeclare_three",
+        "scope/redeclare_then_alloc",
+        "scope/redeclare_in_while",
+        "scope/redeclare_loop_var",
+        "scope/redeclare_catch_var",
+        "scope/redeclare_after_capture",
+        "scope/redeclare_in_fn",
         "scope/capture_keep",
         "scope/capture_drop",
         "scope/capture_repl",
@@ -2379,6 +2410,7 @@ fn fih_at_03_04_scope_unwind_and_capture() {
         "repl/journal_key_depths",
         "repl/journal_key_in_function",
         "repl/error_in_for_rolls_back_scope",
+        "repl/redeclare_in_block",
     ] {
         assert!(
             repl.iter().any(|c| c.name == name && c.baseline.is_some()),

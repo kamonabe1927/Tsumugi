@@ -69,8 +69,9 @@ struct HeapScope {
     call_depth: usize,
     /// continuation frame の課金（`heap_size::continuation_frame(n)`）。
     frame_bytes: u64,
-    /// この frame で課金した binding の local slot（cell へ昇格したものは取り除く）。
-    bindings: Vec<usize>,
+    /// この frame で課金した binding の名前と local slot（cell へ昇格したもの・同じ名前の再宣言で
+    /// 置き換えたものは取り除く）。
+    bindings: Vec<(String, usize)>,
 }
 
 /// binding の値が置かれている場所
@@ -2017,8 +2018,25 @@ impl Vm {
                 }
             }
         }
+        // 同じ frame の中の同じ名前の再宣言（`let`・block の中の `fn`）: tree の `Env::set` は新しい cell を
+        // 課金した後に、同じ scope の古い cell を `insert` で置き換え、捕捉されていなければ古い 32 をその場で
+        // 戻す。VM も新しい課金（cell と journal entry）の後に、最も内側の frame のまだ cell へ昇格していない
+        // 同じ名前の binding の 32 を戻す（判断役が選択（PR #607）、Q1=A）。昇格済みの binding は課金が cell へ
+        // 移っていて `bindings` に無く、cell の寿命のまま変えない。別の call frame の frame には触れない。
+        let depth = self.frames.len();
+        let mut replaced = false;
         if let Some(scope) = self.heap_scopes.last_mut() {
-            scope.bindings.push(slot);
+            if scope.call_depth == depth
+                && let Some(at) = scope.bindings.iter().position(|(n, _)| n == name)
+            {
+                scope.bindings.remove(at);
+                replaced = true;
+            }
+            scope.bindings.push((name.to_string(), slot));
+        }
+        if replaced {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
         }
         Ok(())
     }
@@ -2031,7 +2049,7 @@ impl Vm {
             if scope.call_depth != depth {
                 break;
             }
-            if let Some(at) = scope.bindings.iter().rposition(|&s| s == slot) {
+            if let Some(at) = scope.bindings.iter().rposition(|(_, s)| *s == slot) {
                 scope.bindings.remove(at);
                 self.budget
                     .release_heap(crate::budget::heap_size::CAPTURED_CELL);
