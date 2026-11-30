@@ -2881,6 +2881,8 @@ struct AuditCase {
     plan: Vec<tsumugi::ScriptedResponse>,
     /// audit drain queue の上限（`max_pending_bytes`）。`None` は既定。
     limit: Option<u64>,
+    /// 公開の `audit_slice_fuel`（audit-vm-slice-fuel-b2b の VSB2B-AT-04）。`None` は設定しない。
+    slice_fuel: Option<u64>,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -3001,7 +3003,11 @@ fn run_audited_case(
             ..AuditBudget::default()
         });
     }
-    // AVT-AT-14: 公開の build が監査 sink と VmExperimental の同時設定を通す。
+    if let Some(slice_fuel) = case.slice_fuel {
+        builder = builder.audit_slice_fuel(slice_fuel);
+    }
+    // AVT-AT-14: 公開の build が監査 sink と VmExperimental の同時設定を通す（VSB2B-AT-03 で
+    // `audit_slice_fuel` との同時設定も通す）。
     let engine = builder.build().expect("監査付きの engine");
     let capabilities = || {
         let mut builder = CapabilitySet::builder();
@@ -3230,6 +3236,53 @@ fn audit_case(
         import: false,
         plan,
         limit,
+        slice_fuel: None,
+    }
+}
+
+/// VSB2B-AT-04 の slice fuel のケースの source（名前, source, grant）。トップレベル・関数本体・式の operand・
+/// `map`・`filter`・`each` の callback・`join`・`contains`・`sort`（256 要素を超える List）・builtin 名の上書き・
+/// fs の host call（allow・deny）を含む。
+const SLICE_FUEL_SOURCES: &[(&str, &str, AuditGrant)] = &[
+    (
+        "top_fn_operand",
+        "fn f(n)\n    if n <= 0\n        return 0\n    end\n    return f(n - 1) + 1\nend\nlet i = 0\nwhile i < 3\n    i = i + f(2)\nend\nlet a = [f(1), 2] + [len([f(2)]) * 2]\n",
+        AuditGrant::None,
+    ),
+    (
+        "callbacks",
+        "let r = map([1, 2, 3], fn(x)\n    let y = x * 2\n    return y\nend)\nlet s = filter(r, fn(x)\n    return x > 2\nend)\neach(s, fn(x)\n    let z = x\nend)\nlet n = len(map(s, fn(x)\n    return x\nend)) + 1\n",
+        AuditGrant::None,
+    ),
+    (
+        "bulk",
+        "let xs = range(0, 600)\nlet s = join(sort(xs), \",\")\nlet c = contains(xs, 599) and contains(xs, 300)\nlet n = len(sort(xs)) + 1\n",
+        AuditGrant::None,
+    ),
+    (
+        "override",
+        "fn h(n)\n    return [n, n]\nend\nfn g(xs)\n    map(1, 2)\n    let a = len(2) + 1\n    let b = pop(h(1)) + 1\n    return len(pop(h(1))) + pop(join(xs, \",\"))\nend\nfn map(a, b)\n    return a\nend\nfn len(x)\n    return 3\nend\nfn pop(x)\n    return 4\nend\nlet r = g(range(0, 600))\n",
+        AuditGrant::None,
+    ),
+    (
+        "fs_allow",
+        "fn w(n)\n    write_file(\"@data/a.txt\", \"x\")\n    return n\nend\nlet i = 0\nwhile i < 2\n    i = i + w(1)\nend\nlet c = read_file(\"@data/a.txt\") + f\"{w(2)}\"\nlet r = map([1, 2], fn(x)\n    append_file(\"@data/a.txt\", \"y\")\n    return x\nend)\n",
+        AuditGrant::ReadWrite,
+    ),
+    ("fs_deny", AUDIT_CAUGHT_SOURCE, AuditGrant::None),
+];
+
+/// VSB2B-AT-04 の `audit_slice_fuel`（1 と数段階）。
+const SLICE_FUEL_STEPS: [u64; 4] = [1, 2, 7, 50];
+
+/// VSB2B-AT-04 の queue の上限（無し・0・1・64）。
+const SLICE_FUEL_QUEUE_LIMITS: [Option<u64>; 4] = [None, Some(0), Some(1), Some(64)];
+
+/// VSB2B-AT-04 のケース名。
+fn slice_fuel_case_name(name: &str, slice_fuel: u64, limit: Option<u64>) -> String {
+    match limit {
+        Some(limit) => format!("slice_{name}_{slice_fuel}_q{limit}"),
+        None => format!("slice_{name}_{slice_fuel}_qdefault"),
     }
 }
 
@@ -3350,6 +3403,23 @@ fn audit_cases() -> Vec<AuditCase> {
             }
         }
     }
+    // VSB2B-AT-04: 公開の `audit_slice_fuel` を設定したケース（audit-vm-slice-fuel-b2b）。
+    for &(name, source, grant) in SLICE_FUEL_SOURCES {
+        for slice_fuel in SLICE_FUEL_STEPS {
+            for limit in SLICE_FUEL_QUEUE_LIMITS {
+                cases.push(AuditCase {
+                    slice_fuel: Some(slice_fuel),
+                    ..audit_case(
+                        &slice_fuel_case_name(name, slice_fuel, limit),
+                        source,
+                        grant,
+                        Vec::new(),
+                        limit,
+                    )
+                });
+            }
+        }
+    }
     cases.push(AuditCase {
         import: true,
         ..audit_case(
@@ -3429,6 +3499,55 @@ fn avt_at_13_tiny_limit_case_yields_on_both_backends() {
     assert!(yields(&tree) >= 10, "tree の yield: {}", yields(&tree));
     assert_eq!(yields(&tree), yields(&vm));
     assert_eq!(tree.envelopes, vm.envelopes);
+}
+
+/// VSB2B-AT-04: `audit_slice_fuel` を設定した監査の軸のケースが揃い（gate は上の AVT-AT-15 が
+/// `KNOWN_DIFFS` にかける。`Axis::Audit` の項目は 0 件のまま）、公開の VM の監査付き実行でも slice fuel の
+/// yield でホストへ制御を返し（TM-005）、列が tree と一致する。
+#[test]
+fn vsb2b_at_04_slice_fuel_cases_yield_and_match_tree() {
+    assert!(KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit));
+    let cases: Vec<AuditCase> = audit_cases()
+        .into_iter()
+        .filter(|c| c.slice_fuel.is_some())
+        .collect();
+    assert_eq!(
+        cases.len(),
+        SLICE_FUEL_SOURCES.len() * SLICE_FUEL_STEPS.len() * SLICE_FUEL_QUEUE_LIMITS.len()
+    );
+    // slice fuel 1 で、queue の上限を設定しないケースは、どれも slice fuel の yield が tree・VM で同じ数だけ起きる。
+    let one: Vec<AuditCase> = cases
+        .into_iter()
+        .filter(|c| c.slice_fuel == Some(1) && c.limit.is_none())
+        .collect();
+    assert_eq!(one.len(), SLICE_FUEL_SOURCES.len());
+    let runs = with_stack(move || {
+        one.iter()
+            .map(|case| {
+                let clock = fake_clock();
+                (
+                    case.name.clone(),
+                    run_audited_case(case, tsumugi::Backend::TreeWalk, "tree-s", &clock),
+                    run_audited_case(case, tsumugi::Backend::VmExperimental, "vm-s", &clock),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let slice_yields = |run: &AuditRun| {
+        run.envelopes
+            .iter()
+            .filter(|e| e.contains("Yielded { reason: SliceFuelExhausted"))
+            .count()
+    };
+    for (name, tree, vm) in &runs {
+        assert!(
+            slice_yields(tree) > 0,
+            "{name}: tree の slice fuel の yield"
+        );
+        assert_eq!(slice_yields(tree), slice_yields(vm), "{name}");
+        assert_eq!(tree.envelopes, vm.envelopes, "{name}");
+        assert_eq!(tree.outcome, vm.outcome, "{name}");
+    }
 }
 
 /// `Yielded(AuditBackpressure)` の件数。

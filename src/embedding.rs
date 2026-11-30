@@ -249,15 +249,6 @@ pub enum ConfigError {
     },
     /// 実験 backend が許可されていない。
     ExperimentalBackendNotEnabled,
-    /// 監査 sink・`audit_slice_fuel`・`VmExperimental` backend を同時に設定した
-    /// （audit-vm-triple-c、決定記録 Q2=A（PR #556））。
-    ///
-    /// VM の監査付き実行は、builtin 名を上書きした呼び出しの式の yield 可能点が tree とずれうる（揃えて
-    /// 拒否を外すのは `audit-vm-slice-fuel-b2b`。`map`・`filter`・`each` の callback の中は
-    /// audit-vm-slice-fuel-b1、`join`・`contains`・`sort` の chunk 境界は audit-vm-slice-fuel-b2a で揃えた）。
-    /// 設定した slice の分割が VM で tree と違う位置になることを避けるため、この組み合わせは build 時に拒否する。sink の無い build では
-    /// `audit_slice_fuel` は効かないので拒否しない。
-    AuditSliceFuelWithExperimentalBackend,
     /// 空でない host function registry と `VmExperimental` backend を同時に設定した
     /// （vm-engine-run-route、決定記録 Q2=A）。
     ///
@@ -375,9 +366,9 @@ impl EngineBuilder {
     /// `Terminal`（各 terminal commit 点）を journal 経由で emission する。設定しなければ
     /// 監査は一切起きず、既存挙動と bit-identical（§1.1 の sink 必須は後続スライスへ延期）。
     ///
-    /// `VmExperimental` backend とも組み合わせられる（audit-vm-triple-c）。ただし
-    /// [`Self::audit_slice_fuel`] も同時に設定して [`Self::build`] すると
-    /// [`ConfigError::AuditSliceFuelWithExperimentalBackend`] を返す。
+    /// `VmExperimental` backend とも組み合わせられる（audit-vm-triple-c）。[`Self::audit_slice_fuel`] も
+    /// 同時に設定でき、VM の監査付き実行も tree と同じ位置で slice fuel の yield をする
+    /// （audit-vm-slice-fuel-a・b1・b2a・b2b）。
     pub fn audit_sink(mut self, sink: Arc<dyn crate::audit::AuditSink>) -> Self {
         self.config.audit_sink = Some(sink);
         self
@@ -389,6 +380,9 @@ impl EngineBuilder {
     /// （従来挙動・byte-for-byte 不変）。小さい値を設定すると監査付き実行が複数 slice に分かれ、
     /// 文/反復境界で実際の `Yielded(SliceFuelExhausted)` が起き、`Yielded`/`Resumed` 監査 event が
     /// Started と Terminal の間に流れる。sink 無し経路（`run_guarded`）はこの設定に影響されない。
+    /// `VmExperimental` backend でも、yield 可能点（文/反復境界・block の末尾・式 frame の入口と operand の
+    /// 境界・callback の中・`join`・`contains`・`sort` の chunk 境界、builtin 名を上書きした呼び出しを含む）は
+    /// tree と同じ位置になる（audit-vm-slice-fuel-a・b1・b2a・b2b）。
     pub fn audit_slice_fuel(mut self, slice_fuel: u64) -> Self {
         self.config.audit_slice_fuel = Some(slice_fuel);
         self
@@ -446,23 +440,13 @@ impl EngineBuilder {
     /// 設定を検証して [`Engine`] を build する。
     ///
     /// `VmExperimental` を選びつつ許可していない場合は
-    /// [`ConfigError::ExperimentalBackendNotEnabled`] を返す。監査 sink・`audit_slice_fuel`・
-    /// `VmExperimental` を同時に設定した場合は [`ConfigError::AuditSliceFuelWithExperimentalBackend`]
-    /// を返す（VM は slice fuel の境界で yield しないため）。空でない host function registry を `VmExperimental`
+    /// [`ConfigError::ExperimentalBackendNotEnabled`] を返す。空でない host function registry を `VmExperimental`
     /// と同時に設定した場合は [`ConfigError::HostFunctionsWithExperimentalBackend`] を返す（VM に
     /// host function の経路が無いため）。host function registry の validation は
     /// registry build 時に済んでいるため、ここでは再検証しない。
     pub fn build(self) -> Result<Engine, ConfigError> {
         if self.config.backend == Backend::VmExperimental && !self.allow_experimental_backend {
             return Err(ConfigError::ExperimentalBackendNotEnabled);
-        }
-        // audit-vm-triple-c（決定記録 Q2=A）: VM の監査付き実行は slice fuel の yield 可能点がまだ tree と
-        // 揃っていない（builtin 名の上書き。`audit-vm-slice-fuel-b2b`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
-        if self.config.audit_sink.is_some()
-            && self.config.audit_slice_fuel.is_some()
-            && self.config.backend == Backend::VmExperimental
-        {
-            return Err(ConfigError::AuditSliceFuelWithExperimentalBackend);
         }
         // vm-engine-run-route（決定記録 Q2=A）: VM には登録 host function を呼ぶ経路が無いので、
         // 空でない registry と VmExperimental の組み合わせを拒否する。
@@ -2853,7 +2837,8 @@ impl Engine {
     /// （audit-vm-triple-c）。driver はそのたびに buffer を配送して queue を 0 へ戻し、`Resumed` を
     /// 積んでから続きを回す（tree の `YieldedAuditQueue` と同じ順、§8 規則8）。terminal の後に
     /// buffer → accumulator に残る `BudgetCharged` の順で配送する（[`AuditDelivery::flush_events`]、
-    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b2b`）。yield の配送で
+    /// §8 規則3/7/9）。`audit_slice_fuel` の slice fuel の yield も tree と同じ位置で積む（audit-vm-slice-fuel-a・
+    /// b1・b2a・b2b）。yield の配送で
     /// 監査が失敗したら、実行の開始時点へ rollback して `withheld: Cancelled` の `Failed` を返す（tree の
     /// yield の途中の失敗と同じ）。terminal の後の配送の失敗は、実行の outcome を
     /// `terminal_outcome_from(&outcome, None)` で写した `withheld` を添える（tree と同じ規則）。
@@ -2885,9 +2870,8 @@ impl Engine {
         // Phase 6 R-1: host-call payload 構築へ注入 redaction policy を渡す（§9.1）。
         state.vm.set_redaction_policy(self.redaction_policy.clone());
         // slice fuel（audit-vm-slice-fuel-a）: tree の `install_execution_state` と同じ値（監査 sink が
-        // あるときだけ `audit_slice_fuel.unwrap_or(u64::MAX)`）を VM へ渡す。公開の build は
-        // `audit_slice_fuel` と `VmExperimental` の同時設定を拒否するので、公開 API からは u64::MAX
-        // だけが届く（`audit-vm-slice-fuel-b2b` で拒否を外す）。
+        // あるときだけ `audit_slice_fuel.unwrap_or(u64::MAX)`）を VM へ渡す（公開の build は
+        // `audit_slice_fuel` と `VmExperimental` の同時設定を通す。audit-vm-slice-fuel-b2b）。
         state
             .vm
             .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
@@ -4223,7 +4207,9 @@ mod tests {
 
     /// AVT-AT-14（audit-vm-triple-c）: 監査 sink + `VmExperimental` backend は build できる（VM の監査
     /// backpressure が入ったので、Phase 6 A-1 の拒否を外した）。監査 sink・`audit_slice_fuel`・
-    /// `VmExperimental` の同時設定だけを `AuditSliceFuelWithExperimentalBackend` で拒否する。
+    /// `VmExperimental` の同時設定も build できる（audit-vm-slice-fuel-b2b の VSB2B-AT-03 で拒否を外した。
+    /// その engine の `run_audited` が tree と一致することは `vsb2b_at_03_public_build_accepts_slice_fuel_with_vm`
+    /// が確かめる）。
     #[test]
     fn audit_sink_with_experimental_backend_builds() {
         let sink = Arc::new(crate::audit::InMemoryAuditSink::new());
@@ -4240,15 +4226,15 @@ mod tests {
             .build()
             .expect("audit_sink + VmExperimental は build できる");
         assert_eq!(engine.config().backend, Backend::VmExperimental);
-        // audit_slice_fuel も足すと拒否する。
-        let err = Engine::builder()
+        // audit_slice_fuel も足しても build できる（audit-vm-slice-fuel-b2b）。
+        let engine = Engine::builder()
             .config(config.clone())
             .allow_experimental_backend(true)
             .audit_sink(Arc::clone(&sink) as Arc<dyn crate::audit::AuditSink>)
             .audit_slice_fuel(10)
             .build()
-            .expect_err("audit_sink + audit_slice_fuel + VmExperimental は拒否される");
-        assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+            .expect("audit_sink + audit_slice_fuel + VmExperimental は build できる");
+        assert_eq!(engine.config().audit_slice_fuel, Some(10));
         // sink の無い audit_slice_fuel + VmExperimental は通る。
         Engine::builder()
             .config(config)
@@ -9746,8 +9732,9 @@ let y = 2
     mod audit_vm_slice_fuel_a_tests {
         use super::*;
 
-        /// crate 内の比較の入口（`#[cfg(test)]`）: 公開の build は監査 sink・`audit_slice_fuel`・
-        /// `VmExperimental` の同時設定を拒否するので、build の後に config へ直接 slice fuel を入れる。
+        /// crate 内の比較の入口（`#[cfg(test)]`）: build の後に config へ直接 slice fuel を入れ、強制 yield
+        /// フック（公開していない）も張れるようにする。公開の build の同じ設定は [`public_slice_side`]
+        /// （audit-vm-slice-fuel-b2b で拒否を外した）。
         fn slice_side(backend: Backend, slice_fuel: Option<u64>, forced: bool) -> Side {
             slice_side_full(backend, slice_fuel, forced, None, None)
         }
@@ -9764,6 +9751,55 @@ let y = 2
             side.ctx = ExecutionContext::new(&side.engine);
             side.ctx.set_force_yield_every_boundary(forced);
             side
+        }
+
+        /// 公開の `EngineBuilder::build` に監査 sink・`audit_slice_fuel` を設定した側（audit-vm-slice-fuel-b2b
+        /// の VSB2B-AT-03。`VmExperimental` でも build が通る）。
+        fn public_slice_side(backend: Backend, slice_fuel: u64) -> Side {
+            let sink = Arc::new(InMemoryAuditSink::new());
+            let read = Arc::clone(&sink);
+            let engine = Engine::builder()
+                .config(EngineConfig {
+                    backend,
+                    language_revision: LanguageRevision::CURRENT,
+                    audit_sink: None,
+                    audit_slice_fuel: None,
+                })
+                .allow_experimental_backend(true)
+                .audit_sink(sink as Arc<dyn AuditSink>)
+                .audit_slice_fuel(slice_fuel)
+                .build()
+                .expect("監査 sink・audit_slice_fuel・VmExperimental の公開の build が通る");
+            assert_eq!(engine.config().audit_slice_fuel, Some(slice_fuel));
+            let ctx = ExecutionContext::new(&engine);
+            let tag = match backend {
+                Backend::TreeWalk => "tree",
+                Backend::VmExperimental => "vm",
+            };
+            Side {
+                engine,
+                recorded: Box::new(move || read.snapshot()),
+                ctx,
+                dir: temp_dir(tag),
+            }
+        }
+
+        /// 公開の build の engine の `run_audited` が、同じ設定の tree の engine と同じ列と `AuditedOutcome` を
+        /// 返す（VSB2B-AT-03。AVT-AT-14・AVSF-AT-05・VSB1-AT-05・VSB2A-AT-04 の入口の拒否の test を直したもの）。
+        fn assert_public_slice_parity(label: &str, sources: &[&'static str], id: u128) {
+            for slice_fuel in [1, 3, 50] {
+                for (i, source) in sources.iter().enumerate() {
+                    let mut tree = public_slice_side(Backend::TreeWalk, slice_fuel);
+                    let mut vm = public_slice_side(Backend::VmExperimental, slice_fuel);
+                    assert_parity_on(
+                        &format!("{label} public slice {slice_fuel} case {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        id,
+                    );
+                }
+            }
         }
 
         fn count_slice_yields(envs: &[AuditEnvelope]) -> usize {
@@ -10104,21 +10140,12 @@ let y = 2
             }
         }
 
+        /// AVSF-AT-05 の入口（もとは公開の build の拒否を確かめた。audit-vm-slice-fuel-b2b の VSB2B-AT-03 で
+        /// 拒否を外したので、同じ設定の公開の build が通り、トップレベル・関数本体の source で tree と一致する
+        /// ことを確かめる形に直した）。
         #[test]
-        fn avsf_at_05_public_build_still_rejects_slice_fuel_with_vm() {
-            let err = Engine::builder()
-                .config(EngineConfig {
-                    backend: Backend::VmExperimental,
-                    language_revision: LanguageRevision::CURRENT,
-                    audit_sink: None,
-                    audit_slice_fuel: None,
-                })
-                .allow_experimental_backend(true)
-                .audit_sink(Arc::new(InMemoryAuditSink::new()))
-                .audit_slice_fuel(8)
-                .build()
-                .expect_err("拒否は残す");
-            assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+        fn avsf_at_05_public_build_accepts_slice_fuel_with_vm() {
+            assert_public_slice_parity("avsf-at-05", STATEMENT_SOURCES, 1801);
         }
 
         /// FIH-AT-03（vm-parity-for-iter-peak-heap）: slice fuel の yield を block の本体の途中で起こして resume
@@ -10704,22 +10731,12 @@ let y = 2
                 }
             }
 
-            /// VSB1-AT-05: 公開の build は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を拒否する。
+            /// VSB1-AT-05 の入口（もとは公開の build の拒否を確かめた。audit-vm-slice-fuel-b2b の VSB2B-AT-03 で
+            /// 拒否を外したので、同じ設定の公開の build が通り、callback を含む source で tree と一致することを
+            /// 確かめる形に直した）。
             #[test]
-            fn vsb1_at_05_public_build_still_rejects_slice_fuel_with_vm() {
-                let err = Engine::builder()
-                    .config(EngineConfig {
-                        backend: Backend::VmExperimental,
-                        language_revision: LanguageRevision::CURRENT,
-                        audit_sink: None,
-                        audit_slice_fuel: None,
-                    })
-                    .allow_experimental_backend(true)
-                    .audit_sink(Arc::new(InMemoryAuditSink::new()))
-                    .audit_slice_fuel(1)
-                    .build()
-                    .expect_err("拒否は残す");
-                assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+            fn vsb1_at_05_public_build_accepts_slice_fuel_with_vm() {
+                assert_public_slice_parity("vsb1-at-05", CALLBACK_SOURCES, 1802);
             }
         }
 
@@ -11056,11 +11073,125 @@ let y = 2
                 }
             }
 
-            /// VSB2A-AT-04: 公開の build は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を今までどおり
-            /// 拒否する（拒否の撤去は audit-vm-slice-fuel-b2b）。
+            /// VSB2A-AT-04 の入口（もとは公開の build の拒否を確かめた。audit-vm-slice-fuel-b2b の VSB2B-AT-03 で
+            /// 拒否を外したので、同じ設定の公開の build が通り、bulk builtin を含む source で tree と一致する
+            /// ことを確かめる形に直した）。
             #[test]
-            fn vsb2a_at_04_public_build_still_rejects_slice_fuel_with_vm() {
-                let err = Engine::builder()
+            fn vsb2a_at_04_public_build_accepts_slice_fuel_with_vm() {
+                assert_public_slice_parity("vsb2a-at-04", BULK_SOURCES, 1803);
+            }
+        }
+
+        /// audit-vm-slice-fuel-b2b（VSB2B-AT-01・03）: builtin 名を上書きした呼び出しの式の yield 可能点を
+        /// 経路の条件で tree に合わせたものを、tree と比べる。
+        mod audit_vm_slice_fuel_b2b_tests {
+            use super::*;
+
+            /// builtin 名（`len`・`pop`・`push`・`map`・`each`・`filter`・`join`・`sort`・`contains`）を、使う関数の
+            /// 本体より後で global に宣言したユーザー関数で上書きした呼び出し。引数が識別子 1 個だけの形と
+            /// 共有の形、文の値（e1 の形を含む）・式の operand・引数に呼び出しを含む形・入れ子（外側だけ・内側
+            /// だけ・両方）を含む。同じ関数を上書きの前と後で呼ぶもの（builtin 経路と user 経路の両方を通る）と、
+            /// 大域に関数でない値を束縛した名前の error の経路を含む。
+            pub(super) const OVERRIDE_SOURCES: &[&str] = &[
+                // 設計時点の測定で一致しなかった 3 つ
+                "fn g()\n  return len(2) + 1\nend\nfn len(x)\n  return 7\nend\nlet a = g()\n",
+                "fn g()\n  map(1, 2)\nend\nfn map(a, b)\n  return a\nend\ng()\nlet z = 1\n",
+                "fn h(n)\n  return [n]\nend\nfn g()\n  return pop(h(1)) + 1\nend\nfn pop(x)\n  return 5\nend\nlet a = g()\n",
+                // 上書きの前と後で同じ関数を呼ぶ（前は builtin 経路、後は user 経路）
+                "fn g()\n  return len([1, 2]) + 1\nend\nlet a = g()\nfn len(x)\n  return 7\nend\nlet b = g()\n",
+                "fn g(xs)\n  map(xs, fn(x)\n    return x\n  end)\n  return 1\nend\nlet a = g([1, 2])\nfn map(a, b)\n  return a\nend\nlet b = g([1, 2])\n",
+                // 入れ子（外側だけ・内側だけ・両方を上書き）
+                "fn h(n)\n  return [n, n]\nend\nfn g()\n  return len(pop(h(1))) + 1\nend\nfn len(x)\n  return 3\nend\nlet a = g()\n",
+                "fn h(n)\n  return [[n], [n]]\nend\nfn g()\n  return len(pop(h(1))) + 1\nend\nfn pop(x)\n  return [x]\nend\nlet a = g()\n",
+                "fn h(n)\n  return [n]\nend\nfn g()\n  return len(pop(h(1))) + 1\nend\nfn pop(x)\n  return x\nend\nfn len(x)\n  return 9\nend\nlet a = g()\n",
+                "fn g(xs)\n  return pop(join(xs, \",\"))\nend\nfn pop(x)\n  return x\nend\nlet a = g(range(0, 600))\n",
+                "fn g(xs)\n  return pop(join(xs, \",\"))\nend\nlet a = 0\ntry\n  a = g(range(0, 600))\ncatch e\n  a = 1\nend\n",
+                // 引数が識別子 1 個だけの形（local の `len(xs)`・`pop(xs)`）
+                "fn g()\n  let xs = [1, 2, 3]\n  let a = pop(xs)\n  return len(xs) + pop(xs)\nend\nfn pop(x)\n  return 1\nend\nfn len(x)\n  return 2\nend\nlet r = g()\n",
+                "fn g()\n  let xs = [1, 2, 3]\n  let a = pop(xs)\n  return len(xs) + pop(xs)\nend\nlet r = g()\n",
+                // push（第 2 引数だけ共有する形）
+                "fn h(n)\n  return n\nend\nfn g()\n  let xs = [1]\n  push(xs, h(2))\n  let a = push(xs, 3)\n  return [push(xs, 4), 5]\nend\nfn push(a, b)\n  return b\nend\nlet r = g()\n",
+                "fn h(n)\n  return n\nend\nfn g()\n  let xs = [1]\n  push(xs, h(2))\n  return [push(xs, 4), len(xs)]\nend\nlet r = g()\nfn push(a, b)\n  return b\nend\nlet s = g()\n",
+                "let ys = [1]\nfn g()\n  return [push(ys, 4), push(ys, len(ys))]\nend\nlet r = g()\nfn push(a, b)\n  return b\nend\nlet s = g()\n",
+                // callback・bulk builtin の名前の上書き（文の値の e1 の形・operand・引数に呼び出しを含む形）
+                "fn g(xs)\n  each(xs, 4)\n  filter(xs, 3)\n  let a = sort(xs)\n  let b = contains(xs, 1)\n  let c = [join(xs, 1), sort(xs), map(xs, 2)]\n  return len(filter(xs, sort(xs))) + 1\nend\nfn each(a, b)\n  return b\nend\nfn filter(a, b)\n  return [b]\nend\nfn sort(x)\n  return [1]\nend\nfn contains(a, b)\n  return true\nend\nfn join(a, b)\n  return \"j\"\nend\nfn map(a, b)\n  return a\nend\nlet r = g(range(0, 600))\n",
+                "fn g(xs)\n  each(xs, fn(x)\n    let y = x\n  end)\n  let a = sort(xs)\n  let b = contains(xs, 599)\n  let c = [join(xs, \",\"), sort(xs)]\n  return len(filter(xs, fn(x)\n    return x > 1\n  end)) + 1\nend\nlet r = g(range(0, 600))\n",
+                // 引数に呼び出しを含む len（両経路で判定が同じ）と、上書き
+                "fn h(n)\n  return [n]\nend\nfn g()\n  return len(h(1)) + len(h(2))\nend\nlet a = g()\nfn len(x)\n  return 4\nend\nlet b = g()\n",
+                // 大域に関数でない値を束縛した名前の呼び出し（error の経路）
+                "fn g()\n  return len(2) + 1\nend\nlet len = 3\nlet a = g()\n",
+                "fn g()\n  return pop(len(2)) + 1\nend\nlet len = 3\nlet a = 0\ntry\n  a = g()\ncatch e\n  a = 2\nend\n",
+                // トップレベル（上書きの前の builtin 経路の error と、後の user 経路）
+                "let a = 0\ntry\n  a = len(2) + 1\ncatch e\n  a = 1\nend\nfn len(x)\n  return 7\nend\nlet b = len(2) + 1\nlet c = [len(3), pop(4)]\nfn pop(x)\n  return x\nend\nlet d = pop(len(1)) + 1\n",
+            ];
+
+            /// VSB2B-AT-01: 上書きした呼び出しの位置で、強制 yield フックと実際の slice fuel の列と
+            /// `AuditedOutcome` が tree と一致する。
+            #[test]
+            fn vsb2b_at_01_overridden_builtin_calls_match_tree() {
+                for (i, source) in OVERRIDE_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, None, true);
+                    let mut vm = slice_side(Backend::VmExperimental, None, true);
+                    let (envs, _) = assert_parity_on(
+                        &format!("vsb2b forced {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1701,
+                    );
+                    assert!(count_slice_yields(&envs) > 0, "case {i}: 強制 yield が出る");
+                }
+                for slice_fuel in [1, 2, 3, 7, 50] {
+                    for (i, source) in OVERRIDE_SOURCES.iter().enumerate() {
+                        let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                        let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                        assert_parity_on(
+                            &format!("vsb2b slice {slice_fuel} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, Grant::None),
+                            1702,
+                        );
+                    }
+                }
+            }
+
+            /// VSB2B-AT-05（非破壊）: `audit_slice_fuel` を設定しない VM の監査付き実行は、上書きを含む source でも
+            /// slice fuel の yield を出さず、列と `AuditedOutcome` が tree と一致する（経路の条件は slice fuel・
+            /// 強制 yield フックの無い実行の event 列を変えない）。tree・sink の無い VM の出力・fuel・error と
+            /// `tests/` の既存の期待値が変わらないことは `cargo test` の全体と `git diff` で確かめる。
+            #[test]
+            fn vsb2b_at_05_no_slice_fuel_run_is_unchanged() {
+                for (i, source) in OVERRIDE_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, None, false);
+                    let mut vm = slice_side(Backend::VmExperimental, None, false);
+                    let (envs, _) = assert_parity_on(
+                        &format!("vsb2b no slice {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1703,
+                    );
+                    assert_eq!(count_slice_yields(&envs), 0, "case {i}");
+                }
+            }
+
+            /// VSB2B-AT-03: 監査 sink・`audit_slice_fuel`・`VmExperimental` を同時に設定した公開の build が通り、
+            /// `run_audited` がトップレベル・関数本体・callback・bulk builtin・上書きを含む source で、tree の同じ
+            /// 設定の engine と同じ列と `AuditedOutcome` を返す。sink の無い build は今までどおり通る。
+            #[test]
+            fn vsb2b_at_03_public_build_accepts_slice_fuel_with_vm() {
+                const MIXED_SOURCES: &[&str] = &[
+                    "let i = 0\nwhile i < 3\n  i = i + 1\nend\n",
+                    "fn f(n)\n  if n <= 0\n    return 0\n  end\n  return f(n - 1) + 1\nend\nlet a = f(3)\n",
+                    "let r = map([1, 2, 3], fn(x)\n  return x + 1\nend)\nlet s = filter(r, fn(x)\n  return x > 2\nend)\n",
+                    "let xs = range(0, 600)\nlet s = join(sort(xs), \",\")\nlet c = contains(xs, 599)\n",
+                    "fn g()\n  return len(2) + 1\nend\nfn len(x)\n  return 7\nend\nlet a = g()\n",
+                ];
+                assert_public_slice_parity("vsb2b-at-03", MIXED_SOURCES, 1804);
+                assert_public_slice_parity("vsb2b-at-03 override", OVERRIDE_SOURCES, 1805);
+                // sink の無い audit_slice_fuel + VmExperimental の build も通る（今までどおり）。
+                Engine::builder()
                     .config(EngineConfig {
                         backend: Backend::VmExperimental,
                         language_revision: LanguageRevision::CURRENT,
@@ -11068,11 +11199,9 @@ let y = 2
                         audit_slice_fuel: None,
                     })
                     .allow_experimental_backend(true)
-                    .audit_sink(Arc::new(InMemoryAuditSink::new()))
                     .audit_slice_fuel(1)
                     .build()
-                    .expect_err("拒否は残す");
-                assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+                    .expect("sink の無い build は通る");
             }
         }
     }

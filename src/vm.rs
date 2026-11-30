@@ -986,7 +986,11 @@ impl Vm {
         };
         while index < points.len() {
             let point = &points[index];
-            if !point.effective(self.arrival) {
+            // 経路の条件を持つ要素は、条件の名前ごとに大域の束縛の有無を引き、すべて成り立つときだけ
+            // 判定する（audit-vm-slice-fuel-b2b）。
+            if !point.effective(self.arrival)
+                || !chunk.route_cond_holds(point.cond, |name| self.globals.contains_key(name))
+            {
                 index += 1;
                 continue;
             }
@@ -1717,10 +1721,11 @@ impl Vm {
         }
         // dispatch の前に ip を 1 つ進めているので、`CallBuiltin` の ip はその 1 つ前。
         self.frames.last().is_some_and(|frame| {
-            frame
-                .ip
-                .checked_sub(1)
-                .is_some_and(|ip| frame.chunk.is_bulk_yield_call(ip))
+            frame.ip.checked_sub(1).is_some_and(|ip| {
+                frame
+                    .chunk
+                    .is_bulk_yield_call(ip, |name| self.globals.contains_key(name))
+            })
         })
     }
 
@@ -5651,8 +5656,14 @@ mod vsb2a_bulk_state_tests {
     }
 
     /// 印を置いた `CallBuiltin` の数（root の chunk と関数の chunk の合計）。
+    /// 経路の条件を持つ印（builtin 名を大域の束縛が上書きしたときだけ効く印。audit-vm-slice-fuel-b2b）は
+    /// 数えない。
     fn bulk_marks(chunk: &Chunk) -> usize {
-        chunk.bulk_yield_calls.len()
+        chunk
+            .bulk_yield_calls
+            .iter()
+            .filter(|call| call.cond.is_none())
+            .count()
             + chunk
                 .prototypes
                 .iter()
@@ -5750,6 +5761,313 @@ mod vsb2a_bulk_state_tests {
         )
         .expect("捕まえる");
         assert!(vm.bulk_call.is_none());
+    }
+}
+
+/// audit-vm-slice-fuel-b2b: 経路の条件の表と、条件を持つ判定点の有界性・課金（VSB2B-AT-02）。
+#[cfg(test)]
+mod vsb2b_route_cond_tests {
+    use super::*;
+    use crate::chunk::{BulkYieldCall, RouteCond, YieldPointKind};
+    use crate::compiler::{Compiler, LimitedCompileError};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn parse(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗")
+    }
+
+    fn compile(source: &str) -> VerifiedChunk {
+        Compiler::new()
+            .compile_repl_line(&parse(source))
+            .expect("compile")
+    }
+
+    /// root と全 prototype の chunk。
+    fn chunks(chunk: &Chunk) -> Vec<&Chunk> {
+        let mut out = vec![chunk];
+        for proto in &chunk.prototypes {
+            out.extend(chunks(&proto.chunk));
+        }
+        out
+    }
+
+    fn conditioned(chunk: &Chunk) -> usize {
+        chunk
+            .yield_points
+            .iter()
+            .filter(|p| p.cond.is_some())
+            .count()
+            + chunk
+                .bulk_yield_calls
+                .iter()
+                .filter(|c| c.cond.is_some())
+                .count()
+    }
+
+    fn route_jumps(chunk: &Chunk) -> usize {
+        chunk
+            .code
+            .iter()
+            .filter(|op| matches!(op, OpCode::JumpIfGlobalDefined(..)))
+            .count()
+    }
+
+    /// 経路の判定が違う呼び出し（式の operand の位置の `pop`・`len`）を `d` 段入れ子にした source。共有の形
+    /// （`pop(pop(...))`）と、引数が識別子 1 個だけの形（`pop(ys)`・`len(ys)`）と bulk builtin を含む。
+    fn nested_routes(d: usize) -> String {
+        let mut body = String::from("join(ys, \",\")");
+        for _ in 0..d {
+            body = format!("pop({body})");
+        }
+        format!(
+            "fn g(xs)\n  let ys = xs\n  return [{body}, pop(ys)] + len(ys)\nend\nfn h(xs)\n  return [len(pop(ys2(xs)))]\nend\n"
+        )
+    }
+
+    /// chunk 木の課金値を §5.1 の今の式で数える（条件を持つ判定点も「判定点の要素数」の項に入り、
+    /// 条件の表は入らない）。
+    fn expected_chunk_bytes(chunk: &Chunk) -> u64 {
+        chunks(chunk)
+            .into_iter()
+            .map(|c| {
+                crate::budget::heap_size::bytecode_chunk(
+                    c.code.len() as u64,
+                    c.constants.len() as u64,
+                    c.yield_points.len() as u64,
+                    c.yield_jump_source_count() as u64,
+                )
+            })
+            .sum()
+    }
+
+    /// VSB2B-AT-02 (1): 経路の判定が両方で同じ呼び出しだけの source では、条件を持つ要素と条件の表が
+    /// 無く、代表の source の要素の列は条件の導入前と同じである。
+    #[test]
+    fn vsb2b_at_02_same_route_decision_has_no_conditions() {
+        let sources = [
+            // 上書きしない形（ユーザー関数・builtin 名でない呼び出し）
+            "fn f(n)\n  return n\nend\nlet a = f(1) + f(2)\n",
+            // 使う位置より前に宣言した形（静的な束縛）
+            "fn g(len)\n  return len(1) + 1\nend\nfn k()\n  let pop = fn(x)\n    return x\n  end\n  return pop(1) + 1\nend\n",
+            // 引数が呼び出しを含む `len` など（両経路で式 frame）
+            "fn h(n)\n  return [n]\nend\nlet a = len(h(1)) + 1\nlet b = sort(h(2))\n",
+            // 文の値の e1 の形でない callback・bulk builtin（両経路で式 frame）
+            "fn h(n)\n  return [n]\nend\nlet a = join(h(1), \",\")\n",
+        ];
+        for source in sources {
+            let chunk = compile(source);
+            for c in chunks(chunk.chunk()) {
+                assert_eq!(conditioned(c), 0, "{source}");
+                assert!(c.route_conds.is_empty(), "{source}");
+            }
+        }
+        // 代表の source の要素の列（ip・種類・到着）を固定値と比べる（条件の導入前の lowering と同じ）。
+        let chunk = compile("fn h(n)\n  return [n]\nend\nlet a = len(h(1)) + 1\n");
+        let points: Vec<String> = chunk
+            .chunk()
+            .yield_points
+            .iter()
+            .map(|p| format!("{}:{:?}:{:?}", p.ip, p.kind, p.arrival))
+            .collect();
+        assert_eq!(
+            points.join(" "),
+            "0:Statement:Any 3:Statement:Any 4:ExprEntry:Any 5:ExprEntry:Any 14:ExprEntry:Any \
+             21:Operand:Counted { fallthrough: true, sources: [], exception: false } \
+             22:Operand:Counted { fallthrough: true, sources: [], exception: false } \
+             26:Operand:Counted { fallthrough: true, sources: [24], exception: false } \
+             28:Operand:Counted { fallthrough: true, sources: [], exception: false } \
+             32:BlockEnd:Any"
+        );
+    }
+
+    /// 1 つの chunk の要素の列（ip・種類・到着）。
+    fn point_list(chunk: &Chunk) -> String {
+        chunk
+            .yield_points
+            .iter()
+            .map(|p| format!("{}:{:?}:{:?}", p.ip, p.kind, p.arrival))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// chunk 木の課金値（`charge_chunk_tree` の実測）。
+    fn charged_bytes(chunk: VerifiedChunk) -> u64 {
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        let before = vm.budget_usage().live_heap_bytes;
+        let root = Rc::new(chunk.into_inner());
+        let tokens = vm.charge_chunk_tree(&root).expect("課金");
+        let charged = vm.budget_usage().live_heap_bytes - before;
+        drop(tokens);
+        charged
+    }
+
+    /// VSB2B-AT-02 (1) の例外（判断役が選択（PR #609）、Q1=A）: 上書きしない共有の形の
+    /// `push(識別子, 呼び出しを含む式)` は、条件を持つ要素が 0 件のまま、push の user 経路の第 1 引数の後の
+    /// `Operand` が導入前より 1 つだけ増え（user 経路だけの命令列の末尾。builtin 経路から `Jump` で来た到着では
+    /// 効かない）、VM の chunk の heap の課金値が 16 増える。`push(識別子, 呼び出しを含まない式)` は変わらない。
+    #[test]
+    fn vsb2b_at_02_push_user_path_operand_is_the_only_exception() {
+        const OPERAND: &str =
+            "Operand:Counted { fallthrough: true, sources: [], exception: false }";
+        // (source, 調べる chunk の名前, 導入前の列, 導入後の列, 導入前の課金値, 導入後の課金値)。導入前の値は
+        // main `9469a8c` で compile して測ったもの。
+        let cases: [(&str, &str, String, String, u64, u64); 4] = [
+            (
+                "fn h(n)\n  return n\nend\nlet xs = [1]\npush(xs, h(2))\n",
+                "<main>",
+                format!(
+                    "0:Statement:Any 3:Statement:Any 11:Statement:Any 12:ExprEntry:Any 26:ExprEntry:Any \
+                     33:{OPERAND} 34:{OPERAND} 39:BlockEnd:Any"
+                ),
+                format!(
+                    "0:Statement:Any 3:Statement:Any 11:Statement:Any 12:ExprEntry:Any 26:{OPERAND} \
+                     26:ExprEntry:Any 33:{OPERAND} 34:{OPERAND} 39:BlockEnd:Any"
+                ),
+                1184,
+                1200,
+            ),
+            (
+                "fn h(n)\n  return n\nend\nfn g()\n  let xs = [1]\n  push(xs, h(2))\nend\n",
+                "g",
+                format!(
+                    "0:Statement:Any 7:Statement:Any 8:ExprEntry:Any 22:ExprEntry:Any 29:{OPERAND} \
+                     30:{OPERAND} 35:BlockEnd:Any"
+                ),
+                format!(
+                    "0:Statement:Any 7:Statement:Any 8:ExprEntry:Any 22:{OPERAND} 22:ExprEntry:Any \
+                     29:{OPERAND} 30:{OPERAND} 35:BlockEnd:Any"
+                ),
+                1376,
+                1392,
+            ),
+            (
+                "let xs = [1]\npush(xs, 1)\n",
+                "<main>",
+                "0:Statement:Any 8:Statement:Any 30:BlockEnd:Any".to_string(),
+                "0:Statement:Any 8:Statement:Any 30:BlockEnd:Any".to_string(),
+                736,
+                736,
+            ),
+            (
+                "fn g()\n  let xs = [1]\n  push(xs, 1)\nend\n",
+                "g",
+                "0:Statement:Any 7:Statement:Any 29:BlockEnd:Any".to_string(),
+                "0:Statement:Any 7:Statement:Any 29:BlockEnd:Any".to_string(),
+                928,
+                928,
+            ),
+        ];
+        for (source, name, before, after, before_bytes, after_bytes) in cases {
+            let chunk = compile(source);
+            for c in chunks(chunk.chunk()) {
+                assert_eq!(conditioned(c), 0, "{source}");
+                assert!(c.route_conds.is_empty(), "{source}");
+            }
+            let target = chunks(chunk.chunk())
+                .into_iter()
+                .find(|c| c.name == name)
+                .expect("chunk");
+            assert_eq!(point_list(target), after, "{source}");
+            // 導入前の列との差は push の user 経路の `Operand` 1 つだけ（その要素を除くと導入前の列になる）。
+            let changed = before != after;
+            if changed {
+                let removed: Vec<String> = target
+                    .yield_points
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        let next_same_ip =
+                            target.yield_points.get(i + 1).is_some_and(|q| q.ip == p.ip);
+                        // 増えたのは、同じ ip の `ExprEntry`（共有の引数の入口）の直前の `Operand`。
+                        (!(p.kind == YieldPointKind::Operand && next_same_ip))
+                            .then(|| format!("{}:{:?}:{:?}", p.ip, p.kind, p.arrival))
+                    })
+                    .collect();
+                assert_eq!(removed.join(" "), before, "{source}");
+                assert_eq!(removed.len() + 1, target.yield_points.len(), "{source}");
+            }
+            assert_eq!(charged_bytes(chunk), after_bytes, "{source}");
+            assert_eq!(
+                after_bytes - before_bytes,
+                if changed { 16 } else { 0 },
+                "{source}"
+            );
+        }
+    }
+
+    /// VSB2B-AT-02 (2): 経路の判定が違う呼び出しを `d` 段入れ子にしても、各 chunk の条件の表の要素の数は
+    /// 2 × `JumpIfGlobalDefined` の数以下で、chunk の heap の課金値は §5.1 の今の式どおりになる。
+    #[test]
+    fn vsb2b_at_02_route_cond_table_is_bounded_and_charged_by_formula() {
+        // 表の要素と印は固定長（`Copy`）。
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<RouteCond>();
+        assert_copy::<BulkYieldCall>();
+        for d in [1usize, 8, 64] {
+            let chunk = compile(&nested_routes(d));
+            let mut total_conditioned = 0;
+            for c in chunks(chunk.chunk()) {
+                let jumps = route_jumps(c);
+                assert!(
+                    c.route_conds.len() <= 2 * jumps,
+                    "d = {d}: 表 {} ≤ 2 × {jumps}",
+                    c.route_conds.len()
+                );
+                for (index, entry) in c.route_conds.iter().enumerate() {
+                    assert!(
+                        matches!(
+                            c.code.get(entry.jump_ip),
+                            Some(OpCode::JumpIfGlobalDefined(..))
+                        ),
+                        "d = {d}: 条件 {index} の ip は経路を分ける命令"
+                    );
+                    assert!(entry.outer.is_none_or(|outer| (outer as usize) < index));
+                }
+                total_conditioned += conditioned(c);
+            }
+            assert!(total_conditioned >= d, "d = {d}: 条件を持つ要素がある");
+            let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+            let expected = expected_chunk_bytes(chunk.chunk());
+            let before = vm.budget_usage().live_heap_bytes;
+            let root = Rc::new(chunk.into_inner());
+            let tokens = vm.charge_chunk_tree(&root).expect("課金");
+            assert_eq!(
+                vm.budget_usage().live_heap_bytes - before,
+                expected,
+                "d = {d}"
+            );
+            drop(tokens);
+        }
+    }
+
+    /// VSB2B-AT-02 (3): 小さな上限では、条件を持つ要素も compile の途中の上限に数えて止まる。
+    #[test]
+    fn vsb2b_at_02_conditioned_points_count_toward_compile_limit() {
+        let source = nested_routes(32);
+        let chunk = compile(&source);
+        let (mut total, mut unconditioned) = (0u64, 0u64);
+        for c in chunks(chunk.chunk()) {
+            for p in &c.yield_points {
+                total += p.units();
+                if p.cond.is_none() {
+                    unconditioned += p.units();
+                }
+            }
+        }
+        assert!(unconditioned < total, "条件を持つ要素がある");
+        // 条件を持たない要素だけなら収まる上限で、条件を持つ要素を数えると超える。
+        let limit = total - 1;
+        assert!(limit >= unconditioned);
+        let mut compiler = Compiler::new();
+        let (result, used) = compiler.compile_repl_line_limited_for_test(&parse(&source), limit);
+        match result {
+            Err(LimitedCompileError::SideTableExceeded { units }) => assert!(units > limit),
+            other => panic!("上限で止まる: {other:?}"),
+        }
+        assert!(used <= limit);
     }
 }
 

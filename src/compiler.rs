@@ -97,6 +97,13 @@ pub struct Compiler {
     /// 次に compile する式が tree の式 frame で段階評価される式か（audit-vm-slice-fuel-a）。
     /// [`Self::compile_expr`] が入口で取り出し、その式の入口と operand の末尾を yield 可能点にする。
     frame_next: bool,
+    /// [`Self::frame_next`] を、次に compile する式が静的な束縛を持たない builtin 名の呼び出しで、
+    /// user 経路（その名前の大域の束縛があるとき）を通るとして判定した値（audit-vm-slice-fuel-b2b）。
+    /// builtin 名の呼び出しでない式では使わない。
+    frame_next_user: bool,
+    /// 今 compile している命令列の経路の条件の番号（[`crate::chunk::Chunk::route_conds`]。
+    /// audit-vm-slice-fuel-b2b）。積む yield 可能点と印はこの番号を持つ。
+    route_cond: Option<u32>,
     /// compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
     /// [`Self::compile_limited`]・[`Self::compile_repl_line_limited`] だけが張り、子の compiler
     /// （関数本体・lambda）と共有して 1 回の compile の全 chunk の合計で数える。
@@ -143,6 +150,8 @@ impl Compiler {
             enclosing_upvalues: None,
             max_locals: 0,
             frame_next: false,
+            frame_next_user: false,
+            route_cond: None,
             side_table_budget: None,
         }
     }
@@ -162,6 +171,8 @@ impl Compiler {
             enclosing_upvalues: Some(enclosing_upvalues),
             max_locals: 0,
             frame_next: false,
+            frame_next_user: false,
+            route_cond: None,
             side_table_budget: None,
         }
     }
@@ -212,7 +223,13 @@ impl Compiler {
 
     /// side table に yield 可能点を 1 つ積む（audit-vm-slice-fuel-a）。上限つきの compile では、積む前に
     /// 合計を上限と比べ、超えるなら積まずに止める。
-    fn push_yield_point(&mut self, point: crate::chunk::YieldPoint) -> Result<(), TsumugiError> {
+    fn push_yield_point(
+        &mut self,
+        mut point: crate::chunk::YieldPoint,
+    ) -> Result<(), TsumugiError> {
+        if point.cond.is_none() {
+            point.cond = self.route_cond;
+        }
         if let Some(budget) = &self.side_table_budget {
             let next = budget.used.get().saturating_add(point.units());
             if next > budget.limit {
@@ -903,16 +920,64 @@ impl Compiler {
         // tree の式 frame で段階評価される式なら、入口（その式の `Charge(Expression)` の前）を
         // yield 可能点にする（audit-vm-slice-fuel-a の `ExprEntry`）。
         let framed = std::mem::take(&mut self.frame_next);
-        if framed {
-            self.mark_yield_point(YieldPointKind::ExprEntry)?;
+        let framed_user = std::mem::take(&mut self.frame_next_user);
+        // 静的な束縛を持たない builtin 名の呼び出しで、builtin 経路と user 経路の判定が違うなら、判定が
+        // 真の経路の条件を作り、入口をその条件つきで積む（audit-vm-slice-fuel-b2b の (5)）。条件の
+        // `jump_ip` は、経路を分ける `JumpIfGlobalDefined` を出したときに埋める。
+        let routed = self.is_routed_builtin_call(expr, line);
+        let route = if routed && framed != framed_user {
+            let index = u32::try_from(self.chunk.route_conds.len()).map_err(|_| {
+                TsumugiError::internal(line, "経路の条件の表の要素の数が上限を超えました")
+            })?;
+            self.chunk.route_conds.push(crate::chunk::RouteCond {
+                jump_ip: usize::MAX,
+                user: framed_user,
+                outer: self.route_cond,
+            });
+            Some(index)
+        } else {
+            None
+        };
+        if framed || (routed && framed_user) {
+            let mut point = self
+                .chunk
+                .yield_point_here(YieldPointKind::ExprEntry, YieldArrival::Any);
+            point.cond = route.or(self.route_cond);
+            self.push_yield_point(point)?;
         }
-        self.compile_expr_body(expr, line, framed)
+        let framed_user = if routed { framed_user } else { framed };
+        self.compile_expr_body(expr, line, framed, framed_user, route)
+    }
+
+    /// 静的な束縛を持たない builtin 名（`print` を除く）の呼び出しか。実行時の大域の束縛の有無で
+    /// builtin 経路と user 経路に分かれる（audit-vm-slice-fuel-b2b）。
+    fn is_routed_builtin_call(&mut self, expr: &Expr, line: usize) -> bool {
+        match expr {
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Ident(name) if name != "print" && is_builtin(name) => {
+                    !self.has_static_binding(name, line)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `route` の条件の `JumpIfGlobalDefined` の ip を埋める（audit-vm-slice-fuel-b2b）。
+    fn fill_route_jump(&mut self, route: Option<u32>, jump_ip: usize) {
+        if let Some(index) = route
+            && let Some(entry) = self.chunk.route_conds.get_mut(index as usize)
+        {
+            entry.jump_ip = jump_ip;
+        }
     }
 
     /// 式 frame の根の式として compile する（tree の `exec_driver_call_stmt`・`exec_driver_slot_stmt`
     /// が根の式 frame を積む式。audit-vm-slice-fuel-a）。
     fn compile_slot_expr(&mut self, expr: &Expr, line: usize) -> Result<(), TsumugiError> {
         self.frame_next = self.needs_expr_frame(expr);
+        // user 経路では呼び出しは常に式 frame を要する（tree の `needs_expr_frame`）。
+        self.frame_next_user = true;
         self.compile_expr(expr, line)
     }
 
@@ -926,6 +991,12 @@ impl Compiler {
                 if !crate::ast::contains_call(callee) && !args.iter().any(crate::ast::contains_call)
         ) && !self.is_frame_only_builtin_call(expr, line);
         self.frame_next = !e1_shape && self.needs_expr_frame(expr);
+        // user 経路（builtin 名を大域の束縛が上書き）では e1 の形だけが式 frame にならない。
+        self.frame_next_user = !matches!(
+            expr,
+            Expr::Call { callee, args }
+                if !crate::ast::contains_call(callee) && !args.iter().any(crate::ast::contains_call)
+        );
         self.compile_expr(expr, line)
     }
 
@@ -939,6 +1010,7 @@ impl Compiler {
     ) -> Result<(), TsumugiError> {
         let start = self.chunk.len();
         self.frame_next = framed && self.needs_expr_frame(child);
+        self.frame_next_user = framed;
         self.compile_expr(child, line)?;
         if framed {
             self.mark_counted(YieldPointKind::Operand, start, true, false)?;
@@ -970,7 +1042,9 @@ impl Compiler {
 
     /// tree の `Evaluator::needs_expr_frame` を compile 時に写したもの（audit-vm-slice-fuel-a）。
     /// 識別子 callee の束縛は静的な束縛（local・upvalue）で判定し、静的な束縛を持たない builtin 名は
-    /// builtin として、それ以外の名前はユーザー関数として扱う。
+    /// builtin として、それ以外の名前はユーザー関数として扱う。静的な束縛を持たない builtin 名の呼び出しの
+    /// user 経路（大域の束縛が上書きしたとき）の判定は、呼び出し元が [`Self::frame_next_user`] に別に置き、
+    /// 判定が経路で違えば経路の条件を付ける（audit-vm-slice-fuel-b2b）。
     fn needs_expr_frame(&mut self, expr: &Expr) -> bool {
         if !crate::ast::contains_call(expr) {
             return false;
@@ -997,11 +1071,15 @@ impl Compiler {
         }
     }
 
+    /// `framed_user`・`route` は静的な束縛を持たない builtin 名の呼び出しの user 経路の判定と、判定が
+    /// 経路で違うときの条件（audit-vm-slice-fuel-b2b）。それ以外の式では `framed_user == framed`・`None`。
     fn compile_expr_body(
         &mut self,
         expr: &Expr,
         line: usize,
         framed: bool,
+        framed_user: bool,
+        route: Option<u32>,
     ) -> Result<(), TsumugiError> {
         // expression へ入る（§4.1、F-2c Q3 = A 規則 2、前順）。
         self.emit_expression(line);
@@ -1104,17 +1182,27 @@ impl Compiler {
                             if self.has_single_identifier_form(name, args, line) {
                                 // 引数が識別子 1 個だけの形（`len(x)` / `pop(x)`）は、引数の
                                 // bytecode が定数サイズなので 2 経路を別々に出してよい。
+                                // 経路ごとに別々に出す命令列は、その命令列が経路の条件そのものなので、
+                                // この呼び出しの条件は付けない（audit-vm-slice-fuel-b2b）。
                                 let user_jump = self
                                     .chunk
                                     .emit_jump(OpCode::JumpIfGlobalDefined(name.clone(), 0), line);
+                                self.fill_route_jump(route, user_jump);
                                 self.compile_builtin_call(name, args, line, framed)?;
                                 let end_jump = self.chunk.emit_jump(OpCode::Jump(0), line);
 
                                 self.patch_jump(user_jump)?;
-                                self.compile_user_call(callee, args, line, framed)?;
+                                self.compile_user_call(callee, args, line, framed_user)?;
                                 self.patch_jump(end_jump)?;
                             } else {
-                                self.compile_shared_builtin_call(callee, name, args, line, framed)?;
+                                self.compile_shared_builtin_call(
+                                    callee,
+                                    name,
+                                    args,
+                                    line,
+                                    (framed, framed_user),
+                                    route,
+                                )?;
                             }
                             return Ok(());
                         }
@@ -1290,14 +1378,19 @@ impl Compiler {
     /// 識別子の読み取りを置く（builtin 経路ではこれが第2引数の評価前の snapshot になる）。
     /// builtin 経路の `ListPushBinding` は value と snapshot を pop して binding へ書き戻し、
     /// 式の結果 `Null` を積む。stack の深さは user 経路の `Call` の後と揃う。
+    ///
+    /// `framed` は（builtin 経路、user 経路）の式 frame の判定。違うときは `route` が判定が真の経路の
+    /// 条件で、共有の引数の中の yield 可能点と印はその条件を持つ（audit-vm-slice-fuel-b2b）。
     fn compile_shared_builtin_call(
         &mut self,
         callee: &Expr,
         name: &str,
         args: &[Expr],
         line: usize,
-        framed: bool,
+        framed: (bool, bool),
+        route: Option<u32>,
     ) -> Result<(), TsumugiError> {
+        let (framed_builtin, framed_user) = framed;
         let builtin_id = self.resolve_builtin_id(name, line)?;
         let arg_count = args.len();
 
@@ -1316,6 +1409,7 @@ impl Compiler {
         let user_jump = self
             .chunk
             .emit_jump(OpCode::JumpIfGlobalDefined(name.to_string(), 0), line);
+        self.fill_route_jump(route, user_jump);
 
         // --- builtin 経路の前処理（引数より前） ---
         self.emit_invocation(line);
@@ -1359,17 +1453,32 @@ impl Compiler {
         }
         self.chunk.emit(OpCode::ValidateCall(arg_count), line);
         let shared_args = if push_target.is_some() {
+            // user 経路の第 1 引数は user 経路だけの命令列なので、式 frame なら operand の境界をこの
+            // 経路の中に置く（`compile_user_call` と同じ位置。audit-vm-slice-fuel-b2b）。
+            let start = self.chunk.len();
             self.compile_expr(&args[0], line)?;
+            if framed_user {
+                self.mark_counted(YieldPointKind::Operand, start, true, false)?;
+            }
             &args[1..]
         } else {
             args
         };
 
         // --- 共有する引数 ---
+        // 判定が経路で違うなら、引数の中の要素は判定が真の経路でだけ効く（その条件を外側の条件と
+        // 合わせた積として持つ。audit-vm-slice-fuel-b2b）。
         self.patch_jump(to_args)?;
-        for arg in shared_args {
-            self.compile_operand(arg, line, framed)?;
+        let shared_framed = framed_builtin || framed_user;
+        let outer_route = self.route_cond;
+        if route.is_some() {
+            self.route_cond = route;
         }
+        let shared = shared_args
+            .iter()
+            .try_for_each(|arg| self.compile_operand(arg, line, shared_framed));
+        self.route_cond = outer_route;
+        shared?;
 
         // --- 引数の後: 印で経路を選ぶ ---
         let builtin_post = self
@@ -1386,8 +1495,13 @@ impl Compiler {
         } else {
             // tree が式 frame で進める `join`・`contains`・`sort` は、chunk 境界を yield 可能点にする印を
             // 置く（audit-vm-slice-fuel-b2a。親が式 frame でない引数の中の呼び出しには置かない）。
-            if framed && crate::builtin_core::is_bulk_builtin(name) {
-                self.chunk.bulk_yield_calls.push(self.chunk.len());
+            if framed_builtin && crate::builtin_core::is_bulk_builtin(name) {
+                self.chunk
+                    .bulk_yield_calls
+                    .push(crate::chunk::BulkYieldCall {
+                        ip: self.chunk.len(),
+                        cond: self.route_cond,
+                    });
             }
             self.chunk
                 .emit(OpCode::CallBuiltin(builtin_id, arg_count), line);
