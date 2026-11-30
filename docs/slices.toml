@@ -947,12 +947,13 @@ order      = 76
 [[slice]]
 id         = "audit-vm-slice-fuel-b2a"
 title      = "VM の join・contains・sort の chunk 境界を slice fuel の yield 可能点にして Yielded/Resumed(SliceFuelExhausted) を tree と同じ位置に出し、callback の中でも audit drain queue の前進を立てる"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b2a 実装スライス（VM の `join`・`contains`・`sort` の chunk 境界を slice fuel の yield 可能点にし、callback の中でも audit drain queue の前進を立てる）" }
 acceptance = ["VSB2A-AT-01..04"]
 design_pr  = 602
+impl_pr    = 605
 depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
 order      = 77
 
