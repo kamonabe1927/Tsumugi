@@ -1742,13 +1742,21 @@ impl Compiler {
                 .emit(OpCode::RegisterGlobal(name.clone(), slot), line);
         }
         // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
-        // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
-        if self.heap_frames > 0 {
+        // （vm-parity-for-iter-peak-heap）。関数の本体の直下の binding も同じく `HeapBinding` を出し、VM は
+        // 呼び出しの単位の frame に持つ（vm-parity-binding-slot-heap、決定記録 Q2=A）。トップレベルは
+        // `RegisterGlobal` の実行の中で課金する。
+        let function_body_direct = self.heap_frames == 0 && self.enclosing_locals.is_some();
+        if self.heap_frames > 0 || function_body_direct {
             // 同じ heap の frame の中の同じ名前の前の宣言（再宣言）を静的に探し、その slot を operand に
             // 持たせる（判断役が選択（PR #607）、Q1=A）。frame の中の文は順に実行され、分岐・反復は別の
             // frame を開くので、前の宣言は必ず先に実行されている。閉じた内側の scope の local は
-            // `end_scope` で `locals` から外れている。
-            let start = self.heap_frame_starts.last().copied().unwrap_or(slot);
+            // `end_scope` で `locals` から外れている。関数の本体の直下は slot 0（self-binding）と引数を
+            // 含む本体の scope 全体が範囲になる（tree は self-binding・引数と同じ scope に束縛する）。
+            let start = if function_body_direct {
+                0
+            } else {
+                self.heap_frame_starts.last().copied().unwrap_or(slot)
+            };
             let previous = self
                 .locals
                 .get(start..slot)

@@ -448,4 +448,10 @@ const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
 // binding をすべて block の中にすると、tree と VM の `peak − live` はどちらも 20564 で一致した（実装役が
 // 一時的な test で確かめた。コミットしていない）。実行時の課金の一致は `tests/vm_parity.rs` の matrix と
 // 専用の case 群（FIH-AT-01〜04）が基準との差で確かめる。fuel と tree の値は変わらない。
-const VM_EXPECTED: (u64, u64, u64) = (3996, 25572, 25580);
+// vm-parity-binding-slot-heap で、VM もトップレベルの binding の cell（§5.1 の 32）を宣言の時点で課金し、実行の
+// 終わりでも持つようになり、(3996, 25572, 25580) から (3996, 25828, 25828) に変わった（決定記録 Q3=A）。live の
+// +256 はこの script のトップレベルの `let` 8 つ（xs・i・m・p・s・deep・j・d2）の 32 × 8。peak は、変更前は最後の
+// `while` の反復の continuation frame の時点（終わった時点の live より 8 多い）だったのが、cell の 256 が終わった
+// 時点の live に入って peak = live になった（+248 = 256 − 8。tree も peak = live）。map の callback の引数の 32 は
+// 呼び出しの間だけで、peak を超えない。tree との差（live・peak とも 624）は code artifact（§15.5）。
+const VM_EXPECTED: (u64, u64, u64) = (3996, 25828, 25828);

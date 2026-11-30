@@ -1194,6 +1194,54 @@ fn switched_case(prefix: &str, name: &str, mode: Mode, inputs: &[&str]) -> Case 
     }
 }
 
+/// 関数の引数・self-binding・関数の本体の直下・トップレベルの binding の cell（§5.1 の 32）の課金の差を出す
+/// case 群（vm-parity-binding-slot-heap の BSH-AT-01・02）。
+///
+/// これらの binding は基準の側にもあって打ち消し合うので、peak の時点が binding の前に来るか（(1)）、binding が
+/// `if on` の中の呼び出しで作られる形（(2)〜(6)・(8)〜(11)）にする。(7) は `on` で切り替えられないトップレベルの
+/// 再宣言なので、基準を「別の名前の宣言」にした組（名前の長さを揃えて AST と chunk の大きさを打ち消す）で比べる。
+fn binding_cases() -> Vec<Case> {
+    const BIG: &str = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]";
+    let single = |name: &str, source: String| {
+        switched_case("binding/", name, Mode::Single, &[source.as_str()])
+    };
+    // (9) の基準は、同じ数の closure（捕捉 2 つ）を作り、捕捉する binding だけを block の中の binding に替える
+    // （function instance の大きさは engine ごとに違うので、基準の側でも同じ数を作って打ち消す）。
+    let capture = "fn mk(p)\n  let q = p + 1\n  if on\n    return fn()\n      return p + q\n    end\n  end\n  let r = p\n  if true\n    let u = r\n    let v = q\n    return fn()\n      return u + v\n    end\n  end\nend\nlet fs = []\npush(fs, mk(1))\nprint(fs[0]())\nlet tmp = mk(2)\nprint(tmp())\nprint(len(fs))\n";
+    vec![
+        // (1) block の中で List を作った後にトップレベルの `let` を続ける。
+        // tree の `if` の評価は終わった後に 96 の一時的な peak を残すので、`let` は 3 つ（32 × 3 = 96）でなく 4 つに
+        // して、基準の peak が `let` の cell の側で決まるようにする。
+        single("top_let_after_alloc", "if on\n  let big = range(0, 100)\n  print(len(big))\nend\nlet a = 1\nlet b = 2\nlet c = 3\nlet d = 4\nprint(a + b + c + d)\n".to_string()),
+        // (2) 外で定義した名前付きの関数（引数あり・なし。本体の直下に `let` と List）を `if on` の中で呼ぶ。
+        single("named_call", "fn g(p)\n  let q = p\n  let l = [p, q, p, q]\n  return len(l)\nend\nfn g0()\n  let l = [1, 2, 3, 4]\n  return len(l)\nend\nif on\n  print(g(1))\n  print(g0())\nend\n".to_string()),
+        // (3) lambda の呼び出し（self-binding を作らない）。
+        single("lambda_call", "let h = fn(p)\n  let q = [p, p, p]\n  return len(q)\nend\nif on\n  print(h(2))\nend\n".to_string()),
+        // (4) 再帰（段ごとに引数と本体の直下の `let`）。
+        single("recursion", "fn r(n)\n  let m = n - 1\n  if n == 0\n    return 0\n  end\n  return r(m) + 1\nend\nif on\n  print(r(5))\nend\n".to_string()),
+        // (5) `map`・`filter`・`each` の callback（引数と本体の直下の `let`）。
+        single("callbacks", "let xs = [1, 2, 3]\nfn cb(v)\n  let w = [v, v, v]\n  return len(w) + v\nend\nfn keep(v)\n  let w = [v, v]\n  return v > 1\nend\nfn note(v)\n  let w = [v]\n  print(len(w))\nend\nif on\n  print(map(xs, cb))\n  print(filter(xs, keep))\n  each(xs, note)\nend\n".to_string()),
+        // (6) self-binding と同じ名前の引数（tree は引数の cell が self-binding の cell を置き換える）。
+        single("param_shadows_self", "fn g(g)\n  let l = [g, g, g, g]\n  return len(l)\nend\nif on\n  print(g(3))\nend\n".to_string()),
+        // (7) トップレベルの再宣言の後に List を作る（基準は別の名前の宣言）。
+        Case {
+            name: "binding/top_redeclare_then_alloc".to_string(),
+            mode: Mode::Single,
+            inputs: vec![format!("let a = 1\nlet a = 2\nlet big = {BIG}\nprint(len(big) + a)\n")],
+            baseline: Some(vec![format!("let a = 1\nlet b = 2\nlet big = {BIG}\nprint(len(big) + a)\n")]),
+        },
+        // (8) 関数の本体の直下の再宣言の後に List を作る。
+        single("fn_redeclare_then_alloc", format!("fn g(p)\n  let a = 1\n  let a = 2\n  let p = 3\n  let big = {BIG}\n  return len(big) + a + p\nend\nif on\n  print(g(0))\nend\n")),
+        // (9) 引数・本体の直下の `let` を closure が捕捉して持ち出す（持ったまま・捨てた後）。
+        single("capture_keep", capture.to_string()),
+        single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
+        // (10) 引数を持つ関数の中の捕まらない例外が外側の `catch` に届く。
+        single("throw_to_outer_catch", "fn bad(p)\n  let q = p\n  let l = [p, p, p, p]\n  return q / 0\nend\nfn mid(p)\n  let r = p\n  return bad(r)\nend\nif on\n  try\n    mid(1)\n  catch e\n    print(e[\"type\"])\n  end\nend\n".to_string()),
+        // (11) `return` を本体の直下と block の中から行う。
+        single("return_paths", "fn r1(p)\n  let q = [p, p]\n  return len(q)\nend\nfn r2(p)\n  let q = [p]\n  if p > 0\n    let z = [q, q]\n    return len(z)\n  end\n  return 0\nend\nif on\n  print(r1(1))\n  print(r2(1))\nend\n".to_string()),
+    ]
+}
+
 /// `return` と捕まらない例外が block の中から関数を抜ける経路（FIH-AT-03）と、ループ変数・block の中の
 /// `let` を closure が捕捉して持ち出す経路（FIH-AT-04）。
 ///
@@ -2382,6 +2430,97 @@ fn fih_at_01_02_scope_heap_ops_in_matrix() {
         }
     }
     assert_gate("matrix/", matrix_cases);
+}
+
+/// BSH-AT-01・02（vm-parity-binding-slot-heap）: トップレベル・関数の呼び出し（名前付き・lambda・再帰・
+/// callback・self-binding と同じ名前の引数）・再宣言の binding の cell の課金と、closure の捕捉・例外の
+/// unwind・`return` で戻す経路で、基準との heap の差を含む全軸が tree と一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn bsh_at_01_02_binding_cells_match() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = binding_cases();
+    for name in [
+        "binding/top_let_after_alloc",
+        "binding/named_call",
+        "binding/lambda_call",
+        "binding/recursion",
+        "binding/callbacks",
+        "binding/param_shadows_self",
+        "binding/top_redeclare_then_alloc",
+        "binding/fn_redeclare_then_alloc",
+        "binding/capture_keep",
+        "binding/capture_drop",
+        "binding/throw_to_outer_catch",
+        "binding/return_paths",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    assert_gate("binding/", binding_cases);
+}
+
+/// BSH-AT-03（vm-parity-binding-slot-heap）: REPL と `ExecutionContext` で、トップレベルの `let`・`fn` の定義、
+/// 前の入力の binding の再宣言、同じ入力の中での 2 回以上の再宣言（前の入力にその binding がある場合と無い場合）、
+/// 前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む）、次の入力での読み出しを流し、
+/// 入力ごとの値・出力・error・fuel・budget の各カウンタと、`live_heap_bytes` の基準との差が tree と一致する。
+///
+/// 基準は、再宣言を同じ長さの別の名前の宣言に替えた列（AST と chunk の大きさを打ち消す）。peak（と per-input の
+/// peaks）は `vm-parity-binding-journal-heap` の範囲の rollback journal entry の差が残るので比べない。
+#[test]
+fn bsh_at_03_repl_and_context_binding_lifetime() {
+    let inputs = [
+        "let a = 1\nfn g(p)\n  let q = p\n  return q\nend\n",
+        "let a = 2\n",
+        "let c = 1\nlet c = 2\nlet c = 3\n",
+        "let a = 4\nlet a = 5\n",
+        "print(g(a))\n",
+        "let k = 1\nlet a = 6\nlet z = 1 / 0\n",
+        "print(a)\nprint(c)\n",
+        "let a = 7\nprint(g(a))\n",
+    ];
+    let baseline = [
+        "let a = 1\nfn g(p)\n  let q = p\n  return q\nend\n",
+        "let b = 2\n",
+        "let c = 1\nlet d = 2\nlet e = 3\n",
+        "let f = 4\nlet h = 5\n",
+        "print(g(a))\n",
+        "let k = 1\nlet m = 6\nlet z = 1 / 0\n",
+        "print(a)\nprint(c)\n",
+        "let n = 7\nprint(g(a))\n",
+    ];
+    let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
+    let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
+    for mode in [Mode::Repl, Mode::Context(ContextSetup::Plain)] {
+        let (inputs, baseline) = (inputs.clone(), baseline.clone());
+        let (problems, live) = with_stack(move || {
+            let (tree, vm) = (run_tree(mode, &inputs), run_vm(mode, &inputs));
+            let (bt, bv) = (run_tree(mode, &baseline), run_vm(mode, &baseline));
+            let problems: Vec<String> = compare("binding/lifetime", &tree, &vm, None)
+                .into_iter()
+                .filter(|d| d.axis != Axis::Heap && d.axis != Axis::Peaks)
+                .map(|d| format!("{d:?}"))
+                .collect();
+            let live = |run: &Run| match run {
+                Run::Steps(steps) => steps.iter().map(|s| s.usage.live_heap_bytes).collect(),
+                Run::NoRoute(_) => Vec::new(),
+            };
+            let delta = |c: Vec<u64>, b: Vec<u64>| {
+                c.iter()
+                    .zip(&b)
+                    .map(|(c, b)| i128::from(*c) - i128::from(*b))
+                    .collect::<Vec<_>>()
+            };
+            (
+                problems,
+                (delta(live(&tree), live(&bt)), delta(live(&vm), live(&bv))),
+            )
+        });
+        assert!(problems.is_empty(), "{mode:?}: {problems:#?}");
+        let (tree_live, vm_live) = live;
+        assert_eq!(tree_live.len(), 8, "{mode:?}");
+        assert_eq!(tree_live, vm_live, "{mode:?}: 入力ごとの live の基準との差");
+        // 再宣言で置き換えた前の入力の binding は commit で戻る（基準は binding が 1 つ多い）。
+        assert_eq!(tree_live[1], -32, "{mode:?}");
+    }
 }
 
 /// FIH-AT-03・04（vm-parity-for-iter-peak-heap）: `return`・捕まらない例外で block の中から関数を抜ける経路、
@@ -3897,5 +4036,71 @@ fn vbe_at_02_no_yield_positions_match_tree() {
             run.envelopes
         );
         assert!(run.outcome.contains("Completed"), "{name}: {}", run.outcome);
+    }
+}
+
+/// BSH-AT-04（vm-parity-binding-slot-heap）: トップレベルの `let`・引数の束縛・関数の本体の直下の `let` のそれぞれで
+/// ちょうど上限を超える `max_live_heap_bytes`（engine ごとに、完了する最小の上限から 1 引いた値。どの source も
+/// peak がその binding の課金の時点に来る形）を与えると、`BudgetExceeded(HeapBytes)` の種類・行と、終わった後の
+/// `live_heap_bytes` の完了した実行との差が tree と一致する。
+#[test]
+fn bsh_at_04_binding_charge_exceeds_heap_limit() {
+    type LimitedRun = fn(&str, u64) -> (Result<(), TsumugiError>, u64);
+    fn limited(heap: u64) -> BudgetConfig {
+        let mut config = config();
+        config.max_live_heap_bytes = heap;
+        config
+    }
+    fn tree_at(source: &str, heap: u64) -> (Result<(), TsumugiError>, u64) {
+        let program = parse(source).expect("parse");
+        let mut evaluator = Evaluator::with_budget(limited(heap));
+        let result = evaluator.run(&program, source.len() as u64).map(|_| ());
+        (result, evaluator.budget_usage().live_heap_bytes)
+    }
+    fn vm_at(source: &str, heap: u64) -> (Result<(), TsumugiError>, u64) {
+        let program = parse(source).expect("parse");
+        let chunk = Compiler::new().compile(&program).expect("compile");
+        let mut vm = Vm::with_budget(chunk, limited(heap));
+        let result = vm.run().map(|_| ());
+        (result, vm.budget_usage().live_heap_bytes)
+    }
+    /// 完了する最小の上限（二分探索）。
+    fn min_ok(run: LimitedRun, source: &str) -> u64 {
+        let (mut lo, mut hi) = (0u64, 1_000_000u64);
+        assert!(run(source, hi).0.is_ok(), "{source}");
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if run(source, mid).0.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+    let cases = [
+        ("top_level_let", "let a = 1\nlet b = 2\n", 2),
+        ("argument", "fn g(p)\n  return p\nend\ng(1)\n", 4),
+        ("body_let", "fn g()\n  let q = 1\n  return q\nend\ng()\n", 2),
+    ];
+    for (name, source, line) in cases {
+        let outcome = with_stack(move || {
+            let observe = |run: LimitedRun| {
+                let ok = min_ok(run, source);
+                let (_, ok_live) = run(source, ok);
+                let (result, live) = run(source, ok - 1);
+                let error = result.expect_err("上限の 1 下では失敗する");
+                (
+                    error.kind(),
+                    error.line(),
+                    i128::from(live) - i128::from(ok_live),
+                )
+            };
+            (observe(tree_at), observe(vm_at))
+        });
+        let (tree, vm) = outcome;
+        assert_eq!(tree.0, Some(tsumugi::error::ErrorKind::HeapLimit), "{name}");
+        assert_eq!(tree.1, line, "{name}: tree の行");
+        assert_eq!(tree, vm, "{name}: (種類, 行, live の差)");
     }
 }
