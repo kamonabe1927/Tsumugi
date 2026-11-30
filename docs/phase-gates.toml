@@ -33,9 +33,9 @@ note   = "各 TM-ID に Attack・Mitigation・Residual risk・Phase・受入 ID 
 phase  = 0
 id     = "TM-AT-07"
 source = { doc = "docs/threat-model.md", section = "Phase 0" }
-tests  = ["tests/depth_boundary.rs::dbt_at_01_expression_nesting_boundary_tree_and_vm", "tests/depth_boundary.rs::dbt_at_01_block_nesting_boundary_tree_and_vm", "tests/depth_boundary.rs::dbt_at_02_import_depth_boundary_tree_and_vm", "tests/integration.rs::user_call_depth_boundary_is_identical_across_engines", "tests/value_nesting_depth_limit.rs::vnd_at_01_boundary_and_catch_in_both_engines", "tests/value_nesting_depth_limit.rs::vnd_at_02_repro_does_not_abort"]
-open   = ["fix-closure-capture-chain-stack", "fix-vm-callback-recursion-stack"]
-note   = "closure の capture の連鎖の破棄と debug build の --vm の callback 経由の再帰は、脅威モデルの逸脱一覧の行を open のスライスで直す"
+tests  = ["tests/depth_boundary.rs::dbt_at_01_expression_nesting_boundary_tree_and_vm", "tests/depth_boundary.rs::dbt_at_01_block_nesting_boundary_tree_and_vm", "tests/depth_boundary.rs::dbt_at_02_import_depth_boundary_tree_and_vm", "tests/integration.rs::user_call_depth_boundary_is_identical_across_engines", "tests/integration.rs::user_call_depth_limit_applies_to_all_call_forms", "tests/value_nesting_depth_limit.rs::vnd_at_01_boundary_and_catch_in_both_engines", "tests/value_nesting_depth_limit.rs::vnd_at_02_repro_does_not_abort"]
+open   = ["fix-closure-capture-chain-stack"]
+note   = "closure の capture の連鎖の破棄は、脅威モデルの逸脱一覧の行を open のスライスで直す（debug build の --vm の callback 経由の再帰は #597 で解消し、loop:drift #610 の D-162 で open から外した）"
 
 [[gate]]
 phase  = 0

@@ -614,6 +614,13 @@ fn user_call_depth_limit_applies_to_all_call_forms() {
             "callback",
             "fn go(n)\n    each([1], fn(x) go(n) end)\nend\ngo(0)\n",
         ),
+        (
+            // 関数名を直接 builtin の callback に渡す再帰（loop:drift #610 の D-162）。debug build の
+            // `--vm` で host stack を使い切って abort（exit 134）していた形で、audit-vm-slice-fuel-b1
+            // （#597）の後は tree と同じ構造化 error（exit 1）になる。
+            "callback_named_map",
+            "fn rec(x)\n    return map([x], rec)\nend\nprint(rec(1))\n",
+        ),
     ];
 
     for use_vm in [false, true] {
@@ -628,9 +635,11 @@ fn user_call_depth_limit_applies_to_all_call_forms() {
             let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
             let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
 
-            assert!(
-                !output.status.success(),
-                "{context}: 上限超過が拒否されませんでした: {stdout}"
+            // host の abort（exit 134 など）ではなく、構造化 error の exit 1 で止まる。
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{context}: 上限超過が exit 1 になっていません: {stdout}"
             );
             assert!(
                 stderr.contains("スタックオーバーフロー: 再帰が深すぎます (上限: 128)"),

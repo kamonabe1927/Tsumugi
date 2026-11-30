@@ -1339,7 +1339,7 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
      PUBLIC_BUILTINS のどの名前も、`PURE_BUILTINS`・`DENIED_CALLS`・除外の表（理由付き）のどれか 1 つにだけあることを確かめるテストを足す（builtin を足したときの入れ漏れを止める）。
   3. **closure の形**: 生成器の文と式に、closure を返す関数（`fn mk(p) return fn(q) p + q end end` の形の呼び出し）、外側の変数を capture したまま後で呼ぶ closure、
      List・Dict に入れた関数値の呼び出し（`[f, g][0](a)`・`d["k"](a)` の形）を足す。入れ子は今の深さの上限（文 3・式 3）の中に収め、
-     [脅威モデル](threat-model.md)の逸脱一覧にある closure の capture の連鎖（fix-closure-capture-chain-stack）と callback を通る再帰（fix-vm-callback-recursion-stack）に届く長さの連鎖・再帰は作らない（§5.4 の「生成器の範囲」）。
+     [脅威モデル](threat-model.md)の逸脱一覧にある closure の capture の連鎖（fix-closure-capture-chain-stack）と callback を通る再帰（fix-vm-callback-recursion-stack）に届く長さの連鎖・再帰は作らない（§5.4 の「生成器の範囲」）。〔注: callback を通る再帰は audit-vm-slice-fuel-b1（#597）で解消し、fix-vm-callback-recursion-stack は loop:drift #610 の D-162 で取り除いた。今の逸脱一覧に残るのは closure の capture の連鎖だけである〕
   4. **回帰ケース**: 固定の回帰ケースの表（ラベルと入力の文字列。ラベルは `D-N` かシードとケース番号）と、表の全件を `check_case` に通すテストを足す。
      今ある `known_divergence_step_limit_line_after_caught_error`（issue #393）はこの表に移してよい。表の各行は期待を持つ。「一致」（tree と VM が一致し panic しない）と「既知の失敗」（失敗の kind と、tree と VM のどちらがどう違うか）の 2 種類である。
      「既知の失敗」の行は、その失敗が今も同じ形で起きることを確かめる。失敗しなくなったらテストを落とす（`tests/vm_parity.rs` の `KNOWN_DIFFS` の「差の出ない項目」と同じ）。
@@ -1427,8 +1427,8 @@ phase  = 0                                          # 必須。0〜7
 id     = "TM-AT-07"                                 # 必須。受入 ID（spec にある名前そのまま）
 source = { doc = "docs/threat-model.md", section = "Phase 0" }  # 必須。ID が書かれた見出し（完全一致）
 tests  = ["tests/value_nesting_depth_limit.rs::<関数名>"]  # 必須。満たすテスト。まだ無ければ []
-open   = ["fix-vm-callback-recursion-stack"]        # 任意。満たすのにまだ要るスライスの id
-note   = "debug build の --vm の callback 経由の再帰は open のスライスで直す"  # 任意
+open   = ["fix-closure-capture-chain-stack"]        # 任意。満たすのにまだ要るスライスの id
+note   = "closure の capture の連鎖の破棄は open のスライスで直す"  # 任意
 
 [[unnumbered]]
 phase  = 0                                          # 必須。0〜7

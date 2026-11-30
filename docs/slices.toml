@@ -740,7 +740,7 @@ depends_on = ["R-1a"]
 order      = 56
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
-# order は fs builtin の監査範囲（50）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
+# order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "fs 以外の host call（stdout・stdin・clock・env・exit・登録 host function・import resolver）へ監査 triple を広げる（determinism-and-audit §5・§8 規則3）"
@@ -1789,20 +1789,11 @@ design_pr  = 472
 impl_pr    = 473
 order      = 117
 
-# loop:drift #475 の D-142（機械的。実装の変更が要る）で language-spec と threat-model の逸脱一覧に足した行の fix（loop-runbook §12.3、
-#   ずれの修正の PR で追加）。debug build の `--vm` で map / filter / each の callback（Vm::call_fn_value）を通る再帰が、深度上限 128 の手前で
-#   host stack を使い切って abort する（tree と release build の --vm は構造化 error）。実装の範囲・受入基準は設計 PR で spec の小節に書く（todo）。
-#   直し方（callback 1 段あたりの Rust stack の消費を減らすか、host stack の残量で止めるかなど）は設計で決める。parent は 128 user frame の
-#   統一（depth-counting）を持つ REV-012。
-# order は loop-runbook §12.3 の 1 の既定（`すり抜け` の印が無い D-N から作るもの: 今あるすべての ready より後。今の ready は F-2b の 26）を
-#   満たす、すべてのスライスより後の 118 に置いた（fix-dangling-final-symlink-write の 117 と同じ置き方）。
-#   §6.3 の分類は非該当（拒否・課金をすり抜けて通るのでなく、abort で止まる。fix-closure-capture-chain-stack と同じ）。
-[[slice]]
-id         = "fix-vm-callback-recursion-stack"
-title      = "debug build の --vm で map / filter / each の callback を通る再帰が深度上限 128 の手前で host stack を使い切って abort するのを、tree と同じ構造化 error にする（language-spec「コールフレーム深度制限」、threat-model TM-AT-07、loop:drift #475 D-142）"
-status     = "todo"
-parent     = "REV-012"
-order      = 118
+# loop:drift #475 の D-142 で足した fix-vm-callback-recursion-stack（todo, order 118。debug build の --vm で map / filter / each の
+#   callback を通る再帰が深度上限 128 の手前で host stack を使い切って abort する）は、audit-vm-slice-fuel-b1（#597。callback を Rust の
+#   再帰から明示の `callback_states` に移した）で解消したため、loop:drift #610 の D-162 で取り除いた（判断役が選択、#610 の Q1=A。
+#   決定記録は language-spec の逸脱一覧の下）。裏付けは tests/integration.rs の user_call_depth_limit_applies_to_all_call_forms の
+#   callback_named_map の case（tree と --vm を debug build の subprocess で回す）。
 
 # loop:drift #529 の D-154（判断が要る。判断役が選択、#529 の Q1=A）で execution-control の逸脱一覧に足した行の fix（loop-runbook §12.3、
 #   ずれの修正の PR で追加）。fix-cow-copy-parity-journal（#521）で足した journal の集合 `created_cells`（tree `src/env.rs`・VM `src/vm.rs`）が
@@ -1812,7 +1803,7 @@ order      = 118
 #   tree と VM で cell になる binding が違うことによる課金の差の書き方は、設計 PR で spec の小節に書く（todo）。parent は journal の heap 課金
 #   （REV-015 PR-d）と fix-cow-copy-parity-journal の親の REV-015。
 # order は loop-runbook §12.3 の 1 の既定（`すり抜け` の印が無い D-N から作るもの: 今あるすべての ready より後。今 ready は無い）を満たす、
-#   すべてのスライスより後の 119 に置いた（fix-vm-callback-recursion-stack の 118 と同じ置き方）。`すり抜け` の印は #529 の D-154 の行のとおり
+#   すべてのスライスより後の 119 に置いた（当時あった fix-vm-callback-recursion-stack の 118 と同じ置き方。118 は #610 の D-162 で取り除いた）。`すり抜け` の印は #529 の D-154 の行のとおり
 #   付いていない（印を付けるのは朝の点検だけ。§12.2）。§6.7 のフェーズのスライスではないので、設計はフェーズの後になる。
 # 見積もり: src/ 約 20〜60 行（`src/env.rs` の `Env::set`・`SubmissionJournal`、`src/vm.rs` の `ensure_local_cell`・`ReplStackCheckpoint`）、
 #   触る仕組みは transaction の journal の heap 課金 1 つ（tree と VM に同じ変更を当てる）、受入基準は設計で決める（5 以内）。
