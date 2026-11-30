@@ -2071,7 +2071,7 @@ fn vpd_at_02_matrix_matches_known_diffs() {
 }
 
 /// VPD-AT-03・05: REPL 継続のケースを入力ごとに全軸で比べ、差が既知の差分一覧と完全一致する。
-/// RFE-AT-01・02・04（vm-parity-repl-error-fuel）: 一覧に `repl/` の項目は無く、error で終わる入力の
+/// RFE-AT-01・RFE-AT-02・RFE-AT-04（vm-parity-repl-error-fuel）: 一覧に `repl/` の項目は無く、error で終わる入力の
 /// case を足しても差は出ない（この file の `cli/` の case も一覧に項目を足さずに緑）。
 #[test]
 fn vpd_at_03_repl_continuation_matches_known_diffs() {
