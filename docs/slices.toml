@@ -318,7 +318,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "fix-heap-charge
 acceptance = ["HCN-AT-01..05"]
 design_pr  = 456
 depends_on = ["A-1"]
-order      = 46
+order      = 50
 blocked_reason = "manifesto: 原則5（予測可能性）— Tracked の Drop の release を通知すると、scope の drop 順（src/env.rs の HashMap、既定の hasher）が 256 charge ごとに確定する HeapBytes の BudgetCharged の released_delta・usage_after に出て、同じ script・同じ入力で process ごとに event 列が変わる（実装 PR #457 の審査、issue #458）"
 issues     = [458]
 
@@ -368,7 +368,7 @@ id         = "fix-closure-capture-chain-stack"
 title      = "closure の capture の連鎖の破棄による stack 枯渇を防ぐ（TM-007、semantic-decisions §21.3 の範囲外）"
 status     = "todo"
 parent     = "REV-001"
-order      = 32
+order      = 35
 
 # loop:drift #263 D-3 (e)（Q2=A、返信なしのため推奨案で確定）で見つかった不具合の fix。
 # capability-model §11.1「host function ID は registry 内で一意」に対し、register_cooperative が
@@ -653,7 +653,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-a"]
-order      = 49
+order      = 51
 
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # compile・link の fuel の払い手（execution の台帳か LinkRequest の budget か）は、ready にする設計 PR で決める。
@@ -664,7 +664,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
-order      = 50
+order      = 52
 
 # audit-strict-cbor（strict deterministic CBOR、§9.2）は 1 PR の大きさの目安に収まらないため、
 # c1〜c4 の 4 スライスへ分割した（spec「audit-strict-cbor の sub-slice 分割」）。元の id は置き換えて残さない。
@@ -707,7 +707,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cb
 acceptance = ["SC-AT-11..15"]
 depends_on = ["audit-strict-cbor-c1"]
 design_pr  = 256
-order      = 51
+order      = 53
 
 [[slice]]
 id         = "audit-strict-cbor-c4"
@@ -719,7 +719,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cb
 acceptance = ["SC-AT-16..20"]
 depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
 design_pr  = 256
-order      = 52
+order      = 54
 
 [[slice]]
 id         = "audit-sink-required"
@@ -728,7 +728,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["A-1"]
-order      = 53
+order      = 55
 
 [[slice]]
 id         = "audit-fs-builtin-scope"
@@ -737,7 +737,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 54
+order      = 56
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
 # order は fs builtin の監査範囲（50）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
@@ -748,7 +748,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 55
+order      = 57
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
@@ -945,6 +945,41 @@ spec_slice = "determinism Slice 6"
 depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
 order      = 77
 
+# 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-2・KD-3
+#   （tests/vm_parity.rs の KNOWN_DIFFS。for で List・Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい）。
+#   2 項目は同じ for の反復の経路の差（tree は反復の items を materialize してから回す。src/eval.rs の materialize_for_items）と見て 1 本にした。
+#   片方だけを消すスライスにすると同じ経路を 2 回設計することになるため（§6.7 の「大きさ」。原因が分かれれば設計 PR で分けてよい）。
+#   見積もり: src/ 約 30〜200 行（for の反復の heap の課金。tree・VM のどちらを動かすかで変わる）、触る仕組み 1（for の反復の heap 会計）、
+#   受入基準 3 前後。どちらの backend に揃えるか（§2.1 の tree が規範・§15.5 の heap の比べ方）は設計 PR で決める（spec に無ければ判断の候補）。
+#   §6.7 のフェーズのスライス。未設計（todo）。
+#   order: §10 の差し込み方で 32。「すべての ready（75・76）より後」と「優先順の低い P の項目・どの P にも結びつかない todo の最小
+#   （fix-closure-capture-chain-stack の 32）より前」が両立しないので後者を優先した。31 以下に空きが無いので、この PR の中で
+#   32〜55 の todo・blocked を、done の order を変えず todo・blocked どうしの相対順を保つよう 2 つ後ろの todo・blocked の値へ、
+#   最後の 2 本を空いている 56・57 へ送った（新旧の対応は PR 本文）。
+[[slice]]
+id         = "vm-parity-for-iter-peak-heap"
+title      = "for で List・Dict を反復したときの peak_heap_bytes を tree と VM で一致させ、既知の差分一覧の KD-2・KD-3 を消す"
+status     = "todo"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+order      = 32
+
+# 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
+#   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
+#   VM は error の入力を rollback するとき、repl_rollback_keeps_fuel が false なら fuel を入力の開始時点へ戻す（src/vm.rs の
+#   rollback_repl_chunk）。埋め込み API の run の経路は true にして tree と同じく残す（VRR-AT-03）ので、差は false のままの REPL の経路
+#   （tests/vm_parity.rs の Mode::Repl と CLI の VM REPL）に残る。exit()（ProcessExit）はすでに commit している（vm-engine-run-route の Q3=A）。
+#   見積もり: src/ 約 20〜120 行（VM の REPL 入力の rollback）、触る仕組み 1（VM の REPL 入力の rollback）、受入基準 3 前後。
+#   §6.7 のフェーズのスライス。未設計（todo）。
+#   order: vm-parity-for-iter-peak-heap と同じ理由で、その次の 34（33 は done の fix-repl-submission-budget）。
+[[slice]]
+id         = "vm-parity-repl-error-fuel"
+title      = "REPL で error で終わった入力の committed.fuel を tree と VM で一致させ、既知の差分一覧の KD-4 を消す"
+status     = "todo"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+order      = 34
+
 # loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:
 #   https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247382754 ）。§12.3 の流入の弁の例外（kamonabe が回答箱で求めた fix。§8）。
 #   audit-vm-triple-c が既知の差分一覧に足した KD-5（中くらいの queue の上限で、tree だけが出す HeapBytes の BudgetCharged の分だけ
@@ -1093,14 +1128,14 @@ id         = "fix-run-foreign-engine-mismatch"
 title      = "Engine::run に別 engine の context・LinkedScript を渡したとき、開始前の EngineMismatch として拒否し context を poison しない（embedding-api §9・§10 規則1・EMB-AT-03、loop:drift #352 D-63）"
 status     = "todo"
 parent     = "REV-008"
-order      = 34
+order      = 37
 
 [[slice]]
 id         = "fix-execution-request-send-sync"
 title      = "MonotonicClock に Send + Sync の bound を足して ExecutionRequest を Send・Sync にし、EMB-AT-02 の assertion に加える（embedding-api §9、loop:drift #352 D-64）"
 status     = "todo"
 parent     = "REV-015"
-order      = 35
+order      = 38
 
 [[slice]]
 id         = "fix-repl-submission-budget"
@@ -1118,7 +1153,7 @@ id         = "fix-host-error-code-invalid-descriptor"
 title      = "HostErrorCode::new の文字種の違反に ConfigError::InvalidDescriptor を返す（embedding-api §3・§8、loop:drift #352 D-68）"
 status     = "todo"
 parent     = "REV-015"
-order      = 37
+order      = 40
 
 # 週次計画 #355 の P-1（loop-guard §4.1 の 1 段目＝CI の機械チェックを cargo test のテストとして置く）を元にしたスライス（loop-runbook §10、PM が分割）。未設計（todo）。
 # 検査項目の選定（何を・どの許可リストで弾くか）は設計役が選択肢と推奨案を出し、判断役が決める（#355 P-1）。.github/（凍結）は変えない。
@@ -1201,14 +1236,14 @@ id         = "fix-sync-run-concurrent-handle"
 title      = "同期の Engine::execute・execute_repl_submission が他の nonterminal handle を検出して ConcurrentRunRequiresPolling を返し、戻らない経路を無くす（execution-control §9.2、loop:drift #373 D-69）"
 status     = "todo"
 parent     = "REV-015"
-order      = 38
+order      = 41
 
 [[slice]]
 id         = "fix-scheduler-context-reset-step-budget"
 title      = "scheduler 側の ExecutionContext::reset_step_budget（fuel だけを戻す公開メソッド）を削除する（execution-control §13、loop:drift #373 D-71）"
 status     = "todo"
 parent     = "REV-015"
-order      = 40
+order      = 45
 
 [[slice]]
 id         = "budget-reservation-settle"
@@ -1554,7 +1589,7 @@ id         = "fix-execution-budget-usage-fresh"
 title      = "scheduler の handle 経路で budget の使用量を execution ごとに新しく数え、前の execution の使用量を上限の判定と usage に含めない（execution-control §2・§9.1・§13、loop:drift #429 D-136）"
 status     = "todo"
 parent     = "REV-015"
-order      = 41
+order      = 46
 
 [[slice]]
 id         = "fix-link-context-baseline-charge"
@@ -1572,7 +1607,7 @@ id         = "fix-cancel-token-waker-recheck"
 title      = "CancellationToken::register_waker で waker を保存したあと cancel 済みかを確かめ直し、cancel 済みなら即 wake する（execution-control §8・§9.1、loop:drift #429 D-139）"
 status     = "todo"
 parent     = "REV-015"
-order      = 45
+order      = 49
 
 # issue #374（kamonabe、PR #349 の判断 Q2 を A から C へ変えた `判断:`。§8 の仕分けで「受け入れ」）から作った fix 2 本。
 # fix-vm-dict-literal-depth-settle: VM の Dict リテラルの構築（OpCode::DictInsert）で途中の深度の読み直しを無くし、tree と同じく
