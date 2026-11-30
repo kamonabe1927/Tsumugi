@@ -83,6 +83,9 @@ pub struct Compiler {
     /// tree が scope を作る frame（`if` の分岐・`while` と `for` の反復・`try` と `catch` の本体）だけを
     /// 数える（`for` の隠しローカルの scope は数えない）。0 なら関数の本体の直下かトップレベル。
     heap_frames: usize,
+    /// 開いている heap の frame ごとの、その frame の binding の始まりの `locals` の位置（内側が末尾）。
+    /// 再宣言の静的な探索の範囲（判断役が選択（PR #607）、Q1=A）。
+    heap_frame_starts: Vec<usize>,
     /// この関数がキャプチャする upvalue のリスト
     upvalues: Vec<Upvalue>,
     /// 親コンパイラのローカル変数（クロージャ用）
@@ -134,6 +137,7 @@ impl Compiler {
             loops: Vec::new(),
             try_depth: 0,
             heap_frames: 0,
+            heap_frame_starts: Vec::new(),
             upvalues: Vec::new(),
             enclosing_locals: None,
             enclosing_upvalues: None,
@@ -152,6 +156,7 @@ impl Compiler {
             loops: Vec::new(),
             try_depth: 0,
             heap_frames: 0,
+            heap_frame_starts: Vec::new(),
             upvalues: Vec::new(),
             enclosing_locals: Some(enclosing_locals),
             enclosing_upvalues: Some(enclosing_upvalues),
@@ -552,11 +557,12 @@ impl Compiler {
         // tree と同じ行（error の行）で課金して開く（vm-parity-for-iter-peak-heap）。catch の先頭の
         // `HeapBinding` は配送が読んでその場で実行し、飛び先をその次にする（通常の経路では到達しない）。
         self.heap_frames += 1;
+        self.heap_frame_starts.push(self.locals.len());
         // エラーメッセージをローカル変数として登録
         let catch_slot = self.locals.len();
         self.add_local(var.to_string());
         self.chunk
-            .emit(OpCode::HeapBinding(var.to_string(), catch_slot), line);
+            .emit(OpCode::HeapBinding(var.to_string(), catch_slot, None), line);
         let catch_start = self.chunk.len();
         for stmt in catch_body {
             self.compile_stmt(stmt)?;
@@ -753,8 +759,13 @@ impl Compiler {
         // 反復の frame（tree の `begin_for_iteration`: continuation frame の slot 1 → ループ変数の
         // binding）。外側の隠しローカルの scope は frame に数えない（vm-parity-for-iter-peak-heap）。
         self.enter_heap_frame(1, line);
+        // ループ変数は外側の隠しローカルの scope にあるが、tree では反復の frame の binding なので、
+        // この frame の再宣言の探索の起点に含める（本体の `let x` はループ変数の再宣言）。
+        if let Some(start) = self.heap_frame_starts.last_mut() {
+            *start = var_slot;
+        }
         self.chunk
-            .emit(OpCode::HeapBinding(var.to_string(), var_slot), line);
+            .emit(OpCode::HeapBinding(var.to_string(), var_slot, None), line);
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
@@ -1619,7 +1630,18 @@ impl Compiler {
         // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
         // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
         if self.heap_frames > 0 {
-            self.chunk.emit(OpCode::HeapBinding(name, slot), line);
+            // 同じ heap の frame の中の同じ名前の前の宣言（再宣言）を静的に探し、その slot を operand に
+            // 持たせる（判断役が選択（PR #607）、Q1=A）。frame の中の文は順に実行され、分岐・反復は別の
+            // frame を開くので、前の宣言は必ず先に実行されている。閉じた内側の scope の local は
+            // `end_scope` で `locals` から外れている。
+            let start = self.heap_frame_starts.last().copied().unwrap_or(slot);
+            let previous = self
+                .locals
+                .get(start..slot)
+                .and_then(|frame_locals| frame_locals.iter().rposition(|l| l.name == name))
+                .map(|i| start + i);
+            self.chunk
+                .emit(OpCode::HeapBinding(name, slot, previous), line);
         }
     }
 
@@ -1627,12 +1649,14 @@ impl Compiler {
     fn enter_heap_frame(&mut self, slots: usize, line: usize) {
         self.chunk.emit(OpCode::HeapFrameEnter(slots), line);
         self.heap_frames += 1;
+        self.heap_frame_starts.push(self.locals.len());
     }
 
     /// 最も内側の frame を閉じる（`HeapFrameExit(1)`）。
     fn exit_heap_frame(&mut self, line: usize) {
         self.chunk.emit(OpCode::HeapFrameExit(1), line);
         self.heap_frames -= 1;
+        self.heap_frame_starts.pop();
     }
 
     fn add_local(&mut self, name: String) {
@@ -2006,21 +2030,21 @@ mod tests {
         // `HeapFrameExit`）を足したもの。
         let golden: [&[&str]; 5] = [
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, Charge(Expression), LoadConst(2), ListPush, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(37), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(5), Pop, HeapFrameExit(1), GetLocal(1), LoadConst(6), Add, SetLocal(1), Pop, Loop(12), PopN(3), Return] constants=[List([]), Int(1), Int(2), Int(0), Null, Null, Int(1)] max_locals=3",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, Charge(Expression), LoadConst(2), ListPush, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(37), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(5), Pop, HeapFrameExit(1), GetLocal(1), LoadConst(6), Add, SetLocal(1), Pop, Loop(12), PopN(3), Return] constants=[List([]), Int(1), Int(2), Int(0), Null, Null, Int(1)] max_locals=3",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), ToIterList, LoadConst(1), LoadConst(2), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(43), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2), Charge(Statement), Charge(Expression), Charge(Expression), GetLocal(2), Charge(Expression), LoadConst(3), Charge(Operation), Eq, JumpIfFalse(31), HeapFrameEnter(0), Charge(Statement), HeapFrameExit(2), Jump(37), HeapFrameExit(1), Jump(33), HeapFrameEnter(0), HeapFrameExit(1), Charge(Statement), HeapFrameExit(1), Jump(43), HeapFrameExit(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(6), PopN(3), Return] constants=[Str(\"ab\"), Int(0), Null, Str(\"a\"), Int(1)] max_locals=3",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), ToIterList, LoadConst(1), LoadConst(2), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(43), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), Charge(Expression), GetLocal(2), Charge(Expression), LoadConst(3), Charge(Operation), Eq, JumpIfFalse(31), HeapFrameEnter(0), Charge(Statement), HeapFrameExit(2), Jump(37), HeapFrameExit(1), Jump(33), HeapFrameEnter(0), HeapFrameExit(1), Charge(Statement), HeapFrameExit(1), Jump(43), HeapFrameExit(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(6), PopN(3), Return] constants=[Str(\"ab\"), Int(0), Null, Str(\"a\"), Int(1)] max_locals=3",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), Charge(Expression), LoadConst(2), DictInsert, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(63), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"k\", 2), Charge(Statement), Charge(Expression), LoadConst(5), Charge(Expression), LoadConst(6), ListPush, ToIterList, LoadConst(7), LoadConst(8), GetLocal(4), LenLocal(3), Lt, JumpIfFalse(55), Charge(LoopIteration), Pop, GetLocal(4), IndexLocal(3), HeapFrameEnter(1), HeapBinding(\"y\", 5), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(9), Pop, HeapFrameExit(1), GetLocal(4), LoadConst(10), Add, SetLocal(4), Pop, Loop(30), PopN(3), HeapFrameExit(1), GetLocal(1), LoadConst(11), Add, SetLocal(1), Pop, Loop(11), PopN(3), Return] constants=[Dict({}), Str(\"a\"), Int(1), Int(0), Null, List([]), Int(1), Int(0), Null, Null, Int(1), Int(1)] max_locals=6",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), Charge(Expression), LoadConst(2), DictInsert, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(63), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"k\", 2, None), Charge(Statement), Charge(Expression), LoadConst(5), Charge(Expression), LoadConst(6), ListPush, ToIterList, LoadConst(7), LoadConst(8), GetLocal(4), LenLocal(3), Lt, JumpIfFalse(55), Charge(LoopIteration), Pop, GetLocal(4), IndexLocal(3), HeapFrameEnter(1), HeapBinding(\"y\", 5, None), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(9), Pop, HeapFrameExit(1), GetLocal(4), LoadConst(10), Add, SetLocal(4), Pop, Loop(30), PopN(3), HeapFrameExit(1), GetLocal(1), LoadConst(11), Add, SetLocal(1), Pop, Loop(11), PopN(3), Return] constants=[Dict({}), Str(\"a\"), Int(1), Int(0), Null, List([]), Int(1), Int(0), Null, Null, Int(1), Int(1)] max_locals=6",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 3), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(3), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(9), PopN(3), Return] constants=[List([]), Int(1), Int(0), Null, Int(1)] max_locals=4",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 3, None), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(3), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(9), PopN(3), Return] constants=[List([]), Int(1), Int(0), Null, Int(1)] max_locals=4",
                 "[Charge(Statement), Charge(Expression), GetUpvalue(0), ReturnValue, LoadConst(0), ReturnValue] constants=[Null] max_locals=1",
             ],
             &[
                 "[Charge(Statement), MakeClosure(0), RegisterGlobal(\"f\", 0), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(0), ValidateCall(0), Call(0), Pop, Return] constants=[] max_locals=1",
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(2), LenLocal(1), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(2), IndexLocal(1), HeapFrameEnter(1), HeapBinding(\"x\", 3), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 4), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(4), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(2), LoadConst(4), Add, SetLocal(2), Pop, Loop(9), PopN(3), LoadConst(5), ReturnValue] constants=[List([]), Int(1), Int(0), Null, Int(1), Null] max_locals=5",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(2), LenLocal(1), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(2), IndexLocal(1), HeapFrameEnter(1), HeapBinding(\"x\", 3, None), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 4, None), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(4), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(2), LoadConst(4), Add, SetLocal(2), Pop, Loop(9), PopN(3), LoadConst(5), ReturnValue] constants=[List([]), Int(1), Int(0), Null, Int(1), Null] max_locals=5",
                 "[Charge(Statement), Charge(Expression), GetUpvalue(0), ReturnValue, LoadConst(0), ReturnValue] constants=[Null] max_locals=1",
             ],
         ];

@@ -1227,7 +1227,6 @@ fn scope_cases() -> Vec<Case> {
         // block から `return` で抜ける経路と、callback の中の error が block を抜けて外側の `catch` に届く経路
         // （spec の「ほかのスライスとの関係」の、後に入る方が足す戻す経路の test）。
         single("callback_unwind", callback.to_string()),
-        // 捕捉の後（closure を持ったまま）と、持ち出した closure を捨てた後。
         // 同じ block の中の同じ名前の再宣言（判断役が選択（PR #607）、Q1=A）。tree の `Env::set` は新しい cell を
         // 課金した後に古い cell を置き換えて 32 を戻すので、VM も同じ順で戻す。再宣言の後に heap を確保して、
         // 古い 32 を持ち続けると peak に出る形にする。捕捉されて cell へ昇格した古い binding は cell の寿命のまま
@@ -1240,6 +1239,12 @@ fn scope_cases() -> Vec<Case> {
         single("redeclare_catch_var", "if on\n  try\n    let z = 1 / 0\n  catch e\n    let e = 1\n    let l = [e, e, e]\n  end\nend\n".to_string()),
         single("redeclare_after_capture", "let p = 0\nlet keep = fn()\n  return p\nend\nlet fs = []\nif on\n  let a = 1\n  let f = fn()\n    return a\n  end\n  push(fs, f)\n  let a = 2\n  let l = [a, a, a, a]\n  print(fs[0]() + a)\nelse\n  let g = fn()\n    return p\n  end\n  push(fs, g)\nend\nprint(len(fs))\n".to_string()),
         single("redeclare_in_fn", "let xs = [1, 2]\nfn h()\n  if on\n    for x in xs\n      let b = x\n      let b = b + 1\n      let l = [b, b, b]\n    end\n  end\n  return 0\nend\nh()\nprint(h())\n".to_string()),
+        // 内側の block（別の frame）で同じ名前を宣言した後に、外側の frame で再宣言する形と、`while` の反復ごとの
+        // frame で前の反復の binding を再宣言と見なさない形（compiler の静的な探索の範囲が tree の scope と
+        // 一致すること。判断役が選択（PR #607）、Q1=A の条件 2）。
+        single("redeclare_after_inner_block", "if on\n  let a = 1\n  if true\n    let a = 2\n    let l = [a, a]\n  end\n  let a = 3\n  let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n  print(len(big) + a)\nend\n".to_string()),
+        single("redeclare_per_iteration", "let i = 0\nwhile i < 3\n  if on\n    let a = i\n    let l = [a, a, a, a]\n  end\n  let b = i\n  let b = b + 1\n  i = i + 1\nend\nprint(i)\n".to_string()),
+        // 捕捉の後（closure を持ったまま）と、持ち出した closure を捨てた後。
         single("capture_keep", capture.to_string()),
         single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
         switched_case(
@@ -2397,6 +2402,8 @@ fn fih_at_03_04_scope_unwind_and_capture() {
         "scope/redeclare_catch_var",
         "scope/redeclare_after_capture",
         "scope/redeclare_in_fn",
+        "scope/redeclare_after_inner_block",
+        "scope/redeclare_per_iteration",
         "scope/capture_keep",
         "scope/capture_drop",
         "scope/capture_repl",

@@ -349,11 +349,11 @@ fn verify_heap_frames(chunk: &Chunk) -> Result<(), ChunkVerifyError> {
                 }
                 reach(next, rest, &mut depth_at, &mut work)?;
             }
-            OpCode::HeapBinding(_, slot) => {
+            OpCode::HeapBinding(_, slot, previous) => {
                 if depth == 0 {
                     return Err(ChunkVerifyError::BadHeapFrame);
                 }
-                if *slot >= chunk.max_locals {
+                if *slot >= chunk.max_locals || previous.is_some_and(|p| p >= *slot) {
                     return Err(ChunkVerifyError::BadLocalSlot);
                 }
                 reach(next, depth, &mut depth_at, &mut work)?;
@@ -763,7 +763,7 @@ mod tests {
                     OpCode::SetupTry(3),
                     OpCode::TeardownTry,
                     OpCode::Jump(5),
-                    OpCode::HeapBinding("e".to_string(), 0),
+                    OpCode::HeapBinding("e".to_string(), 0, None),
                     OpCode::HeapFrameExit(1),
                     OpCode::Return,
                 ],
@@ -775,7 +775,7 @@ mod tests {
             verify(build(
                 vec![
                     OpCode::HeapFrameEnter(1),
-                    OpCode::HeapBinding("x".to_string(), 0),
+                    OpCode::HeapBinding("x".to_string(), 0, None),
                     OpCode::HeapFrameExit(1),
                     OpCode::Return,
                 ],
@@ -799,7 +799,10 @@ mod tests {
             ),
             // frame の外の binding。
             build(
-                vec![OpCode::HeapBinding("x".to_string(), 0), OpCode::Return],
+                vec![
+                    OpCode::HeapBinding("x".to_string(), 0, None),
+                    OpCode::Return,
+                ],
                 1,
             ),
             // 合流点の深さが経路で違う（片方の経路だけ frame を開く）。
@@ -840,5 +843,28 @@ mod tests {
                 "{shown}"
             );
         }
+        // 再宣言の前の slot（判断役が選択（PR #607）、Q1=A）は、新しい slot より前でなければならない。
+        for previous in [1, 2] {
+            let chunk = build(
+                vec![
+                    OpCode::HeapFrameEnter(0),
+                    OpCode::HeapBinding("x".to_string(), 1, Some(previous)),
+                    OpCode::HeapFrameExit(1),
+                    OpCode::Return,
+                ],
+                3,
+            );
+            assert_eq!(verify(chunk).err(), Some(ChunkVerifyError::BadLocalSlot));
+        }
+        let chunk = build(
+            vec![
+                OpCode::HeapFrameEnter(0),
+                OpCode::HeapBinding("x".to_string(), 1, Some(0)),
+                OpCode::HeapFrameExit(1),
+                OpCode::Return,
+            ],
+            3,
+        );
+        assert!(verify(chunk).is_ok());
     }
 }

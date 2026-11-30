@@ -247,7 +247,10 @@ pub enum OpCode {
     /// 張っている間は、tree の `Env::set` と同じ鍵（tree の scope の番号、名前）で submission ごとに
     /// 1 回だけ rollback journal entry（§5.1 の 48）も課金する（issue #599 の Q1=A）。
     /// operand: binding の名前と local slot。
-    HeapBinding(String, usize),
+    /// 3 つ目の operand は、同じ frame の中で同じ名前を前に宣言した binding の slot（再宣言のときだけ
+    /// compiler が静的に入れる。判断役が選択（PR #607）、Q1=A）。VM はその slot の課金が残っていれば
+    /// 新しい課金の後に戻す（tree の `Env::set` の置き換え）。名前の探索はしない。
+    HeapBinding(String, usize, Option<usize>),
 
     /// 開いている frame を内側から n 個閉じ、frame と binding の課金を戻す（本体の末尾・`break`・
     /// `continue`）。`return` と例外の配送は、call frame と try handler が入口で持つ深さまで戻す。

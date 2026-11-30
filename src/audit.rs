@@ -930,6 +930,24 @@ pub struct BudgetChargeAccumulator {
     /// (resource, reason) ごとに 1 件で有界なので数えない）。envelope 固定部は呼び出し側が件数から
     /// 足す（[`Self::finalized_queue_bytes`]）。[`Self::flush`] で 0 へ戻る。
     finalized_event_bytes: u64,
+    /// `groups` の索引: [`group_key`] の位置に「`groups` の index + 1」を持つ（0 は該当なし）。空なら
+    /// 未作成。毎回の charge・release が `groups` を線形に探さずに引くためのもので、集約の結果と
+    /// event の順は変えない（vm-parity-for-iter-peak-heap、判断役が選択（PR #607）、Q1=B）。
+    /// `groups` の並びが変わるとき（グループの切り出し・flush）は [`Self::rebuild_index`] で作り直す。
+    index: Vec<u8>,
+}
+
+/// [`BudgetChargeAccumulator::index`] の大きさ（resource の数 × reason の数）。
+const GROUP_KEY_COUNT: usize = 19 * 12;
+
+// 索引の大きさは enum の variant の数に合わせる（variant が増えたらここで compile error にする）。
+const _: () = assert!(
+    BudgetResource::HostCallBytes as usize == 18 && BudgetChargeReason::Output as usize == 11
+);
+
+/// `(resource, reason)` の索引の位置（どちらも fieldless の enum の宣言順の番号）。
+fn group_key(resource: BudgetResource, reason: BudgetChargeReason) -> usize {
+    resource as usize * 12 + reason as usize
 }
 
 /// 進行中の 1 (resource, reason) グループ（§7.3）。
@@ -983,11 +1001,42 @@ impl BudgetChargeAccumulator {
         self.groups.is_empty() && self.finalized.is_empty()
     }
 
-    /// 進行中グループの index を (resource, reason) で引く。
+    /// 進行中グループの index を (resource, reason) で引く（索引から。線形探索と同じ結果）。
     fn position(&self, resource: BudgetResource, reason: BudgetChargeReason) -> Option<usize> {
-        self.groups
-            .iter()
-            .position(|g| g.resource == resource && g.reason == reason)
+        match self.index.get(group_key(resource, reason)) {
+            Some(&slot) if !self.index.is_empty() => (slot != 0).then(|| usize::from(slot) - 1),
+            // 索引が未作成か、索引の外の key（enum に variant が増えた場合）は線形に探す。
+            _ => self
+                .groups
+                .iter()
+                .position(|g| g.resource == resource && g.reason == reason),
+        }
+    }
+
+    /// `groups` の末尾に足したグループを索引に載せる。
+    fn index_pushed(&mut self) {
+        if self.index.is_empty() {
+            self.index = vec![0; GROUP_KEY_COUNT];
+        }
+        let len = self.groups.len();
+        if let Some(g) = self.groups.last()
+            && let Some(slot) = self.index.get_mut(group_key(g.resource, g.reason))
+        {
+            *slot = u8::try_from(len).unwrap_or(0);
+        }
+    }
+
+    /// `groups` の並びが変わった後に索引を作り直す。
+    fn rebuild_index(&mut self) {
+        if self.index.is_empty() {
+            return;
+        }
+        self.index.iter_mut().for_each(|slot| *slot = 0);
+        for (i, g) in self.groups.iter().enumerate() {
+            if let Some(slot) = self.index.get_mut(group_key(g.resource, g.reason)) {
+                *slot = u8::try_from(i + 1).unwrap_or(0);
+            }
+        }
     }
 
     /// cumulative charge を 1 件通知する（§7.3）。
@@ -1011,6 +1060,7 @@ impl BudgetChargeAccumulator {
                 g.charge_count = g.charge_count.saturating_add(1);
                 if cuts_at_threshold(g.resource) && g.charge_count >= CHARGE_FLUSH_THRESHOLD {
                     let group = self.groups.remove(idx);
+                    self.rebuild_index();
                     self.push_finalized(group.into_event());
                 }
             }
@@ -1024,6 +1074,7 @@ impl BudgetChargeAccumulator {
                     peak_after: None,
                     charge_count: 1,
                 });
+                self.index_pushed();
             }
         }
     }
@@ -1051,6 +1102,7 @@ impl BudgetChargeAccumulator {
                 g.charge_count = g.charge_count.saturating_add(1);
                 if cuts_at_threshold(g.resource) && g.charge_count >= CHARGE_FLUSH_THRESHOLD {
                     let group = self.groups.remove(idx);
+                    self.rebuild_index();
                     self.push_finalized(group.into_event());
                 }
             }
@@ -1064,6 +1116,7 @@ impl BudgetChargeAccumulator {
                     peak_after: Some(peak_after),
                     charge_count: 1,
                 });
+                self.index_pushed();
             }
         }
     }
@@ -1114,6 +1167,7 @@ impl BudgetChargeAccumulator {
             .into_iter()
             .partition(|g| take(g.resource));
         self.groups = kept;
+        self.rebuild_index();
         groups.sort_by_key(|g| (resource_sort_key(g.resource), reason_sort_key(g.reason)));
         events.extend(groups.into_iter().map(ChargeGroup::into_event));
         events

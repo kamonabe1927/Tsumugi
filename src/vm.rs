@@ -69,9 +69,10 @@ struct HeapScope {
     call_depth: usize,
     /// continuation frame の課金（`heap_size::continuation_frame(n)`）。
     frame_bytes: u64,
-    /// この frame で課金した binding の名前と local slot（cell へ昇格したもの・同じ名前の再宣言で
-    /// 置き換えたものは取り除く）。
-    bindings: Vec<(String, usize)>,
+    /// この frame で課金した binding の stack の位置（call frame の base + slot）。課金が残っているかは
+    /// [`Vm::binding_charged`] が持つ（cell へ昇格したもの・再宣言で置き換えたものは偽になり、閉じるときに
+    /// 戻さない）。判断役が選択（PR #607）、Q1=A: 名前の探索をせず O(1) で引く。
+    bindings: Vec<usize>,
 }
 
 /// binding の値が置かれている場所
@@ -147,6 +148,9 @@ pub struct Vm {
 
     /// 開いている block の scope の heap 課金の frame（内側が末尾。vm-parity-for-iter-peak-heap）。
     heap_scopes: Vec<HeapScope>,
+
+    /// stack の位置ごとの、block の中の binding の 32 の課金が残っているか（[`HeapScope::bindings`]）。
+    binding_charged: Vec<bool>,
 
     /// rollback journal entry の heap 課金が上限を超えたとき、次の per-instruction step
     /// 課金境界で surface する保留エラー（REV-015 PR-d）。checkpoint 記録は `pop` など
@@ -429,6 +433,7 @@ impl Vm {
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
+            binding_charged: Vec::new(),
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -483,6 +488,7 @@ impl Vm {
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
+            binding_charged: Vec::new(),
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -1541,15 +1547,17 @@ impl Vm {
             self.frames
                 .last()
                 .and_then(|frame| match frame.chunk.code.get(handler.catch_ip) {
-                    Some(OpCode::HeapBinding(name, slot)) => Some((name.clone(), *slot)),
+                    Some(OpCode::HeapBinding(name, slot, previous)) => {
+                        Some((name.clone(), *slot, *previous))
+                    }
                     _ => None,
                 });
         let mut catch_ip = handler.catch_ip;
         if let Err(heap_error) = self.enter_heap_scope(1, err_line) {
             return Err(self.attach_trace(heap_error));
         }
-        if let Some((name, slot)) = catch_binding {
-            if let Err(heap_error) = self.charge_heap_binding(&name, slot, err_line) {
+        if let Some((name, slot, previous)) = catch_binding {
+            if let Err(heap_error) = self.charge_heap_binding(&name, slot, previous, err_line) {
                 return Err(self.attach_trace(heap_error));
             }
             catch_ip += 1;
@@ -1937,9 +1945,13 @@ impl Vm {
     /// binding（`truncate_scopes` で落ちる cell）を後に戻す。
     fn release_heap_scope(&mut self, scope: HeapScope) {
         self.budget.release_heap(scope.frame_bytes);
-        for _ in &scope.bindings {
-            self.budget
-                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+        for at in scope.bindings {
+            if let Some(charged) = self.binding_charged.get_mut(at)
+                && std::mem::take(charged)
+            {
+                self.budget
+                    .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            }
         }
     }
 
@@ -1969,6 +1981,7 @@ impl Vm {
         &mut self,
         name: &str,
         slot: usize,
+        previous: Option<usize>,
         line: usize,
     ) -> Result<(), TsumugiError> {
         if self.heap_scopes.is_empty() {
@@ -2020,21 +2033,22 @@ impl Vm {
         }
         // 同じ frame の中の同じ名前の再宣言（`let`・block の中の `fn`）: tree の `Env::set` は新しい cell を
         // 課金した後に、同じ scope の古い cell を `insert` で置き換え、捕捉されていなければ古い 32 をその場で
-        // 戻す。VM も新しい課金（cell と journal entry）の後に、最も内側の frame のまだ cell へ昇格していない
-        // 同じ名前の binding の 32 を戻す（判断役が選択（PR #607）、Q1=A）。昇格済みの binding は課金が cell へ
-        // 移っていて `bindings` に無く、cell の寿命のまま変えない。別の call frame の frame には触れない。
-        let depth = self.frames.len();
-        let mut replaced = false;
-        if let Some(scope) = self.heap_scopes.last_mut() {
-            if scope.call_depth == depth
-                && let Some(at) = scope.bindings.iter().position(|(n, _)| n == name)
-            {
-                scope.bindings.remove(at);
-                replaced = true;
-            }
-            scope.bindings.push((name.to_string(), slot));
+        // 戻す。VM も新しい課金（cell と journal entry）の後に、compiler が静的に見つけた前の宣言の slot
+        // （`previous`）の課金が残っていれば戻す（判断役が選択（PR #607）、2 つの Q1=A）。cell へ昇格済みの
+        // binding は課金が cell へ移っていて残っておらず、cell の寿命のまま変えない。
+        let base = self.frames.last().map_or(0, |frame| frame.base);
+        let at = base.saturating_add(slot);
+        if self.binding_charged.len() <= at {
+            self.binding_charged.resize(at + 1, false);
         }
-        if replaced {
+        self.binding_charged[at] = true;
+        if let Some(scope) = self.heap_scopes.last_mut() {
+            scope.bindings.push(at);
+        }
+        if let Some(previous) = previous
+            && let Some(charged) = self.binding_charged.get_mut(base.saturating_add(previous))
+            && std::mem::take(charged)
+        {
             self.budget
                 .release_heap(crate::budget::heap_size::CAPTURED_CELL);
         }
@@ -2044,17 +2058,12 @@ impl Vm {
     /// 今の call frame の `slot` の binding の課金を取り除いて戻す（cell へ昇格するとき。cell が同じ
     /// 32 を課金するので、二重に数えない）。課金していない slot（関数の本体の直下・トップレベル）は何もしない。
     fn take_heap_binding(&mut self, slot: usize) {
-        let depth = self.frames.len();
-        for scope in self.heap_scopes.iter_mut().rev() {
-            if scope.call_depth != depth {
-                break;
-            }
-            if let Some(at) = scope.bindings.iter().rposition(|(_, s)| *s == slot) {
-                scope.bindings.remove(at);
-                self.budget
-                    .release_heap(crate::budget::heap_size::CAPTURED_CELL);
-                return;
-            }
+        let base = self.frames.last().map_or(0, |frame| frame.base);
+        if let Some(charged) = self.binding_charged.get_mut(base.saturating_add(slot))
+            && std::mem::take(charged)
+        {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
         }
     }
 
@@ -3164,8 +3173,8 @@ impl Vm {
             OpCode::HeapFrameEnter(slots) => {
                 self.enter_heap_scope(slots, line)?;
             }
-            OpCode::HeapBinding(name, slot) => {
-                self.charge_heap_binding(&name, slot, line)?;
+            OpCode::HeapBinding(name, slot, previous) => {
+                self.charge_heap_binding(&name, slot, previous, line)?;
             }
             OpCode::HeapFrameExit(count) => {
                 let len = self.heap_scopes.len().checked_sub(count).ok_or_else(|| {
