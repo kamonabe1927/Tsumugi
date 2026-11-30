@@ -965,7 +965,7 @@ spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-block-end-boundary 実装スライス（VM の audit drain queue の上限の判定点に block の末尾を足す）" }
 acceptance = ["VBE-AT-01..05"]
 design_pr  = 592
-impl_pr    = 0
+impl_pr    = 594
 depends_on = ["audit-vm-triple-c", "audit-vm-slice-fuel-a"]
 order      = 75
 
