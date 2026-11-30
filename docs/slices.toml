@@ -999,12 +999,13 @@ order      = 78
 [[slice]]
 id         = "vm-parity-repl-error-fuel"
 title      = "REPL で error で終わった入力の committed.fuel を tree と VM で一致させ、既知の差分一覧の KD-4 を消す"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-repl-error-fuel 実装スライス（VM の REPL の入力の rollback で committed fuel を戻さず、既知の差分一覧の KD-4 を消す）" }
 acceptance = ["RFE-AT-01..04"]
 design_pr  = 598
+impl_pr    = 601
 order      = 34
 
 # loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:

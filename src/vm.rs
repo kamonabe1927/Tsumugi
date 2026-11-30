@@ -111,11 +111,6 @@ pub struct Vm {
     /// locals をこの数へ切り詰めるのに使う（vm-engine-run-route、決定記録 Q3=A）。
     repl_top_level_initialized: usize,
 
-    /// REPL の入力の rollback で committed fuel を入力の開始時点へ戻さないか（vm-engine-run-route）。
-    /// 埋め込み API の run 経路は tree と同じく、rollback した実行でも消費した fuel を usage に残す
-    /// （VRR-AT-03）。CLI の VM REPL は既定の false のまま（既知の差分一覧の KD-4）。
-    repl_rollback_keeps_fuel: bool,
-
     /// 実行済みtop-level宣言の名前からstack slotへの対応。
     /// 値自体はstack/locals_cellsをsource of truthとし、bindingを複製しない。
     globals: HashMap<String, usize>,
@@ -328,7 +323,6 @@ struct ReplRunCheckpoint {
     frames: Vec<CallFrame>,
     globals: HashMap<String, usize>,
     try_handlers: Vec<TryHandler>,
-    steps: u64,
 }
 
 /// side table の上限（`HeapBytes` の残り ÷ 単価。audit-vm-slice-fuel-a）。
@@ -386,7 +380,6 @@ impl Vm {
             stack: Vec::with_capacity(256),
             repl_stack_checkpoint: None,
             repl_top_level_initialized: 0,
-            repl_rollback_keeps_fuel: false,
             globals: HashMap::new(),
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
@@ -439,7 +432,6 @@ impl Vm {
             stack: Vec::with_capacity(256),
             repl_stack_checkpoint: None,
             repl_top_level_initialized: 0,
-            repl_rollback_keeps_fuel: false,
             globals: HashMap::new(),
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
@@ -504,12 +496,6 @@ impl Vm {
     /// terminal で記録済み `exit` コードを取り出す（C7、REV-023）。CLI が実際の exit code へ写す。
     pub fn take_pending_exit(&mut self) -> Option<u8> {
         self.pending_exit.take()
-    }
-
-    /// REPL の入力の rollback で committed fuel を戻さないようにする（埋め込み API の run 経路だけが
-    /// true にする。vm-engine-run-route）。
-    pub(crate) fn set_repl_rollback_keeps_fuel(&mut self, keep: bool) {
-        self.repl_rollback_keeps_fuel = keep;
     }
 
     /// REPL の入力で初期化済みの top-level local の数（`exit` で終わった入力の commit の境界）。
@@ -1081,7 +1067,6 @@ impl Vm {
             frames: self.frames.clone(),
             globals: self.globals.clone(),
             try_handlers: self.try_handlers.clone(),
-            steps: self.budget.committed_fuel(),
         };
         debug_assert!(self.repl_stack_checkpoint.is_none());
         debug_assert!(self.suspended_repl.is_none());
@@ -1138,7 +1123,6 @@ impl Vm {
                 self.frames = checkpoint.frames;
                 self.globals = checkpoint.globals;
                 self.try_handlers = checkpoint.try_handlers;
-                self.budget.restore_fuel(checkpoint.steps);
                 return VmRunStep::Done(Err(error));
             }
         };
@@ -1180,6 +1164,9 @@ impl Vm {
     }
 
     /// 入力の未捕捉エラーと同じ rollback（`run_repl_chunk` の失敗の腕を共有する）。
+    ///
+    /// 戻すのは language-state（frame・stack・global・try handler・cell）だけで、tree の REPL と同じく
+    /// 消費した fuel は committed のまま usage に残す（execution-control §10、vm-parity-repl-error-fuel）。
     fn rollback_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) {
         self.callback_states.clear();
         let stack_checkpoint = self.repl_stack_checkpoint.take();
@@ -1189,9 +1176,6 @@ impl Vm {
         }
         self.globals = checkpoint.globals;
         self.try_handlers = checkpoint.try_handlers;
-        if !self.repl_rollback_keeps_fuel {
-            self.budget.restore_fuel(checkpoint.steps);
-        }
     }
 
     /// 入力の frame を回し、終わったら commit・rollback する。queue 上限の yield では checkpoint を
@@ -5276,5 +5260,147 @@ mod vsb1_callback_state_tests {
                 .is_err()
         );
         assert!(vm.callback_states.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod repl_error_fuel_tests {
+    //! vm-parity-repl-error-fuel（RFE-AT-03）: VM の REPL の入力の rollback は language-state だけを戻し、
+    //! tree と同じく消費した fuel を committed のまま usage に残す。CLI の VM REPL と同じ組み立て
+    //! （`Vm::new_repl_with_budget` をそのまま使う経路）と、監査の失敗で中断を畳む
+    //! `abort_suspended_repl_chunk` の経路で確かめる（`Engine::run` の VM 経路は `src/embedding.rs`）。
+
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::eval::Evaluator;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn budget() -> BudgetConfig {
+        BudgetConfig::for_legacy(1_000_000, 1_000_000)
+    }
+
+    fn parse(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗")
+    }
+
+    /// 前の入力の `n` が rollback された値（10）で見えなければ runtime error になる入力。
+    const PROBE: &str = "if n != 10\n  let fail = 1 / 0\nend\nlet probe = n + 1\n";
+    const INPUTS: [&str; 3] = [
+        "let n = 10\nlet xs = [1]\n",
+        "let i = 0\nwhile i < 20\n  push(xs, i)\n  i = i + 1\nend\nn = 20\nlet boom = 1 / 0\n",
+        PROBE,
+    ];
+
+    /// tree の REPL（`src/main.rs` の tree REPL ループと同じ組み立て）で入力ごとの結果と committed fuel。
+    fn tree_repl(inputs: &[&str]) -> Vec<(bool, u64)> {
+        let mut evaluator = Evaluator::with_budget(budget());
+        let mut observed = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            if index > 0 {
+                evaluator.rearm_budget_for_repl(
+                    budget(),
+                    Arc::new(crate::budget::SystemMonotonicClock::new()),
+                    crate::budget::CancellationToken::new(),
+                );
+            }
+            let result = evaluator.run_repl_submission(&parse(input), input.len() as u64);
+            observed.push((result.is_ok(), evaluator.budget_usage().committed.fuel));
+        }
+        observed
+    }
+
+    /// VM の REPL（`src/main.rs` の `run_repl_vm` と同じ組み立て。error の入力では compiler を入力の
+    /// 開始時点へ戻す）で入力ごとの結果と committed fuel。
+    fn vm_repl(inputs: &[&str]) -> Vec<(bool, u64)> {
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(budget());
+        let mut observed = Vec::new();
+        for input in inputs {
+            let compiler_checkpoint = compiler.clone();
+            vm.begin_repl_submission(budget());
+            vm.charge_link_graph(input.len() as u64, &[])
+                .expect("link 課金");
+            let chunk = compiler.compile_repl_line(&parse(input)).expect("compile");
+            let result = vm.run_repl_chunk(chunk);
+            if result.is_err() {
+                compiler = compiler_checkpoint;
+            }
+            observed.push((result.is_ok(), vm.budget_usage().committed.fuel));
+        }
+        observed
+    }
+
+    /// RFE-AT-03（CLI と同じ組み立て）: runtime error で終わった入力の後の committed fuel が 0 でなく
+    /// tree と同じ値で、次の入力で前の入力の binding が rollback された値で見える。
+    #[test]
+    fn rfe_at_03_repl_error_keeps_fuel_like_tree() {
+        let tree = tree_repl(&INPUTS);
+        let vm = vm_repl(&INPUTS);
+        assert_eq!(
+            tree.iter().map(|(ok, _)| *ok).collect::<Vec<_>>(),
+            vec![true, false, true],
+            "error の入力の次の入力は rollback された n を読む"
+        );
+        assert_eq!(vm, tree, "入力ごとの結果と committed fuel");
+        assert!(vm[1].1 > 0, "error の入力の消費した fuel が残る: {vm:?}");
+    }
+
+    /// RFE-AT-03（中断を畳む経路）: slice fuel の yield で中断した入力を `abort_suspended_repl_chunk` で
+    /// 畳んでも、畳む前後の committed fuel が同じで、language-state だけが入力の開始時点へ戻る。
+    #[test]
+    fn rfe_at_03_abort_suspended_keeps_fuel() {
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(budget());
+        let run = |vm: &mut Vm, compiler: &mut Compiler, source: &str| {
+            vm.begin_repl_submission(budget());
+            let chunk = compiler.compile_repl_line(&parse(source)).expect("compile");
+            vm.run_repl_chunk_resumable(chunk)
+        };
+        let step = run(&mut vm, &mut compiler, INPUTS[0]);
+        assert!(matches!(step, VmRunStep::Done(Ok(()))));
+
+        // 埋め込み API の監査付きの VM 経路と同じく、compiler は畳んだ後に入力の開始時点へ戻す。
+        let compiler_checkpoint = compiler.clone();
+        vm.set_slice_fuel(Some(1));
+        let step = run(&mut vm, &mut compiler, "n = 20\nlet m = 1\nlet k = 2\n");
+        assert!(
+            matches!(step, VmRunStep::Yielded(_)),
+            "slice fuel 1 でトップレベル境界で中断する"
+        );
+        let before = vm.budget_usage().committed.fuel;
+        assert!(before > 0);
+        vm.abort_suspended_repl_chunk();
+        assert_eq!(
+            vm.budget_usage().committed.fuel,
+            before,
+            "畳む前後の committed fuel"
+        );
+        compiler = compiler_checkpoint;
+        vm.set_slice_fuel(None);
+
+        let step = run(&mut vm, &mut compiler, PROBE);
+        assert!(
+            matches!(step, VmRunStep::Done(Ok(()))),
+            "畳んだ入力の n = 20 は残らない"
+        );
+    }
+
+    /// RFE-AT-03: 経路ごとに rollback で fuel を戻すかを選ぶ flag（vm-engine-run-route で足した field と
+    /// その setter）が `src/` に無い。名前は分けて組み立て、この test 自身の文字列には当てない。
+    #[test]
+    fn rfe_at_03_keeps_fuel_flag_is_removed() {
+        let flag = ["repl_rollback", "_keeps_fuel"].concat();
+        for (file, text) in [
+            ("src/vm.rs", include_str!("vm.rs")),
+            ("src/embedding.rs", include_str!("embedding.rs")),
+            ("src/main.rs", include_str!("main.rs")),
+        ] {
+            assert!(!text.contains(&flag), "{file} に {flag} が残っている");
+        }
     }
 }
