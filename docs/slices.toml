@@ -937,14 +937,39 @@ order      = 76
 #   （a の実装 PR #577 の判断 Q1=A で b に足したもの）、callback の中の queue の前進（audit-vm-block-end-boundary の決定記録 Q1=A（PR #592）が
 #   b へ送ったもの）、ConfigError::AuditSliceFuelWithExperimentalBackend の撤去と tests/vm_parity.rs の Axis::Audit の slice fuel のケース。
 #   b1 と audit-vm-block-end-boundary の done の後に設計し、受入基準を採番する。order は空いている 77。
+# 設計 PR #602（main 15463ca）で audit-vm-slice-fuel-b2 を b2a・b2b に分けた（spec「audit-vm-slice-fuel-b2 のスライス分割」小節に理由。
+#   判断の候補 Q1（分けるか）・Q2（上書きの仕組み）・Q3（host function の部分）・Q4（variant を消すか）は判断役が Q1=C・Q2=A・Q3=A・Q4=A を
+#   選んだ（PR #602）。決定記録は spec の b2a の小節）。元の id は置き換えて残さない。§6.7 のフェーズのスライス。
+# b2a: join・contains・sort の chunk 境界を slice fuel の yield 可能点にし（tree と共有の bulk_step の Continue の後）、callback の中でも
+#   audit_queue_progress を立てる（試作で 1 か所の条件を外して一致を確かめた）。公開の build の拒否は残す。前提の b1（PR #597）と
+#   audit-vm-block-end-boundary（PR #594）は done。見積もり src/ 約 85〜170 行、tests 約 250〜400 行、受入基準 4（VSB2A-AT-01..04）。
+#   §6.7 のとおり §14.1 の上限は当てない。order は元の b2 の 77。
 [[slice]]
-id         = "audit-vm-slice-fuel-b2"
-title      = "VM の join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、builtin 名を上書きした呼び出しの式の yield 可能点の差と callback の中の queue の前進を tree に合わせてから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
+id         = "audit-vm-slice-fuel-b2a"
+title      = "VM の join・contains・sort の chunk 境界を slice fuel の yield 可能点にして Yielded/Resumed(SliceFuelExhausted) を tree と同じ位置に出し、callback の中でも audit drain queue の前進を立てる"
+status     = "done"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b2a 実装スライス（VM の `join`・`contains`・`sort` の chunk 境界を slice fuel の yield 可能点にし、callback の中でも audit drain queue の前進を立てる）" }
+acceptance = ["VSB2A-AT-01..04"]
+design_pr  = 602
+impl_pr    = 605
+depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
+order      = 77
+
+# b2b: builtin 名を global のユーザー関数で上書きした呼び出しの式の yield 可能点を、side table の要素の経路の条件で tree に合わせ（Q2=A）、
+#   ConfigError::AuditSliceFuelWithExperimentalBackend の variant と判定を消して（Q4=A）、tests/vm_parity.rs の Axis::Audit に slice fuel の
+#   ケースを足す。host function の部分は扱わない（Q3=A。VM に host function を入れるスライスへ）。設計の材料は spec の分割小節の
+#   「b2b の設計の材料」。b2a の done の後に設計し、受入基準を採番する。order は空いている 79（vm-parity-binding-slot-heap の 78 より後、
+#   audit-record-replay の 80 より前）。既存のスライスの order は変えない。
+[[slice]]
+id         = "audit-vm-slice-fuel-b2b"
+title      = "VM の builtin 名を上書きした呼び出しの式の yield 可能点を経路の条件で tree に合わせてから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去し、tests/vm_parity.rs の監査の軸に slice fuel のケースを足す"
 status     = "todo"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
-depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
-order      = 77
+depends_on = ["audit-vm-slice-fuel-b2a"]
+order      = 79
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-2・KD-3
 #   （tests/vm_parity.rs の KNOWN_DIFFS。for で List・Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい）。
@@ -962,6 +987,9 @@ order      = 77
 #   binding ごとに 1 回課金する rollback journal entry（48）の peak の差が残る）の Q1=A を反映した設計 PR で、VM も REPL・context の
 #   journal を張っている間、block の中の binding に tree と同じ鍵（scope の番号、名前）で 1 回だけ journal entry を課金する項を
 #   spec の小節に足し、design_pr をその PR（#600）にした（初版の設計 PR は #596）。status・order・acceptance は変えない。
+# needs-design issue #603（実装役が止まった件。VND-AT-05 の VM の heap の期待値が tree から離れる向きに変わる、crate 内の
+#   avsf_at_05_adopt_charges_side_table_by_formula の飛び元の数の assertion が成り立たなくなる）の Q1=A・Q2=A を反映した設計 PR で、
+#   spec の小節に事実と決定記録を足し、「変えないもの」の例外を 2 つに限って書いた。design_pr をその PR（#604）にした。status・order・acceptance は変えない。
 [[slice]]
 id         = "vm-parity-for-iter-peak-heap"
 title      = "for で List・Dict を反復したときの peak_heap_bytes を tree と VM で一致させ、既知の差分一覧の KD-2・KD-3 を消す"
@@ -970,9 +998,9 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-iter-peak-heap 実装スライス（VM も block の scope の continuation frame と block の中の binding を tree と同じ点・量で heap に課金し、既知の差分一覧の KD-2・KD-3 を消す）" }
 acceptance = ["FIH-AT-01..05"]
-design_pr  = 600
+design_pr  = 604
 order      = 32
-issues     = [599]
+issues     = [599, 603]
 
 # vm-parity-for-iter-peak-heap の設計 PR #596 の判断 Q2=A（判断役が選択（PR #596））で足したスライス。
 #   VM は、関数の引数・関数の本体の直下の let・トップレベルの binding・REPL と ExecutionContext に残る binding を heap に課金しない

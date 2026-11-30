@@ -64,6 +64,13 @@ pub struct Chunk {
     /// 実行する前に、列の順に 1 つずつ判定する。opcode の列は変えない。chunk の heap の課金
     /// （`heap_size::bytecode_chunk`）に要素の数と飛び元の数を含める（issue #565 の B）。
     pub(crate) yield_points: Vec<YieldPoint>,
+
+    /// `join`・`contains`・`sort` の `CallBuiltin` のうち、tree が式 frame で進める呼び出し（compile 時の
+    /// 式 frame の判定が真）の ip の昇順の列（audit-vm-slice-fuel-b2a）。VM は slice fuel・強制 yield
+    /// フックのある実行で、この ip の呼び出しの chunk 境界を yield 可能点にする。opcode の列は変えない。
+    /// 要素はどれも 1 つの `CallBuiltin` 命令に対応し、命令の数（`code`）で有界なので、chunk の heap の
+    /// 課金には含めない（heap の課金を変えない。b2a の小節の「変えないもの」）。
+    pub(crate) bulk_yield_calls: Vec<usize>,
 }
 
 /// slice fuel の yield 可能点の種類（audit-vm-slice-fuel-a）。
@@ -191,6 +198,12 @@ impl Chunk {
         )
     }
 
+    /// `ip` の `CallBuiltin` が chunk 境界を yield 可能点にする bulk builtin の呼び出しか
+    /// （audit-vm-slice-fuel-b2a）。
+    pub(crate) fn is_bulk_yield_call(&self, ip: usize) -> bool {
+        self.bulk_yield_calls.binary_search(&ip).is_ok()
+    }
+
     /// heap の課金に含める飛び元の数（`BlockEnd` の数える到着の飛び元の合計）。
     pub(crate) fn yield_jump_source_count(&self) -> usize {
         self.yield_points
@@ -227,6 +240,7 @@ impl Chunk {
             prototypes: Vec::new(),
             max_locals: 0,
             yield_points: Vec::new(),
+            bulk_yield_calls: Vec::new(),
         }
     }
 

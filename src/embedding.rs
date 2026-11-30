@@ -252,10 +252,10 @@ pub enum ConfigError {
     /// 監査 sink・`audit_slice_fuel`・`VmExperimental` backend を同時に設定した
     /// （audit-vm-triple-c、決定記録 Q2=A（PR #556））。
     ///
-    /// VM の監査付き実行は `join`・`contains`・`sort` の chunk 境界などで tree と同じ位置に
-    /// `Yielded`/`Resumed(SliceFuelExhausted)` を出さない（残りを揃えて拒否を外すのは
-    /// `audit-vm-slice-fuel-b2`。`map`・`filter`・`each` の callback の中は audit-vm-slice-fuel-b1 で揃えた）。設定した slice の分割が VM で黙って
-    /// 効かないことを避けるため、この組み合わせは build 時に拒否する。sink の無い build では
+    /// VM の監査付き実行は、builtin 名を上書きした呼び出しの式の yield 可能点が tree とずれうる（揃えて
+    /// 拒否を外すのは `audit-vm-slice-fuel-b2b`。`map`・`filter`・`each` の callback の中は
+    /// audit-vm-slice-fuel-b1、`join`・`contains`・`sort` の chunk 境界は audit-vm-slice-fuel-b2a で揃えた）。
+    /// 設定した slice の分割が VM で tree と違う位置になることを避けるため、この組み合わせは build 時に拒否する。sink の無い build では
     /// `audit_slice_fuel` は効かないので拒否しない。
     AuditSliceFuelWithExperimentalBackend,
     /// 空でない host function registry と `VmExperimental` backend を同時に設定した
@@ -457,7 +457,7 @@ impl EngineBuilder {
             return Err(ConfigError::ExperimentalBackendNotEnabled);
         }
         // audit-vm-triple-c（決定記録 Q2=A）: VM の監査付き実行は slice fuel の yield 可能点がまだ tree と
-        // 揃っていない（`audit-vm-slice-fuel-b2`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
+        // 揃っていない（builtin 名の上書き。`audit-vm-slice-fuel-b2b`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
         if self.config.audit_sink.is_some()
             && self.config.audit_slice_fuel.is_some()
             && self.config.backend == Backend::VmExperimental
@@ -1964,8 +1964,8 @@ impl ExecutionContext {
     /// `VmExperimental` の engine の context では、VM の実行ループの yield 可能点（トップレベルと
     /// 関数本体の文/反復境界、if・else・try・catch・ループの本体と root・関数本体の末尾、式 frame の
     /// 入口と operand の境界）と、`map`・`filter`・`each` の callback の状態の段の間と callback 本体の
-    /// 中で yield する（audit-vm-slice-fuel-a・audit-vm-slice-fuel-b1）。`join`・`contains`・`sort` の
-    /// chunk 境界では yield しない（audit-vm-slice-fuel-b2 の範囲）。
+    /// 中と、`join`・`contains`・`sort` の chunk 境界で yield する（audit-vm-slice-fuel-a・
+    /// audit-vm-slice-fuel-b1・audit-vm-slice-fuel-b2a）。
     #[cfg(feature = "unstable-bytecode")]
     #[doc(hidden)]
     pub fn force_yield_at_every_boundary_for_test(&mut self, enabled: bool) {
@@ -2853,7 +2853,7 @@ impl Engine {
     /// （audit-vm-triple-c）。driver はそのたびに buffer を配送して queue を 0 へ戻し、`Resumed` を
     /// 積んでから続きを回す（tree の `YieldedAuditQueue` と同じ順、§8 規則8）。terminal の後に
     /// buffer → accumulator に残る `BudgetCharged` の順で配送する（[`AuditDelivery::flush_events`]、
-    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b2`）。yield の配送で
+    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b2b`）。yield の配送で
     /// 監査が失敗したら、実行の開始時点へ rollback して `withheld: Cancelled` の `Failed` を返す（tree の
     /// yield の途中の失敗と同じ）。terminal の後の配送の失敗は、実行の outcome を
     /// `terminal_outcome_from(&outcome, None)` で写した `withheld` を添える（tree と同じ規則）。
@@ -2887,7 +2887,7 @@ impl Engine {
         // slice fuel（audit-vm-slice-fuel-a）: tree の `install_execution_state` と同じ値（監査 sink が
         // あるときだけ `audit_slice_fuel.unwrap_or(u64::MAX)`）を VM へ渡す。公開の build は
         // `audit_slice_fuel` と `VmExperimental` の同時設定を拒否するので、公開 API からは u64::MAX
-        // だけが届く（`audit-vm-slice-fuel-b2` で拒否を外す）。
+        // だけが届く（`audit-vm-slice-fuel-b2b` で拒否を外す）。
         state
             .vm
             .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
@@ -9741,7 +9741,7 @@ let y = 2
     /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界、if・else・try・
     /// catch・ループの本体と root・関数本体の末尾、式 frame の入口と operand の境界）を tree と比べる。
     /// callback の中は audit-vm-slice-fuel-b1（下の `audit_vm_slice_fuel_b1_tests`）、bulk builtin の chunk
-    /// 境界は audit-vm-slice-fuel-b2 の範囲。
+    /// 境界と callback の中の queue の前進は audit-vm-slice-fuel-b2a（下の `audit_vm_slice_fuel_b2a_tests`）。
     #[cfg(feature = "unstable-bytecode")]
     mod audit_vm_slice_fuel_a_tests {
         use super::*;
@@ -10707,6 +10707,359 @@ let y = 2
             /// VSB1-AT-05: 公開の build は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を拒否する。
             #[test]
             fn vsb1_at_05_public_build_still_rejects_slice_fuel_with_vm() {
+                let err = Engine::builder()
+                    .config(EngineConfig {
+                        backend: Backend::VmExperimental,
+                        language_revision: LanguageRevision::CURRENT,
+                        audit_sink: None,
+                        audit_slice_fuel: None,
+                    })
+                    .allow_experimental_backend(true)
+                    .audit_sink(Arc::new(InMemoryAuditSink::new()))
+                    .audit_slice_fuel(1)
+                    .build()
+                    .expect_err("拒否は残す");
+                assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+            }
+        }
+
+        /// audit-vm-slice-fuel-b2a（VSB2A-AT-01..04）: VM の `join`・`contains`・`sort` の chunk 境界を
+        /// slice fuel の yield 可能点にしたものと、callback の中の audit drain queue の前進を tree と比べる。
+        mod audit_vm_slice_fuel_b2a_tests {
+            use super::*;
+
+            /// bulk builtin を含む source（要素数 256・257・512・600、1 要素が長く 16 KiB の追記で区切れる
+            /// `join`、空の List、`contains` の見つかる位置と見つからないもの・第 1 引数が List でないもの、
+            /// `sort` の 256 要素以下・257 要素以上・空の List）を、文の値・式の operand・関数本体の中・
+            /// `map` の callback の中・式 frame にならない親（`pop`）の引数の中に置いたもの。
+            const BULK_SOURCES: &[&str] = &[
+                // join（文の値）
+                "let xs = range(0, 256)\nlet s = join(xs, \",\")\n",
+                "let xs = range(0, 257)\nlet s = join(xs, \",\")\n",
+                "let xs = range(0, 512)\nlet s = join(xs, \",\")\n",
+                "let xs = range(0, 600)\njoin(xs, \",\")\n",
+                "let s = join([], \",\")\n",
+                // 1 要素が約 8.9 KB で、2 要素ごとに 16 KiB の追記で区切れる join
+                "let e = join(range(0, 2000), \"-\")\nlet s = join([e, e, e, e, e], \",\")\n",
+                // contains（先頭・途中の chunk・末尾で見つかる、見つからない、第 1 引数が List でない）
+                "let xs = range(0, 600)\nlet a = contains(xs, 0)\n",
+                "let xs = range(0, 600)\nlet a = contains(xs, 300)\n",
+                "let xs = range(0, 600)\nlet a = contains(xs, 599)\n",
+                "let xs = range(0, 600)\nlet a = contains(xs, -1)\n",
+                "let a = contains(\"abc\", \"b\")\n",
+                // sort（256 要素以下・257 要素以上・空の List）
+                "let xs = range(0, 200)\nlet s = sort(xs)\n",
+                "let xs = range(0, 600)\nlet s = sort(xs)\n",
+                "let s = sort([])\n",
+                // 式の operand
+                "let xs = range(0, 600)\nlet n = len(join(xs, \",\")) + 1\n",
+                "let xs = range(0, 600)\nlet b = contains(xs, 599) and contains(sort(xs), 1)\n",
+                "let xs = range(0, 600)\nlet n = [sort(xs), join(xs, \";\")]\n",
+                "let xs = range(0, 600)\nif contains(xs, 512)\n  let y = 1\nend\n",
+                // 関数本体の中
+                "fn f(xs)\n  return join(xs, \",\")\nend\nlet s = f(range(0, 600))\nlet t = f([])\n",
+                "fn g(xs)\n  let s = sort(xs)\n  return len(s) + 1\nend\nlet n = g(range(0, 600))\n",
+                // map の callback の中
+                "let r = map([range(0, 300), range(0, 600)], fn(xs)\n  return contains(xs, 599)\nend)\n",
+                "let r = map([range(0, 600)], fn(xs)\n  let s = sort(xs)\n  return join(s, \",\")\nend)\n",
+                // 式 frame にならない親（`pop`・`input`。tree は引数を評価しない builtin として式 frame にしない）の
+                // 引数の中。どちらも引数の検査の error で終わるので try で捕まえる。
+                "let xs = range(0, 600)\ntry\n  let p = pop(sort(xs))\ncatch e\n  let q = 1\nend\n",
+                "let xs = range(0, 600)\ntry\n  let p = input(join(xs, \",\"), contains(xs, 599))\ncatch e\n  let q = 1\nend\n",
+            ];
+
+            #[test]
+            fn vsb2a_at_01_bulk_chunk_boundaries_match_tree() {
+                for (i, source) in BULK_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, None, true);
+                    let mut vm = slice_side(Backend::VmExperimental, None, true);
+                    let (envs, _) = assert_parity_on(
+                        &format!("vsb2a forced {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1601,
+                    );
+                    assert!(count_slice_yields(&envs) > 0, "case {i}: 強制 yield が出る");
+                }
+                for slice_fuel in [1, 2, 3, 16, 200] {
+                    for (i, source) in BULK_SOURCES.iter().enumerate() {
+                        let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                        let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                        assert_parity_on(
+                            &format!("vsb2a slice {slice_fuel} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, Grant::None),
+                            1602,
+                        );
+                    }
+                }
+            }
+
+            /// VSB2A-AT-01: 大きな List の chunk の境界でも slice fuel の yield でホストへ制御を返す（TM-005）。
+            /// 1 文だけの `sort` の実行で、slice fuel を使い切る yield が chunk の数に応じて出る。
+            #[test]
+            fn vsb2a_at_01_large_bulk_call_yields_between_chunks() {
+                let source = "let s = sort(range(0, 2560))\n";
+                let mut tree = slice_side(Backend::TreeWalk, Some(1), false);
+                let mut vm = slice_side(Backend::VmExperimental, Some(1), false);
+                let (envs, _) = assert_parity_on(
+                    "vsb2a large sort",
+                    &mut tree,
+                    &mut vm,
+                    &input(source, Grant::None),
+                    1603,
+                );
+                // 2560 要素の走査は 10 chunk で、比較の段の前にも境界がある。
+                assert!(
+                    count_slice_yields(&envs) >= 10,
+                    "{}",
+                    count_slice_yields(&envs)
+                );
+            }
+
+            /// VSB2A-AT-02: chunk の境界で yield した後の error・終了の経路が tree と一致する。
+            ///
+            /// `join`・`contains`・`sort` の後の chunk で起きる error は予算の超過（捕まえられない）だけなので、
+            /// 捕まえる経路は、chunk の境界で yield した呼び出しの直後の同じ式の error を try で捕まえる形にする。
+            #[test]
+            fn vsb2a_at_02_errors_and_terminal_paths_after_chunk_yields_match_tree() {
+                // `range(0, 600)` までで約 613、`sort` の走査の最初の chunk で約 870 を使うので、後の chunk で使い切る。
+                fn tiny_fuel(budget: &mut BudgetConfig) {
+                    budget.total_fuel = 900;
+                }
+                // 1 要素は約 8.9 KB で、2 要素の後の chunk の境界の次の追記で 20,000 bytes を超える。
+                fn tiny_string(budget: &mut BudgetConfig) {
+                    budget.max_single_string_bytes = 20_000;
+                }
+                let mut exit = input(
+                    "let i = 0\nlet xs = range(0, 600)\nlet s = join(xs, \",\")\ni = len(s)\nexit(3)\nlet after = 1\n",
+                    Grant::None,
+                );
+                exit.exit = true;
+                // fuel の上限（BudgetExceeded）: sort の走査の後の chunk で使い切る。
+                let mut fuel = input(
+                    "let i = 0\nlet xs = range(0, 600)\nlet s = sort(xs)\ni = 1\n",
+                    Grant::None,
+                );
+                fuel.tweak = tiny_fuel;
+                // 文字列の上限（BudgetExceeded）: join の後の chunk の追記で超える。
+                let mut string = input(
+                    "let i = 0\nlet e = join(range(0, 2000), \"-\")\nlet s = join([e, e, e, e], \",\")\ni = 1\n",
+                    Grant::None,
+                );
+                string.tweak = tiny_string;
+                let cases = [
+                    // chunk の境界で yield した呼び出しの直後の error を try で捕まえる（実行は続く）
+                    input(
+                        "let i = 0\nlet xs = range(0, 600)\ntry\n  let n = join(xs, \",\") - 1\ncatch e\n  i = 7\nend\ni = i + len(sort(xs))\n",
+                        Grant::None,
+                    ),
+                    // 関数本体の中の同じ error を呼び出し元の try で捕まえる
+                    input(
+                        "fn f(xs)\n  return contains(xs, 599) + 1\nend\nlet i = 0\ntry\n  f(range(0, 600))\ncatch e\n  i = 3\nend\nlet j = contains(range(0, 600), 598)\n",
+                        Grant::None,
+                    ),
+                    // 未捕捉 error（rollback）
+                    input(
+                        "let i = 0\nlet xs = range(0, 600)\ni = len(sort(xs))\nlet z = join(xs, \",\") - 1\n",
+                        Grant::None,
+                    ),
+                    // 成功（commit）
+                    input(
+                        "let i = 0\nlet xs = range(0, 600)\ni = len(join(xs, \",\"))\n",
+                        Grant::None,
+                    ),
+                    exit,
+                    fuel,
+                    string,
+                ];
+                let probe = input("let seen = [i]\n", Grant::None);
+                for (i, case) in cases.iter().enumerate() {
+                    let mut baseline: Option<(String, String, String)> = None;
+                    for (slice_fuel, forced) in [
+                        (None, false),
+                        (None, true),
+                        (Some(1), false),
+                        (Some(3), false),
+                        (Some(64), false),
+                    ] {
+                        let mut tree = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                        let mut vm = slice_side(Backend::VmExperimental, slice_fuel, forced);
+                        let label =
+                            format!("vsb2a terminal {i} slice {slice_fuel:?} forced {forced}");
+                        let (envs, outcome) =
+                            assert_parity_on(&label, &mut tree, &mut vm, case, 1611);
+                        let (_, probe_outcome) = assert_parity_on(
+                            &format!("{label} probe"),
+                            &mut tree,
+                            &mut vm,
+                            &probe,
+                            1612,
+                        );
+                        if slice_fuel == Some(1) || forced {
+                            assert!(count_slice_yields(&envs) > 0, "{label}");
+                        }
+                        if i >= 5 {
+                            // fuel・文字列の上限は、chunk の途中の BudgetExceeded で終わる。
+                            assert!(
+                                comparable_outcome(&outcome).contains("BudgetExceeded"),
+                                "{label}: {outcome:?}"
+                            );
+                        }
+                        let terminal = envs
+                            .iter()
+                            .rev()
+                            .find_map(|env| match &env.event {
+                                AuditEvent::Terminal { .. } => Some(format!("{:?}", env.event)),
+                                _ => None,
+                            })
+                            .expect("Terminal");
+                        let observed = (
+                            terminal,
+                            comparable_outcome(&outcome),
+                            comparable_outcome(&probe_outcome),
+                        );
+                        // slice fuel・強制 yield フックの有無で Terminal・outcome・次の実行の観測が変わらない。
+                        match &baseline {
+                            None => baseline = Some(observed),
+                            Some(expected) => assert_eq!(&observed, expected, "{label}"),
+                        }
+                    }
+                }
+                // chunk の境界の yield の配送で sink が Failed を返す: AuditFailed { withheld: Cancelled } で、
+                // context の言語状態は実行の前と同じ（次の実行から `i` が見えない）。
+                let source = "let i = 0\nlet s = sort(range(0, 600))\n";
+                for fail_at in 1..6 {
+                    let plan = move || {
+                        let mut plan = vec![ScriptedResponse::AckCorrect; fail_at];
+                        plan.push(ScriptedResponse::Fail);
+                        plan
+                    };
+                    let mut tree =
+                        slice_side_full(Backend::TreeWalk, Some(1), false, Some(plan()), None);
+                    let mut vm = slice_side_full(
+                        Backend::VmExperimental,
+                        Some(1),
+                        false,
+                        Some(plan()),
+                        None,
+                    );
+                    let label = format!("vsb2a failed at {fail_at}");
+                    let (_, outcome) = assert_parity_on(
+                        &label,
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1613,
+                    );
+                    assert!(
+                        matches!(
+                            outcome,
+                            AuditedOutcome::AuditFailed {
+                                withheld: crate::audit::TerminalOutcome::Cancelled,
+                                ..
+                            }
+                        ),
+                        "{label}: {outcome:?}"
+                    );
+                    let (_, probe_outcome) = assert_parity_on(
+                        &format!("{label} probe"),
+                        &mut tree,
+                        &mut vm,
+                        &input("let seen = i\n", Grant::None),
+                        1614,
+                    );
+                    assert!(
+                        comparable_outcome(&probe_outcome).contains("RuntimeError"),
+                        "{label}: {probe_outcome:?}"
+                    );
+                }
+            }
+
+            /// callback の本体に host call（fs 4 builtin の allow・deny）を持つ source（VSB2A-AT-03）。
+            const CALLBACK_QUEUE_SOURCES: &[(&str, Grant)] = &[
+                (
+                    "let r = map([1, 2, 3], fn(x)\n  append_file(\"@data/a.txt\", \"z\")\n  if x == 1\n    let q = 1\n  end\n  return x\nend)\nlet done = 1\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "write_file(\"@data/a.txt\", \"x\")\nlet r = filter([1, 2, 3], fn(x)\n  let n = len(read_lines(\"@data/a.txt\"))\n  append_file(\"@data/a.txt\", \"y\")\n  return x > 1\nend)\nlet done = 1\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "each([1, 2], fn(x)\n  try\n    write_file(\"@data/a.txt\", \"x\")\n  catch e\n    let d = 1\n  end\nend)\nlet done = 1\n",
+                    Grant::ReadOnly,
+                ),
+                (
+                    "let r = map([1, 2], fn(x)\n  try\n    return read_file(\"@data/missing.txt\")\n  catch e\n    return x\n  end\nend)\nlet done = 1\n",
+                    Grant::None,
+                ),
+            ];
+
+            /// VSB2A-AT-03: callback の中の slice fuel の yield から resume した後の最初のトップレベルの判定点での
+            /// queue の yield の有無が tree と一致する。上限 0 でも前進して完了し、対の数が有界である。
+            #[test]
+            fn vsb2a_at_03_queue_progress_in_callbacks_matches_tree() {
+                for limit in [0, 1, 64, 400] {
+                    for slice_fuel in 1..=50 {
+                        for (i, (source, grant)) in CALLBACK_QUEUE_SOURCES.iter().enumerate() {
+                            let mut tree = slice_side_full(
+                                Backend::TreeWalk,
+                                Some(slice_fuel),
+                                false,
+                                None,
+                                Some(limit),
+                            );
+                            let mut vm = slice_side_full(
+                                Backend::VmExperimental,
+                                Some(slice_fuel),
+                                false,
+                                None,
+                                Some(limit),
+                            );
+                            let label =
+                                format!("vsb2a queue slice {slice_fuel} limit {limit} case {i}");
+                            let (envs, out) = assert_parity_on(
+                                &label,
+                                &mut tree,
+                                &mut vm,
+                                &input(source, *grant),
+                                1621,
+                            );
+                            assert!(
+                                matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
+                                "{label}: {out:?}"
+                            );
+                            let yields = envs
+                                .iter()
+                                .filter(|env| matches!(env.event, AuditEvent::Yielded { .. }))
+                                .count();
+                            assert!(yields <= 200, "{label}: 対の数 {yields}");
+                        }
+                    }
+                    // 強制 yield フックと queue の上限。
+                    for (i, (source, grant)) in CALLBACK_QUEUE_SOURCES.iter().enumerate() {
+                        let mut tree =
+                            slice_side_full(Backend::TreeWalk, None, true, None, Some(limit));
+                        let mut vm =
+                            slice_side_full(Backend::VmExperimental, None, true, None, Some(limit));
+                        assert_parity_on(
+                            &format!("vsb2a queue forced limit {limit} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, *grant),
+                            1622,
+                        );
+                    }
+                }
+            }
+
+            /// VSB2A-AT-04: 公開の build は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を今までどおり
+            /// 拒否する（拒否の撤去は audit-vm-slice-fuel-b2b）。
+            #[test]
+            fn vsb2a_at_04_public_build_still_rejects_slice_fuel_with_vm() {
                 let err = Engine::builder()
                     .config(EngineConfig {
                         backend: Backend::VmExperimental,
