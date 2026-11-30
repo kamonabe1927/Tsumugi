@@ -915,7 +915,7 @@ issues     = [563, 565]
 #   識別子 callee の静的な束縛で決めるので、builtin 名を global のユーザー関数で上書きした呼び出しでは式の入口・operand の
 #   yield 可能点が tree とずれうる。b は ConfigError::AuditSliceFuelWithExperimentalBackend を外す前にこの差を解消し、
 #   上書きのケースを差分テストに足す（spec「audit-vm-slice-fuel のスライス分割」の追記、a の小節の決定記録）。
-# 設計 PR（main 5026a38）で audit-vm-slice-fuel-b を b1・b2 に分けた（spec「audit-vm-slice-fuel-b のスライス分割」小節に理由。
+# 設計 PR #593（main 5026a38）で audit-vm-slice-fuel-b を b1・b2 に分けた（spec「audit-vm-slice-fuel-b のスライス分割」小節に理由。
 #   判断の候補 Q1（分けるか）・Q2（callback の明示の状態をどの実行で使うか）は推奨案 A で書いた）。元の id は置き換えて残さない。§6.7 のフェーズのスライス。
 # b1: VM の map・filter・each を Rust の再帰（run_frames(target_depth)）をやめて明示の状態で回し、tree の step_callback_call の段の間と
 #   callback 本体の中を slice fuel の yield 可能点にする。公開の build の拒否は残す。見積もり src/ 約 180〜340 行、tests 約 350〜550 行、
@@ -928,7 +928,7 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b1 実装スライス（VM の `map`・`filter`・`each` の callback を明示の状態で回し、slice fuel の yield 可能点にする）" }
 acceptance = ["VSB1-AT-01..05"]
-design_pr  = 0
+design_pr  = 593
 depends_on = ["audit-vm-slice-fuel-a"]
 order      = 76
 
