@@ -965,6 +965,7 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-iter-peak-heap 実装スライス（VM も block の scope の continuation frame と block の中の binding を tree と同じ点・量で heap に課金し、既知の差分一覧の KD-2・KD-3 を消す）" }
 acceptance = ["FIH-AT-01..05"]
+design_pr  = 596
 order      = 32
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
