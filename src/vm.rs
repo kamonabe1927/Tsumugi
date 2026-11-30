@@ -260,6 +260,25 @@ pub struct Vm {
     /// 実行中の `map`・`filter`・`each` の呼び出しの明示の状態（audit-vm-slice-fuel-b1）。callback の
     /// 呼び出しの入れ子の数だけ積む。`wait_depth` は狭義に単調増加で、数は frame の数以下である。
     callback_states: Vec<CallbackState>,
+
+    /// 実行中の `join`・`contains`・`sort` の呼び出しの途中状態（audit-vm-slice-fuel-b2a。tree の式 frame の
+    /// `bulk` に当たる）。slice fuel・強制 yield フックのある実行で、tree が式 frame で進める呼び出し
+    /// （[`crate::chunk::Chunk::is_bulk_yield_call`]）だけが使う。bulk builtin はユーザーのコードを呼ばない
+    /// ので同時に 1 つまでで、heap に課金しない（tree と同じ）。
+    bulk_call: Option<BulkCall>,
+}
+
+/// `join`・`contains`・`sort` の 1 回の呼び出しの途中状態（audit-vm-slice-fuel-b2a）。
+///
+/// 評価済みの引数は完了まで operand stack の上端に残す（tree の式 frame の operand と同じ）。frame の ip は
+/// `CallBuiltin` の dispatch の間と同じ（`CallBuiltin` の次）のままで、resume はこの状態から
+/// [`crate::builtin_core::bulk_step`] を続ける。
+struct BulkCall {
+    state: crate::builtin_core::BulkState,
+    /// operand stack に残した引数の数。
+    arg_count: usize,
+    /// `CallBuiltin` の行（課金と error の行）。
+    line: usize,
 }
 
 /// `map`・`filter`・`each` のどれか（audit-vm-slice-fuel-b1）。
@@ -415,6 +434,7 @@ impl Vm {
             arrival: crate::chunk::Arrival::Fallthrough,
             jumped: false,
             callback_states: Vec::new(),
+            bulk_call: None,
         }
     }
 
@@ -467,6 +487,7 @@ impl Vm {
             arrival: crate::chunk::Arrival::Fallthrough,
             jumped: false,
             callback_states: Vec::new(),
+            bulk_call: None,
         }
     }
 
@@ -897,8 +918,9 @@ impl Vm {
     ///    `!in_driver_call()`）なら、前進済みかつ上限以上のとき `Yielded(AuditBackpressure)` を積む。
     /// 3. 前進: `Statement`・`BackEdge`・`BlockEnd` を通ったら、frame の段数によらず
     ///    `audit_queue_progress` を立てる（tree は関数本体の文と block の末尾の周でも立てる。
-    ///    audit-vm-block-end-boundary の決定記録 Q1=A）。ただし `map`・`filter`・`each` の callback の
-    ///    中では立てない（callback の中の前進を tree に合わせるのは audit-vm-slice-fuel-b2）。
+    ///    audit-vm-block-end-boundary の決定記録 Q1=A）。`map`・`filter`・`each` の callback の本体の中でも
+    ///    立てる（tree の `run_driver_inner` は driver 上の callback の本体の周でも立てる。
+    ///    audit-vm-slice-fuel-b2a）。
     ///
     /// と判定する。yield したら ip と列の中のその要素の位置を残して `Ok(true)` を返し、resume はその
     /// 要素から判定し直す（slice を張り直し前進が偽なので、その要素ではどちらも yield せず、通って前進が
@@ -916,8 +938,6 @@ impl Vm {
         // queue の上限を判定するトップレベル（frame 1 段・計器あり。callback の本体は frame 2 段以上
         // なので含まない）。tree の `can_yield && !in_driver_call()` に当たる。
         let queue_top_level = depth == 1 && self.audit_queue.is_some();
-        // callback の中の前進は記録しない（今までどおり。tree に合わせるのは audit-vm-slice-fuel-b2）。
-        let in_callback = !self.callback_states.is_empty();
         let Some(chunk) = self.frames.last().map(|frame| Rc::clone(&frame.chunk)) else {
             return Ok(false);
         };
@@ -960,9 +980,7 @@ impl Vm {
                     self.yield_for_audit_queue = true;
                     return Ok(true);
                 }
-                if !in_callback {
-                    self.audit_queue_progress = true;
-                }
+                self.audit_queue_progress = true;
             }
             // 効く要素を通った（tree は block を畳む周で前進を立てる）。
             self.slice_progress = true;
@@ -1071,6 +1089,7 @@ impl Vm {
         debug_assert!(self.repl_stack_checkpoint.is_none());
         debug_assert!(self.suspended_repl.is_none());
         debug_assert!(self.callback_states.is_empty());
+        debug_assert!(self.bulk_call.is_none());
         // 新しい transaction 開始時に保留 heap 超過をクリアする（REV-015 PR-d）。
         self.pending_heap_stop = None;
         self.repl_top_level_initialized = self.stack.len();
@@ -1158,6 +1177,7 @@ impl Vm {
     pub(crate) fn abort_suspended_repl_chunk(&mut self) {
         self.slice_resume_point = None;
         self.callback_states.clear();
+        self.bulk_call = None;
         if let Some(checkpoint) = self.suspended_repl.take() {
             self.rollback_repl_chunk(checkpoint);
         }
@@ -1169,6 +1189,7 @@ impl Vm {
     /// 消費した fuel は committed のまま usage に残す（execution-control §10、vm-parity-repl-error-fuel）。
     fn rollback_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) {
         self.callback_states.clear();
+        self.bulk_call = None;
         let stack_checkpoint = self.repl_stack_checkpoint.take();
         self.frames = checkpoint.frames;
         if let Some(stack_checkpoint) = stack_checkpoint {
@@ -1230,17 +1251,32 @@ impl Vm {
     /// `map`・`filter`・`each` の callback も Rust の再帰ではなくこの同じループで回す
     /// （audit-vm-slice-fuel-b1）。[`CallbackState`] を積み、frame の数がその `wait_depth` に戻ったら
     /// [`Self::callback_step`] で次の段を進める。try/catch ハンドラもこのループ内で処理するため、
-    /// callback の中の try/catch も同じ規則で動く。error で戻るときは callback の状態を捨てる。
+    /// callback の中の try/catch も同じ規則で動く。`join`・`contains`・`sort` の途中状態（[`BulkCall`]）が
+    /// あれば、命令を進めずに chunk を 1 つずつ進める（audit-vm-slice-fuel-b2a）。error で戻るときは
+    /// callback の状態と bulk の途中状態を捨てる。
     fn run_frames(&mut self) -> Result<Value, TsumugiError> {
         let result = self.run_frames_loop();
         if result.is_err() {
             self.callback_states.clear();
+            self.bulk_call = None;
         }
         result
     }
 
     fn run_frames_loop(&mut self) -> Result<Value, TsumugiError> {
         loop {
+            // bulk builtin の chunk の段（audit-vm-slice-fuel-b2a）。呼び出し元の命令を進めずに、段の前の
+            // slice fuel の判定と chunk 1 つを進める（tree の `step_bulk_call` の 1 段）。
+            if let Some(bulk_line) = self.bulk_call.as_ref().map(|bulk| bulk.line) {
+                match self.bulk_call_turn() {
+                    Ok(true) => return Ok(Value::Null),
+                    Ok(false) => {
+                        self.arrival = crate::chunk::Arrival::Fallthrough;
+                    }
+                    Err(e) => self.recover_run_error(e, bulk_line)?,
+                }
+                continue;
+            }
             // callback の状態の段（audit-vm-slice-fuel-b1）。呼び出し元の frame が最上位のあいだは、
             // 呼び出し元の命令を進めずに状態の段だけを進める（tree の `step_callback_call` の 1 段）。
             if let Some(callback_line) = self
@@ -1301,7 +1337,8 @@ impl Vm {
             // queue の上限を、tree の `run_driver_inner` の周に当たる side table の要素で判定する（queue は
             // トップレベルの `Statement`・`BackEdge`・`BlockEnd` だけ。同じ要素で両方に当たれば slice fuel
             // が先）。yield するときは ip を進めずに戻り、resume はその要素から判定し直す。callback の本体の
-            // 中でも同じく判定する（audit-vm-slice-fuel-b1。queue の上限と前進は callback の外だけ）。
+            // 中でも同じく判定する（audit-vm-slice-fuel-b1。queue の上限は callback の外だけで判定し、前進は
+            // callback の中でも立てる。audit-vm-slice-fuel-b2a）。
             if self.yield_point_boundary(ip_before)? {
                 return Ok(Value::Null);
             }
@@ -1425,6 +1462,9 @@ impl Vm {
     /// audit-vm-slice-fuel-b1。callback の中の handler はその callback の状態を残し、callback の外の
     /// handler は呼び出しごと畳む）。
     fn recover_run_error(&mut self, e: TsumugiError, line: usize) -> Result<(), TsumugiError> {
+        // bulk builtin の途中状態は、chunk の途中の error で捨てる（捕まえる・捕まえないによらない。
+        // audit-vm-slice-fuel-b2a）。評価済みの引数は handler の stack の深さへの巻き戻しで捨てる。
+        self.bulk_call = None;
         if crate::error::ErrorKind::is_uncatchable(e.kind()) {
             return Err(self.attach_trace(e));
         }
@@ -1578,7 +1618,8 @@ impl Vm {
         Ok(false)
     }
 
-    /// callback の状態の段の前の slice fuel の判定（audit-vm-slice-fuel-b1）。判定と前進の規則は
+    /// callback の状態の段の前の slice fuel の判定（audit-vm-slice-fuel-b1。bulk builtin の chunk の段の前も
+    /// 同じ判定を使う。audit-vm-slice-fuel-b2a）。判定と前進の規則は
     /// [`Self::yield_point_boundary`] の slice fuel と同じで、queue の上限は判定しない（tree の式 frame の
     /// 周と同じく `!in_driver_call()` ではないため）。resume の直後の段では、slice を張り直し前進が偽
     /// なので yield しない。
@@ -1594,6 +1635,96 @@ impl Vm {
         }
         self.slice_progress = true;
         Ok(false)
+    }
+
+    /// 今 dispatch している `CallBuiltin` を、chunk 境界を yield 可能点にして段階実行するか
+    /// （audit-vm-slice-fuel-b2a）。slice fuel・強制 yield フックのある実行で、compiler が印を置いた
+    /// （tree が式 frame で進める）`join`・`contains`・`sort` の呼び出しだけが真。それ以外は今までどおり
+    /// 1 回の命令の中で完了まで回す（列を引かない）。
+    fn bulk_yields_here(&self, name: &str) -> bool {
+        if self.slice_fuel_limit.is_none() && !self.force_yield_every_boundary {
+            return false;
+        }
+        if !crate::builtin_core::is_bulk_builtin(name) {
+            return false;
+        }
+        // dispatch の前に ip を 1 つ進めているので、`CallBuiltin` の ip はその 1 つ前。
+        self.frames.last().is_some_and(|frame| {
+            frame
+                .ip
+                .checked_sub(1)
+                .is_some_and(|ip| frame.chunk.is_bulk_yield_call(ip))
+        })
+    }
+
+    /// `join`・`contains`・`sort` の呼び出しを始める（audit-vm-slice-fuel-b2a。tree の dispatch の段）。
+    /// 評価済みの引数を operand stack に残したまま状態を作り、同じ段で最初の chunk を進める。完了しなければ
+    /// 状態を [`Self::bulk_call`] に残し、以降の段は [`Self::bulk_call_turn`] が進める。
+    fn begin_bulk_call(
+        &mut self,
+        name: &str,
+        arg_count: usize,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        debug_assert!(self.bulk_call.is_none());
+        let start = self.stack.len() - arg_count;
+        let revision = self.language_revision();
+        let state = crate::builtin_core::bulk_start(name, &self.stack[start..], revision, line)?;
+        self.bulk_call = Some(BulkCall {
+            state,
+            arg_count,
+            line,
+        });
+        self.bulk_call_step()
+    }
+
+    /// bulk の途中状態の段（audit-vm-slice-fuel-b2a）。段の前で slice fuel を判定し（tree の式 frame の周の
+    /// 先頭と同じく、queue の上限は判定せず `audit_queue_progress` も立てない）、yield しなければ chunk を
+    /// 1 つ進める。yield したら `Ok(true)` を返し、resume は同じ状態から判定し直す（slice を張り直し前進が
+    /// 偽なので yield せずに chunk を進める）。
+    fn bulk_call_turn(&mut self) -> Result<bool, TsumugiError> {
+        if self.callback_yield_boundary()? {
+            return Ok(true);
+        }
+        self.bulk_call_step()?;
+        Ok(false)
+    }
+
+    /// chunk を 1 つ進める。完了したら、今までの 1 回の命令の中の経路（`exec_builtin`）と同じく結果を
+    /// `track_result` してから引数を捨て、結果を operand stack へ積む。課金の種類・量・順と error の種類・
+    /// 位置は、完了まで回す wrapper と同じ [`crate::builtin_core::bulk_step`] の列のまま。
+    fn bulk_call_step(&mut self) -> Result<(), TsumugiError> {
+        let Some(bulk) = self.bulk_call.as_mut() else {
+            return Err(internal_error(0, "bulk の状態がありません"));
+        };
+        let line = bulk.line;
+        let step = crate::builtin_core::bulk_step(&mut bulk.state, &mut self.budget);
+        let value = match step {
+            Ok(crate::builtin_core::BulkStep::Continue) => return Ok(()),
+            Ok(crate::builtin_core::BulkStep::Done(value)) => value,
+            Err(error) => {
+                self.bulk_call = None;
+                return Err(error);
+            }
+        };
+        let Some(bulk) = self.bulk_call.take() else {
+            return Err(internal_error(line, "bulk の状態がありません"));
+        };
+        let tracked = self
+            .budget
+            .track_result(value, ExecutionPhase::Run)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })?;
+        drop(bulk.state);
+        let start = self
+            .stack
+            .len()
+            .checked_sub(bulk.arg_count)
+            .ok_or_else(|| internal_error(line, "bulk の引数が operand stack にありません"))?;
+        self.truncate_stack(start);
+        self.stack.push(tracked);
+        Ok(())
     }
 
     /// 部分結果から List を作る（`map`・`filter` の完了の課金）。
@@ -2763,6 +2894,10 @@ impl Vm {
             OpCode::CallBuiltin(builtin_id, arg_count) => {
                 let name = crate::builtin_registry::name_of(builtin_id);
                 self.require_stack_len(arg_count, line)?;
+                if self.bulk_yields_here(name) {
+                    // tree が式 frame で進める `join`・`contains`・`sort`（audit-vm-slice-fuel-b2a）。
+                    return self.begin_bulk_call(name, arg_count, line);
+                }
                 let mut args = Vec::with_capacity(arg_count);
                 for _ in 0..arg_count {
                     args.push(self.pop(line)?);
@@ -5260,6 +5395,126 @@ mod vsb1_callback_state_tests {
                 .is_err()
         );
         assert!(vm.callback_states.is_empty());
+    }
+}
+
+/// audit-vm-slice-fuel-b2a: bulk builtin の途中状態の畳み方と、compiler の印（VSB2A-AT-01・02）。
+#[cfg(test)]
+mod vsb2a_bulk_state_tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn compile(source: &str) -> VerifiedChunk {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗");
+        Compiler::new()
+            .compile_repl_line(&program)
+            .expect("compile")
+    }
+
+    /// 印を置いた `CallBuiltin` の数（root の chunk と関数の chunk の合計）。
+    fn bulk_marks(chunk: &Chunk) -> usize {
+        chunk.bulk_yield_calls.len()
+            + chunk
+                .prototypes
+                .iter()
+                .map(|prototype| bulk_marks(&prototype.chunk))
+                .sum::<usize>()
+    }
+
+    /// VSB2A-AT-01: compiler は tree が式 frame で進める `join`・`contains`・`sort` の呼び出しにだけ印を置く
+    /// （親が式 frame でない引数の中・静的な束縛で user 関数に解決する呼び出しには置かない）。
+    #[test]
+    fn vsb2a_at_01_marks_only_framed_bulk_calls() {
+        let cases: &[(&str, usize)] = &[
+            ("let xs = [1]\nlet s = sort(xs)\n", 1),
+            ("let xs = [1]\njoin(xs, \",\")\n", 1),
+            ("let xs = [1]\nlet n = len(join(xs, \",\")) + 1\n", 1),
+            (
+                "let xs = [1]\nlet b = contains(xs, 1) and contains(sort(xs), 1)\n",
+                3,
+            ),
+            ("fn f(xs)\n  return sort(xs)\nend\n", 1),
+            ("let xs = [1]\nlet p = pop(sort(xs))\n", 0),
+            ("let xs = [1]\nlet p = now(sort(xs))\n", 0),
+            ("let xs = [1]\nlet n = len(xs)\n", 0),
+            ("fn g(sort)\n  return sort([1])\nend\n", 0),
+        ];
+        for (source, expected) in cases {
+            let chunk = compile(source);
+            assert_eq!(bulk_marks(chunk.chunk()), *expected, "{source}");
+        }
+    }
+
+    /// VSB2A-AT-02: chunk の境界で中断した呼び出しを `abort_suspended_repl_chunk` で畳むと、bulk の途中
+    /// 状態が残らない。resume して完了したときも残らない。
+    #[test]
+    fn vsb2a_at_02_bulk_state_is_discarded_on_abort_and_done() {
+        let source = "let s = sort(range(0, 600))\nlet t = join(s, \",\")\n";
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        vm.set_slice_fuel(Some(1));
+        let mut step = vm.run_repl_chunk_resumable(compile(source));
+        let mut suspended_in_bulk = 0;
+        loop {
+            match step {
+                VmRunStep::Done(result) => {
+                    result.expect("完了する");
+                    break;
+                }
+                VmRunStep::Yielded(_) => {
+                    if vm.bulk_call.is_some() {
+                        suspended_in_bulk += 1;
+                    }
+                    step = vm.resume_repl_chunk();
+                }
+            }
+        }
+        assert!(suspended_in_bulk >= 3, "{suspended_in_bulk}");
+        assert!(vm.bulk_call.is_none());
+
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        vm.set_slice_fuel(Some(1));
+        let mut step = vm.run_repl_chunk_resumable(compile(source));
+        while vm.bulk_call.is_none() {
+            assert!(matches!(step, VmRunStep::Yielded(_)), "bulk の中で中断する");
+            step = vm.resume_repl_chunk();
+        }
+        vm.abort_suspended_repl_chunk();
+        assert!(vm.bulk_call.is_none());
+        assert!(vm.callback_states.is_empty());
+    }
+
+    /// VSB2A-AT-02: chunk の途中の error（fuel の上限）と、呼び出しの直後の error を try で捕まえた後に、bulk の
+    /// 途中状態が残らない。
+    #[test]
+    fn vsb2a_at_02_bulk_state_is_discarded_on_errors() {
+        let run_to_end = |vm: &mut Vm, source: &str| {
+            let mut step = vm.run_repl_chunk_resumable(compile(source));
+            loop {
+                match step {
+                    VmRunStep::Done(result) => return result,
+                    VmRunStep::Yielded(_) => step = vm.resume_repl_chunk(),
+                }
+            }
+        };
+        // `range(0, 600)` までで約 613 の fuel を使い、`sort` の後の chunk で 900 を使い切る。
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(900, 1_000_000));
+        vm.set_slice_fuel(Some(1));
+        let error = run_to_end(&mut vm, "let s = sort(range(0, 600))\n").expect_err("fuel の上限");
+        assert_eq!(error.kind(), Some(crate::error::ErrorKind::StepLimit));
+        assert!(vm.bulk_call.is_none());
+
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        vm.set_slice_fuel(Some(1));
+        run_to_end(
+            &mut vm,
+            "let k = 0\ntry\n  let n = join(range(0, 600), \",\") - 1\ncatch e\n  k = 1\nend\n",
+        )
+        .expect("捕まえる");
+        assert!(vm.bulk_call.is_none());
     }
 }
 

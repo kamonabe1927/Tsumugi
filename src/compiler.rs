@@ -1335,6 +1335,11 @@ impl Compiler {
             // push 式の結果 Null を積む。
             self.chunk.emit(OpCode::ListPushBinding(target), line);
         } else {
+            // tree が式 frame で進める `join`・`contains`・`sort` は、chunk 境界を yield 可能点にする印を
+            // 置く（audit-vm-slice-fuel-b2a。親が式 frame でない引数の中の呼び出しには置かない）。
+            if framed && crate::builtin_core::is_bulk_builtin(name) {
+                self.chunk.bulk_yield_calls.push(self.chunk.len());
+            }
             self.chunk
                 .emit(OpCode::CallBuiltin(builtin_id, arg_count), line);
         }
