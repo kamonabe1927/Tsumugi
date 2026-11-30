@@ -3090,6 +3090,18 @@ b2b の設計の材料（b2b の設計 PR で小節にする。判断役が Q2=A
 
 - **決定記録（判断役が選択（PR #607）。CI の件、Q1=B）**: `f0d7fe1` の CI の Coverage で、重いループの CLI の test（`tests/integration.rs` の `cli_default_budget_is_finite_in_both_engines`・`f1_fuel_limit_is_not_catchable_in_both_engines`）の VM の側が 30 秒の上限を超えた件。実装役が callgrind（debug build、VM で `while i < 300000`）で数えると、命令数は main `c1aeb62` 14,426,205,431、`86f2991` 15,828,697,732、`f0d7fe1` 15,833,200,315 だった（このスライスで +9.7%）。増えた分は、反復ごとに足した `HeapFrameEnter`・`HeapFrameExit` の dispatch と heap の課金・戻しに加え、`BudgetChargeAccumulator` に `HeapBytes` のグループが増え、毎回の fuel の `note_charge` で走る `position` の線形探索が 1.03G から 1.32G に伸びた分である。
   - **Q1（余裕の減りをどう扱うか）= B**: このスライスで `BudgetChargeAccumulator`（`src/audit.rs`）の `(resource, reason)` の引き方を、`(resource, reason)` の番号で引く索引に替えて速くする。集約の結果・`charge_count`・256 charge の切り出し・`finalized_event_bytes`・event の順は変えない（`groups` の並びが変わるときに索引を作り直す）。**このため、このスライスの触る範囲は VM の block の scope の heap の会計から audit の accumulator（tree と共有）に広がった**（手順書 §6.7 のとおりフェーズのスライスには §14.1 の仕組みの数の上限を当てない）。理由: 原因はこのスライスが VM の `release_heap` から `HeapBytes` のグループを足したことにあり、`failure` の CI を再実行で通すのは手順書 §6.1 の 6・§6.4 と食い違う。上限を緩める案（D）は原則 9 に反しうる。opcode を減らす案（C）は Q3=A を変える。採らなかった案: A（再実行して別スライスへ送る）、C、D。
+- **決定記録（判断役が選択（PR #607）。CI の件の 2 回目、Q1=A）**: 上の Q1=B（accumulator の索引）の後も、VM の重いループの命令数は main より多い。`2667301` の CI がすべて success（Coverage を含む）だったので、残りを Q3=A（PR #596）で選んだ課金の点の帰結として記録して進める。
+  - **計測**（callgrind、debug build、`tsumugi --vm` で `let i = 0 / while i < 300000 / i = i + 1 / end`、PROGRAM TOTALS）:
+
+    | commit | 命令数 | main 比 |
+    |---|---|---|
+    | main `c1aeb62` | 14,426,205,431 | — |
+    | `86f2991` | 15,828,697,732 | +9.7% |
+    | `f0d7fe1` | 15,833,200,315 | +9.8% |
+    | `2667301`（accumulator の索引と、`HeapBinding` の再宣言の静的な解決の後） | 15,073,702,243 | +4.5% |
+
+  - **内訳**: accumulator の `position` は 1.32G から 0.18G に減った。残りの +4.5% は、`while`・`for` の反復ごとに足した `HeapFrameEnter`・`HeapFrameExit` の 2 命令の dispatch（命令ごとの共通処理。debug で 1 命令あたり約 1,100 命令）と、その中の heap の課金・戻し（`charge_heap`・`release_heap`・`note_release`）の分である。
+  - **未解決事項**: VM の 1 反復あたりのコストは **main の水準には戻っていない**（debug の命令数で main 比 +4.5%）。CI の Coverage の重いループの CLI の test（`tests/support/cli_fixture.rs` の 30 秒の上限）の余裕は、`86f2991`（+9.7%、緑）より大きいが、main より小さい。下げるには、VM の命令ごとの共通処理を軽くする（判断の候補の B）か、反復の境界の 2 命令をまとめる opcode にする（C。Q3=A の形と verifier V11、yield 可能点の扱いを変える）かが要り、どちらもこのスライスの範囲外である。上限を緩めて通すことはしない。
 - **決定記録（判断役が選択（PR #607）。再レビューの Q1=A）**: `f0d7fe1` の `HeapBinding` は、再宣言でない宣言でも最も内側の frame の binding を名前で線形に探していたので、1 命令の重さが frame の binding の数に比例した（1 つの block に `let` 3000 個を 20,000,000 fuel まで回すと、debug build で VM 110.8 秒。`86f2991` は 12.8 秒。再レビューの計測）。
   - **Q1 = A**: 同じ heap の frame の中の同じ名前の前の宣言を compiler が静的に見つけ、そのときだけ `HeapBinding` の 3 つ目の operand に前の宣言の slot を持たせる（`HeapBinding(name, slot, Option<slot>)`。verifier は前の slot が新しい slot より前であることを検査する）。VM は binding の課金が残っているかを stack の位置ごとの印で O(1) で引き、名前の探索をしない（cell への昇格の `take_heap_binding` も同じ印で O(1)）。compiler の探索の範囲は開いている heap の frame ごとの `locals` の始まりからで、`for` のループ変数（外側の隠しローカルの scope にある）は反復の frame の範囲に含め、catch の変数は catch の frame の範囲に入る。閉じた内側の scope の local は `locals` から外れているので対象にならない。課金の点・量・順（新しい 32 と journal entry の後に古い 32 を戻す）は上の再宣言の Q1=A のまま。`scope/redeclare_after_inner_block`（内側の block で同じ名前を宣言した後の外側の再宣言）と `scope/redeclare_per_iteration`（`while` の反復ごとの frame）を足して、範囲が tree の scope と一致することを確かめた。理由: 原則 1・3（1 命令の重さを入力の大きさに依らない定数にする。TM-005）、原則 5、Q3=A（課金の点を compiler が opcode として出し verifier が検査する）の延長。採らなかった案: B（VM の frame に名前の索引を持つ）、C（今の形で入れて逸脱として記録する）。
 
