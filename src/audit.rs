@@ -937,17 +937,32 @@ pub struct BudgetChargeAccumulator {
     index: Vec<u8>,
 }
 
+/// 索引が受け持つ [`BudgetResource`] の数（宣言順の番号が `0..RESOURCE_KEY_COUNT` のもの）。
+const RESOURCE_KEY_COUNT: usize = 19;
+/// 索引が受け持つ [`BudgetChargeReason`] の数（宣言順の番号が `0..REASON_KEY_COUNT` のもの）。
+const REASON_KEY_COUNT: usize = 12;
 /// [`BudgetChargeAccumulator::index`] の大きさ（resource の数 × reason の数）。
-const GROUP_KEY_COUNT: usize = 19 * 12;
+const GROUP_KEY_COUNT: usize = RESOURCE_KEY_COUNT * REASON_KEY_COUNT;
 
-// 索引の大きさは enum の variant の数に合わせる（variant が増えたらここで compile error にする）。
+// 今ある variant はすべて索引に載ることを確かめる（受け持つ数より手前の variant が範囲外にならない）。
+// 末尾に variant が増えてもここは失敗しない。増えた variant は [`group_key`] が索引の外として扱い、
+// [`BudgetChargeAccumulator::position`] の線形探索に戻るので、別のグループと位置が重ならない。
 const _: () = assert!(
-    BudgetResource::HostCallBytes as usize == 18 && BudgetChargeReason::Output as usize == 11
+    BudgetResource::HostCallBytes as usize == RESOURCE_KEY_COUNT - 1
+        && BudgetChargeReason::Output as usize == REASON_KEY_COUNT - 1
 );
 
 /// `(resource, reason)` の索引の位置（どちらも fieldless の enum の宣言順の番号）。
+///
+/// 受け持つ数の外の番号（enum に variant が増えた場合）は [`GROUP_KEY_COUNT`] を返す。これは索引の
+/// 外なので、引く側（`get`・`get_mut`）は該当なしになり、線形探索に戻る。
 fn group_key(resource: BudgetResource, reason: BudgetChargeReason) -> usize {
-    resource as usize * 12 + reason as usize
+    let (resource, reason) = (resource as usize, reason as usize);
+    if resource < RESOURCE_KEY_COUNT && reason < REASON_KEY_COUNT {
+        resource * REASON_KEY_COUNT + reason
+    } else {
+        GROUP_KEY_COUNT
+    }
 }
 
 /// 進行中の 1 (resource, reason) グループ（§7.3）。
