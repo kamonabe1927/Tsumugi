@@ -110,13 +110,14 @@ const TABLE: &[Row] = &[
     ),
     (
         "TM-AT-24",
-        Coverage::Partial(
-            "file・stdin の経路（link 時に resolver で解決し、実行中の resolver 呼び出しが 0 回）だけ。REPL と scheduler の handle 経路の import は link と resolver を経ないので成り立たない（threat-model の逸脱一覧）",
-        ),
+        Coverage::Covered,
         &[
             "src/embedding.rs::cap_at_16_import_with_resolver_resolves_at_link",
             "src/embedding.rs::emb_at_05_run_does_not_call_resolver",
             "src/embedding.rs::ilg_at_02a_run_uses_in_memory_module_without_resolver_calls",
+            "src/embedding.rs::rig_at_04_run_for_repl_reads_only_the_link_graph",
+            "tests/integration.rs::rig_at_01_repl_import_without_grant_is_denied_in_both_engines",
+            "tests/scheduler_api.rs::hil_at_02_resolver_called_only_in_link_phase",
         ],
     ),
     // ---- Phase 2 ----
@@ -300,9 +301,10 @@ const TABLE: &[Row] = &[
     (
         "TM-AT-19",
         Coverage::Partial(
-            "module の本数は確かめている。import source の byte の N 境界は未実装（capability-model の逸脱一覧）",
+            "module の本数と import source の byte の上限（N で Ok・N+1 で BudgetExceeded）は確かめている。N+1 byte を溜める前の停止は未実装（threat-model・capability-model の逸脱一覧）",
         ),
         &[
+            "src/embedding.rs::lrb_at_01_each_limit_boundary",
             "tests/integration.rs::cap_at_17_source_count_boundary_tree",
             "tests/integration.rs::cap_at_17_import_count_boundary_tree",
             "tests/differential.rs::cap_at_17_source_count_charge_parity",
