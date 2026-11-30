@@ -2989,6 +2989,46 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
   - **Q2（このスライスの範囲）= A**: block に閉じる課金（`if`・`while`・`for`・`try`・`catch` の frame と、その中の binding）だけにし、寿命が scope の外に及ぶ binding（関数の引数・関数の本体の直下・トップレベル・REPL と context）は新しい todo のスライス `vm-parity-binding-slot-heap` へ送る（この PR で `slices.toml` に足した）。理由: A と B はどちらもマニフェストに反しないので、[開発ループ手順書](loop-runbook.md) §6.7「大きさ」（1 回 90 分）、変更の小ささ（原則 8）、検証のしやすさ（原則 9）で比べた。A は KD-2・KD-3 を消すのに要る範囲と一致し（試作 1 の残りは 32・64）、同じ原因と分かった `while`・`try`・`catch`・入れ子の `if` の差も FIH-AT-02 で gate に載せる。戻す経路は scope の出入りと unwind に閉じる。残る差は `slices.toml` の todo と本小節の範囲外に書き、done PR で逸脱一覧に書くので、分かっている差が記録の外に落ちない（原則 9）。audit-vm-slice-fuel の a・b、b1・b2 の分け方とも一貫する。採らなかった案: B（binding を全部このスライスで）は、マニフェストには反しないが、VM の呼び出し・return・REPL の commit / rollback・context の baseline（§5.2）という別の経路まで 1 回に重ね、90 分に収まる根拠が無い。C（`for` だけ）はマニフェストに反しうる（原則 5。同じ原因と分かっている `while`・`try`・`catch`・入れ子の `if` の差（tree 128〜224、VM 0）が、今の matrix では検出されず一覧にも載らない形で残る）。
   - **Q3（VM で課金と戻しの点をどう表すか）= A**: 新しい opcode で表し、`return` と例外の unwind は `CallFrame`・`TryHandler` が入口の時点で持つ深さまで戻す。理由: どちらもマニフェストに反せず優先順位の表でも差が付かないので、spec の既存の決定との一貫性・変更の小ささ・検証のしやすさで比べた。(1) VM は fuel の課金点をすでに opcode（`OpCode::Charge(ChargeKind)`）で表し、verifier が種別を検査している。heap の課金と戻しも「課金点は命令の列にある」同じ形になる。(2) 課金と戻しは入口と出口が対になる状態の変更で、verifier が釣り合いを静的に検査できる（FIH-AT-05、原則 9）。(3) §5.1 の bytecode chunk の式は opcode の数をすでに含むので、表を変えず `HEAP_ACCOUNTING_REVISION` は 2 のままで済む。chunk の課金の増加は code artifact の数値で engine 固有でよく（§15.5、§5.3 の A-1）、matrix は同じ code の基準との差を取るので打ち消される（vm-parity-diff-a の決定記録 Q3=A）。採らなかった案: B（side table）は、マニフェストには反しないが、side table は chunk の課金に含める形になっている（audit-vm-slice-fuel-a の「chunk の heap の課金の再設計」、kamonabe の決定（issue #565 は B））。新しい side table も同じ扱いなら §5.1 の表の改訂と版の引き上げ（2 → 3）が要り、A より spec の変更が大きい。含めなければ #565 と同じ疑いが出る。加えて `break`・`continue`・unwind で何段戻すかを表に持ち、実行ループが ip ごとに引く分岐が増える（原則 8）。PR #562 の Q3=A が side table を選んだ理由（yield 可能点は状態を変えない判定の位置で、`code.len()` を動かさない）は、状態を変える課金と戻しには当てはまらない。
 
+#### vm-parity-repl-error-fuel 実装スライス（VM の REPL の入力の rollback で committed fuel を戻さず、既知の差分一覧の KD-4 を消す）
+
+> 状態: **未実装**（設計のみ）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。週次計画 #587 の P-1 から PM が切ったスライス（[開発ループ手順書](loop-runbook.md) §10.1 の空振りの拾い）で、`tests/vm_parity.rs` の `KNOWN_DIFFS` の KD-4（`Axis::Fuel`、`repl/*`）を消す。§6.7 のフェーズのスライスで、§14.1 の上限は当てず 1 回の実装（§14.3 の 90 分、実装役は Opus）に収める。
+
+設計時点（main `5d465e5`）の事実（設計役がこの PR の作業で一時的に test と `src/vm.rs` を書き換えて流し、元に戻した。コミットしていない）:
+
+- KD-4 の項目を外して `vpd_at_03_repl_continuation_matches_known_diffs` を流すと、差は `Axis::Fuel` の 3 件だけである（入力の番号は 0 始まり）。`repl/rollback_after_error` の入力 1（`1 / 0` で終わる入力）は tree 50・VM 0、`repl/closure_from_previous_input` の入力 2（前の入力の closure を呼んだ後の `1 / 0`）は tree 79・VM 0、`repl/compile_error_then_continue` の入力 1（`a = 2` の後のループの外の `break`）は tree 4・VM 0。ほかの軸（値・error・出力・budget の各カウンタ・heap）と、error で終わらない入力の fuel は一致する。
+- 原因は 1 か所である。`Vm::rollback_repl_chunk`（`src/vm.rs`）は、`repl_rollback_keeps_fuel` が false のとき committed fuel を入力の開始時点（`ReplRunCheckpoint.steps`。`begin_repl_submission` の直後なので 0）へ `BudgetLedger::restore_fuel` で戻す。tree の REPL（`Evaluator::run_repl_submission`）は rollback しても消費した fuel を usage に残す。`repl_rollback_keeps_fuel` を true にするのは埋め込み API の `Engine::run` の VM 経路（`src/embedding.rs` の `VmContextState::new`、vm-engine-run-route の VRR-AT-03）だけで、CLI の VM REPL（`src/main.rs` の `run_repl_vm`）と `Vm::new_repl_with_budget` をそのまま使う経路（`tests/vm_parity.rs` の `Mode::Repl`）は false のままである。
+- KD-4 の説明の「compile error は実行しない」は今は当たらない。ループの外の `break` は fix-vm-loop-control-outside-loop で VM でも到達時の runtime error になり、VM は `a = 2` を実行してから rollback で fuel を 0 へ戻している。`print(undefined_name)` などの compile 時に止まる入力は tree・VM で fuel が一致している（差に出ていない）。
+- 試作: `rollback_repl_chunk` の `restore_fuel` を外すと、KD-4 を外した `tests/vm_parity.rs` の 24 の test がすべて緑だった。`cargo test --no-fail-fast` の結果は下の「試作の全体の test」に書く。
+- [実行制御仕様](execution-control.md) §10 の rollback の対象は language-state（binding・List/Dict の mutation・captured cell・function 定義・loaded module marker）で、`BudgetUsage` は入らない。本書 §2.1 は tree を規範 backend とする。`exit()`（`ProcessExit`）の入力は vm-engine-run-route の Q3=A ですでに commit し、fuel を残している。
+
+試作の全体の test: 上の試作（`restore_fuel` を外し、KD-4 の項目を外した状態）で `cargo test --no-fail-fast` を流すと、失敗は 0 件だった（crate 内の test・`tests/` のすべての test binary。VM の REPL の rollback で fuel が戻ることを期待値に持つ test は main に無い）。
+
+割り方: 分けない（1 本）。触るのは VM の REPL の入力の rollback の 1 か所と、その選択の flag の撤去だけで、差の原因と直した後の一致を試作で確かめてある。test の追加（REPL の error の入力の形を広げる case）を含めても 90 分に十分収まる。
+
+- **実装範囲**:
+  - **rollback で fuel を戻さない（VM）**: `Vm::rollback_repl_chunk` は、どの呼び出し元（入力の未捕捉 error、`abort_suspended_repl_chunk` の監査の失敗による中断の畳み。後者を呼ぶのは `src/embedding.rs` の監査付きの VM 経路だけで、今もすでに残す側）でも committed fuel を戻さない。frame・stack・global・try handler・cell の巻き戻しは今のまま。tree と同じく、rollback した入力でも消費した fuel が `budget_usage()` に残る。
+  - **flag の撤去**: `Vm` の `repl_rollback_keeps_fuel` の field と `set_repl_rollback_keeps_fuel`、`src/embedding.rs` の `VmContextState::new` の呼び出しを消す（どの経路も常に「残す」になるので選ぶ値が無い）。flag を残して CLI でだけ true にする形は採らない（`tests/vm_parity.rs` の `Mode::Repl` と、`Vm::new_repl_with_budget` を直接使う埋め込み側が KD-4 の挙動のまま残るため）。
+  - **chunk の課金の超過の腕**: `run_repl_chunk_resumable` の `charge_chunk_tree` の失敗の腕は 1 命令も実行していないので、`restore_fuel` で戻しても残しても committed fuel は同じ値になる。消すか残すかは実装役が選んでよい（観測は変わらない）。`ReplRunCheckpoint.steps` が使われなくなれば消す。
+  - **doc comment**: `src/vm.rs` の KD-4 に触れている doc comment を、tree と同じく消費した fuel を残す旨に直す。
+  - **`tests/vm_parity.rs`**: `KNOWN_DIFFS` から KD-4 を消す。REPL 継続の case（`repl_cases`）に、error で終わる入力の形を足す: (1) `while` で数十回回した後の未捕捉の `1 / 0`、(2) ループの中から関数を呼び、その関数の中の未捕捉の error、(3) `try`/`catch` で 1 回捕まえた後の未捕捉の error、(4) builtin の引数の型 error（例: `len(1)`）、(5) 前の入力の List を `for` で回している本体の中の error。どの case も error の入力の次に、前の入力の binding を読む入力と fuel を消費する入力を続ける（rollback と次の入力の fuel の数え直しを同時に見る）。どれも `KNOWN_DIFFS` に項目を足さずに全軸で一致する。`repl/compile_error_then_continue` の case のコメント（「compile 時に見つかる error」）は、ループの外の `break` が到達時の runtime error であることに合わせて直してよい。
+- **範囲外**:
+  - tree の REPL・`ExecutionContext` の rollback（tree は規範で変えない）。
+  - fuel 以外の budget のカウンタ・heap の rollback 時の扱い（今の差分テストで差が出ていない）。
+  - KD-2・KD-3（`vm-parity-for-iter-peak-heap`）、binding の slot の heap（`vm-parity-binding-slot-heap`）。
+  - CLI の REPL の表示（CLI は入力ごとの usage を表示しない）。
+- **変えないもの**: tree の観測挙動。VM の値・error・出力・heap・fuel 以外の budget のカウンタと、rollback した後の language-state（次の入力で見える binding・List/Dict・cell）。CLI の VM REPL の stdout・stderr・終了コード（usage を表示しないので変わらない）。埋め込み API の `Engine::run` の VM 経路（すでに残す側）。`tests/` の既存の期待値と golden fixture（`tests/vm_parity.rs` の KD-4 の削除と case の追加を除く）。VM の REPL の rollback で fuel が戻ることを期待値に持つ既存の test があれば、実装役は test 名・変えた期待値・理由（tree と同じ値になること）を PR 本文に一覧にする。
+- **受入基準**（確かめ方はどれも `tests/vm_parity.rs` の REPL 継続の case、または crate 内の `#[cfg(test)]` の test）:
+  - **RFE-AT-01（KD-4 の解消）**: `KNOWN_DIFFS` に KD-4 が無く、`vpd_at_03_repl_continuation_matches_known_diffs` が緑（上の 3 つの入力の committed fuel が tree と一致する）。
+  - **RFE-AT-02（error の入力の形を広げる）**: 上の「`tests/vm_parity.rs`」で足した (1)〜(5) の case が、全軸で tree と一致する。設計時点の main ではこれらの error の入力の fuel が一致しないことを、PR 本文に変更前の実行結果として貼る（一致しない入力で一致を確かめるため）。
+  - **RFE-AT-03（どの経路でも残す）**: crate 内の test で、`Vm::new_repl_with_budget` をそのまま使う経路（CLI の VM REPL と同じ組み立て）と `Engine::run` の VM 経路の両方で、runtime error で終わった入力の後の `budget_usage()` の committed fuel が 0 でなく tree と同じ値で、次の入力で前の入力の binding が rollback された値で見える。`abort_suspended_repl_chunk` で畳んだ実行も、flag の撤去の後に committed fuel を戻さない（audit-vm-triple-c の監査の失敗の test と同じ組み立てで、畳む前後の committed fuel が同じ）。`repl_rollback_keeps_fuel` と `set_repl_rollback_keeps_fuel` が `src/` に無い。
+  - **RFE-AT-04（非破壊）**: 上の「変えないもの」のとおり、既存の期待値（KD-4 の削除・case の追加と、PR 本文に一覧にした期待値を除く）と golden fixture を変えずに `cargo test` が緑。`tests/vm_parity.rs` の `cli/` の case（CLI の VM の stdout・stderr・終了コード）も一覧に項目を足さずに緑。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界も動かさない（VM の内部の fuel の会計の rollback だけで、capability・host function・audit sink の口と OS の境界は変えない）。触る脅威は TM-005（CPU の占有。error で終わった入力の消費を usage から消さず、host が見る消費量を実際の実行量に合わせる向きで、RFE-AT-01〜03 で確かめる）と TM-017（backend 差。同じ入力の列の usage が backend で変わらない向きで、RFE-AT-01・02 を `tests/vm_parity.rs` の gate に載せる）。B5 の audit sink の経路（`abort_suspended_repl_chunk` を呼ぶ監査付きの VM 経路）は今もすでに fuel を残す側で、観測は変わらない。既存の監査の test が緑であることで確かめる（RFE-AT-04）。
+- **想定の変更規模**: `src/` 約 15〜40 行（`rollback_repl_chunk` の 3 行、flag の field・初期化 2 か所・setter・`src/embedding.rs` の呼び出しの削除 10〜20、doc comment 5〜15）。test は約 80〜160 行（`tests/vm_parity.rs` の case 50〜100、crate 内の RFE-AT-03 の test 30〜60）。触る仕組みは VM の REPL の入力の rollback 1 つ、受入基準は 4 項目。§6.7 のとおり §14.1 の上限は当てない。90 分に収まる根拠: 原因が 1 か所で、試作で KD-4 が消えることを確かめてある。
+- **done PR で行う逸脱一覧の更新**: 冒頭の未実装範囲の「VM 適合 gate のうち audit 以外の残り」の行の既知の差分一覧の項目から KD-4 を消す（`vm-parity-for-iter-peak-heap` が先に done になっていれば、残りの項目が無いことに合わせて書き直す）。
+- **ほかのスライスとの関係**: `vm-parity-for-iter-peak-heap`（ready）は `rollback_repl_chunk` で開いている frame の heap の課金を戻す経路を足す。同じ関数に触るので、後に入る方が先の方の形に合わせる（fuel を戻さないことと heap の課金を戻すことは独立で、どちらの順でも衝突しない）。
+
+判断の候補: なし。目標は本書 §2.1（tree が規範 backend）と execution-control §10（rollback の対象は language-state で、usage は入らない）で決まっており、埋め込み API の VM 経路は vm-engine-run-route（VRR-AT-03）ですでに同じ挙動である。flag の撤去は内部の実装の形（`pub(crate)`）で、公開の型は変えない（`Vm::run_repl_chunk` の後の `budget_usage()` の値は tree に揃う向きに変わる）。
+
 ## 15. 受入基準
 
 Phase 5/6実装完了には次をすべて自動化する。
