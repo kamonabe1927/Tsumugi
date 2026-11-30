@@ -1017,7 +1017,7 @@ issues     = [599, 603]
 #   既知の差分一覧には項目が無い（matrix の基準のケースと打ち消し合うため）ので、このスライスの設計 PR で差を出すケースを足す。
 #   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は vm-parity-for-iter-peak-heap より後で、空いている 78。
 #   既存のスライスの order は変えない。
-# 設計 PR（main 9469a8c）で ready。観測で、tree だけが課金するのはトップレベル・self-binding・引数・関数の本体の直下の
+# 設計 PR #608（main 9469a8c）で ready。観測で、tree だけが課金するのはトップレベル・self-binding・引数・関数の本体の直下の
 #   binding の cell（32）と、REPL・context の間のそれらと呼び出しの入口の捕捉した名前（set_shared）の rollback journal entry（48）
 #   と分かった。判断の候補 Q1 の推奨案 A で、このスライスは cell だけ（REPL・context の commit / rollback の寿命を含む）にし、
 #   journal entry は新しい todo の vm-parity-binding-journal-heap へ送った（title をそれに合わせた）。Q2・Q3 も推奨案 A で書いた。
@@ -1030,10 +1030,11 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-slot-heap 実装スライス（VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する）" }
 acceptance = ["BSH-AT-01..05"]
+design_pr  = 608
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
 
-# vm-parity-binding-slot-heap の設計 PR の判断の候補 Q1 の推奨案 A で足したスライス。REPL・ExecutionContext の journal を張っている間、
+# vm-parity-binding-slot-heap の設計 PR #608 の判断の候補 Q1 の推奨案 A で足したスライス。REPL・ExecutionContext の journal を張っている間、
 #   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
 #   呼び出しの入口で tree が set_shared で束縛する捕捉した名前（関数の定義の時点で見えていた名前のうち本体が参照するもの。
 #   トップレベルで定義した関数ではトップレベルの binding を含む）の entry を課金しない。差は peak に出る（commit で戻る）。
