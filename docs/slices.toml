@@ -947,7 +947,7 @@ order      = 77
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-2・KD-3
 #   （tests/vm_parity.rs の KNOWN_DIFFS。for で List・Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい）。
-#   2 項目は同じ for の反復の経路の差（tree は反復の items を materialize してから回す。src/eval.rs の enter_for）と見て 1 本にした。
+#   2 項目は同じ for の反復の経路の差（tree は反復の items を materialize してから回す。src/eval.rs の materialize_for_items）と見て 1 本にした。
 #   片方だけを消すスライスにすると同じ経路を 2 回設計することになるため（§6.7 の「大きさ」。原因が分かれれば設計 PR で分けてよい）。
 #   見積もり: src/ 約 30〜200 行（for の反復の heap の課金。tree・VM のどちらを動かすかで変わる）、触る仕組み 1（for の反復の heap 会計）、
 #   受入基準 3 前後。どちらの backend に揃えるか（§2.1 の tree が規範・§15.5 の heap の比べ方）は設計 PR で決める（spec に無ければ判断の候補）。
@@ -966,9 +966,9 @@ order      = 32
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
 #   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
-#   VM の Vm::run_repl_chunk は run_frames の Err で kind を問わず fuel を入力の開始時点へ戻す（determinism-and-audit の
-#   vm-engine-run-route の小節の現状）。同じ箇所の exit()（ErrorKind::ProcessExit）の rollback（embedding-api §10 規則5 は Exited を commit）
-#   を範囲に入れるかは設計役が決める。
+#   VM は error の入力を rollback するとき、repl_rollback_keeps_fuel が false なら fuel を入力の開始時点へ戻す（src/vm.rs の
+#   rollback_repl_chunk）。埋め込み API の run の経路は true にして tree と同じく残す（VRR-AT-03）ので、差は false のままの REPL の経路
+#   （tests/vm_parity.rs の Mode::Repl と CLI の VM REPL）に残る。exit()（ProcessExit）はすでに commit している（vm-engine-run-route の Q3=A）。
 #   見積もり: src/ 約 20〜120 行（VM の REPL 入力の rollback）、触る仕組み 1（VM の REPL 入力の rollback）、受入基準 3 前後。
 #   §6.7 のフェーズのスライス。未設計（todo）。
 #   order: vm-parity-for-iter-peak-heap と同じ理由で、その次の 34（33 は done の fix-repl-submission-budget）。
