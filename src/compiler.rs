@@ -549,10 +549,15 @@ impl Compiler {
         // catch ブロック: エラーメッセージがスタックトップに積まれた状態で開始
         self.begin_scope();
         // catch の本体の frame（continuation frame の slot 1）と error の変数の binding は、例外の配送が
-        // tree と同じ行（error の行）で課金して開く（vm-parity-for-iter-peak-heap）。
+        // tree と同じ行（error の行）で課金して開く（vm-parity-for-iter-peak-heap）。catch の先頭の
+        // `HeapBinding` は配送が読んでその場で実行し、飛び先をその次にする（通常の経路では到達しない）。
         self.heap_frames += 1;
         // エラーメッセージをローカル変数として登録
+        let catch_slot = self.locals.len();
         self.add_local(var.to_string());
+        self.chunk
+            .emit(OpCode::HeapBinding(var.to_string(), catch_slot), line);
+        let catch_start = self.chunk.len();
         for stmt in catch_body {
             self.compile_stmt(stmt)?;
         }
@@ -748,7 +753,7 @@ impl Compiler {
         // 反復の frame（tree の `begin_for_iteration`: continuation frame の slot 1 → ループ変数の
         // binding）。外側の隠しローカルの scope は frame に数えない（vm-parity-for-iter-peak-heap）。
         self.enter_heap_frame(1, line);
-        self.chunk.emit(OpCode::HeapBinding(var_slot), line);
+        self.chunk.emit(OpCode::HeapBinding(var.to_string(), var_slot), line);
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
@@ -1602,12 +1607,12 @@ impl Compiler {
         let is_script_top_level = self.scope_depth == 0 && self.enclosing_locals.is_none();
         self.add_local(name.clone());
         if is_script_top_level {
-            self.chunk.emit(OpCode::RegisterGlobal(name, slot), line);
+            self.chunk.emit(OpCode::RegisterGlobal(name.clone(), slot), line);
         }
         // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
         // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
         if self.heap_frames > 0 {
-            self.chunk.emit(OpCode::HeapBinding(slot), line);
+            self.chunk.emit(OpCode::HeapBinding(name, slot), line);
         }
     }
 

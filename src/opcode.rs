@@ -242,8 +242,11 @@ pub enum OpCode {
 
     /// 開いている最も内側の frame に、block の中で宣言した binding（ループ変数・`let`・block の中の
     /// `fn`）の §5.1 の Value slot（32）を課金する。frame を閉じると戻す。closure の捕捉で cell に
-    /// 昇格するときは cell の課金へ移す（二重に数えない）。operand: その binding の local slot。
-    HeapBinding(usize),
+    /// 昇格するときは cell の課金へ移す（二重に数えない）。REPL・`ExecutionContext` の journal を
+    /// 張っている間は、tree の `Env::set` と同じ鍵（tree の scope の番号、名前）で submission ごとに
+    /// 1 回だけ rollback journal entry（§5.1 の 48）も課金する（issue #599 の Q1=A）。
+    /// operand: binding の名前と local slot。
+    HeapBinding(String, usize),
 
     /// 開いている frame を内側から n 個閉じ、frame と binding の課金を戻す（本体の末尾・`break`・
     /// `continue`）。`return` と例外の配送は、call frame と try handler が入口で持つ深さまで戻す。

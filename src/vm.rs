@@ -111,6 +111,10 @@ struct ReplStackCheckpoint {
     /// drop（commit=`take`、rollback=`restore`）されるときにまとめて release される。
     /// entry 数に比例した有限量だけを課金する（§10）。
     entry_tokens: Vec<Rc<crate::value::HeapToken>>,
+    /// block の中の binding の rollback journal entry を課金した鍵（tree の `Env` の
+    /// `seen_scope_entries` と同じ `(tree の scope の番号, 名前)`）。submission ごとに 1 回だけ課金する
+    /// （vm-parity-for-iter-peak-heap、issue #599 の Q1=A）。
+    scope_entry_keys: HashSet<(usize, String)>,
 }
 
 /// スタックベースの仮想マシン
@@ -1103,6 +1107,7 @@ impl Vm {
             cell_originals: HashMap::new(),
             created_cells: HashSet::new(),
             entry_tokens: Vec::new(),
+            scope_entry_keys: HashSet::new(),
         });
 
         // top-levelでcell化された変数は入力間でも同じcellを使う。
@@ -1488,20 +1493,27 @@ impl Vm {
         self.stack.push(error_value);
         // catch の本体の frame を開き、error の変数を束縛する（tree の `handle_error` と同じ順・同じ行:
         // continuation frame（slot 1）→ 変数の binding。超過は catch 不能の terminal）。
+        // 変数の名前と slot は catch の先頭の `HeapBinding` が持つ（compiler が必ず置く）。配送がここで
+        // 実行し、飛び先をその次にする。
         let err_line = e.line();
-        let catch_slot = self
-            .stack
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(self.frames.last().map_or(0, |frame| frame.base));
-        if let Err(heap_error) = self
-            .enter_heap_scope(1, err_line)
-            .and_then(|()| self.charge_heap_binding(catch_slot, err_line))
-        {
+        let catch_binding = self.frames.last().and_then(|frame| {
+            match frame.chunk.code.get(handler.catch_ip) {
+                Some(OpCode::HeapBinding(name, slot)) => Some((name.clone(), *slot)),
+                _ => None,
+            }
+        });
+        let mut catch_ip = handler.catch_ip;
+        if let Err(heap_error) = self.enter_heap_scope(1, err_line) {
             return Err(self.attach_trace(heap_error));
         }
+        if let Some((name, slot)) = catch_binding {
+            if let Err(heap_error) = self.charge_heap_binding(&name, slot, err_line) {
+                return Err(self.attach_trace(heap_error));
+            }
+            catch_ip += 1;
+        }
         // catch ブロックへジャンプ
-        self.set_ip(handler.catch_ip, line)?;
+        self.set_ip(catch_ip, line)?;
         self.jumped = false;
         self.arrival = crate::chunk::Arrival::Exception;
         Ok(())
@@ -1815,7 +1827,17 @@ impl Vm {
     }
 
     /// 最も内側の frame に binding の課金を足す（`HeapBinding`・catch の変数）。
-    fn charge_heap_binding(&mut self, slot: usize, line: usize) -> Result<(), TsumugiError> {
+    ///
+    /// tree の `Env::set` と同じく、cell の 32 を先に課金し、REPL・`ExecutionContext` の journal を
+    /// 張っている間は鍵 `(tree の scope の番号, 名前)` がまだ記録されていなければ rollback journal
+    /// entry（48）を後に課金する（issue #599 の Q1=A）。entry の課金で上限を超えたら、先に課金した 32 を
+    /// 戻し、鍵を記録せずにこの命令の line で失敗する（tree は作った cell を捨てる）。
+    fn charge_heap_binding(
+        &mut self,
+        name: &str,
+        slot: usize,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
         if self.heap_scopes.is_empty() {
             return Err(internal_error(
                 line,
@@ -1827,6 +1849,39 @@ impl Vm {
             .map_err(|stop| {
                 Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
             })?;
+        // tree の `Env.scopes` の絶対の位置: global が 0、関数の呼び出しごとに 1、block の frame ごとに 1。
+        let scope_index = self.frames.len().saturating_sub(1) + self.heap_scopes.len();
+        let key_unseen = self.repl_stack_checkpoint.as_ref().is_some_and(|checkpoint| {
+            !checkpoint
+                .scope_entry_keys
+                .contains(&(scope_index, name.to_string()))
+        });
+        if key_unseen {
+            match Value::new_heap_token(
+                crate::budget::heap_size::rollback_journal_entry(0),
+                &self.budget.heap_handle(),
+                ExecutionPhase::Run,
+            ) {
+                Ok(token) => {
+                    if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
+                        checkpoint
+                            .scope_entry_keys
+                            .insert((scope_index, name.to_string()));
+                        checkpoint.entry_tokens.push(token);
+                    }
+                }
+                Err(stop) => {
+                    self.budget
+                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+                    return Err(Self::control_stop_to_error(
+                        &self.budget,
+                        &self.last_budget_resource,
+                        stop,
+                        line,
+                    ));
+                }
+            }
+        }
         if let Some(scope) = self.heap_scopes.last_mut() {
             scope.bindings.push(slot);
         }
@@ -2952,8 +3007,8 @@ impl Vm {
             OpCode::HeapFrameEnter(slots) => {
                 self.enter_heap_scope(slots, line)?;
             }
-            OpCode::HeapBinding(slot) => {
-                self.charge_heap_binding(slot, line)?;
+            OpCode::HeapBinding(name, slot) => {
+                self.charge_heap_binding(&name, slot, line)?;
             }
             OpCode::HeapFrameExit(count) => {
                 let len = self.heap_scopes.len().checked_sub(count).ok_or_else(|| {
