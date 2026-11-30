@@ -3197,6 +3197,72 @@ b2b の設計の材料（b2b の設計 PR で小節にする。判断役が Q2=A
 
 判断の候補: なし。目標は本書 §2.1（tree が規範 backend）と execution-control §10（rollback の対象は language-state で、usage は入らない）で決まっており、埋め込み API の VM 経路は vm-engine-run-route（VRR-AT-03）ですでに同じ挙動である。flag の撤去は内部の実装の形（`pub(crate)`）で、公開の型は変えない（`Vm::run_repl_chunk` の後の `budget_usage()` の値は tree に揃う向きに変わる）。
 
+#### vm-parity-binding-slot-heap 実装スライス（VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する）
+
+> 状態: **未実装**（設計のみ）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。vm-parity-for-iter-peak-heap の決定記録 Q2=A（PR #596）で足したスライスで、冒頭の逸脱一覧の「VM は、関数の引数・関数の本体の直下の `let`・トップレベルの binding・REPL と `ExecutionContext` に残る binding の cell … を heap に課金しない」の行を減らす。§6.7 のフェーズのスライスで、§14.1 の上限は当てず 1 回の実装（§14.3 の 90 分、実装役は Opus）に収める。
+
+設計時点（main `9469a8c`）の事実（設計役がこの PR の作業で一時的に `tests/vm_parity.rs` に観測用の test を足して流し、元に戻した。コミットしていない）:
+
+- 既知の差分一覧（`KNOWN_DIFFS`）は 0 件で、このスライスの差は gate に出ていない。matrix・`scope_cases` は同じ code の基準との差を取り、これらの binding は基準の側にもあって打ち消し合うためである（`scope_cases` の注記も、関数の定義を `if on` の外に置いてこの差を外している）。
+- 観測（`Mode::Single` は 1 回の実行の後、`Mode::Repl`・`Mode::Context(Plain)` は入力ごと。`peak − live` は終わった時点の値で、code artifact の課金は実行の前に入って終わるまで残るので、engine 固有の code artifact の数値が打ち消される）:
+
+  | source | tree の `peak − live` | VM の `peak − live` | 差の内訳（tree だけが持つもの） |
+  |---|---|---|---|
+  | `if true`（List を作る）の後にトップレベルの `let` 3 つ | 568 | 664 | トップレベルの cell 32 × 3（tree は終わった時点の live に入る） |
+  | `fn g(p) return p end` と `print(g(1))` | 64 | 0 | self-binding `g` と引数 `p` の cell 32 × 2 |
+  | `fn g()` の本体の直下で List を作る | 600 | 536 | self-binding と本体の直下の `let` の cell 32 × 2 |
+  | `fn g(p)` の本体の直下で `let q`・List | 664 | 536 | self-binding・`p`・`q`・List の binding の cell 32 × 4 |
+  | `let g = fn(p) …`（lambda）の呼び出し | 600 | 536 | 引数と本体の直下の `let`（lambda は self-binding を作らない） |
+  | 5 段の再帰（引数 `n`・本体の直下の `let m`） | 640 | 96 | 段ごとの self-binding・`n`・`m` |
+  | `map(xs, cb)`（`cb(v)` の本体の直下で List） | 632 | 536 | callback の self-binding・`v`・本体の直下の `let` |
+  | REPL の入力 `let a = 1` / `let b = 2` | 96 | 0 | 鍵 `(0, a)`・`(0, b)` の rollback journal entry 48 × 2（commit で戻る） |
+  | REPL で前の入力の `fn g(p) let q = p return q end` を呼ぶ | 240 | 0 | 呼び出しの self-binding・`p`・`q` の journal entry 48 × 3 と cell 32 × 3 |
+  | `Engine::run` の context の入力 `let a = 1` / `let b = 2` | 96 | 0 | REPL と同じ |
+
+- 原因（tree、`src/env.rs`・`src/eval.rs`）:
+  1. **トップレベルの binding**: `Env::set` が global の scope（`scopes[0]`）に cell を作って 32 を課金する（`let`・トップレベルの `fn` の定義）。cell は `Evaluator` が残るあいだ（REPL・context では入力をまたいで）残り、実行の後の `budget_usage()` の live に入る。
+  2. **関数の呼び出し**: 呼び出しの入口（`bind_user_call`、`src/eval.rs`）で `push_call_frame` の後に、捕捉した名前を `set_shared` で束縛し（cell は作らず、journal を張っていれば鍵ごとに entry 48 だけ）、名前付きの関数（`<lambda>` でないもの）は self-binding を `Env::set`（32）し、引数を順に `Env::set`（32 ずつ。self-binding と同じ名前の引数は self-binding の cell を置き換える）する。本体の直下の `let` も `Env::set`（32）。`pop_call_frame` で scope を畳むと、捕捉されていない cell は drop で戻る。課金の超過は call frame を畳んでから呼び出しの line で `BudgetExceeded(HeapBytes)` にする。
+  3. **同じ scope の再宣言**: `Env::set` は新しい cell を課金した後に古い cell を置き換える。journal が無ければ古い cell（捕捉されていなければ）はその場で戻り、journal があれば undo log が古い cell を持つので commit で戻り、rollback では古い cell が戻って新しい cell が戻る。
+  4. **REPL・context の rollback journal entry**: 1〜3 の `Env::set`・`set_shared` は、journal を張っている間、鍵 `(scope の番号, 名前)` ごとに 1 回 48 を課金して submission の終わりまで持つ（vm-parity-for-iter-peak-heap の小節の「実装中に分かった事実（needs-design issue #599）」）。`set_shared` の名前は、関数の定義の時点で見えていた名前のうち本体が参照するもの（`capture_referenced(referenced_names(body))`。トップレベルで定義した関数ではトップレベルの binding を含む）である。
+- VM（`src/compiler.rs`・`src/vm.rs`）: `declare_local` は `heap_frames > 0`（block の frame の中）のときだけ `HeapBinding` を出す。トップレベルの binding は stack slot と `RegisterGlobal`（`globals` の名前 → slot）で、課金しない。`Call` は引数を stack slot に置くだけで、self-binding の slot も引数の slot も課金しない。VM はトップレベルの binding を名前（`globals`）で引くので、トップレベルで定義した関数の upvalue にトップレベルの binding は入らず、tree の `set_shared` の名前の集合を VM は持っていない。
+- 差は peak に出て `max_live_heap_bytes` の判定に乗り、トップレベルの cell は live にも残るので、同じ script が heap の上限の近くで tree では `BudgetExceeded(HeapBytes)`、VM では完了しうる（[マニフェスト](manifesto.md) 原則 5）。
+
+割り方: 判断の候補 Q1 の推奨案 A で書いた。このスライスは、上の 1〜3 の **cell（§5.1 の Value slot / captured cell 32）** を VM で tree と同じ点・量・寿命にする（REPL・context の commit / rollback での寿命を含む）。4 の **rollback journal entry（48）** のうちこのスライスの binding（トップレベル・self-binding・引数・本体の直下）と、呼び出しの入口の `set_shared` の名前の entry は、新しい todo のスライス `vm-parity-binding-journal-heap`（Q1=A により、この PR で `slices.toml` に足した。depends_on はこのスライス）へ送る。理由: cell は binding を作る経路（`RegisterGlobal`・`Call`・本体の直下の宣言）だけに閉じるが、`set_shared` の entry は tree が関数の定義の時点で見えていた名前の集合（トップレベルの binding を含む）を VM が新たに持つ必要があり、別の仕組み（closure の生成と呼び出しの入口）を触る。cell だけで 1 回の実装の量（下の「想定の変更規模」）に達する。
+
+- **実装範囲**（判断の候補 Q1・Q2 は推奨案 A で書いた）:
+  - **トップレベルの binding の cell（VM）**: VM は、script のトップレベル・REPL の入力のトップレベル・`ExecutionContext` の入力のトップレベルの binding（`let`・`fn` の定義。compiler が `RegisterGlobal` を出す binding）を宣言の時点で §5.1 の 32 を課金する。課金は `RegisterGlobal` の実行の中で行い（命令の列を変えない）、超過の error（`BudgetExceeded(HeapBytes)` の resource・phase・line）は tree の `Env::set` を呼ぶ文の line と同じにする。課金は、その slot が binding である間（REPL・context では入力をまたいで）持ち、実行の終わり（トップレベルの `Return`）では戻さない（tree は `Evaluator` が残るあいだ cell を持ち、実行の後の `budget_usage()` の live に入る）。
+  - **関数の呼び出しの cell（VM）**: VM は、ユーザー関数の呼び出し（`Call`、`map`・`filter`・`each`・`sort` などの callback の呼び出しを含む）の入口で、tree の `bind_user_call` と同じ順に、名前付きの関数なら self-binding の 32、引数ごとに 32 を課金する（prototype の名前と引数の数から決まるので命令の列を変えない）。self-binding と同じ名前の引数は、下の再宣言の規則で self-binding の 32 を戻す。超過のときは tree と同じく、呼び出しを始めずに呼び出しの line で失敗し、それまでに課金した分を戻す。
+  - **関数の本体の直下の `let`（VM）**: compiler は関数の本体の直下（`heap_frames == 0` の関数の compiler）の `declare_local` でも、block の中と同じく `HeapBinding`（再宣言の前の slot の operand を含む。vm-parity-for-iter-peak-heap の決定記録（PR #607）の Q1=A）を出す。VM はこれを呼び出しの単位で持ち、関数を抜けるときに戻す。
+  - **戻す経路**: 呼び出しの単位の課金（self-binding・引数・本体の直下の `let`）は、`return`・本体の末尾・例外の unwind（関数を抜けるとき）・runtime error と budget の terminal・REPL の error の入力の rollback・`ExecutionContext` の rollback で、cell へ昇格していないものをすべて戻す（tree の `pop_call_frame` で cell が drop されるのと同じ時点）。slice fuel・audit backpressure・pause の yield と resume では持ったまま止まる。
+  - **再宣言**: トップレベルと関数の本体の直下で同じ名前を再宣言したとき、VM は tree の `Env::set` と同じく新しい 32 を課金した後に、前の binding の課金（cell へ昇格していなければ）を戻す。REPL・context の journal を張っている間のトップレベルの再宣言（前の入力の binding の再宣言を含む）は、前の binding の 32 を submission の commit まで持ち（tree の undo log が古い cell を持つのと同じ）、commit で戻す。rollback では新しい binding の 32 を戻し、前の binding の課金を残す。
+  - **REPL・context の rollback**: rollback した入力で新しく作ったトップレベルの binding の 32 を戻す（tree は binding を消して cell を drop する）。commit した binding の課金は次の入力へ持ち越す。`ExecutionContext` は台帳を持ち越す経路（execution-control §5.2、§14「fix-link-context-baseline-charge 実装スライス」）なので、残った課金はそのまま次の execution の baseline に入り、baseline の走査を足さない。
+  - **cell への昇格**: closure の捕捉で `ensure_local_cell` がトップレベル・引数・本体の直下の slot を cell に昇格させるときは、block の中の binding と同じく宣言の課金を cell の課金へ移し（`take_heap_binding`）、32 を二重に数えない。昇格した cell の寿命は今のまま変えない。
+  - **VM の表し方（Q2）**: トップレベルは `RegisterGlobal`、self-binding と引数は `Call`（と callback の呼び出しの入口）の中で課金し、新しい opcode を足さない。本体の直下の `let` だけ既存の `HeapBinding` を出す（vm-parity-for-iter-peak-heap の Q3=A の opcode。chunk の課金は §5.1 の opcode の数のとおり増え、code artifact の数値で engine 固有）。課金が残っているかは、vm-parity-for-iter-peak-heap の stack の位置ごとの印（`binding_charged`）で O(1) で引き、名前の探索をしない（1 命令の重さを入力の大きさに依らない定数にする）。
+  - **§5.1 の表と版**: execution-control §5.1 の表は変えないので `HEAP_ACCOUNTING_REVISION` は 2 のまま。
+  - **`tests/vm_parity.rs`**: binding の課金の差を出す case 群（名前の接頭辞 `binding/`。`switched_case` の形で、基準は `on = false`）を足す。peak の時点が binding の前に来るか、binding が `if on` の中の呼び出しで作られる形にして、基準と打ち消し合わないようにする: (1) `if on` の中で List を作った後にトップレベルの `let` を続ける、(2) 外で定義した名前付きの関数（引数あり・なし、本体の直下に `let` と List）を `if on` の中で呼ぶ、(3) lambda の呼び出し、(4) 再帰（段ごとに引数と本体の直下の `let`）、(5) `map`・`filter`・`each` の callback（引数と本体の直下の `let`）、(6) self-binding と同じ名前の引数、(7) トップレベルの再宣言の後に List を作る、(8) 関数の本体の直下の再宣言、(9) 引数・本体の直下の `let` を closure が捕捉して持ち出す・捨てる、(10) 引数を持つ関数の中の捕まらない例外が外側の `catch` に届く、(11) `return` を本体の直下と block の中から行う。どれも `KNOWN_DIFFS` に項目を足さずに、全軸で一致する。REPL・context の case（`Mode::Repl`・`Mode::Context`）は、`vm-parity-binding-journal-heap` の範囲の journal entry の差が peak に残るので、この gate には足さず、下の BSH-AT-03 の専用の test で live の軸だけを比べる。
+- **範囲外**:
+  - REPL・`ExecutionContext` の journal を張っている間の、トップレベル・self-binding・引数・本体の直下の binding の rollback journal entry（48）と、呼び出しの入口の `set_shared` の名前の entry（Q1=A により `vm-parity-binding-journal-heap` へ）。
+  - §5.1 が engine ごとに定める function instance・AST と bytecode chunk の大きさの差（§15.5、§5.3 の A-1）。
+  - block の中の binding と continuation frame（vm-parity-for-iter-peak-heap で済み）。Call frame（§5.1 の注記のとおり課金しない）。
+  - tree の課金（量・点・寿命。tree は規範で変えない）。
+- **変えないもの**: tree の観測挙動（値・error・出力・fuel・budget の各カウンタ・heap・監査の列）。VM の値・error・出力・fuel・heap 以外の budget のカウンタ。`tests/` の既存の期待値と golden fixture（`tests/vm_parity.rs` のケースの追加を除く）。VM の heap の絶対値を期待値に持つ test（設計時点で `tests/value_nesting_depth_limit.rs`・`tests/for_iter_charge.rs`・`tests/for_iter_copy_order.rs`・`tests/value_depth_settle_charge.rs`・`tests/dict_retrack_key_bytes.rs`・`tests/vm_builtin_call_lowering.rs`・`tests/differential.rs` が VM の heap を読む）の期待値が変わるときは、Q3 の推奨案 A のとおり、変わった量がこのスライスの課金（32 × binding の数と、`HeapBinding` の chunk の課金 16 × 命令数）で説明できることを test の注記と PR 本文の一覧に書いて更新する。説明できない変化が出たら止まって判断の候補を出す。
+- **受入基準**（確かめ方はどれも `tests/vm_parity.rs` の case 群と専用の test、または crate 内の `#[cfg(test)]` の test）:
+  - **BSH-AT-01（トップレベルと呼び出しの binding）**: 上の「`tests/vm_parity.rs`」の `binding/` の (1)〜(8) が、全ての持ち方で、heap の差を含む全軸で tree と一致する（`KNOWN_DIFFS` は 0 件のまま）。設計時点の main ではこれらのうち少なくとも (1)〜(5) の peak が一致しないことを、PR 本文に変更前の実行結果として貼る（一致しない入力で一致を確かめるため）。
+  - **BSH-AT-02（戻す経路と昇格）**: `binding/` の (9)〜(11) が全軸で一致する。crate 内の test で、slice fuel の yield を引数を持つ関数の本体の途中で起こして resume する実行（vm-parity-for-iter-peak-heap の FIH-AT-03 と同じ組み立て）の各時点の `live_heap_bytes` の基準との差が tree と一致する。
+  - **BSH-AT-03（REPL・context の寿命）**: `Mode::Repl` と `Mode::Context(Plain)` で、トップレベルの `let`・`fn` の定義、前の入力の binding の再宣言、前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む）、次の入力での読み出しを並べた入力の列を流し、入力ごとの `live_heap_bytes` と（journal entry を含まない）`committed` の値・出力・error が tree と一致することを確かめる専用の test（peak は `vm-parity-binding-journal-heap` で gate に載せる）。
+  - **BSH-AT-04（超過）**: crate 内の test で、トップレベルの `let`・引数の束縛・本体の直下の `let` のそれぞれでちょうど上限を超える `max_live_heap_bytes` を tree と VM に与え（基準の実行の peak から求める）、`BudgetExceeded(HeapBytes)` の resource・phase・line と、終わった後の `live_heap_bytes` の基準との差が tree と一致する。
+  - **BSH-AT-05（非破壊）**: 上の「変えないもの」のとおり、`tests/` の既存の期待値（ケースの追加と、PR 本文に一覧にした VM の heap の絶対値の期待値を除く）と golden fixture を変えずに `cargo test` が緑。`HeapBinding` を関数の本体の直下に出した chunk を verifier が受ける crate 内の test がある。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界も動かさない（VM の内部の heap の会計だけで、capability・host function・audit sink の口と OS の境界は変えない）。触る脅威は TM-006（memory の枯渇。VM が binding の cell を heap の予算の外で持たない向きで、BSH-AT-01〜04 で量と寿命を確かめる）と TM-017（backend 差。同じ script の heap の peak・live と、それに乗る上限の判定が backend で変わらない向きで、BSH-AT-01・02 を `tests/vm_parity.rs` の gate に載せる）。B5 の audit sink は、VM の課金と戻しが `HeapBytes` の `BudgetCharged` の accumulator に入るが、比較の除外と queue の判定の規則（§7.3 の heap の例外）は変えず、既存の監査の test がそのまま緑であることで確かめる（BSH-AT-05）。
+- **想定の変更規模**: `src/` 約 180〜380 行（`RegisterGlobal` の課金と再宣言・REPL の commit / rollback の寿命 60〜120、`Call` と callback の入口の self-binding・引数の課金と超過の巻き戻し 40〜80、呼び出しの単位の binding の保持と return・unwind・rollback での戻し 40〜100、compiler の本体の直下の `HeapBinding` と verifier 10〜30、doc comment 30〜50）。test は約 250〜400 行（`tests/vm_parity.rs` の `binding/` の case 群と BSH-AT-03 の専用の test 150〜250、crate 内の BSH-AT-02・04・05 の test 100〜150）。触る仕組みは VM の binding の heap の会計 1 つ（vm-parity-for-iter-peak-heap の `binding_charged` の印と `take_heap_binding` を広げる）、受入基準は 5 項目。§6.7 のとおり §14.1 の上限は当てない。90 分に収まる根拠: 課金の点は tree の `Env::set` を呼ぶ 3 つの経路（トップレベル・呼び出しの入口・本体の直下）に集まり、量は上の観測で原因ごとに分かっている。block の中の binding で作った印・昇格の移し替え・再宣言の解決を使い回せる。journal entry と `set_shared` の名前の集合（VM が新しく持つ必要がある）は Q1=A で別のスライスに分けた。
+- **done PR で行う逸脱一覧の更新**: 冒頭の逸脱一覧の「VM は、関数の引数・関数の本体の直下の `let`・トップレベルの binding・REPL と `ExecutionContext` に残る binding の cell … を heap に課金しない」の行を、残りの rollback journal entry（トップレベル・self-binding・引数・本体の直下の binding と、呼び出しの入口の捕捉した名前の entry）だけの行に書き直し、延期先を `vm-parity-binding-journal-heap` にする（Q1=A）。VND-AT-05 の例の記述は、変わった値に合わせて直す。
+- **ほかのスライスとの関係**: `audit-vm-slice-fuel-b2b`（ready）とは、callback の呼び出しの入口（b1 の明示の状態で回す呼び出し）が重なりうる。先に入った方の形に合わせ、後の方が callback の引数の課金の test（BSH-AT-01 の (5) か VSB2B の test）を足す。
+
+判断の候補（この PR に書いたもの）:
+
+- **Q1**: このスライスの範囲。A（推奨）: binding の cell（32）だけ（トップレベル・self-binding・引数・本体の直下、REPL・context の commit / rollback の寿命を含む）。これらの binding と呼び出しの入口の `set_shared` の名前の rollback journal entry（48）は新しい todo のスライス `vm-parity-binding-journal-heap` へ送る。B: cell と journal entry を全部このスライスで揃える（title のとおり）。C: 関数の呼び出しの binding だけ（トップレベル・REPL・context は別のスライス）。
+- **Q2**: VM でトップレベル・self-binding・引数の課金の点をどう表すか。A（推奨）: 既存の `RegisterGlobal`・`Call`（と callback の入口）の実行の中で課金し、新しい opcode を足さない。本体の直下の `let` だけ既存の `HeapBinding` を出す。B: 関数の入口とトップレベルの宣言にも `HeapBinding` を出す（課金の点をすべて命令の列に置く）。
+- **Q3**: VM の heap の絶対値を期待値に持つ既存の test の扱い。A（推奨）: 変わった量がこのスライスの課金（32 × binding の数と `HeapBinding` の chunk の課金）で説明できれば、注記と PR 本文の一覧を付けて更新する（tree との差が縮む向きかは問わない）。B: vm-parity-for-iter-peak-heap と同じく「tree との差が縮む向き」に限り、縮まない変化は実装役が止まって判断の候補を出す。
+
 ## 15. 受入基準
 
 Phase 5/6実装完了には次をすべて自動化する。

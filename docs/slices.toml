@@ -1017,14 +1017,36 @@ issues     = [599, 603]
 #   既知の差分一覧には項目が無い（matrix の基準のケースと打ち消し合うため）ので、このスライスの設計 PR で差を出すケースを足す。
 #   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は vm-parity-for-iter-peak-heap より後で、空いている 78。
 #   既存のスライスの order は変えない。
+# 設計 PR（main 9469a8c）で ready。観測で、tree だけが課金するのはトップレベル・self-binding・引数・関数の本体の直下の
+#   binding の cell（32）と、REPL・context の間のそれらと呼び出しの入口の捕捉した名前（set_shared）の rollback journal entry（48）
+#   と分かった。判断の候補 Q1 の推奨案 A で、このスライスは cell だけ（REPL・context の commit / rollback の寿命を含む）にし、
+#   journal entry は新しい todo の vm-parity-binding-journal-heap へ送った（title をそれに合わせた）。Q2・Q3 も推奨案 A で書いた。
+#   見積もり src/ 約 180〜380 行、tests 約 250〜400 行、受入基準 5（BSH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-slot-heap"
-title      = "VM も関数の引数・関数の本体の直下・トップレベル・REPL と context に残る binding を tree と同じく heap に課金し、tree との peak の差をなくす"
+title      = "VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する"
+status     = "ready"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-slot-heap 実装スライス（VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する）" }
+acceptance = ["BSH-AT-01..05"]
+depends_on = ["vm-parity-for-iter-peak-heap"]
+order      = 78
+
+# vm-parity-binding-slot-heap の設計 PR の判断の候補 Q1 の推奨案 A で足したスライス。REPL・ExecutionContext の journal を張っている間、
+#   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
+#   呼び出しの入口で tree が set_shared で束縛する捕捉した名前（関数の定義の時点で見えていた名前のうち本体が参照するもの。
+#   トップレベルで定義した関数ではトップレベルの binding を含む）の entry を課金しない。差は peak に出る（commit で戻る）。
+#   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は vm-parity-binding-slot-heap より後で、空いている 81。
+#   既存のスライスの order は変えない。
+[[slice]]
+id         = "vm-parity-binding-journal-heap"
+title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
 status     = "todo"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
-depends_on = ["vm-parity-for-iter-peak-heap"]
-order      = 78
+depends_on = ["vm-parity-binding-slot-heap"]
+order      = 81
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
 #   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
