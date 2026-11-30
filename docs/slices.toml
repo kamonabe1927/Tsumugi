@@ -955,7 +955,7 @@ order      = 69
 # 設計 PR #592（main 01a43bb、todo → ready）: 前提の audit-vm-triple-c（PR #557）と audit-vm-slice-fuel-a（PR #577）が done。分けずに 1 本
 #   （queue の判定を a の side table の Statement・BackEdge・BlockEnd の要素へ移し、yield した要素から再開する）。見積もり src/ 約 50〜120 行
 #   （試作は約 35 行）、tests 約 250〜450 行、受入基準 5（VBE-AT-01..05。Resumed より小さい上限のケースを tests/vm_parity.rs の
-#   Axis::Audit で gate するのは VBE-AT-01）。§6.7 のとおり §14.1 の上限は当てない。判断の候補 Q1（frame 2 段以上での前進）は spec の小節と PR に書いた。
+#   Axis::Audit で gate するのは VBE-AT-01）。§6.7 のとおり §14.1 の上限は当てない。判断の候補 Q1（frame 2 段以上での前進）は判断役が Q1=A を選んだ（PR #592）。決定記録は spec の小節。
 [[slice]]
 id         = "audit-vm-block-end-boundary"
 title      = "VM の audit drain queue の上限の判定点に block の末尾を足し、Resumed より小さい上限でも AuditBackpressure の yield の数を tree と一致させる"

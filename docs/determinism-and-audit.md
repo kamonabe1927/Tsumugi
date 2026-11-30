@@ -2845,7 +2845,7 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 
 割り方: 分けない（1 本）。触るのは VM の queue の上限の判定点（判定する位置・順・再開位置・前進）だけで、判定点の位置は a の side table がすでに持っている。試作は `src/` 約 35 行で、増えるのは test のケースである。
 
-- **実装範囲**（判断の候補 Q1 は推奨案 A で書いた）:
+- **実装範囲**（判断の候補 Q1 は推奨案 A で書いた。判断役が Q1=A を選んだ（PR #592）。下の決定記録）:
   - **判定点を side table の要素にする**: VM の queue の上限の判定を、命令の種類（`Charge(Statement)`・`Loop`・`Return`）ではなく、ip の列の効く要素のうち `Statement`・`BackEdge`・`BlockEnd` の要素で行う（`ExprEntry`・`Operand` では行わない。tree が式 frame の周で queue を判定しないのと同じ）。判定するのは今と同じく frame 1 段・`stop_depth == 0`・計器ありのときだけで、関数本体（frame 2 段以上。tree の `!in_driver_call()`）と callback の再入の中では判定しない。効かない `BlockEnd`（到着が合わないもの）では判定しない。root の末尾は root の `BlockEnd` の要素（`Return` の前）で判定し、命令列の尽きた位置の判定は、compiler の出力では到達しないことを実装時に確かめて、同じ末尾で 2 回判定しない形にする。
   - **判定の順**: 同じ要素では、slice fuel の判定（今のまま）→ queue の上限の判定 → 前進の記録の順にする（tree の 1 つの周の順。両方に当たれば `SliceFuelExhausted`）。queue の上限で yield したら、slice fuel の yield と同じく ip と列の中のその要素の位置を残して戻る。resume はその要素から判定し直す（slice を張り直し、前進が偽なので、その要素ではどちらも yield せず、通って前進が立つ。tree の resume の直後の周と同じ）。今の「列の末尾から再開する」形はやめる。
   - **前進**（判断の候補 Q1 の推奨案 A）: `audit_queue_progress` は、`run_frames(0)` の列の判定で `Statement`・`BackEdge`・`BlockEnd` の効く要素を通ったとき、frame の段数によらず立てる（tree は関数本体の文・block の末尾の周でも立てる）。queue の判定をしない frame 2 段以上でも立てるので、slice fuel の yield（関数本体や式の operand の境界）から resume した後の最初のトップレベルの判定点で、tree と同じく前進が立っている。callback の再入（`stop_depth > 0`）の中の前進は audit-vm-slice-fuel-b へ送る（下の「範囲外」）。
@@ -2869,6 +2869,9 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 判断の候補（この PR に書いたもの）:
 
 - **Q1**: VM の `audit_queue_progress`（queue の上限の前進保証）を、queue を判定しない frame 2 段以上（トップレベルから呼んだ関数本体）の文・block の末尾・反復の境界でも立てるか。tree は関数本体の文と block の末尾の周でも立てるので、slice fuel の yield（関数本体・式の operand の境界）から resume した後の最初のトップレベルの判定点で、tree は前進が真、今の VM は偽になりうる（slice fuel が要るので、公開の build では `AuditSliceFuelWithExperimentalBackend` の拒否で届かない）。A（推奨）: このスライスで立てる（列の判定で frame の段数によらず `Statement`・`BackEdge`・`BlockEnd` の効く要素を通ったら立てる。callback の中は b へ）。B: 立てない。差は冒頭の逸脱一覧の `audit_slice_fuel` の行に書き、`audit-vm-slice-fuel-b`（拒否を外すスライス）へ送る。
+
+- **決定記録（判断役が選択（PR #592）。Q1=A）**:
+  - **Q1（frame 2 段以上での前進）= A**: このスライスで、frame の段数によらず `Statement`・`BackEdge`・`BlockEnd` の効く要素を通ったら `audit_queue_progress` を立てる（callback の再入の中は `audit-vm-slice-fuel-b` へ）。理由: (1) tree の `run_driver_inner` は、文を実行する周と block の `cursor >= stmts.len()` の周で、driver 上の関数呼び出しの中かどうかを見ずに前進を立てる（`!in_driver_call()` で絞るのは queue の判定だけ）。VM は queue の判定を yield せずに通ったときだけ立てるので、frame 2 段以上では立たない。tree が規範（§2.1）なので tree に揃える。(2) 前進の規則は queue の yield の有無を決める規則の一部で、このスライスが揃える判定点・順・再開位置と切り離すと、同じ判定の半分だけが tree と違う形で残る（[マニフェスト](manifesto.md) 原則 5、優先順位の表「一貫した意味論 ＞ backend 固有の最適化」、「VM parity フェーズのスライス分割」の追記、[開発ループ手順書](loop-runbook.md) §6.7）。(3) 立てない側では、slice fuel の resume の後の最初のトップレベルの判定点で、上限を超えた queue を VM が tree より 1 判定点ぶん遅く畳む。A は tree と同じ時点で畳む（原則 1・原則 3）。(4) 同じ関数の中の 5〜15 行で済み、試作が probe のすべての上限で一致した。VBE-AT-03 で確かめられる（原則 8・原則 9）。条件: VBE-AT-03 で一致しなければ、実装役は止まって判断の候補を出す。callback の再入の中の前進は範囲外のまま b へ送り、done PR で冒頭の逸脱一覧の `audit_slice_fuel` の行に書く（上の「done PR で行う逸脱一覧の更新」）。採らなかった案: B（立てずに b へ送る）は、公開の build が拒否で届かないのでマニフェストには反しないが、分かっている差を数行で消せるのに逸脱一覧へ送ることになり、b の範囲が広がる。このスライスで書き換える前進の記録を b でもう一度触るので、変更の小ささと検証のしやすさでも A に劣る。
 
 ## 15. 受入基準
 
