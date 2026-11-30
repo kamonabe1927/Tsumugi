@@ -1019,8 +1019,8 @@ issues     = [599, 603]
 #   既存のスライスの order は変えない。
 # 設計 PR #608（main 9469a8c）で ready。観測で、tree だけが課金するのはトップレベル・self-binding・引数・関数の本体の直下の
 #   binding の cell（32）と、REPL・context の間のそれらと呼び出しの入口の捕捉した名前（set_shared）の rollback journal entry（48）
-#   と分かった。判断の候補 Q1 の推奨案 A で、このスライスは cell だけ（REPL・context の commit / rollback の寿命を含む）にし、
-#   journal entry は新しい todo の vm-parity-binding-journal-heap へ送った（title をそれに合わせた）。Q2・Q3 も推奨案 A で書いた。
+#   と分かった。判断 Q1=A（判断役が選択（PR #608））で、このスライスは cell だけ（REPL・context の commit / rollback の寿命を含む）にし、
+#   journal entry は新しい todo の vm-parity-binding-journal-heap へ送った（title をそれに合わせた）。Q2=A・Q3=A も判断役が選択（PR #608）。決定記録は spec の小節。
 #   見積もり src/ 約 180〜380 行、tests 約 250〜400 行、受入基準 5（BSH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-slot-heap"
@@ -1034,7 +1034,7 @@ design_pr  = 608
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
 
-# vm-parity-binding-slot-heap の設計 PR #608 の判断の候補 Q1 の推奨案 A で足したスライス。REPL・ExecutionContext の journal を張っている間、
+# vm-parity-binding-slot-heap の設計 PR #608 の判断 Q1=A（判断役が選択（PR #608））で足したスライス。REPL・ExecutionContext の journal を張っている間、
 #   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
 #   呼び出しの入口で tree が set_shared で束縛する捕捉した名前（関数の定義の時点で見えていた名前のうち本体が参照するもの。
 #   トップレベルで定義した関数ではトップレベルの binding を含む）の entry を課金しない。差は peak に出る（commit で戻る）。
