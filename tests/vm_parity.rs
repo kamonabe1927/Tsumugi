@@ -2602,10 +2602,14 @@ fn run_audited_case(
         FilesystemModuleResolver, FilesystemRoot, FsOperation, LanguageRevision, LinkRequest,
         MountName, OsDirectoryHandle, ScriptedAuditSink, Source, SourceId, SymlinkPolicy,
     };
+    // 同じ case を別の test（例: VBE-AT-01 と AVT-AT-15 の `audit_diffs`）が並列に流しても、互いの
+    // ディレクトリを消さないよう、実行ごとに通し番号を付ける（同じ path の共有で host error が出る競合）。
+    static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_index = RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = FreshDir({
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "tsg-vm-parity-audit-{}-{}-{tag}",
+            "tsg-vm-parity-audit-{}-{}-{tag}-{run_index}",
             std::process::id(),
             case.name.replace('/', "_")
         ));
