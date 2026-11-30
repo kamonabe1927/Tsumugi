@@ -987,6 +987,9 @@ order      = 79
 #   binding ごとに 1 回課金する rollback journal entry（48）の peak の差が残る）の Q1=A を反映した設計 PR で、VM も REPL・context の
 #   journal を張っている間、block の中の binding に tree と同じ鍵（scope の番号、名前）で 1 回だけ journal entry を課金する項を
 #   spec の小節に足し、design_pr をその PR（#600）にした（初版の設計 PR は #596）。status・order・acceptance は変えない。
+# needs-design issue #603（実装役が止まった件。VND-AT-05 の VM の heap の期待値が tree から離れる向きに変わる、crate 内の
+#   avsf_at_05_adopt_charges_side_table_by_formula の飛び元の数の assertion が成り立たなくなる）の Q1=A・Q2=A を反映した設計 PR で、
+#   spec の小節に事実と決定記録を足し、「変えないもの」の例外を 2 つに限って書いた。design_pr をその PR（#604）にした。status・order・acceptance は変えない。
 [[slice]]
 id         = "vm-parity-for-iter-peak-heap"
 title      = "for で List・Dict を反復したときの peak_heap_bytes を tree と VM で一致させ、既知の差分一覧の KD-2・KD-3 を消す"
@@ -995,9 +998,9 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-iter-peak-heap 実装スライス（VM も block の scope の continuation frame と block の中の binding を tree と同じ点・量で heap に課金し、既知の差分一覧の KD-2・KD-3 を消す）" }
 acceptance = ["FIH-AT-01..05"]
-design_pr  = 600
+design_pr  = 604
 order      = 32
-issues     = [599]
+issues     = [599, 603]
 
 # vm-parity-for-iter-peak-heap の設計 PR #596 の判断 Q2=A（判断役が選択（PR #596））で足したスライス。
 #   VM は、関数の引数・関数の本体の直下の let・トップレベルの binding・REPL と ExecutionContext に残る binding を heap に課金しない
