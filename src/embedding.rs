@@ -252,8 +252,9 @@ pub enum ConfigError {
     /// 監査 sink・`audit_slice_fuel`・`VmExperimental` backend を同時に設定した
     /// （audit-vm-triple-c、決定記録 Q2=A（PR #556））。
     ///
-    /// VM の監査付き実行は slice fuel の境界で yield しない（`Yielded`/`Resumed(SliceFuelExhausted)`
-    /// を tree と同じ位置に出すのは `audit-vm-slice-fuel-b`）。設定した slice の分割が VM で黙って
+    /// VM の監査付き実行は `join`・`contains`・`sort` の chunk 境界などで tree と同じ位置に
+    /// `Yielded`/`Resumed(SliceFuelExhausted)` を出さない（残りを揃えて拒否を外すのは
+    /// `audit-vm-slice-fuel-b2`。`map`・`filter`・`each` の callback の中は audit-vm-slice-fuel-b1 で揃えた）。設定した slice の分割が VM で黙って
     /// 効かないことを避けるため、この組み合わせは build 時に拒否する。sink の無い build では
     /// `audit_slice_fuel` は効かないので拒否しない。
     AuditSliceFuelWithExperimentalBackend,
@@ -455,8 +456,8 @@ impl EngineBuilder {
         if self.config.backend == Backend::VmExperimental && !self.allow_experimental_backend {
             return Err(ConfigError::ExperimentalBackendNotEnabled);
         }
-        // audit-vm-triple-c（決定記録 Q2=A）: VM の監査付き実行は slice fuel の境界で yield しない
-        // （`audit-vm-slice-fuel-b`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
+        // audit-vm-triple-c（決定記録 Q2=A）: VM の監査付き実行は slice fuel の yield 可能点がまだ tree と
+        // 揃っていない（`audit-vm-slice-fuel-b2`）ので、監査 sink・audit_slice_fuel・VmExperimental の同時設定を拒否する。
         if self.config.audit_sink.is_some()
             && self.config.audit_slice_fuel.is_some()
             && self.config.backend == Backend::VmExperimental
@@ -1962,9 +1963,9 @@ impl ExecutionContext {
     ///
     /// `VmExperimental` の engine の context では、VM の実行ループの yield 可能点（トップレベルと
     /// 関数本体の文/反復境界、if・else・try・catch・ループの本体と root・関数本体の末尾、式 frame の
-    /// 入口と operand の境界）で yield する（audit-vm-slice-fuel-a）。`map`・`filter`・`each` の
-    /// callback の中と `join`・`contains`・`sort` の chunk 境界では yield しない（audit-vm-slice-fuel-b
-    /// の範囲）。
+    /// 入口と operand の境界）と、`map`・`filter`・`each` の callback の状態の段の間と callback 本体の
+    /// 中で yield する（audit-vm-slice-fuel-a・audit-vm-slice-fuel-b1）。`join`・`contains`・`sort` の
+    /// chunk 境界では yield しない（audit-vm-slice-fuel-b2 の範囲）。
     #[cfg(feature = "unstable-bytecode")]
     #[doc(hidden)]
     pub fn force_yield_at_every_boundary_for_test(&mut self, enabled: bool) {
@@ -2856,7 +2857,7 @@ impl Engine {
     /// （audit-vm-triple-c）。driver はそのたびに buffer を配送して queue を 0 へ戻し、`Resumed` を
     /// 積んでから続きを回す（tree の `YieldedAuditQueue` と同じ順、§8 規則8）。terminal の後に
     /// buffer → accumulator に残る `BudgetCharged` の順で配送する（[`AuditDelivery::flush_events`]、
-    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b`）。yield の配送で
+    /// §8 規則3/7/9）。`audit_slice_fuel` は build が拒否する（`audit-vm-slice-fuel-b2`）。yield の配送で
     /// 監査が失敗したら、実行の開始時点へ rollback して `withheld: Cancelled` の `Failed` を返す（tree の
     /// yield の途中の失敗と同じ）。terminal の後の配送の失敗は、実行の outcome を
     /// `terminal_outcome_from(&outcome, None)` で写した `withheld` を添える（tree と同じ規則）。
@@ -2890,7 +2891,7 @@ impl Engine {
         // slice fuel（audit-vm-slice-fuel-a）: tree の `install_execution_state` と同じ値（監査 sink が
         // あるときだけ `audit_slice_fuel.unwrap_or(u64::MAX)`）を VM へ渡す。公開の build は
         // `audit_slice_fuel` と `VmExperimental` の同時設定を拒否するので、公開 API からは u64::MAX
-        // だけが届く（`audit-vm-slice-fuel-b` で拒否を外す）。
+        // だけが届く（`audit-vm-slice-fuel-b2` で拒否を外す）。
         state
             .vm
             .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
@@ -9646,7 +9647,8 @@ let y = 2
 
     /// audit-vm-slice-fuel-a: VM の実行ループの slice fuel の yield 可能点（文/反復境界、if・else・try・
     /// catch・ループの本体と root・関数本体の末尾、式 frame の入口と operand の境界）を tree と比べる。
-    /// callback の中と bulk builtin の chunk 境界は audit-vm-slice-fuel-b の範囲。
+    /// callback の中は audit-vm-slice-fuel-b1（下の `audit_vm_slice_fuel_b1_tests`）、bulk builtin の chunk
+    /// 境界は audit-vm-slice-fuel-b2 の範囲。
     #[cfg(feature = "unstable-bytecode")]
     mod audit_vm_slice_fuel_a_tests {
         use super::*;
@@ -10253,6 +10255,324 @@ let y = 2
                         "{case}: rollback されて a は無い: {probe_out:?}"
                     );
                 }
+            }
+        }
+
+        /// audit-vm-slice-fuel-b1（VSB1-AT-01..05）: VM の `map`・`filter`・`each` の callback を明示の状態で
+        /// 回し、状態の段の間と callback 本体の中を slice fuel の yield 可能点にしたものを tree と比べる。
+        mod audit_vm_slice_fuel_b1_tests {
+            use super::*;
+
+            /// callback を含む source（空・1 要素・複数要素、本体の while・for・if・try、callback の中の
+            /// ユーザー関数の呼び出しと再帰、入れ子の `map`、文の位置と式の operand の位置、`filter` の両方の経路）。
+            const CALLBACK_SOURCES: &[&str] = &[
+                "let r = map([], fn(x)\n  return x\nend)\n",
+                "let r = filter([], fn(x)\n  return true\nend)\n",
+                "each([], fn(x)\n  let y = x\nend)\n",
+                "let r = map([1], fn(x)\n  return x + 1\nend)\n",
+                "let r = map([1, 2, 3], fn(x)\n  return x * 2\nend)\n",
+                "let r = filter([1, 2, 3, 4], fn(x)\n  return x % 2 == 0\nend)\n",
+                "let r = filter([1, 2], fn(x)\n  return false\nend)\n",
+                "let r = filter([1, 2], fn(x)\n  return true\nend)\n",
+                "let acc = [0]\neach([1, 2, 3], fn(x)\n  acc[0] = acc[0] + x\nend)\n",
+                "let r = map([1, 2], fn(x)\n  let i = 0\n  while i < x\n    i = i + 1\n  end\n  return i\nend)\n",
+                "let r = map([1, 2], fn(x)\n  let s = 0\n  for y in [x, x]\n    s = s + y\n  end\n  return s\nend)\n",
+                "let r = map([1, 2], fn(x)\n  if x == 1\n    return 10\n  else\n    let z = x\n  end\n  return x\nend)\n",
+                "let r = map([1, 0, 2], fn(x)\n  try\n    return 10 / x\n  catch e\n    return 0\n  end\nend)\n",
+                "fn g(n)\n  return n + 1\nend\nlet r = map([1, 2], fn(x)\n  return g(x) + g(1)\nend)\n",
+                "fn f(n)\n  if n <= 0\n    return 0\n  end\n  return f(n - 1) + 1\nend\nlet r = map([2, 3], fn(x)\n  return f(x)\nend)\n",
+                "let r = map([[1, 2], [3]], fn(xs)\n  return map(xs, fn(y)\n    return y + 1\n  end)\nend)\n",
+                "let r = map([1, 2], fn(x)\n  return len(filter([x, x, 0], fn(y)\n    return y > 0\n  end))\nend)\n",
+                "let xs = [1, 2]\nlet n = len(map(xs, fn(x)\n  return x\nend)) + 1\n",
+                "let xs = [1, 2]\nlet n = [map(xs, fn(x)\n  return x\nend), 1]\n",
+                "fn f(n)\n  return n\nend\nlet a = f(len(filter([1, 2], fn(x)\n  return x == 1\nend)))\n",
+                "fn f(xs)\n  return map(xs, fn(x)\n    return x + 1\n  end)\nend\nlet r = f([1, 2])\nlet s = f([])\n",
+                "fn rec(n)\n  if n <= 0\n    return []\n  end\n  return map([n], fn(x)\n    return rec(x - 1)\n  end)\nend\nlet r = rec(3)\n",
+                "let i = 0\nwhile i < 2\n  each([i], fn(x)\n    let y = x\n  end)\n  i = i + 1\nend\n",
+                "let g = fn(x)\n  return x > 1\nend\nlet r = filter([1, 2, 3], g)\nlet t = map(r, g)\n",
+            ];
+
+            #[test]
+            fn vsb1_at_01_forced_yield_in_callbacks_matches_tree() {
+                for (i, source) in CALLBACK_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, None, true);
+                    let mut vm = slice_side(Backend::VmExperimental, None, true);
+                    let (envs, _) = assert_parity_on(
+                        &format!("vsb1 forced {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1501,
+                    );
+                    assert!(count_slice_yields(&envs) > 0, "case {i}: 強制 yield が出る");
+                }
+            }
+
+            /// callback の中の host call（fs 4 builtin の allow・deny）を含む source。
+            const HOST_CALLBACK_SOURCES: &[(&str, Grant)] = &[
+                (
+                    "let r = map([1, 2], fn(x)\n  write_file(\"@data/a.txt\", \"x\")\n  return x\nend)\nlet c = read_file(\"@data/a.txt\")\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "write_file(\"@data/a.txt\", \"x\")\neach([1, 2, 3], fn(x)\n  append_file(\"@data/a.txt\", \"y\")\n  let n = len(read_lines(\"@data/a.txt\"))\nend)\n",
+                    Grant::ReadWrite,
+                ),
+                (
+                    "let r = filter([1, 2], fn(x)\n  try\n    write_file(\"@data/a.txt\", \"x\")\n  catch e\n    return false\n  end\n  return true\nend)\n",
+                    Grant::ReadOnly,
+                ),
+                (
+                    "try\n  let r = map([1], fn(x)\n    return read_file(\"@data/missing.txt\")\n  end)\ncatch e\n  let b = 1\nend\n",
+                    Grant::None,
+                ),
+            ];
+
+            #[test]
+            fn vsb1_at_02_real_slice_fuel_in_callbacks_matches_tree() {
+                for slice_fuel in [1, 2, 3, 5, 16] {
+                    for (i, source) in CALLBACK_SOURCES.iter().enumerate() {
+                        let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                        let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                        assert_parity_on(
+                            &format!("vsb1 slice {slice_fuel} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, Grant::None),
+                            1502,
+                        );
+                    }
+                }
+                for slice_fuel in [1, 2, 3, 5, 16, 64] {
+                    for (i, (source, grant)) in HOST_CALLBACK_SOURCES.iter().enumerate() {
+                        let mut tree = slice_side(Backend::TreeWalk, Some(slice_fuel), false);
+                        let mut vm = slice_side(Backend::VmExperimental, Some(slice_fuel), false);
+                        let (envs, _) = assert_parity_on(
+                            &format!("vsb1 host slice {slice_fuel} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, *grant),
+                            1503,
+                        );
+                        if slice_fuel == 1 {
+                            assert!(count_slice_yields(&envs) > 0, "host case {i}");
+                        }
+                    }
+                }
+                // 強制 yield フックも slice fuel も無い実行では、SliceFuelExhausted の yield を出さず、tree と同じ列。
+                for (i, (source, grant)) in HOST_CALLBACK_SOURCES.iter().enumerate() {
+                    let mut tree = slice_side(Backend::TreeWalk, None, false);
+                    let mut vm = slice_side(Backend::VmExperimental, None, false);
+                    let (envs, _) = assert_parity_on(
+                        &format!("vsb1 no slice host {i}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(source, *grant),
+                        1504,
+                    );
+                    assert_eq!(count_slice_yields(&envs), 0, "host case {i}");
+                }
+            }
+
+            #[test]
+            fn vsb1_at_03_unwind_and_terminal_paths_match_tree() {
+                fn tiny_fuel(budget: &mut BudgetConfig) {
+                    budget.total_fuel = 40;
+                }
+                let mut exit = input(
+                    "let i = 0\nlet r = map([1, 2, 3], fn(x)\n  if x == 2\n    exit(3)\n  end\n  return x\nend)\nlet after = 1\n",
+                    Grant::None,
+                );
+                exit.exit = true;
+                let mut fuel = input(
+                    "let i = 0\nlet r = map([1, 2, 3, 4, 5, 6, 7, 8], fn(x)\n  let j = 0\n  while j < 10\n    j = j + 1\n  end\n  return j\nend)\n",
+                    Grant::None,
+                );
+                fuel.tweak = tiny_fuel;
+                let cases = [
+                    // callback の中の例外を callback の中の try で捕まえる
+                    input(
+                        "let i = 0\nlet r = map([1, 0, 2], fn(x)\n  try\n    return 1 / x\n  catch e\n    return -1\n  end\nend)\ni = len(r)\n",
+                        Grant::None,
+                    ),
+                    // callback の外の try で捕まえる（部分結果を捨てる）
+                    input(
+                        "let i = 0\ntry\n  let r = map([1, 0, 2], fn(x)\n    let y = x + 1\n    return 1 / x\n  end)\ncatch e\n  i = 7\nend\nlet r2 = filter([1, 2], fn(x)\n  return x > 1\nend)\n",
+                        Grant::None,
+                    ),
+                    // 入れ子の callback の中の例外を外側の callback の中の try で捕まえる
+                    input(
+                        "let i = 0\nlet r = map([1, 2], fn(x)\n  try\n    return map([x, 0], fn(y)\n      return 1 / y\n    end)\n  catch e\n    return x\n  end\nend)\ni = len(r)\n",
+                        Grant::None,
+                    ),
+                    // 未捕捉 error（rollback）
+                    input(
+                        "let i = 0\neach([1, 2, 0], fn(x)\n  let y = 1 / x\nend)\n",
+                        Grant::None,
+                    ),
+                    // exit（実行済みの文まで commit）
+                    exit,
+                    // fuel の上限（BudgetExceeded）
+                    fuel,
+                    // callback の arity 違い
+                    input(
+                        "let i = 0\nlet r = map([1, 2], fn(a, b)\n  return a\nend)\n",
+                        Grant::None,
+                    ),
+                    // 呼べない値（callback の外の try で捕まえる経路と未捕捉の経路）
+                    input(
+                        "let i = 0\ntry\n  let r = filter([1, 2], 5)\ncatch e\n  i = 2\nend\neach([1], \"x\")\n",
+                        Grant::None,
+                    ),
+                ];
+                let probe = input("let seen = [i]\n", Grant::None);
+                for (i, case) in cases.iter().enumerate() {
+                    let mut baseline: Option<(String, String, String)> = None;
+                    for (slice_fuel, forced) in [
+                        (None, false),
+                        (None, true),
+                        (Some(1), false),
+                        (Some(3), false),
+                        (Some(16), false),
+                    ] {
+                        let mut tree = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                        let mut vm = slice_side(Backend::VmExperimental, slice_fuel, forced);
+                        let label =
+                            format!("vsb1 terminal {i} slice {slice_fuel:?} forced {forced}");
+                        let (envs, outcome) =
+                            assert_parity_on(&label, &mut tree, &mut vm, case, 1505);
+                        let (_, probe_outcome) = assert_parity_on(
+                            &format!("{label} probe"),
+                            &mut tree,
+                            &mut vm,
+                            &probe,
+                            1506,
+                        );
+                        let terminal = envs
+                            .iter()
+                            .rev()
+                            .find_map(|env| match &env.event {
+                                AuditEvent::Terminal { .. } => Some(format!("{:?}", env.event)),
+                                _ => None,
+                            })
+                            .expect("Terminal");
+                        let observed = (
+                            terminal,
+                            comparable_outcome(&outcome),
+                            comparable_outcome(&probe_outcome),
+                        );
+                        // slice fuel・強制 yield フックの有無で Terminal・outcome・次の実行の観測が変わらない。
+                        match &baseline {
+                            None => baseline = Some(observed),
+                            Some(expected) => assert_eq!(&observed, expected, "{label}"),
+                        }
+                    }
+                }
+                // callback の中の yield の配送で sink が Failed を返す: AuditFailed { withheld: Cancelled } で、
+                // context の言語状態は実行の前と同じ（次の実行から `i` が見えない）。
+                let source =
+                    "let i = 0\nlet r = map([1, 2, 3], fn(x)\n  let y = x\n  return y\nend)\n";
+                for fail_at in 1..4 {
+                    let plan = move || {
+                        let mut plan = vec![ScriptedResponse::AckCorrect; fail_at];
+                        plan.push(ScriptedResponse::Fail);
+                        plan
+                    };
+                    let mut tree =
+                        slice_side_full(Backend::TreeWalk, Some(1), false, Some(plan()), None);
+                    let mut vm = slice_side_full(
+                        Backend::VmExperimental,
+                        Some(1),
+                        false,
+                        Some(plan()),
+                        None,
+                    );
+                    let label = format!("vsb1 failed at {fail_at}");
+                    let (_, outcome) = assert_parity_on(
+                        &label,
+                        &mut tree,
+                        &mut vm,
+                        &input(source, Grant::None),
+                        1507,
+                    );
+                    assert!(
+                        matches!(
+                            outcome,
+                            AuditedOutcome::AuditFailed {
+                                withheld: crate::audit::TerminalOutcome::Cancelled,
+                                ..
+                            }
+                        ),
+                        "{label}: {outcome:?}"
+                    );
+                    let (_, probe_outcome) = assert_parity_on(
+                        &format!("{label} probe"),
+                        &mut tree,
+                        &mut vm,
+                        &input("let seen = i\n", Grant::None),
+                        1508,
+                    );
+                    assert!(
+                        comparable_outcome(&probe_outcome).contains("RuntimeError"),
+                        "{label}: {probe_outcome:?}"
+                    );
+                }
+            }
+
+            /// VSB1-AT-04: `MAX_USER_CALL_DEPTH` に届く callback の入れ子（callback の中の `map` の再帰）で、
+            /// error の種類・行が tree と一致する（slice fuel・強制 yield フックの有無によらない）。
+            #[test]
+            fn vsb1_at_04_call_depth_limit_through_callbacks_matches_tree() {
+                let sources = [
+                    "fn f(n)\n  return map([n], fn(x)\n    return f(x + 1)\n  end)\nend\nlet i = 0\nlet r = f(0)\n",
+                    "fn f(n)\n  each([n], fn(x)\n    f(x + 1)\n  end)\nend\nlet i = 0\ntry\n  f(0)\ncatch e\n  i = 1\nend\n",
+                ];
+                let probe = input("let seen = [i]\n", Grant::None);
+                for (i, source) in sources.iter().enumerate() {
+                    for (slice_fuel, forced) in [(None, false), (None, true), (Some(7), false)] {
+                        let mut tree = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                        let mut vm = slice_side(Backend::VmExperimental, slice_fuel, forced);
+                        let label = format!("vsb1 depth {i} slice {slice_fuel:?} forced {forced}");
+                        let (_, outcome) = assert_parity_on(
+                            &label,
+                            &mut tree,
+                            &mut vm,
+                            &input(source, Grant::None),
+                            1509,
+                        );
+                        if i == 0 {
+                            assert!(
+                                comparable_outcome(&outcome).contains("RuntimeError"),
+                                "{label}: {outcome:?}"
+                            );
+                        }
+                        assert_parity_on(
+                            &format!("{label} probe"),
+                            &mut tree,
+                            &mut vm,
+                            &probe,
+                            1510,
+                        );
+                    }
+                }
+            }
+
+            /// VSB1-AT-05: 公開の build は監査 sink・`audit_slice_fuel`・`VmExperimental` の同時設定を拒否する。
+            #[test]
+            fn vsb1_at_05_public_build_still_rejects_slice_fuel_with_vm() {
+                let err = Engine::builder()
+                    .config(EngineConfig {
+                        backend: Backend::VmExperimental,
+                        language_revision: LanguageRevision::CURRENT,
+                        audit_sink: None,
+                        audit_slice_fuel: None,
+                    })
+                    .allow_experimental_backend(true)
+                    .audit_sink(Arc::new(InMemoryAuditSink::new()))
+                    .audit_slice_fuel(1)
+                    .build()
+                    .expect_err("拒否は残す");
+                assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
             }
         }
     }

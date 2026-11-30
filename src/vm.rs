@@ -261,6 +261,65 @@ pub struct Vm {
 
     /// 今の命令が飛んだか（[`Self::set_ip`] が立て、`run_frames` が到着へ写す）。
     jumped: bool,
+
+    /// 実行中の `map`・`filter`・`each` の呼び出しの明示の状態（audit-vm-slice-fuel-b1）。callback の
+    /// 呼び出しの入れ子の数だけ積む。`wait_depth` は狭義に単調増加で、数は frame の数以下である。
+    callback_states: Vec<CallbackState>,
+}
+
+/// `map`・`filter`・`each` のどれか（audit-vm-slice-fuel-b1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackBuiltin {
+    Map,
+    Filter,
+    Each,
+}
+
+impl CallbackBuiltin {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "map" => Some(Self::Map),
+            "filter" => Some(Self::Filter),
+            "each" => Some(Self::Each),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Filter => "filter",
+            Self::Each => "each",
+        }
+    }
+}
+
+/// `map`・`filter`・`each` の 1 回の呼び出しの要素ループの状態（audit-vm-slice-fuel-b1。tree の
+/// `CallbackIter` に当たる）。
+///
+/// Rust の再帰（callback ごとに入れ子の実行ループ）で回していたときのローカル変数（list・func・ループの位置・
+/// 部分結果）を移したもの。callback 本体は [`Vm::run_frames`] の同じループで、積んだ `CallFrame` として
+/// 回す。部分結果と状態は heap に課金しない（再帰のときのローカル変数と同じ。tree の `CallbackIter`
+/// も課金しない）。
+struct CallbackState {
+    builtin: CallbackBuiltin,
+    /// 反復元の List（`Rc` を共有し複製しない）。
+    list: Rc<crate::value::TrackedList>,
+    /// callback（評価済みの第 2 引数）。
+    func: Value,
+    /// 次に処理する要素の index。
+    index: usize,
+    /// 部分結果（`map` は callback の戻り値、`filter` は残す要素。`each` は空のまま）。
+    result: Vec<Value>,
+    /// `filter`: callback へ渡した要素（戻り値を受け取ってから部分結果へ入れる）。
+    item: Option<Value>,
+    /// `CallBuiltin` の行（課金と error の行）。
+    line: usize,
+    /// この呼び出しが待っている深さ（呼び出し元の frame が最上位のときの `frames.len()`）。callback の
+    /// frame はこの深さの上に積む。frame の数がこの値に戻ったら、次の段を進める。
+    wait_depth: usize,
+    /// callback 本体を実行中（戻り値が operand stack へ届くのを待つ）。
+    running: bool,
 }
 
 /// REPL の入力 1 回の構造状態の checkpoint（`run_repl_chunk` の rollback 用。audit-vm-triple-c で
@@ -362,6 +421,7 @@ impl Vm {
             slice_resume_point: None,
             arrival: crate::chunk::Arrival::Fallthrough,
             jumped: false,
+            callback_states: Vec::new(),
         }
     }
 
@@ -414,6 +474,7 @@ impl Vm {
             slice_resume_point: None,
             arrival: crate::chunk::Arrival::Fallthrough,
             jumped: false,
+            callback_states: Vec::new(),
         }
     }
 
@@ -692,7 +753,7 @@ impl Vm {
             let tokens = self.charge_chunk_tree(&root_chunk)?;
             self.chunk_tokens = tokens;
         }
-        self.run_frames(0)?;
+        self.run_frames()?;
         Ok(())
     }
 
@@ -850,13 +911,15 @@ impl Vm {
     ///    `!in_driver_call()`）なら、前進済みかつ上限以上のとき `Yielded(AuditBackpressure)` を積む。
     /// 3. 前進: `Statement`・`BackEdge`・`BlockEnd` を通ったら、frame の段数によらず
     ///    `audit_queue_progress` を立てる（tree は関数本体の文と block の末尾の周でも立てる。
-    ///    audit-vm-block-end-boundary の決定記録 Q1=A）。
+    ///    audit-vm-block-end-boundary の決定記録 Q1=A）。ただし `map`・`filter`・`each` の callback の
+    ///    中では立てない（callback の中の前進を tree に合わせるのは audit-vm-slice-fuel-b2）。
     ///
     /// と判定する。yield したら ip と列の中のその要素の位置を残して `Ok(true)` を返し、resume はその
     /// 要素から判定し直す（slice を張り直し前進が偽なので、その要素ではどちらも yield せず、通って前進が
     /// 立つ。tree の resume の直後の周と同じ）。yield の前に accumulator を flush する（§8 規則7）。
-    /// poll_index の枯渇は internal error。callback の再入（`stop_depth > 0`）の中では呼ばない
-    /// （audit-vm-slice-fuel-b1 の範囲）。slice fuel の上限・強制 yield フック・queue の計器のどれも
+    /// poll_index の枯渇は internal error。callback の本体の中でも同じく呼ぶ（audit-vm-slice-fuel-b1）。
+    /// queue の上限は frame 1 段でだけ判定するので、callback の中では判定しない（tree の
+    /// `!in_driver_call()` と同じ）。slice fuel の上限・強制 yield フック・queue の計器のどれも
     /// 無ければ列を引かない（sink の無い経路・CLI・REPL の命令ごとの費用を変えない）。
     fn yield_point_boundary(&mut self, ip: usize) -> Result<bool, TsumugiError> {
         let slice_active = self.slice_fuel_limit.is_some() || self.force_yield_every_boundary;
@@ -864,9 +927,11 @@ impl Vm {
             return Ok(false);
         }
         let depth = self.frames.len();
-        // queue の上限を判定するトップレベル（frame 1 段・計器あり。callback の再入の外であることは
-        // 呼び出し側の `stop_depth == 0` が保つ）。tree の `can_yield && !in_driver_call()` に当たる。
+        // queue の上限を判定するトップレベル（frame 1 段・計器あり。callback の本体は frame 2 段以上
+        // なので含まない）。tree の `can_yield && !in_driver_call()` に当たる。
         let queue_top_level = depth == 1 && self.audit_queue.is_some();
+        // callback の中の前進は記録しない（今までどおり。tree に合わせるのは audit-vm-slice-fuel-b2）。
+        let in_callback = !self.callback_states.is_empty();
         let Some(chunk) = self.frames.last().map(|frame| Rc::clone(&frame.chunk)) else {
             return Ok(false);
         };
@@ -890,7 +955,7 @@ impl Vm {
                 if self.slice_fuel.exhausted(self.budget.committed_fuel()) || forced {
                     self.record_boundary_yield(
                         crate::audit::AuditYieldReason::SliceFuelExhausted,
-                        (depth, ip, index),
+                        Some((depth, ip, index)),
                     )?;
                     self.yield_for_slice_fuel = true;
                     return Ok(true);
@@ -904,12 +969,14 @@ impl Vm {
                 if queue_top_level && self.audit_queue_exceeded() {
                     self.record_boundary_yield(
                         crate::audit::AuditYieldReason::AuditBackpressure,
-                        (depth, ip, index),
+                        Some((depth, ip, index)),
                     )?;
                     self.yield_for_audit_queue = true;
                     return Ok(true);
                 }
-                self.audit_queue_progress = true;
+                if !in_callback {
+                    self.audit_queue_progress = true;
+                }
             }
             // 効く要素を通った（tree は block を畳む周で前進を立てる）。
             self.slice_progress = true;
@@ -922,13 +989,13 @@ impl Vm {
     fn record_boundary_yield(
         &mut self,
         reason: crate::audit::AuditYieldReason,
-        resume_point: (usize, usize, usize),
+        resume_point: Option<(usize, usize, usize)>,
     ) -> Result<(), TsumugiError> {
         // §8 規則7: yield の前に accumulator を flush する。poll_index の枯渇は internal error。
         self.flush_charges_into_audit_events();
         let event = self.yield_pairs.record_yield(reason, self.budget.usage())?;
         self.push_audit_event(event);
-        self.slice_resume_point = Some(resume_point);
+        self.slice_resume_point = resume_point;
         Ok(())
     }
 
@@ -1018,6 +1085,7 @@ impl Vm {
         };
         debug_assert!(self.repl_stack_checkpoint.is_none());
         debug_assert!(self.suspended_repl.is_none());
+        debug_assert!(self.callback_states.is_empty());
         // 新しい transaction 開始時に保留 heap 超過をクリアする（REV-015 PR-d）。
         self.pending_heap_stop = None;
         self.repl_top_level_initialized = self.stack.len();
@@ -1105,6 +1173,7 @@ impl Vm {
     /// 監査が失敗したときに使う（tree の `abort_session` と同じく rollback する）。
     pub(crate) fn abort_suspended_repl_chunk(&mut self) {
         self.slice_resume_point = None;
+        self.callback_states.clear();
         if let Some(checkpoint) = self.suspended_repl.take() {
             self.rollback_repl_chunk(checkpoint);
         }
@@ -1112,6 +1181,7 @@ impl Vm {
 
     /// 入力の未捕捉エラーと同じ rollback（`run_repl_chunk` の失敗の腕を共有する）。
     fn rollback_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) {
+        self.callback_states.clear();
         let stack_checkpoint = self.repl_stack_checkpoint.take();
         self.frames = checkpoint.frames;
         if let Some(stack_checkpoint) = stack_checkpoint {
@@ -1127,7 +1197,7 @@ impl Vm {
     /// 入力の frame を回し、終わったら commit・rollback する。queue 上限の yield では checkpoint を
     /// `suspended_repl` へ移して中断する。
     fn drive_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) -> VmRunStep {
-        let result = self.run_frames(0);
+        let result = self.run_frames();
         if std::mem::take(&mut self.yield_for_slice_fuel) {
             self.suspended_repl = Some(checkpoint);
             return VmRunStep::Yielded(crate::audit::AuditYieldReason::SliceFuelExhausted);
@@ -1169,28 +1239,55 @@ impl Vm {
 
     /// フレーム実行ループ（共通エンジン）
     ///
-    /// `stop_depth` より深いフレームを実行し、`ReturnValue` で `stop_depth` まで
-    /// 戻ったら戻り値を返す。トップレベル（`stop_depth == 0`）で命令が尽きた場合は
-    /// `Value::Null` を返す。
+    /// root frame から実行し、root の `ReturnValue` で戻り値を返す。root で命令が尽きた場合は
+    /// `Value::Null` を返す。yield 可能点で yield したときも `Value::Null` で戻る（呼び出し側が
+    /// `yield_for_*` を見る）。
     ///
-    /// try/catch ハンドラもこのループ内で処理するため、map/filter/each 経由で
-    /// 呼ばれた関数内の try/catch も正しく動作する。
-    fn run_frames(&mut self, stop_depth: usize) -> Result<Value, TsumugiError> {
+    /// `map`・`filter`・`each` の callback も Rust の再帰ではなくこの同じループで回す
+    /// （audit-vm-slice-fuel-b1）。[`CallbackState`] を積み、frame の数がその `wait_depth` に戻ったら
+    /// [`Self::callback_step`] で次の段を進める。try/catch ハンドラもこのループ内で処理するため、
+    /// callback の中の try/catch も同じ規則で動く。error で戻るときは callback の状態を捨てる。
+    fn run_frames(&mut self) -> Result<Value, TsumugiError> {
+        let result = self.run_frames_loop();
+        if result.is_err() {
+            self.callback_states.clear();
+        }
+        result
+    }
+
+    fn run_frames_loop(&mut self) -> Result<Value, TsumugiError> {
         loop {
+            // callback の状態の段（audit-vm-slice-fuel-b1）。呼び出し元の frame が最上位のあいだは、
+            // 呼び出し元の命令を進めずに状態の段だけを進める（tree の `step_callback_call` の 1 段）。
+            if let Some(callback_line) = self
+                .callback_states
+                .last()
+                .filter(|state| state.wait_depth == self.frames.len())
+                .map(|state| state.line)
+            {
+                match self.callback_step() {
+                    Ok(true) => return Ok(Value::Null),
+                    Ok(false) => {
+                        self.arrival = crate::chunk::Arrival::Fallthrough;
+                    }
+                    Err(e) => self.recover_run_error(e, callback_line)?,
+                }
+                continue;
+            }
             let frame = self.frame(0)?;
             // instruction watchdog (W1) の比較用に、dispatch 前の frame 深さと ip を控える。
             let depth_before = self.frames.len();
             let ip_before = frame.ip;
             if frame.ip >= frame.chunk.code.len() {
                 // フレームの命令が尽きた = 暗黙 null return
-                if self.frames.len() <= stop_depth + 1 {
+                if self.frames.len() <= 1 {
                     // compiler の出力は root の末尾に `BlockEnd` と `Return` を置くので、ここへは
                     // 届かない（root の末尾の判定はその `BlockEnd` の要素で 1 回だけ行う）。手で組んだ
                     // chunk でも、この位置に要素があればそれを判定する。
-                    if stop_depth == 0 && self.yield_point_boundary(ip_before)? {
+                    if self.yield_point_boundary(ip_before)? {
                         return Ok(Value::Null);
                     }
-                    // トップレベルまたは stop_depth に戻った
+                    // トップレベルの命令が尽きた
                     break;
                 }
                 // ネストされた関数が暗黙 null return で終わった場合
@@ -1219,9 +1316,9 @@ impl Vm {
             // yield 可能点（audit-vm-slice-fuel-a・audit-vm-block-end-boundary）。slice fuel と audit drain
             // queue の上限を、tree の `run_driver_inner` の周に当たる side table の要素で判定する（queue は
             // トップレベルの `Statement`・`BackEdge`・`BlockEnd` だけ。同じ要素で両方に当たれば slice fuel
-            // が先）。yield するときは ip を進めずに戻り、resume はその要素から判定し直す。callback の再入
-            // （`stop_depth > 0`）の中では判定しない（audit-vm-slice-fuel-b の範囲）。
-            if stop_depth == 0 && self.yield_point_boundary(ip_before)? {
+            // が先）。yield するときは ip を進めずに戻り、resume はその要素から判定し直す。callback の本体の
+            // 中でも同じく判定する（audit-vm-slice-fuel-b1。queue の上限と前進は callback の外だけ）。
+            if self.yield_point_boundary(ip_before)? {
                 return Ok(Value::Null);
             }
             self.frame_mut(line)?.ip += 1;
@@ -1242,14 +1339,14 @@ impl Vm {
                         // return 時にこのフレーム内の try ハンドラを除去する
                         let current_depth = self.frames.len();
                         self.try_handlers.retain(|h| h.frame_depth <= current_depth);
-                        if current_depth <= stop_depth {
+                        if current_depth == 0 {
                             return Ok(return_value);
                         }
                         self.stack.push(return_value);
                         Ok(())
                     }
                     OpCode::Return => {
-                        if self.frames.len() <= stop_depth + 1 {
+                        if self.frames.len() <= 1 {
                             return Ok(Value::Null);
                         }
                         // ネストされたフレーム内の Return（通常は起きないがガード）
@@ -1301,51 +1398,7 @@ impl Vm {
 
             let result_is_ok = result.is_ok();
             if let Err(e) = result {
-                // catch 不能な terminal 信号（script から try/catch で捕捉できない）は、try
-                // handler を探さずそのまま伝播する（tree の handle_error と parity。判定は
-                // 共有の `ErrorKind::is_uncatchable`）:
-                // - exit() の structured terminal（C7、REV-023）は CLI が Exited terminal へ写す
-                // - deadline 超過 / 協調 cancel（REV-015 Slice 4）は DeadlineExceeded / Cancelled へ
-                // - 予算超過（fuel / collection / string / source / heap / I-O。REV-015 E11）は
-                //   BudgetExceeded terminal へ写す。E11 で埋め込み API が BudgetExceeded を公開する
-                //   のに合わせ、budget 超過も catch 不能 terminal 信号として扱う。
-                // VM への deadline clock / cancel token 注入は Slice 6（VM parity）だが、写像は
-                // tree と共有の control_stop_to_error なので、防御的に catch 除外だけ揃えておく。
-                if crate::error::ErrorKind::is_uncatchable(e.kind()) {
-                    return Err(self.attach_trace(e));
-                }
-                if let Some(handler) = self.try_handlers.pop() {
-                    // try ハンドラが stop_depth より深い場合のみ処理する
-                    // (stop_depth 以下のハンドラは呼び出し元の管轄)
-                    if handler.frame_depth > stop_depth {
-                        // フレームを巻き戻す
-                        self.frames.truncate(handler.frame_depth);
-                        // try開始時から有効だったslotのcell昇格は維持し、try内で
-                        // 追加されたlocalのcell対応だけを破棄してcatch slotとの衝突を防ぐ。
-                        if let Some(frame) = self.frames.last_mut() {
-                            frame.locals_cells.truncate(handler.locals_count);
-                        }
-                        // スタックを巻き戻す
-                        self.truncate_stack(handler.stack_depth);
-                        // 構造化エラーをスタックに積む
-                        let error_value = Value::Error {
-                            error_type: e.error_type().to_string(),
-                            message: e.message().to_string(),
-                            line: e.line(),
-                        };
-                        self.stack.push(error_value);
-                        // catch ブロックへジャンプ
-                        self.set_ip(handler.catch_ip, line)?;
-                        self.jumped = false;
-                        self.arrival = crate::chunk::Arrival::Exception;
-                    } else {
-                        // このハンドラは呼び出し元のもの → 戻してからエラーを伝播
-                        self.try_handlers.push(handler);
-                        return Err(self.attach_trace(e));
-                    }
-                } else {
-                    return Err(self.attach_trace(e));
-                }
+                self.recover_run_error(e, line)?;
             }
 
             // 直前の到着を記録する（audit-vm-slice-fuel-a）。例外の配送は上で書き換え済み。
@@ -1369,6 +1422,201 @@ impl Vm {
             }
         }
         Ok(Value::Null)
+    }
+
+    /// 実行中の error を try handler へ渡す（[`Self::run_frames`] の命令と callback の状態の段で共有する）。
+    ///
+    /// catch 不能な terminal 信号（script から try/catch で捕捉できない）は、try handler を探さず
+    /// そのまま伝播する（tree の handle_error と parity。判定は共有の `ErrorKind::is_uncatchable`）:
+    /// - exit() の structured terminal（C7、REV-023）は CLI が Exited terminal へ写す
+    /// - deadline 超過 / 協調 cancel（REV-015 Slice 4）は DeadlineExceeded / Cancelled へ
+    /// - 予算超過（fuel / collection / string / source / heap / I-O。REV-015 E11）は
+    ///   BudgetExceeded terminal へ写す。E11 で埋め込み API が BudgetExceeded を公開する
+    ///   のに合わせ、budget 超過も catch 不能 terminal 信号として扱う。
+    ///
+    /// VM への deadline clock / cancel token 注入は Slice 6（VM parity）だが、写像は tree と共有の
+    /// control_stop_to_error なので、防御的に catch 除外だけ揃えておく。handler が無ければ trace を
+    /// 付けた `Err` を返す。handler へ着いたら、その handler より深い frame と、その frame の中で
+    /// 始まった（`wait_depth` が handler の深さ以上の）callback の状態を畳む（部分結果を捨てる。
+    /// audit-vm-slice-fuel-b1。callback の中の handler はその callback の状態を残し、callback の外の
+    /// handler は呼び出しごと畳む）。
+    fn recover_run_error(&mut self, e: TsumugiError, line: usize) -> Result<(), TsumugiError> {
+        if crate::error::ErrorKind::is_uncatchable(e.kind()) {
+            return Err(self.attach_trace(e));
+        }
+        let Some(handler) = self.try_handlers.pop() else {
+            return Err(self.attach_trace(e));
+        };
+        // フレームを巻き戻す
+        self.frames.truncate(handler.frame_depth);
+        // handler の frame とそれより浅い frame で始まった呼び出しの状態だけを残す。
+        while self
+            .callback_states
+            .last()
+            .is_some_and(|state| state.wait_depth >= handler.frame_depth)
+        {
+            self.callback_states.pop();
+        }
+        // try開始時から有効だったslotのcell昇格は維持し、try内で
+        // 追加されたlocalのcell対応だけを破棄してcatch slotとの衝突を防ぐ。
+        if let Some(frame) = self.frames.last_mut() {
+            frame.locals_cells.truncate(handler.locals_count);
+        }
+        // スタックを巻き戻す
+        self.truncate_stack(handler.stack_depth);
+        // 構造化エラーをスタックに積む
+        let error_value = Value::Error {
+            error_type: e.error_type().to_string(),
+            message: e.message().to_string(),
+            line: e.line(),
+        };
+        self.stack.push(error_value);
+        // catch ブロックへジャンプ
+        self.set_ip(handler.catch_ip, line)?;
+        self.jumped = false;
+        self.arrival = crate::chunk::Arrival::Exception;
+        Ok(())
+    }
+
+    /// `map`・`filter`・`each` の呼び出しを始める（audit-vm-slice-fuel-b1）。arity と第 1 引数の型を
+    /// 検査し、要素ループの状態を積む（結果はまだ operand stack に積まない）。以降の段は
+    /// [`Self::callback_step`] が進める。
+    fn begin_callback_builtin(
+        &mut self,
+        builtin: CallbackBuiltin,
+        args: Vec<Value>,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let name = builtin.name();
+        crate::builtin_core::check_arity(name, &args, 2, line)?;
+        let mut args = args.into_iter();
+        let (Some(list_value), Some(func)) = (args.next(), args.next()) else {
+            return Err(internal_error(line, "callback の引数が足りません"));
+        };
+        let Value::List(list) = list_value else {
+            return Err(TsumugiError::builtin_arg_type(
+                line,
+                name,
+                1,
+                "List",
+                &list_value,
+            ));
+        };
+        let wait_depth = self.frames.len();
+        debug_assert!(
+            self.callback_states
+                .last()
+                .is_none_or(|state| state.wait_depth < wait_depth)
+        );
+        self.callback_states.push(CallbackState {
+            builtin,
+            list,
+            func,
+            index: 0,
+            result: Vec::new(),
+            item: None,
+            line,
+            wait_depth,
+            running: false,
+        });
+        debug_assert!(self.callback_states.len() <= self.frames.len());
+        Ok(())
+    }
+
+    /// 最上位の callback の状態を 1 段進める（audit-vm-slice-fuel-b1。tree の `step_callback_call` の
+    /// 1 段）。呼び出し元の frame が最上位のときだけ呼ぶ。
+    ///
+    /// 段の前で slice fuel を判定する（[`Self::callback_yield_boundary`]）。位置は、状態を作った後
+    /// （要素 0 の呼び出しか完了の前）、callback から戻った後（部分結果へ入れる前）、部分結果へ入れた後
+    /// （次の要素の呼び出しか完了の前）である。yield したら段を進めずに `Ok(true)` を返し、resume は
+    /// 同じ段から判定し直す。課金（要素の走査 1・invocation 1・`Value::new_list`・`check_collection`・
+    /// `check_elements_depth`）の種類・量・順と error の種類・位置は、再帰で回していたときの
+    /// `call_fn_value` と dispatch の腕のままである。
+    fn callback_step(&mut self) -> Result<bool, TsumugiError> {
+        if self.callback_yield_boundary()? {
+            return Ok(true);
+        }
+        let Some(state) = self.callback_states.last_mut() else {
+            return Err(internal_error(0, "callback の状態がありません"));
+        };
+        let line = state.line;
+        let builtin = state.builtin;
+        if state.running {
+            // callback の戻り値を受け取った: 部分結果へ入れて次の要素へ進む。
+            state.running = false;
+            state.index += 1;
+            let item = state.item.take();
+            let len = state.result.len();
+            let value = self.pop(line)?;
+            let keep = match builtin {
+                CallbackBuiltin::Map => Some(value),
+                CallbackBuiltin::Filter => {
+                    if value.is_truthy() {
+                        item
+                    } else {
+                        None
+                    }
+                }
+                CallbackBuiltin::Each => None,
+            };
+            if let Some(keep) = keep {
+                self.check_collection(len.saturating_add(1), line)?;
+                if let Some(state) = self.callback_states.last_mut() {
+                    state.result.push(keep);
+                }
+            }
+            return Ok(false);
+        }
+        if state.index >= state.list.len() {
+            // 全要素の後: 結果を組み立てて呼び出し元の operand stack へ積む。
+            let Some(state) = self.callback_states.pop() else {
+                return Err(internal_error(line, "callback の状態がありません"));
+            };
+            let value = match builtin {
+                CallbackBuiltin::Map => {
+                    Value::check_elements_depth(state.result.iter(), line)?;
+                    self.new_list_value(state.result, line)?
+                }
+                CallbackBuiltin::Filter => self.new_list_value(state.result, line)?,
+                CallbackBuiltin::Each => Value::Null,
+            };
+            self.stack.push(value);
+            return Ok(false);
+        }
+        // 要素 i の callback 呼び出し。
+        let item = state.list[state.index].clone();
+        let func = state.func.clone();
+        state.running = true;
+        if builtin == CallbackBuiltin::Filter {
+            state.item = Some(item.clone());
+        }
+        self.call_fn_value(builtin.name(), func, item, line)?;
+        Ok(false)
+    }
+
+    /// callback の状態の段の前の slice fuel の判定（audit-vm-slice-fuel-b1）。判定と前進の規則は
+    /// [`Self::yield_point_boundary`] の slice fuel と同じで、queue の上限は判定しない（tree の式 frame の
+    /// 周と同じく `!in_driver_call()` ではないため）。resume の直後の段では、slice を張り直し前進が偽
+    /// なので yield しない。
+    fn callback_yield_boundary(&mut self) -> Result<bool, TsumugiError> {
+        if self.slice_fuel_limit.is_none() && !self.force_yield_every_boundary {
+            return Ok(false);
+        }
+        let forced = self.force_yield_every_boundary && self.slice_progress;
+        if self.slice_fuel.exhausted(self.budget.committed_fuel()) || forced {
+            self.record_boundary_yield(crate::audit::AuditYieldReason::SliceFuelExhausted, None)?;
+            self.yield_for_slice_fuel = true;
+            return Ok(true);
+        }
+        self.slice_progress = true;
+        Ok(false)
+    }
+
+    /// 部分結果から List を作る（`map`・`filter` の完了の課金）。
+    fn new_list_value(&mut self, items: Vec<Value>, line: usize) -> Result<Value, TsumugiError> {
+        Value::new_list(items, &mut self.budget, ExecutionPhase::Run).map_err(|stop| {
+            Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+        })
     }
 
     /// 保留中の heap 超過を表に出す（REV-015 PR-d）。全命令の dispatch 前に呼ぶ。
@@ -2536,8 +2784,14 @@ impl Vm {
                     args.push(self.pop(line)?);
                 }
                 args.reverse();
-                let result = self.exec_builtin(name, args, line)?;
-                self.stack.push(result);
+                if let Some(builtin) = CallbackBuiltin::from_name(name) {
+                    // `map`・`filter`・`each` は要素ループの状態を積み、結果は状態の段が積む
+                    // （audit-vm-slice-fuel-b1）。
+                    self.begin_callback_builtin(builtin, args, line)?;
+                } else {
+                    let result = self.exec_builtin(name, args, line)?;
+                    self.stack.push(result);
+                }
             }
             OpCode::PopBinding(target) => {
                 self.pop_binding(&target, line)?;
@@ -3235,73 +3489,6 @@ impl Vm {
                     )
                 })
             }
-            "map" => {
-                crate::builtin_core::check_arity(name, &args, 2, line)?;
-                if let Value::List(list) = &args[0] {
-                    let func = args[1].clone();
-                    let mut result = Vec::new();
-                    for item in list.iter() {
-                        let value =
-                            self.call_fn_value("map", func.clone(), vec![item.clone()], line)?;
-                        self.check_collection(result.len().saturating_add(1), line)?;
-                        result.push(value);
-                    }
-                    Value::check_elements_depth(result.iter(), line)?;
-                    Value::new_list(result, &mut self.budget, ExecutionPhase::Run).map_err(|stop| {
-                        Self::control_stop_to_error(
-                            &self.budget,
-                            &self.last_budget_resource,
-                            stop,
-                            line,
-                        )
-                    })
-                } else {
-                    Err(TsumugiError::builtin_arg_type(
-                        line, "map", 1, "List", &args[0],
-                    ))
-                }
-            }
-            "filter" => {
-                crate::builtin_core::check_arity(name, &args, 2, line)?;
-                if let Value::List(list) = &args[0] {
-                    let func = args[1].clone();
-                    let mut result = Vec::new();
-                    for item in list.iter() {
-                        let cond =
-                            self.call_fn_value("filter", func.clone(), vec![item.clone()], line)?;
-                        if cond.is_truthy() {
-                            self.check_collection(result.len().saturating_add(1), line)?;
-                            result.push(item.clone());
-                        }
-                    }
-                    Value::new_list(result, &mut self.budget, ExecutionPhase::Run).map_err(|stop| {
-                        Self::control_stop_to_error(
-                            &self.budget,
-                            &self.last_budget_resource,
-                            stop,
-                            line,
-                        )
-                    })
-                } else {
-                    Err(TsumugiError::builtin_arg_type(
-                        line, "filter", 1, "List", &args[0],
-                    ))
-                }
-            }
-            "each" => {
-                crate::builtin_core::check_arity(name, &args, 2, line)?;
-                if let Value::List(list) = &args[0] {
-                    let func = args[1].clone();
-                    for item in list.iter() {
-                        self.call_fn_value("each", func.clone(), vec![item.clone()], line)?;
-                    }
-                    Ok(Value::Null)
-                } else {
-                    Err(TsumugiError::builtin_arg_type(
-                        line, "each", 1, "List", &args[0],
-                    ))
-                }
-            }
             _ => Err(internal_error(
                 line,
                 format!("未定義の組み込み関数: {}", name),
@@ -3309,14 +3496,18 @@ impl Vm {
         }
     }
 
-    /// 関数値を呼び出すヘルパー（map/filter/each 用）
+    /// `map`・`filter`・`each` の要素 1 つの callback 呼び出しを始める（[`Self::callback_step`] 用）。
+    ///
+    /// 要素の走査 1 と invocation 1 を課金し、深さと呼べるか・arity を検査してから、callback の
+    /// `CallFrame` を積む。本体は [`Self::run_frames`] の同じループで回し（Rust の再帰を使わない。
+    /// audit-vm-slice-fuel-b1）、`ReturnValue` で呼び出し元の深さへ戻ると戻り値が operand stack に載る。
     fn call_fn_value(
         &mut self,
         builtin: &str,
         func: Value,
-        args: Vec<Value>,
+        arg: Value,
         line: usize,
-    ) -> Result<Value, TsumugiError> {
+    ) -> Result<(), TsumugiError> {
         // 要素の走査 1（§4.1、fuel-bulk-charge-a）。tree の `callback_precheck` と同じく invocation の前。
         self.charge(ChargeKind::Element, line)?;
         // (F3) builtin の callback 呼び出しで fuel を 1 課金する（tree と同じく深度検査の前）。
@@ -3333,17 +3524,14 @@ impl Vm {
         } = func
         {
             // callbackは常に1引数で呼ぶため、arity不一致はcallback専用messageで報告する。
-            if args.len() != arity {
+            if arity != 1 {
                 return Err(TsumugiError::callback_arity(line, builtin, arity));
             }
             // 関数自身をスタックに積む（slot 0）。direct callback内の自己再帰でも
             // 通常のOpCode::Callと同じself bindingを参照できるようにする。
             let base = self.stack.len();
             self.stack.push(self_value);
-            for arg in args {
-                self.stack.push(arg);
-            }
-            let target_depth = self.frames.len();
+            self.stack.push(arg);
             self.push_call_frame(
                 CallFrame {
                     chunk,
@@ -3353,9 +3541,7 @@ impl Vm {
                     locals_cells: Vec::new(),
                 },
                 line,
-            )?;
-            // run_frames で実行し、target_depth まで戻ったら値を返す
-            self.run_frames(target_depth)
+            )
         } else {
             Err(TsumugiError::callback_not_callable(
                 line,
@@ -5015,5 +5201,80 @@ mod avsf_side_table_tests {
             .expect("上限なしの compile");
         let mut vm = Vm::new_repl_with_budget(config);
         assert!(vm.run_repl_chunk(chunk).is_err());
+    }
+}
+
+/// audit-vm-slice-fuel-b1: callback の明示の状態の有界性（VSB1-AT-04）。
+#[cfg(test)]
+mod vsb1_callback_state_tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn compile(source: &str) -> VerifiedChunk {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗");
+        Compiler::new()
+            .compile_repl_line(&program)
+            .expect("compile")
+    }
+
+    /// slice fuel 1 で callback の入れ子の中で何度も yield させ、各 yield の時点で callback の状態の数が
+    /// frame の数以下で、待っている深さが狭義に増えることを確かめる。完了後は状態が残らない。
+    #[test]
+    fn vsb1_at_04_callback_states_are_bounded_by_frames() {
+        let source = "fn rec(n)\n  if n <= 0\n    return [n]\n  end\n  return map([n, n], fn(x)\n    return len(filter(rec(x - 1), fn(y)\n      return y >= 0\n    end))\n  end)\nend\nlet r = rec(4)\n";
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        vm.set_slice_fuel(Some(1));
+        let mut step = vm.run_repl_chunk_resumable(compile(source));
+        let mut yields = 0;
+        let mut max_states = 0;
+        loop {
+            match step {
+                VmRunStep::Done(result) => {
+                    result.expect("完了する");
+                    break;
+                }
+                VmRunStep::Yielded(_) => {
+                    yields += 1;
+                    let states = vm.callback_states.len();
+                    assert!(states <= vm.frames.len(), "{states} > {}", vm.frames.len());
+                    assert!(
+                        vm.callback_states
+                            .windows(2)
+                            .all(|pair| pair[0].wait_depth < pair[1].wait_depth)
+                    );
+                    assert!(
+                        vm.callback_states
+                            .iter()
+                            .all(|state| state.wait_depth <= vm.frames.len())
+                    );
+                    max_states = max_states.max(states);
+                    step = vm.resume_repl_chunk();
+                }
+            }
+        }
+        assert!(yields > 0);
+        // rec(4) の中で map と filter が交互に入れ子になる。
+        assert!(max_states >= 4, "{max_states}");
+        assert!(vm.callback_states.is_empty());
+    }
+
+    /// callback の外の try で捕まえた error と未捕捉の error の後に、callback の状態が残らない。
+    #[test]
+    fn vsb1_at_03_callback_states_are_discarded_on_unwind() {
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
+        vm.run_repl_chunk(compile(
+            "let k = 0\ntry\n  let r = map([1, 0], fn(x)\n    return map([x], fn(y)\n      return 1 / y\n    end)\n  end)\ncatch e\n  k = 1\nend\n",
+        ))
+        .expect("捕まえる");
+        assert!(vm.callback_states.is_empty());
+        assert!(
+            vm.run_repl_chunk(compile("each([1, 0], fn(x)\n  let z = 1 / x\nend)\n"))
+                .is_err()
+        );
+        assert!(vm.callback_states.is_empty());
     }
 }
