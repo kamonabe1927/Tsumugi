@@ -2877,7 +2877,7 @@ issue #525（kamonabe、仕分け「受け入れ」、「優先」）と[開発�
 
 > 状態: 設計のみ（本小節と次の小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。
 
-`slices.toml` の `audit-vm-slice-fuel-b`（「audit-vm-slice-fuel のスライス分割」小節の b の行と、その追記（audit-vm-slice-fuel-a の実装 PR #577 の判断、判断役が選択（PR #577）、Q1=A））を、[開発ループ手順書](loop-runbook.md) §6.7 のフェーズのスライスとして設計する。§6.7「大きさ」のとおり §14.1 の上限は当てず、1 回の実装（§14.3 の 90 分、実装役は Opus）で終わる量に割る。b の範囲は、(3) `map`・`filter`・`each` の callback の中の yield 可能点、(4) `join`・`contains`・`sort` の chunk 境界の yield 可能点、(5) builtin 名を global のユーザー関数で上書きした呼び出しの式の入口・operand の yield 可能点の差の解消、(6) `ConfigError::AuditSliceFuelWithExperimentalBackend` の撤去と `tests/vm_parity.rs` の `Axis::Audit` の slice fuel のケース、の 4 つで、audit-vm-block-end-boundary の設計（PR #592）が (7) callback の再入の中の queue の前進（`audit_queue_progress`）を b へ送った。元の id `audit-vm-slice-fuel-b` は下の 2 つに置き換えて残さない（audit-vm-slice-fuel の a・b の分割と同じ扱い。判断の候補 Q1 の推奨案 A で書いた）。
+`slices.toml` の `audit-vm-slice-fuel-b`（「audit-vm-slice-fuel のスライス分割」小節の b の行と、その追記（audit-vm-slice-fuel-a の実装 PR #577 の判断、判断役が選択（PR #577）、Q1=A））を、[開発ループ手順書](loop-runbook.md) §6.7 のフェーズのスライスとして設計する。§6.7「大きさ」のとおり §14.1 の上限は当てず、1 回の実装（§14.3 の 90 分、実装役は Opus）で終わる量に割る。b の範囲は、(3) `map`・`filter`・`each` の callback の中の yield 可能点、(4) `join`・`contains`・`sort` の chunk 境界の yield 可能点、(5) builtin 名を global のユーザー関数で上書きした呼び出しの式の入口・operand の yield 可能点の差の解消、(6) `ConfigError::AuditSliceFuelWithExperimentalBackend` の撤去と `tests/vm_parity.rs` の `Axis::Audit` の slice fuel のケース、の 4 つで、audit-vm-block-end-boundary の設計（PR #592）が (7) callback の再入の中の queue の前進（`audit_queue_progress`）を b へ送った。元の id `audit-vm-slice-fuel-b` は下の 2 つに置き換えて残さない（audit-vm-slice-fuel の a・b の分割と同じ扱い。判断の候補 Q1 の推奨案 A で書き、判断役が Q1=A を選んだ（PR #593）。b1 の小節の決定記録）。
 
 設計時点（main `5026a38`）の事実:
 
