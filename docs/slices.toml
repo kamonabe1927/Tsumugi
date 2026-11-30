@@ -975,7 +975,7 @@ spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b2b 実装スライス（VM の builtin 名を上書きした呼び出しの式の yield 可能点を経路の条件で tree に合わせ、`ConfigError::AuditSliceFuelWithExperimentalBackend` を撤去して `tests/vm_parity.rs` の監査の軸に slice fuel のケースを足す）" }
 acceptance = ["VSB2B-AT-01..05"]
 design_pr  = 606
-impl_pr    = 0
+impl_pr    = 609
 depends_on = ["audit-vm-slice-fuel-b2a"]
 order      = 79
 
