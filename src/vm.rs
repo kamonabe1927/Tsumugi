@@ -53,6 +53,26 @@ struct TryHandler {
     /// unwind時はこの境界より後ろのtry-local cellだけを破棄する。境界内の既存localが
     /// try中に初めてcell化された場合、その昇格はcatch後も維持する。
     locals_count: usize,
+    /// try 開始時に開いていた block の scope の heap 課金の frame の数（vm-parity-for-iter-peak-heap）。
+    /// 例外の配送はここまで戻す（try の本体の frame と、その中で開いた frame の課金を戻す）。
+    heap_scope_depth: usize,
+}
+
+/// VM が開いている block の scope の heap 課金の frame（vm-parity-for-iter-peak-heap）。
+///
+/// tree が scope を作る frame（`if` の分岐・`while` の反復・`for` の反復・`try` の本体・`catch` の本体）
+/// ごとに 1 つ積み、tree の `Frame::heap_charge`（execution-control §5.1 の continuation frame）と、
+/// その scope の中で `Env::set` が作る binding の cell（§5.1 の 32）を同じ量・同じ寿命で持つ。
+#[derive(Debug, Clone)]
+struct HeapScope {
+    /// この frame を開いた時点の call frame の数（どの call frame の local slot かを見分ける）。
+    call_depth: usize,
+    /// continuation frame の課金（`heap_size::continuation_frame(n)`）。
+    frame_bytes: u64,
+    /// この frame で課金した binding の stack の位置（call frame の base + slot）。課金が残っているかは
+    /// [`Vm::binding_charged`] が持つ（cell へ昇格したもの・再宣言で置き換えたものは偽になり、閉じるときに
+    /// 戻さない）。判断役が選択（PR #607）、Q1=A: 名前の探索をせず O(1) で引く。
+    bindings: Vec<usize>,
 }
 
 /// binding の値が置かれている場所
@@ -93,6 +113,10 @@ struct ReplStackCheckpoint {
     /// drop（commit=`take`、rollback=`restore`）されるときにまとめて release される。
     /// entry 数に比例した有限量だけを課金する（§10）。
     entry_tokens: Vec<Rc<crate::value::HeapToken>>,
+    /// block の中の binding の rollback journal entry を課金した鍵（tree の `Env` の
+    /// `seen_scope_entries` と同じ `(tree の scope の番号, 名前)`）。submission ごとに 1 回だけ課金する
+    /// （vm-parity-for-iter-peak-heap、issue #599 の Q1=A）。
+    scope_entry_keys: HashSet<(usize, String)>,
 }
 
 /// スタックベースの仮想マシン
@@ -121,6 +145,12 @@ pub struct Vm {
 
     /// 例外ハンドラスタック（try/catch）
     try_handlers: Vec<TryHandler>,
+
+    /// 開いている block の scope の heap 課金の frame（内側が末尾。vm-parity-for-iter-peak-heap）。
+    heap_scopes: Vec<HeapScope>,
+
+    /// stack の位置ごとの、block の中の binding の 32 の課金が残っているか（[`HeapScope::bindings`]）。
+    binding_charged: Vec<bool>,
 
     /// rollback journal entry の heap 課金が上限を超えたとき、次の per-instruction step
     /// 課金境界で surface する保留エラー（REV-015 PR-d）。checkpoint 記録は `pop` など
@@ -402,6 +432,8 @@ impl Vm {
             globals: HashMap::new(),
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
+            heap_scopes: Vec::new(),
+            binding_charged: Vec::new(),
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -455,6 +487,8 @@ impl Vm {
             globals: HashMap::new(),
             budget: BudgetLedger::with_config(config),
             try_handlers: Vec::new(),
+            heap_scopes: Vec::new(),
+            binding_charged: Vec::new(),
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -1099,6 +1133,7 @@ impl Vm {
             cell_originals: HashMap::new(),
             created_cells: HashSet::new(),
             entry_tokens: Vec::new(),
+            scope_entry_keys: HashSet::new(),
         });
 
         // top-levelでcell化された変数は入力間でも同じcellを使う。
@@ -1190,6 +1225,8 @@ impl Vm {
     fn rollback_repl_chunk(&mut self, checkpoint: ReplRunCheckpoint) {
         self.callback_states.clear();
         self.bulk_call = None;
+        // 中断した入力を畳むときも、開いている block の scope の課金を戻す（vm-parity-for-iter-peak-heap）。
+        self.release_heap_scopes_to(0);
         let stack_checkpoint = self.repl_stack_checkpoint.take();
         self.frames = checkpoint.frames;
         if let Some(stack_checkpoint) = stack_checkpoint {
@@ -1259,6 +1296,9 @@ impl Vm {
         if result.is_err() {
             self.callback_states.clear();
             self.bulk_call = None;
+            // terminal の error では開いている block の scope の課金をすべて戻す（tree の `unwind_to`。
+            // vm-parity-for-iter-peak-heap）。
+            self.release_heap_scopes_to(0);
         }
         result
     }
@@ -1391,6 +1431,7 @@ impl Vm {
                             stack_depth: self.stack.len(),
                             frame_depth: self.frames.len(),
                             locals_count,
+                            heap_scope_depth: self.heap_scopes.len(),
                         });
                         Ok(())
                     }
@@ -1471,8 +1512,10 @@ impl Vm {
         let Some(handler) = self.try_handlers.pop() else {
             return Err(self.attach_trace(e));
         };
-        // フレームを巻き戻す
+        // フレームを巻き戻す。try の本体の frame とその中で開いた block の scope の課金を戻す
+        // （tree の `handle_error` が try frame までの frame と try の本体の課金を戻すのと同じ）。
         self.frames.truncate(handler.frame_depth);
+        self.release_heap_scopes_to(handler.heap_scope_depth);
         // handler の frame とそれより浅い frame で始まった呼び出しの状態だけを残す。
         while self
             .callback_states
@@ -1495,8 +1538,32 @@ impl Vm {
             line: e.line(),
         };
         self.stack.push(error_value);
+        // catch の本体の frame を開き、error の変数を束縛する（tree の `handle_error` と同じ順・同じ行:
+        // continuation frame（slot 1）→ 変数の binding。超過は catch 不能の terminal）。
+        // 変数の名前と slot は catch の先頭の `HeapBinding` が持つ（compiler が必ず置く）。配送がここで
+        // 実行し、飛び先をその次にする。
+        let err_line = e.line();
+        let catch_binding =
+            self.frames
+                .last()
+                .and_then(|frame| match frame.chunk.code.get(handler.catch_ip) {
+                    Some(OpCode::HeapBinding(name, slot, previous)) => {
+                        Some((name.clone(), *slot, *previous))
+                    }
+                    _ => None,
+                });
+        let mut catch_ip = handler.catch_ip;
+        if let Err(heap_error) = self.enter_heap_scope(1, err_line) {
+            return Err(self.attach_trace(heap_error));
+        }
+        if let Some((name, slot, previous)) = catch_binding {
+            if let Err(heap_error) = self.charge_heap_binding(&name, slot, previous, err_line) {
+                return Err(self.attach_trace(heap_error));
+            }
+            catch_ip += 1;
+        }
         // catch ブロックへジャンプ
-        self.set_ip(handler.catch_ip, line)?;
+        self.set_ip(catch_ip, line)?;
         self.jumped = false;
         self.arrival = crate::chunk::Arrival::Exception;
         Ok(())
@@ -1848,9 +1915,156 @@ impl Vm {
 
     /// 現在のframeを取り出す（return・暗黙returnでの復帰用）
     fn take_frame(&mut self, line: usize) -> Result<CallFrame, TsumugiError> {
-        self.frames
+        let frame = self
+            .frames
             .pop()
-            .ok_or_else(|| internal_error(line, "戻り先のframeがありません"))
+            .ok_or_else(|| internal_error(line, "戻り先のframeがありません"))?;
+        // 畳んだ call frame の中で開いていた block の scope の課金を戻す（`return`・暗黙の return。
+        // tree の `unwind_to` が関数の活性の frame を畳むのと同じ。vm-parity-for-iter-peak-heap）。
+        let depth = self.frames.len();
+        let keep = self
+            .heap_scopes
+            .iter()
+            .position(|scope| scope.call_depth > depth)
+            .unwrap_or(self.heap_scopes.len());
+        self.release_heap_scopes_to(keep);
+        Ok(frame)
+    }
+
+    /// 開いている block の scope の heap 課金の frame を `len` 個まで畳み、continuation frame と
+    /// binding の課金を戻す（vm-parity-for-iter-peak-heap）。すでに `len` 以下なら何もしない。
+    fn release_heap_scopes_to(&mut self, len: usize) {
+        while self.heap_scopes.len() > len {
+            if let Some(scope) = self.heap_scopes.pop() {
+                self.release_heap_scope(scope);
+            }
+        }
+    }
+
+    /// 1 つの frame の課金を戻す。tree の `pop_frame` と同じく frame の課金を先に、scope の中の
+    /// binding（`truncate_scopes` で落ちる cell）を後に戻す。
+    fn release_heap_scope(&mut self, scope: HeapScope) {
+        self.budget.release_heap(scope.frame_bytes);
+        for at in scope.bindings {
+            if let Some(charged) = self.binding_charged.get_mut(at)
+                && std::mem::take(charged)
+            {
+                self.budget
+                    .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            }
+        }
+    }
+
+    /// block の scope の frame を開き、continuation frame を課金する（`HeapFrameEnter`・catch の入口）。
+    fn enter_heap_scope(&mut self, slots: usize, line: usize) -> Result<(), TsumugiError> {
+        let bytes = crate::budget::heap_size::continuation_frame(slots as u64);
+        self.budget
+            .charge_heap(bytes, ExecutionPhase::Run)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })?;
+        self.heap_scopes.push(HeapScope {
+            call_depth: self.frames.len(),
+            frame_bytes: bytes,
+            bindings: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// 最も内側の frame に binding の課金を足す（`HeapBinding`・catch の変数）。
+    ///
+    /// tree の `Env::set` と同じく、cell の 32 を先に課金し、REPL・`ExecutionContext` の journal を
+    /// 張っている間は鍵 `(tree の scope の番号, 名前)` がまだ記録されていなければ rollback journal
+    /// entry（48）を後に課金する（issue #599 の Q1=A）。entry の課金で上限を超えたら、先に課金した 32 を
+    /// 戻し、鍵を記録せずにこの命令の line で失敗する（tree は作った cell を捨てる）。
+    fn charge_heap_binding(
+        &mut self,
+        name: &str,
+        slot: usize,
+        previous: Option<usize>,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        if self.heap_scopes.is_empty() {
+            return Err(internal_error(
+                line,
+                "binding の課金を持つ frame がありません",
+            ));
+        }
+        self.budget
+            .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })?;
+        // tree の `Env.scopes` の絶対の位置: global が 0、関数の呼び出しごとに 1、block の frame ごとに 1。
+        let scope_index = self.frames.len().saturating_sub(1) + self.heap_scopes.len();
+        let key_unseen = self
+            .repl_stack_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| {
+                !checkpoint
+                    .scope_entry_keys
+                    .contains(&(scope_index, name.to_string()))
+            });
+        if key_unseen {
+            match Value::new_heap_token(
+                crate::budget::heap_size::rollback_journal_entry(0),
+                &self.budget.heap_handle(),
+                ExecutionPhase::Run,
+            ) {
+                Ok(token) => {
+                    if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
+                        checkpoint
+                            .scope_entry_keys
+                            .insert((scope_index, name.to_string()));
+                        checkpoint.entry_tokens.push(token);
+                    }
+                }
+                Err(stop) => {
+                    self.budget
+                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+                    return Err(Self::control_stop_to_error(
+                        &self.budget,
+                        &self.last_budget_resource,
+                        stop,
+                        line,
+                    ));
+                }
+            }
+        }
+        // 同じ frame の中の同じ名前の再宣言（`let`・block の中の `fn`）: tree の `Env::set` は新しい cell を
+        // 課金した後に、同じ scope の古い cell を `insert` で置き換え、捕捉されていなければ古い 32 をその場で
+        // 戻す。VM も新しい課金（cell と journal entry）の後に、compiler が静的に見つけた前の宣言の slot
+        // （`previous`）の課金が残っていれば戻す（判断役が選択（PR #607）、2 つの Q1=A）。cell へ昇格済みの
+        // binding は課金が cell へ移っていて残っておらず、cell の寿命のまま変えない。
+        let base = self.frames.last().map_or(0, |frame| frame.base);
+        let at = base.saturating_add(slot);
+        if self.binding_charged.len() <= at {
+            self.binding_charged.resize(at + 1, false);
+        }
+        self.binding_charged[at] = true;
+        if let Some(scope) = self.heap_scopes.last_mut() {
+            scope.bindings.push(at);
+        }
+        if let Some(previous) = previous
+            && let Some(charged) = self.binding_charged.get_mut(base.saturating_add(previous))
+            && std::mem::take(charged)
+        {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+        }
+        Ok(())
+    }
+
+    /// 今の call frame の `slot` の binding の課金を取り除いて戻す（cell へ昇格するとき。cell が同じ
+    /// 32 を課金するので、二重に数えない）。課金していない slot（関数の本体の直下・トップレベル）は何もしない。
+    fn take_heap_binding(&mut self, slot: usize) {
+        let base = self.frames.last().map_or(0, |frame| frame.base);
+        if let Some(charged) = self.binding_charged.get_mut(base.saturating_add(slot))
+            && std::mem::take(charged)
+        {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+        }
     }
 
     /// 命令ポインタを移動する
@@ -2036,6 +2250,10 @@ impl Vm {
         // 最初の書き換えが一意所有の backing を複製して tree と COW の複製の有無が食い違う。
         // REPL の rollback に要る元の値は、移す前に journal へ記録する。
         self.checkpoint_stack_slot(at);
+        // block の中の binding なら、宣言の時点の課金を cell の課金へ移す（先に戻してから cell を
+        // 課金するので peak は増えない。tree は宣言の時点の cell 1 つ分だけを持つ。
+        // vm-parity-for-iter-peak-heap）。
+        self.take_heap_binding(slot);
         let value = std::mem::replace(&mut self.stack[at], Value::Null);
         let cell =
             crate::value::Value::new_cell(value, &self.budget.heap_handle(), ExecutionPhase::Run)
@@ -2951,6 +3169,18 @@ impl Vm {
                         )
                     })?;
                 self.stack.push(value);
+            }
+            OpCode::HeapFrameEnter(slots) => {
+                self.enter_heap_scope(slots, line)?;
+            }
+            OpCode::HeapBinding(name, slot, previous) => {
+                self.charge_heap_binding(&name, slot, previous, line)?;
+            }
+            OpCode::HeapFrameExit(count) => {
+                let len = self.heap_scopes.len().checked_sub(count).ok_or_else(|| {
+                    internal_error(line, "閉じる block の scope の frame がありません")
+                })?;
+                self.release_heap_scopes_to(len);
             }
             OpCode::ReturnValue | OpCode::Return => {
                 // 通常は run_frames() が処理する。不正な呼び出しでもpanicさせない。
@@ -5264,8 +5494,13 @@ mod avsf_side_table_tests {
                 .compile_repl_line(&parse(&nested_ifs(d)))
                 .expect("compile");
             let expected = expected_chunk_bytes(chunk.chunk());
-            // 飛び元は入れ子の段数の 2 乗で増える（審査が挙げた形）。
-            assert!(chunk.chunk().yield_jump_source_count() >= d * (d + 1) / 2);
+            // 飛び元は入れ子の段数とともに増える。vm-parity-for-iter-peak-heap で else の無い `if` の偽の経路に
+            // 空の `else` の frame の入口と出口（`HeapFrameEnter`・`HeapFrameExit`）が入り、段ごとの block の
+            // 末尾が別の命令の位置に分かれたので、段数の 2 乗ではなく段数に比例して増える（内側の段の
+            // `then` の末尾から外側の段の `then` の末尾へ飛ぶ `Jump` が段ごとに 1 つ）。判断役が選択
+            // （issue #603）、Q2=A: 「2 乗以上」は AVSF-AT-05 の受入基準ではなく当時の lowering の入力の形の
+            // 確かめだったので、今の lowering の値に書き換え、式との一致と単調な増加の検査は残す。
+            assert_eq!(chunk.chunk().yield_jump_source_count(), d - 1);
             let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
             let before = vm.budget_usage().live_heap_bytes;
             let root = Rc::new(chunk.into_inner());

@@ -45,6 +45,9 @@ struct LoopState {
     /// ループ内で現在アクティブな try ブロックの深さ
     /// break/continue 時にこの数だけ TeardownTry を発行する
     try_depth: usize,
+    /// ループ開始時に開いていた block の scope の heap 課金の frame の数（vm-parity-for-iter-peak-heap）。
+    /// break/continue 時に、これより内側の frame を `HeapFrameExit` で閉じる。
+    heap_frames: usize,
     /// ループ文の行。while の continue が発行する back-edge `Loop` に付ける。fuel 上限に
     /// 達したときの行を tree（ループ文の行で課金する）と揃えるため（execution-control §14 F-1）。
     line: usize,
@@ -76,6 +79,13 @@ pub struct Compiler {
     /// この関数本体で開いている `try` の数。ループの外の `break` / `continue` が
     /// 同じ関数本体の handler を外すために使う（ループの中は `LoopState.try_depth`）。
     try_depth: usize,
+    /// この関数本体で開いている block の scope の heap 課金の frame の数（vm-parity-for-iter-peak-heap）。
+    /// tree が scope を作る frame（`if` の分岐・`while` と `for` の反復・`try` と `catch` の本体）だけを
+    /// 数える（`for` の隠しローカルの scope は数えない）。0 なら関数の本体の直下かトップレベル。
+    heap_frames: usize,
+    /// 開いている heap の frame ごとの、その frame の binding の始まりの `locals` の位置（内側が末尾）。
+    /// 再宣言の静的な探索の範囲（判断役が選択（PR #607）、Q1=A）。
+    heap_frame_starts: Vec<usize>,
     /// この関数がキャプチャする upvalue のリスト
     upvalues: Vec<Upvalue>,
     /// 親コンパイラのローカル変数（クロージャ用）
@@ -126,6 +136,8 @@ impl Compiler {
             scope_depth: 0,
             loops: Vec::new(),
             try_depth: 0,
+            heap_frames: 0,
+            heap_frame_starts: Vec::new(),
             upvalues: Vec::new(),
             enclosing_locals: None,
             enclosing_upvalues: None,
@@ -143,6 +155,8 @@ impl Compiler {
             scope_depth: 0,
             loops: Vec::new(),
             try_depth: 0,
+            heap_frames: 0,
+            heap_frame_starts: Vec::new(),
             upvalues: Vec::new(),
             enclosing_locals: Some(enclosing_locals),
             enclosing_upvalues: Some(enclosing_upvalues),
@@ -510,12 +524,14 @@ impl Compiler {
 
         // try ブロック
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let try_start = self.chunk.len();
         for stmt in try_body {
             self.compile_stmt(stmt)?;
         }
         // try の本体の末尾（audit-vm-slice-fuel-a。例外で途中から抜けた経路では通らない）。
         self.mark_block_end(try_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // try 正常完了: ハンドラを解除して catch をスキップ
@@ -537,13 +553,23 @@ impl Compiler {
 
         // catch ブロック: エラーメッセージがスタックトップに積まれた状態で開始
         self.begin_scope();
+        // catch の本体の frame（continuation frame の slot 1）と error の変数の binding は、例外の配送が
+        // tree と同じ行（error の行）で課金して開く（vm-parity-for-iter-peak-heap）。catch の先頭の
+        // `HeapBinding` は配送が読んでその場で実行し、飛び先をその次にする（通常の経路では到達しない）。
+        self.heap_frames += 1;
+        self.heap_frame_starts.push(self.locals.len());
         // エラーメッセージをローカル変数として登録
+        let catch_slot = self.locals.len();
         self.add_local(var.to_string());
+        self.chunk
+            .emit(OpCode::HeapBinding(var.to_string(), catch_slot, None), line);
+        let catch_start = self.chunk.len();
         for stmt in catch_body {
             self.compile_stmt(stmt)?;
         }
         // catch の本体の末尾（audit-vm-slice-fuel-a）。本体が空なら例外の配送で直接着く。
         self.mark_block_end(catch_start, true, true)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // catch 後への合流点
@@ -567,42 +593,37 @@ impl Compiler {
 
         // then ブロック
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let then_start = self.chunk.len();
         for stmt in then_body {
             self.compile_stmt(stmt)?;
         }
         // then の本体の末尾（audit-vm-slice-fuel-a）。この if 自身の `JumpIfFalse` は本体の範囲の外。
         self.mark_block_end(then_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
-        // then の末尾で else の後ろへジャンプ（else がある場合のみ）
-        if !else_body.is_empty() {
+        // then の末尾で else の後ろへジャンプする。else の無い if も、偽の経路で空の else の frame を
+        // 開いて閉じる（tree は空の else の continuation frame を課金して戻す。vm-parity-for-iter-peak-heap）。
+        {
             let jump_over_else = self.chunk.emit_jump(OpCode::Jump(0), line);
             self.patch_jump(jump_to_else)?;
 
             // else ブロック（elif は Parser が再帰的に If ノードに変換済み）
             self.begin_scope();
+            self.enter_heap_frame(0, line);
             let else_start = self.chunk.len();
             for stmt in else_body {
                 self.compile_stmt(stmt)?;
             }
-            // else の本体の末尾（audit-vm-slice-fuel-a）。
+            // else の本体の末尾（audit-vm-slice-fuel-a）。else の無い if の空の else の末尾（tree は
+            // 偽の経路で空の else の frame を積む）も同じで、then の経路は前の `Jump` で飛び越すので、
+            // 偽の経路で `HeapFrameEnter` から順に進んで来たときだけ効く。
             self.mark_block_end(else_start, true, false)?;
+            self.exit_heap_frame(line);
             self.end_scope(line);
 
             self.patch_jump(jump_over_else)?;
-        } else {
-            self.patch_jump(jump_to_else)?;
-            // else の無い if の空の else の末尾（tree は偽の経路で空の else の frame を積む。
-            // audit-vm-slice-fuel-a）。この if の `JumpIfFalse` で飛んで来たときだけ効く。
-            self.mark_yield_point_with(
-                YieldPointKind::BlockEnd,
-                YieldArrival::Counted {
-                    fallthrough: false,
-                    sources: vec![jump_to_else],
-                    exception: false,
-                },
-            )?;
         }
 
         Ok(())
@@ -625,6 +646,7 @@ impl Compiler {
             locals_count: self.locals.len(),
             continue_resolved: true,
             try_depth: 0,
+            heap_frames: self.heap_frames,
             line,
         });
 
@@ -637,6 +659,7 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
@@ -644,6 +667,7 @@ impl Compiler {
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
         self.mark_block_end(body_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // ループ先頭に戻る
@@ -688,6 +712,7 @@ impl Compiler {
 
         // ループ変数をnullで初期化
         self.chunk.emit_constant(Value::Null, line);
+        let var_slot = self.locals.len();
         self.add_local(var.to_string());
 
         // ループ先頭。最初の反復へ入る前（tree の for の frame の最初の周）も yield 可能点で、
@@ -710,6 +735,7 @@ impl Compiler {
             locals_count: self.locals.len(),
             continue_resolved: false,
             try_depth: 0,
+            heap_frames: self.heap_frames,
             line,
         });
 
@@ -730,6 +756,16 @@ impl Compiler {
         self.chunk.emit(OpCode::Pop, line);
         self.chunk.emit(OpCode::GetLocal(index_slot), line);
         self.chunk.emit(OpCode::IndexLocal(collection_slot), line);
+        // 反復の frame（tree の `begin_for_iteration`: continuation frame の slot 1 → ループ変数の
+        // binding）。外側の隠しローカルの scope は frame に数えない（vm-parity-for-iter-peak-heap）。
+        self.enter_heap_frame(1, line);
+        // ループ変数は外側の隠しローカルの scope にあるが、tree では反復の frame の binding なので、
+        // この frame の再宣言の探索の起点に含める（本体の `let x` はループ変数の再宣言）。
+        if let Some(start) = self.heap_frame_starts.last_mut() {
+            *start = var_slot;
+        }
+        self.chunk
+            .emit(OpCode::HeapBinding(var.to_string(), var_slot, None), line);
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
@@ -740,6 +776,7 @@ impl Compiler {
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
         self.mark_block_end(body_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -791,6 +828,12 @@ impl Compiler {
             self.chunk.emit(OpCode::TeardownTry, line);
         }
 
+        // ループの中で開いた block の scope の frame を閉じる（vm-parity-for-iter-peak-heap）
+        let frames_to_exit = self.heap_frames - loop_state.heap_frames;
+        if frames_to_exit > 0 {
+            self.chunk.emit(OpCode::HeapFrameExit(frames_to_exit), line);
+        }
+
         // ループ内で宣言されたローカル変数をクリーンアップ
         let locals_to_pop = self.locals.len() - loop_state.locals_count;
         if locals_to_pop > 0 {
@@ -827,6 +870,12 @@ impl Compiler {
         let try_depth = loop_state.try_depth;
         for _ in 0..try_depth {
             self.chunk.emit(OpCode::TeardownTry, line);
+        }
+
+        // ループの中で開いた block の scope の frame を閉じる（vm-parity-for-iter-peak-heap）
+        let frames_to_exit = self.heap_frames - loop_state.heap_frames;
+        if frames_to_exit > 0 {
+            self.chunk.emit(OpCode::HeapFrameExit(frames_to_exit), line);
         }
 
         // ループ内で宣言されたローカル変数をクリーンアップ
@@ -1575,8 +1624,39 @@ impl Compiler {
         let is_script_top_level = self.scope_depth == 0 && self.enclosing_locals.is_none();
         self.add_local(name.clone());
         if is_script_top_level {
-            self.chunk.emit(OpCode::RegisterGlobal(name, slot), line);
+            self.chunk
+                .emit(OpCode::RegisterGlobal(name.clone(), slot), line);
         }
+        // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
+        // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
+        if self.heap_frames > 0 {
+            // 同じ heap の frame の中の同じ名前の前の宣言（再宣言）を静的に探し、その slot を operand に
+            // 持たせる（判断役が選択（PR #607）、Q1=A）。frame の中の文は順に実行され、分岐・反復は別の
+            // frame を開くので、前の宣言は必ず先に実行されている。閉じた内側の scope の local は
+            // `end_scope` で `locals` から外れている。
+            let start = self.heap_frame_starts.last().copied().unwrap_or(slot);
+            let previous = self
+                .locals
+                .get(start..slot)
+                .and_then(|frame_locals| frame_locals.iter().rposition(|l| l.name == name))
+                .map(|i| start + i);
+            self.chunk
+                .emit(OpCode::HeapBinding(name, slot, previous), line);
+        }
+    }
+
+    /// tree が scope を作る frame を開く（`HeapFrameEnter`。vm-parity-for-iter-peak-heap）。
+    fn enter_heap_frame(&mut self, slots: usize, line: usize) {
+        self.chunk.emit(OpCode::HeapFrameEnter(slots), line);
+        self.heap_frames += 1;
+        self.heap_frame_starts.push(self.locals.len());
+    }
+
+    /// 最も内側の frame を閉じる（`HeapFrameExit(1)`）。
+    fn exit_heap_frame(&mut self, line: usize) {
+        self.chunk.emit(OpCode::HeapFrameExit(1), line);
+        self.heap_frames -= 1;
+        self.heap_frame_starts.pop();
     }
 
     fn add_local(&mut self, name: String) {
@@ -1945,24 +2025,26 @@ mod tests {
             "fn f()\n  for x in [1]\n    let g = fn()\n      return x\n    end\n    g()\n  end\nend\nf()\n",
         ];
         // 変更前（隠しローカルの名前が `__collection__` / `__index__` のとき）の命令列に、F-2c の
-        // `Charge`（statement・expression・operation・invocation・loop iteration）を足したもの。
+        // `Charge`（statement・expression・operation・invocation・loop iteration）を足し、
+        // vm-parity-for-iter-peak-heap の block の scope の heap 課金（`HeapFrameEnter`・`HeapBinding`・
+        // `HeapFrameExit`）を足したもの。
         let golden: [&[&str]; 5] = [
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, Charge(Expression), LoadConst(2), ListPush, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(34), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(5), Pop, GetLocal(1), LoadConst(6), Add, SetLocal(1), Pop, Loop(12), PopN(3), Return] constants=[List([]), Int(1), Int(2), Int(0), Null, Null, Int(1)] max_locals=3",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, Charge(Expression), LoadConst(2), ListPush, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(37), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(5), Pop, HeapFrameExit(1), GetLocal(1), LoadConst(6), Add, SetLocal(1), Pop, Loop(12), PopN(3), Return] constants=[List([]), Int(1), Int(2), Int(0), Null, Null, Int(1)] max_locals=3",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), ToIterList, LoadConst(1), LoadConst(2), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(33), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), Charge(Statement), Charge(Expression), Charge(Expression), GetLocal(2), Charge(Expression), LoadConst(3), Charge(Operation), Eq, JumpIfFalse(25), Charge(Statement), Jump(27), Charge(Statement), Jump(33), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(6), PopN(3), Return] constants=[Str(\"ab\"), Int(0), Null, Str(\"a\"), Int(1)] max_locals=3",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), ToIterList, LoadConst(1), LoadConst(2), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(43), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), Charge(Expression), GetLocal(2), Charge(Expression), LoadConst(3), Charge(Operation), Eq, JumpIfFalse(31), HeapFrameEnter(0), Charge(Statement), HeapFrameExit(2), Jump(37), HeapFrameExit(1), Jump(33), HeapFrameEnter(0), HeapFrameExit(1), Charge(Statement), HeapFrameExit(1), Jump(43), HeapFrameExit(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(6), PopN(3), Return] constants=[Str(\"ab\"), Int(0), Null, Str(\"a\"), Int(1)] max_locals=3",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), Charge(Expression), LoadConst(2), DictInsert, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(57), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), Charge(Statement), Charge(Expression), LoadConst(5), Charge(Expression), LoadConst(6), ListPush, ToIterList, LoadConst(7), LoadConst(8), GetLocal(4), LenLocal(3), Lt, JumpIfFalse(50), Charge(LoopIteration), Pop, GetLocal(4), IndexLocal(3), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(9), Pop, GetLocal(4), LoadConst(10), Add, SetLocal(4), Pop, Loop(28), PopN(3), GetLocal(1), LoadConst(11), Add, SetLocal(1), Pop, Loop(11), PopN(3), Return] constants=[Dict({}), Str(\"a\"), Int(1), Int(0), Null, List([]), Int(1), Int(0), Null, Null, Int(1), Int(1)] max_locals=6",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), Charge(Expression), LoadConst(2), DictInsert, ToIterList, LoadConst(3), LoadConst(4), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(63), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"k\", 2, None), Charge(Statement), Charge(Expression), LoadConst(5), Charge(Expression), LoadConst(6), ListPush, ToIterList, LoadConst(7), LoadConst(8), GetLocal(4), LenLocal(3), Lt, JumpIfFalse(55), Charge(LoopIteration), Pop, GetLocal(4), IndexLocal(3), HeapFrameEnter(1), HeapBinding(\"y\", 5, None), Charge(Statement), Charge(Expression), Charge(Invocation), Charge(Expression), GetLocal(2), Print(1), LoadConst(9), Pop, HeapFrameExit(1), GetLocal(4), LoadConst(10), Add, SetLocal(4), Pop, Loop(30), PopN(3), HeapFrameExit(1), GetLocal(1), LoadConst(11), Add, SetLocal(1), Pop, Loop(11), PopN(3), Return] constants=[Dict({}), Str(\"a\"), Int(1), Int(0), Null, List([]), Int(1), Int(0), Null, Null, Int(1), Int(1)] max_locals=6",
             ],
             &[
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(36), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(3), ValidateCall(0), Call(0), Pop, PopN(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(9), PopN(3), Return] constants=[List([]), Int(1), Int(0), Null, Int(1)] max_locals=4",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(1), LenLocal(0), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(1), IndexLocal(0), HeapFrameEnter(1), HeapBinding(\"x\", 2, None), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 3, None), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(3), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(1), LoadConst(4), Add, SetLocal(1), Pop, Loop(9), PopN(3), Return] constants=[List([]), Int(1), Int(0), Null, Int(1)] max_locals=4",
                 "[Charge(Statement), Charge(Expression), GetUpvalue(0), ReturnValue, LoadConst(0), ReturnValue] constants=[Null] max_locals=1",
             ],
             &[
                 "[Charge(Statement), MakeClosure(0), RegisterGlobal(\"f\", 0), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(0), ValidateCall(0), Call(0), Pop, Return] constants=[] max_locals=1",
-                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(2), LenLocal(1), Lt, JumpIfFalse(36), Charge(LoopIteration), Pop, GetLocal(2), IndexLocal(1), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(4), ValidateCall(0), Call(0), Pop, PopN(1), GetLocal(2), LoadConst(4), Add, SetLocal(2), Pop, Loop(9), PopN(3), LoadConst(5), ReturnValue] constants=[List([]), Int(1), Int(0), Null, Int(1), Null] max_locals=5",
+                "[Charge(Statement), Charge(Expression), LoadConst(0), Charge(Expression), LoadConst(1), ListPush, ToIterList, LoadConst(2), LoadConst(3), GetLocal(2), LenLocal(1), Lt, JumpIfFalse(40), Charge(LoopIteration), Pop, GetLocal(2), IndexLocal(1), HeapFrameEnter(1), HeapBinding(\"x\", 3, None), Charge(Statement), Charge(Expression), MakeClosure(0), Charge(Operation), HeapBinding(\"g\", 4, None), Charge(Statement), Charge(Expression), Charge(Invocation), PrepareCall, GetLocal(4), ValidateCall(0), Call(0), Pop, HeapFrameExit(1), PopN(1), GetLocal(2), LoadConst(4), Add, SetLocal(2), Pop, Loop(9), PopN(3), LoadConst(5), ReturnValue] constants=[List([]), Int(1), Int(0), Null, Int(1), Null] max_locals=5",
                 "[Charge(Statement), Charge(Expression), GetUpvalue(0), ReturnValue, LoadConst(0), ReturnValue] constants=[Null] max_locals=1",
             ],
         ];

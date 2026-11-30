@@ -436,4 +436,16 @@ const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
 // audit-vm-slice-fuel-a で、bytecode_chunk の課金に slice fuel の yield 可能点の side table（16 × 判定点の
 // 要素の数 + 16 × 記録した飛び元の数、決定記録 Q1=A（PR #576））を足したため、この script の chunk の
 // 要素と飛び元の 27 個ぶん 432 byte 増えた。fuel と tree の値、bytecode 以外の heap は変わらない。
-const VM_EXPECTED: (u64, u64, u64) = (3996, 25508, 25508);
+// vm-parity-for-iter-peak-heap で、VM も block の scope の continuation frame と block の中の binding を
+// tree と同じ点・量で heap に課金するようになり、(3996, 25508, 25508) から (3996, 25572, 25580) に変わった
+// （判断役が選択（issue #603）、Q1=A。tree との差は live 304 → 368・peak 304 → 376 で、縮む向きではない）。
+// 内訳: live の +64 は、足した opcode（2 つの `while` の `HeapFrameEnter`・`HeapFrameExit` の 4 命令）の
+// bytecode_chunk の課金（16 × 命令数。code artifact の数値で engine 固有、determinism-and-audit §15.5・
+// execution-control §5.3 の A-1）。peak の残りの +8 は、最後の `while` の反復で VM が tree と同じ
+// continuation frame（96）を持ち、その時点の live が終わった時点の live を 8 上回るため。tree で
+// peak = live になるのは、トップレベルの binding の cell（32 × 8）を tree だけが課金するためで、この差は
+// `vm-parity-binding-slot-heap` へ延期した（PR #596 の Q2=A）。script 全体を `if true … end` で囲んで
+// binding をすべて block の中にすると、tree と VM の `peak − live` はどちらも 20564 で一致した（実装役が
+// 一時的な test で確かめた。コミットしていない）。実行時の課金の一致は `tests/vm_parity.rs` の matrix と
+// 専用の case 群（FIH-AT-01〜04）が基準との差で確かめる。fuel と tree の値は変わらない。
+const VM_EXPECTED: (u64, u64, u64) = (3996, 25572, 25580);

@@ -1000,12 +1000,13 @@ order      = 79
 [[slice]]
 id         = "vm-parity-for-iter-peak-heap"
 title      = "for で List・Dict を反復したときの peak_heap_bytes を tree と VM で一致させ、既知の差分一覧の KD-2・KD-3 を消す"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-iter-peak-heap 実装スライス（VM も block の scope の continuation frame と block の中の binding を tree と同じ点・量で heap に課金し、既知の差分一覧の KD-2・KD-3 を消す）" }
 acceptance = ["FIH-AT-01..05"]
 design_pr  = 604
+impl_pr    = 607
 order      = 32
 issues     = [599, 603]
 

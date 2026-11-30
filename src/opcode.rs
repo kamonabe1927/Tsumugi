@@ -233,6 +233,29 @@ pub enum OpCode {
     /// 例外ハンドラを解除する（try ブロック正常完了時）
     TeardownTry,
 
+    // --- block の scope の heap 課金（vm-parity-for-iter-peak-heap） ---
+    /// tree が scope を作る frame（`if` の分岐・else の無い `if` の偽の経路の空の `else`・`while` の
+    /// 反復・`for` の反復・`try` の本体）を開き、execution-control §5.1 の continuation frame
+    /// （`heap_size::continuation_frame(n)`）を live heap へ課金する。operand: local slot の数 n
+    /// （`for` の反復は 1、ほかは 0。`catch` の本体の frame は例外の配送が開く）。
+    HeapFrameEnter(usize),
+
+    /// 開いている最も内側の frame に、block の中で宣言した binding（ループ変数・`let`・block の中の
+    /// `fn`）の §5.1 の Value slot（32）を課金する。frame を閉じると戻す（同じ frame の同じ名前の再宣言では、
+    /// 新しい課金の後に古い binding の分をその場で戻す。tree の `Env::set` の置き換えと同じ）。closure の捕捉で cell に
+    /// 昇格するときは cell の課金へ移す（二重に数えない）。REPL・`ExecutionContext` の journal を
+    /// 張っている間は、tree の `Env::set` と同じ鍵（tree の scope の番号、名前）で submission ごとに
+    /// 1 回だけ rollback journal entry（§5.1 の 48）も課金する（issue #599 の Q1=A）。
+    /// operand: binding の名前と local slot。
+    /// 3 つ目の operand は、同じ frame の中で同じ名前を前に宣言した binding の slot（再宣言のときだけ
+    /// compiler が静的に入れる。判断役が選択（PR #607）、Q1=A）。VM はその slot の課金が残っていれば
+    /// 新しい課金の後に戻す（tree の `Env::set` の置き換え）。名前の探索はしない。
+    HeapBinding(String, usize, Option<usize>),
+
+    /// 開いている frame を内側から n 個閉じ、frame と binding の課金を戻す（本体の末尾・`break`・
+    /// `continue`）。`return` と例外の配送は、call frame と try handler が入口で持つ深さまで戻す。
+    HeapFrameExit(usize),
+
     /// ループの外の `break`（言語仕様「break / continue」）。到達したときだけ
     /// `control_flow` の runtime error を出す。tree と同じく、`break` を含む関数の
     /// Call frame を畳んでから error を作る（call trace にその関数の行が入らない）。

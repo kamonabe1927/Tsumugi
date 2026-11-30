@@ -727,6 +727,79 @@ const OPS: &[(&str, bool, &[&str])] = &[
             "print(s)",
         ],
     ),
+    // vm-parity-for-iter-peak-heap（FIH-AT-02）: `for` 以外の scope を作る構文。tree は continuation frame と
+    // block の中の binding を課金し、設計時点の main の VM は課金しなかった（試作 2）。
+    (
+        "while_plain",
+        false,
+        &["let i = 0", "while i < 3", "  i = i + 1", "end"],
+    ),
+    (
+        "while_let",
+        false,
+        &[
+            "let i = 0",
+            "while i < 3",
+            "  let w = xs[i]",
+            "  i = i + 1",
+            "end",
+        ],
+    ),
+    (
+        "try_let",
+        false,
+        &["try", "  let t = xs[0]", "catch e", "  print(e)", "end"],
+    ),
+    (
+        "catch_error",
+        false,
+        &[
+            "try",
+            "  let t = xs[0] / 0",
+            "catch e",
+            "  let m = e[\"type\"]",
+            "  print(m)",
+            "end",
+        ],
+    ),
+    (
+        "nested_if",
+        false,
+        &[
+            "if len(xs) > 0",
+            "  let n = xs[0]",
+            "  if n == 0",
+            "    let k = n",
+            "  end",
+            "end",
+        ],
+    ),
+    (
+        "for_break",
+        false,
+        &[
+            "for x in xs",
+            "  let b = x",
+            "  if x == 3",
+            "    let last = b",
+            "    break",
+            "  end",
+            "end",
+        ],
+    ),
+    (
+        "for_continue",
+        false,
+        &[
+            "for x in xs",
+            "  if x < 17",
+            "    let skip = x",
+            "    continue",
+            "  end",
+            "  let c = x",
+            "end",
+        ],
+    ),
 ];
 
 /// 値の持ち方。`shared` は `let ys = xs` の後に `xs` を書き換える。
@@ -967,6 +1040,78 @@ fn repl_cases() -> Vec<Case> {
                 "for v in items\n  if v > 0\n    push(out, v * 2)\n  end\nend\nprint(out)\n",
             ],
         ),
+        // vm-parity-for-iter-peak-heap（FIH-AT-03、issue #599 の Q1=A）: block の中の binding の rollback
+        // journal entry の鍵 (tree の scope の番号, 名前)。基準の入力（`on` が false）との heap の差を比べる。
+        // (1) 同じ名前の `let` を本体に持つ `for` を数回回す（鍵は反復をまたいで 1 回）。
+        switched_case(
+            "repl/",
+            "journal_key_for_iterations",
+            Mode::Repl,
+            &[
+                "let xs = [1, 2, 3, 4]\nlet total = 0\n",
+                "if on\n  for x in xs\n    let s = x\n    total = total + s\n  end\nend\n",
+                "print(total)\nprint(xs)\n",
+            ],
+        ),
+        // (2) 同じ深さに続く 2 つの `if` の本体で同じ名前を `let` する（鍵は 1 回）。
+        switched_case(
+            "repl/",
+            "journal_key_same_depth",
+            Mode::Repl,
+            &[
+                "let xs = [1]\nlet n = 0\n",
+                "if on\n  if true\n    let t = 1\n    n = n + t\n  end\n  if true\n    let t = 2\n    n = n + t\n  end\nend\n",
+                "print(n)\n",
+            ],
+        ),
+        // (3) 深さの違う block で同じ名前を `let` する（鍵は深さごと）。
+        switched_case(
+            "repl/",
+            "journal_key_depths",
+            Mode::Repl,
+            &[
+                "let n = 0\n",
+                "if on\n  let u = 1\n  if true\n    let u = 2\n    if true\n      let u = 3\n      n = u\n    end\n  end\nend\n",
+                "print(n)\n",
+            ],
+        ),
+        // (4) 前の入力で定義した関数を呼び、その関数の中の block で `let` する（鍵の scope の番号に call
+        // frame が入る）。関数は基準の側でも呼び、block だけを `if on` で分ける（tree は呼び出しごとに関数の
+        // 名前の self-binding を課金する。`vm-parity-binding-slot-heap` の範囲）。
+        switched_case(
+            "repl/",
+            "journal_key_in_function",
+            Mode::Repl,
+            &[
+                "let xs = [1, 2]\nlet hits = []\nfn g()\n  if on\n    let v = 1\n    for x in xs\n      let v = x\n      push(hits, v)\n    end\n  end\n  return 1\nend\n",
+                "g()\nif true\n  g()\nend\n",
+                "print(hits)\n",
+            ],
+        ),
+        // FIH-AT-03: `for` の中の runtime error で終わった入力の次の入力（error の入力の rollback で、
+        // block の frame・binding の課金と journal entry が戻る）。
+        switched_case(
+            "repl/",
+            "error_in_for_rolls_back_scope",
+            Mode::Repl,
+            &[
+                "let xs = [1, 2, 3]\nlet seen = []\n",
+                "if on\n  for x in xs\n    let q = x\n    push(seen, q)\n    if x == 2\n      let boom = q / 0\n    end\n  end\nend\n",
+                "print(seen)\nfor x in xs\n  let r = x\nend\nprint(xs)\n",
+            ],
+        ),
+        // 再宣言（判断役が選択（PR #607）、Q1=A）: REPL の入力の block の中で同じ名前を 2 回 `let` する。
+        // journal entry は同じ鍵なので 1 回、古い binding の 32 は置き換えた時点で戻る。
+        switched_case(
+            "repl/",
+            "redeclare_in_block",
+            Mode::Repl,
+            &[
+                "let xs = [1, 2, 3]\nlet out = []\n",
+                "if on\n  for x in xs\n    let a = x\n    let a = a + 1\n    let l = [a, a, a, a]\n    push(out, a)\n  end\nend\n",
+                "print(out)\n",
+            ],
+        ),
     ]
 }
 
@@ -1017,6 +1162,103 @@ fn dict_retrack_cases() -> Vec<Case> {
             format!(
                 "d = {{{literal}}}\nd = {{{literal}}}\nd = {{{literal}}}\nprint(len(d))\nprint(d[\"k0\"])\nprint(d[\"あい\"])\n"
             ),
+        ),
+    ]
+}
+
+// -----------------------------------------------------------------------------
+// block の scope の heap 課金の戻す経路と cell の昇格（vm-parity-for-iter-peak-heap、FIH-AT-03・04）
+// -----------------------------------------------------------------------------
+
+/// `prefix` で始まる名前の case を、`let on = true` の入力と、`on` だけを false にした基準の入力
+/// （同じ code。heap の差の比較に使う）で作る。各入力は `on` を読む本体を持つ。
+fn switched_case(prefix: &str, name: &str, mode: Mode, inputs: &[&str]) -> Case {
+    let build = |enabled: bool| {
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                if i == 0 {
+                    format!("let on = {enabled}\n{input}")
+                } else {
+                    input.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    Case {
+        name: format!("{prefix}{name}"),
+        mode,
+        inputs: build(true),
+        baseline: Some(build(false)),
+    }
+}
+
+/// `return` と捕まらない例外が block の中から関数を抜ける経路（FIH-AT-03）と、ループ変数・block の中の
+/// `let` を closure が捕捉して持ち出す経路（FIH-AT-04）。
+///
+/// 関数の定義は `if on` の外（宣言の側）に置き、引数と関数の本体の直下の `let` を持たない（function
+/// instance の大きさの差と、関数の引数・本体の直下の binding の課金の差（`vm-parity-binding-slot-heap`）を
+/// 差に入れないため）。closure の捕捉の case は、基準の側でも同じ数の closure（捕捉 1 つ）を作り、
+/// 捕捉する binding だけを block の外の binding に替える（function instance の大きさを打ち消すため）。
+fn scope_cases() -> Vec<Case> {
+    // 関数は基準の側でも同じ回数呼ぶ（tree は呼び出しごとに関数の名前の self-binding を課金する。
+    // `vm-parity-binding-slot-heap` の範囲）。block の課金の違いは関数の中の `if on` だけが作る。
+    let unwind = "let xs = [1, 2, 3]\nlet trace = []\nfn rf()\n  if on\n    for x in xs\n      let a = x\n      if x == 2\n        return a\n      end\n    end\n  end\n  return 0\nend\nfn rw()\n  if on\n    while true\n      let b = 7\n      if b > 0\n        return b\n      end\n    end\n  end\n  return 0\nend\nfn rt()\n  if on\n    try\n      let c = 5\n      for x in xs\n        return c + x\n      end\n    catch e\n      return 0\n    end\n  end\n  return 0\nend\nfn thrower()\n  if on\n    for x in xs\n      let d = x\n      if x == 2\n        let z = d / 0\n      end\n    end\n  end\n  return 0\nend\npush(trace, rf())\npush(trace, rw())\npush(trace, rt())\ntry\n  thrower()\ncatch e\n  push(trace, e[\"type\"])\nend\nfor y in xs\n  let w = y\n  try\n    thrower()\n  catch e2\n    push(trace, w)\n  end\nend\nprint(trace)\n";
+    let capture = "let p = 0\nlet q = 0\nlet keep = fn()\n  return p + q\nend\nlet xs = [1, 2, 3, 4]\nlet fs = []\nfor x in xs\n  let y = x * 2\n  if on\n    let fx = fn()\n      return x\n    end\n    let fy = fn()\n      return y\n    end\n    push(fs, fx)\n    push(fs, fy)\n  else\n    let gx = fn()\n      return p\n    end\n    let gy = fn()\n      return q\n    end\n    push(fs, gx)\n    push(fs, gy)\n  end\nend\nprint(len(fs))\nprint(fs[0]() + fs[1]())\n";
+    // callback の case: `map`・`filter`・`each` は呼び出しの間に callback の外でも heap を持つので、基準と
+    // 比べた peak が callback の本体の中に来るように、各 callback の本体の直下で大きめの List（`pad`）を持つ。
+    // callback の引数と本体の直下の `let` の課金は tree だけにあり（`vm-parity-binding-slot-heap` の範囲）、
+    // `pad` が無いと peak の時点が engine で分かれ、block の課金と関係のない差（24）が出るため。
+    let callback = "let xs = [1, 2, 3]\nlet t = []\nfn cb(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    for x in xs\n      let a = x + v\n      if x == 2\n        return a + len(pad)\n      end\n    end\n  end\n  return v\nend\nfn keep(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    while true\n      let k = v\n      return k > 1\n    end\n  end\n  return v > len(pad)\nend\nfn bad(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    for x in xs\n      let d = x\n      if x == v\n        let z = d / 0\n      end\n    end\n  end\n  return v + len(pad)\nend\nfn note(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    try\n      let n = v\n      push(t, n)\n    catch e\n      push(t, 0)\n    end\n  end\nend\nlet r = map(xs, cb)\nlet f = filter(xs, keep)\neach(xs, note)\ntry\n  map(xs, bad)\ncatch e\n  push(t, e[\"type\"])\nend\nprint(r)\nprint(f)\nprint(t)\n";
+    let single = |name: &str, source: String| {
+        switched_case("scope/", name, Mode::Single, &[source.as_str()])
+    };
+    vec![
+        single("unwind", unwind.to_string()),
+        single(
+            "unwind_in_fn",
+            format!(
+                "fn host()\n  {}\nend\nhost()\n",
+                unwind.trim_end().replace('\n', "\n  ")
+            ),
+        ),
+        // `map`・`filter`・`each` の callback（audit-vm-slice-fuel-b1 の明示の状態で回す呼び出し）の中の
+        // block から `return` で抜ける経路と、callback の中の error が block を抜けて外側の `catch` に届く経路
+        // （spec の「ほかのスライスとの関係」の、後に入る方が足す戻す経路の test）。
+        single("callback_unwind", callback.to_string()),
+        // 同じ block の中の同じ名前の再宣言（判断役が選択（PR #607）、Q1=A）。tree の `Env::set` は新しい cell を
+        // 課金した後に古い cell を置き換えて 32 を戻すので、VM も同じ順で戻す。再宣言の後に heap を確保して、
+        // 古い 32 を持ち続けると peak に出る形にする。捕捉されて cell へ昇格した古い binding は cell の寿命のまま
+        // （`redeclare_after_capture`。基準の側で捕捉するトップレベルの `p` は、`keep` で先に cell にしておく。
+        // トップレベルの binding の課金の差（`vm-parity-binding-slot-heap`）を差に入れないため）。
+        single("redeclare_three", "if on\n  let a = 1\n  let a = 2\n  let a = 3\n  print(a)\nend\n".to_string()),
+        single("redeclare_then_alloc", "if on\n  let a = 1\n  let a = 2\n  let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n  print(len(big) + a)\nend\n".to_string()),
+        single("redeclare_in_while", "let i = 0\nwhile i < 3\n  if on\n    let a = i\n    let a = a\n    let l = [a, a, a, a]\n  end\n  i = i + 1\nend\nprint(i)\n".to_string()),
+        single("redeclare_loop_var", "let xs = [1, 2, 3]\nif on\n  for x in xs\n    let x = x * 2\n    let l = [x, x, x]\n  end\nend\nprint(xs)\n".to_string()),
+        single("redeclare_catch_var", "if on\n  try\n    let z = 1 / 0\n  catch e\n    let e = 1\n    let l = [e, e, e]\n  end\nend\n".to_string()),
+        single("redeclare_after_capture", "let p = 0\nlet keep = fn()\n  return p\nend\nlet fs = []\nif on\n  let a = 1\n  let f = fn()\n    return a\n  end\n  push(fs, f)\n  let a = 2\n  let l = [a, a, a, a]\n  print(fs[0]() + a)\nelse\n  let g = fn()\n    return p\n  end\n  push(fs, g)\nend\nprint(len(fs))\n".to_string()),
+        single("redeclare_in_fn", "let xs = [1, 2]\nfn h()\n  if on\n    for x in xs\n      let b = x\n      let b = b + 1\n      let l = [b, b, b]\n    end\n  end\n  return 0\nend\nh()\nprint(h())\n".to_string()),
+        // 内側の block（別の frame）で同じ名前を宣言した後に、外側の frame で再宣言する形と、`while` の反復ごとの
+        // frame で前の反復の binding を再宣言と見なさない形（compiler の静的な探索の範囲が tree の scope と
+        // 一致すること。判断役が選択（PR #607）、Q1=A の条件 2）。
+        single("redeclare_after_inner_block", "if on\n  let a = 1\n  if true\n    let a = 2\n    let l = [a, a]\n  end\n  let a = 3\n  let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n  print(len(big) + a)\nend\n".to_string()),
+        single("redeclare_per_iteration", "let i = 0\nwhile i < 3\n  if on\n    let a = i\n    let l = [a, a, a, a]\n  end\n  let b = i\n  let b = b + 1\n  i = i + 1\nend\nprint(i)\n".to_string()),
+        // 捕捉の後（closure を持ったまま）と、持ち出した closure を捨てた後。
+        single("capture_keep", capture.to_string()),
+        single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
+        switched_case(
+            "scope/",
+            "capture_repl",
+            Mode::Repl,
+            &[
+                "let p = 0\nlet q = 0\nlet keep = fn()\n  return p + q\nend\nlet xs = [1, 2, 3, 4]\nlet fs = []\n",
+                &capture.replace(
+                    "let p = 0\nlet q = 0\nlet keep = fn()\n  return p + q\nend\nlet xs = [1, 2, 3, 4]\nlet fs = []\n",
+                    "",
+                ),
+                "fs[2]()\nfs[3]()\nfs = []\nprint(len(fs))\n",
+            ],
         ),
     ]
 }
@@ -1920,20 +2162,7 @@ impl KnownDiff {
 
 /// 今ある tree と VM の差（vm-parity-diff-a の実装 PR で test を流して作った）。
 /// 差を直すスライスは、同じ PR でその項目を消す。0 件になったらフェーズの終わり（手順書 §6.7）。
-const KNOWN_DIFFS: &[KnownDiff] = &[
-    KnownDiff {
-        id: "KD-2",
-        axis: Axis::Heap,
-        pattern: "matrix/*/for_list_*",
-        description: "for で List を反復すると、基準との peak_heap_bytes の差が tree の方が大きい（単発で 160〜192 bytes、REPL で 208〜288 bytes。live は一致）",
-    },
-    KnownDiff {
-        id: "KD-3",
-        axis: Axis::Heap,
-        pattern: "matrix/*/for_dict_*",
-        description: "for で Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい（単発で 160〜192 bytes、REPL で 208〜288 bytes。live は一致）",
-    },
-];
+const KNOWN_DIFFS: &[KnownDiff] = &[];
 
 /// `diffs` を `known` と突き合わせ、問題（一覧に無い差・差の出ない項目）を返す。
 /// `scope` は今回流したケースの名前の接頭辞で、その範囲の項目だけを「差の出ない項目」の対象にする。
@@ -2034,7 +2263,7 @@ fn vpd_at_01_compare_reports_each_axis() {
 #[test]
 fn vpd_at_02_matrix_covers_every_combination() {
     let cases = matrix_cases();
-    assert_eq!(OPS.len(), 9);
+    assert_eq!(OPS.len(), 16);
     assert_eq!(HOLDINGS.len(), 2);
     assert_eq!(PLACES.len(), 6);
     assert_eq!(cases.len(), OPS.len() * HOLDINGS.len() * PLACES.len());
@@ -2121,6 +2350,81 @@ fn drk_at_04_dict_retrack_matches_known_diffs() {
             .any(|c| c.name == "dict_retrack/duplicate_key_literal")
     );
     assert_gate("dict_retrack/", dict_retrack_cases);
+}
+
+/// FIH-AT-01（vm-parity-for-iter-peak-heap）: `KNOWN_DIFFS` に KD-2・KD-3（`for` の反復の peak_heap の差）が無く、
+/// matrix の `for_list_*`・`for_dict_*` は全ての置き場所と持ち方で一致する（`vpd_at_02_matrix_matches_known_diffs`）。
+/// FIH-AT-02: matrix に足した `for` 以外の scope の構文（`while`・`try`・`catch`・入れ子の `if`・`break`・
+/// `continue`）も、全ての置き場所と持ち方で一致する。
+#[test]
+fn fih_at_01_02_scope_heap_ops_in_matrix() {
+    assert!(KNOWN_DIFFS.iter().all(|k| k.id != "KD-2" && k.id != "KD-3"));
+    assert!(KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Heap));
+    let cases = matrix_cases();
+    for op in [
+        "for_list_mutate",
+        "for_list_plain",
+        "for_dict_mutate",
+        "for_dict_plain",
+        "while_plain",
+        "while_let",
+        "try_let",
+        "catch_error",
+        "nested_if",
+        "for_break",
+        "for_continue",
+    ] {
+        for place in PLACES {
+            for holding in HOLDINGS {
+                let name = format!("matrix/{place}/{op}/{holding}");
+                assert!(cases.iter().any(|c| c.name == name), "{name}");
+            }
+        }
+    }
+    assert_gate("matrix/", matrix_cases);
+}
+
+/// FIH-AT-03・04（vm-parity-for-iter-peak-heap）: `return`・捕まらない例外で block の中から関数を抜ける経路、
+/// ループ変数と block の中の `let` を closure が捕捉して持ち出す経路（捕捉の後と、捨てた後）で、基準との
+/// heap の差を含む全軸が tree と一致する。REPL の journal entry の鍵と error の入力の rollback の case は
+/// `vpd_at_03_repl_continuation_matches_known_diffs` が流す。
+#[test]
+fn fih_at_03_04_scope_unwind_and_capture() {
+    let cases = scope_cases();
+    for name in [
+        "scope/unwind",
+        "scope/unwind_in_fn",
+        "scope/callback_unwind",
+        "scope/redeclare_three",
+        "scope/redeclare_then_alloc",
+        "scope/redeclare_in_while",
+        "scope/redeclare_loop_var",
+        "scope/redeclare_catch_var",
+        "scope/redeclare_after_capture",
+        "scope/redeclare_in_fn",
+        "scope/redeclare_after_inner_block",
+        "scope/redeclare_per_iteration",
+        "scope/capture_keep",
+        "scope/capture_drop",
+        "scope/capture_repl",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    let repl = repl_cases();
+    for name in [
+        "repl/journal_key_for_iterations",
+        "repl/journal_key_same_depth",
+        "repl/journal_key_depths",
+        "repl/journal_key_in_function",
+        "repl/error_in_for_rolls_back_scope",
+        "repl/redeclare_in_block",
+    ] {
+        assert!(
+            repl.iter().any(|c| c.name == name && c.baseline.is_some()),
+            "{name}"
+        );
+    }
+    assert_gate("scope/", scope_cases);
 }
 
 /// VPD-AT-04: 外す一覧はすべて実在する fixture を指し、外した理由（要る capability）を持つ。
