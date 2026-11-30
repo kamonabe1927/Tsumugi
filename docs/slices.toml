@@ -952,7 +952,7 @@ order      = 69
 #   Axis::Audit に入れて一致を gate する。§6.7 のフェーズのスライス。未設計。order は audit-vm-slice-fuel（74）の後で空いている 75。
 #   issue #563 の判断の反映の設計 PR で depends_on に audit-vm-slice-fuel-a を足した（a が VM の side table に block の末尾の
 #   判定点と到着を入れ、このスライスはそれを queue の上限の判定にも使う。spec の a の小節の再設計に関係を書いた）。範囲は変えない。
-# 設計 PR（main 01a43bb、todo → ready）: 前提の audit-vm-triple-c（PR #557）と audit-vm-slice-fuel-a（PR #577）が done。分けずに 1 本
+# 設計 PR #592（main 01a43bb、todo → ready）: 前提の audit-vm-triple-c（PR #557）と audit-vm-slice-fuel-a（PR #577）が done。分けずに 1 本
 #   （queue の判定を a の side table の Statement・BackEdge・BlockEnd の要素へ移し、yield した要素から再開する）。見積もり src/ 約 50〜120 行
 #   （試作は約 35 行）、tests 約 250〜450 行、受入基準 5（VBE-AT-01..05。Resumed より小さい上限のケースを tests/vm_parity.rs の
 #   Axis::Audit で gate するのは VBE-AT-01）。§6.7 のとおり §14.1 の上限は当てない。判断の候補 Q1（frame 2 段以上での前進）は spec の小節と PR に書いた。
@@ -964,6 +964,7 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-block-end-boundary 実装スライス（VM の audit drain queue の上限の判定点に block の末尾を足す）" }
 acceptance = ["VBE-AT-01..05"]
+design_pr  = 592
 depends_on = ["audit-vm-triple-c", "audit-vm-slice-fuel-a"]
 order      = 75
 
