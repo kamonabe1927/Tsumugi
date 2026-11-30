@@ -5470,7 +5470,9 @@ mod avsf_side_table_tests {
             // 飛び元は入れ子の段数とともに増える。vm-parity-for-iter-peak-heap で else の無い `if` の偽の経路に
             // 空の `else` の frame の入口と出口（`HeapFrameEnter`・`HeapFrameExit`）が入り、段ごとの block の
             // 末尾が別の命令の位置に分かれたので、段数の 2 乗ではなく段数に比例して増える（内側の段の
-            // `then` の末尾から外側の段の `then` の末尾へ飛ぶ `Jump` が段ごとに 1 つ）。
+            // `then` の末尾から外側の段の `then` の末尾へ飛ぶ `Jump` が段ごとに 1 つ）。判断役が選択
+            // （issue #603）、Q2=A: 「2 乗以上」は AVSF-AT-05 の受入基準ではなく当時の lowering の入力の形の
+            // 確かめだったので、今の lowering の値に書き換え、式との一致と単調な増加の検査は残す。
             assert_eq!(chunk.chunk().yield_jump_source_count(), d - 1);
             let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
             let before = vm.budget_usage().live_heap_bytes;

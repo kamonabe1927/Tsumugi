@@ -1194,6 +1194,11 @@ fn scope_cases() -> Vec<Case> {
     // `vm-parity-binding-slot-heap` の範囲）。block の課金の違いは関数の中の `if on` だけが作る。
     let unwind = "let xs = [1, 2, 3]\nlet trace = []\nfn rf()\n  if on\n    for x in xs\n      let a = x\n      if x == 2\n        return a\n      end\n    end\n  end\n  return 0\nend\nfn rw()\n  if on\n    while true\n      let b = 7\n      if b > 0\n        return b\n      end\n    end\n  end\n  return 0\nend\nfn rt()\n  if on\n    try\n      let c = 5\n      for x in xs\n        return c + x\n      end\n    catch e\n      return 0\n    end\n  end\n  return 0\nend\nfn thrower()\n  if on\n    for x in xs\n      let d = x\n      if x == 2\n        let z = d / 0\n      end\n    end\n  end\n  return 0\nend\npush(trace, rf())\npush(trace, rw())\npush(trace, rt())\ntry\n  thrower()\ncatch e\n  push(trace, e[\"type\"])\nend\nfor y in xs\n  let w = y\n  try\n    thrower()\n  catch e2\n    push(trace, w)\n  end\nend\nprint(trace)\n";
     let capture = "let p = 0\nlet q = 0\nlet keep = fn()\n  return p + q\nend\nlet xs = [1, 2, 3, 4]\nlet fs = []\nfor x in xs\n  let y = x * 2\n  if on\n    let fx = fn()\n      return x\n    end\n    let fy = fn()\n      return y\n    end\n    push(fs, fx)\n    push(fs, fy)\n  else\n    let gx = fn()\n      return p\n    end\n    let gy = fn()\n      return q\n    end\n    push(fs, gx)\n    push(fs, gy)\n  end\nend\nprint(len(fs))\nprint(fs[0]() + fs[1]())\n";
+    // callback の case: `map`・`filter`・`each` は呼び出しの間に callback の外でも heap を持つので、基準と
+    // 比べた peak が callback の本体の中に来るように、各 callback の本体の直下で大きめの List（`pad`）を持つ。
+    // callback の引数と本体の直下の `let` の課金は tree だけにあり（`vm-parity-binding-slot-heap` の範囲）、
+    // `pad` が無いと peak の時点が engine で分かれ、block の課金と関係のない差（24）が出るため。
+    let callback = "let xs = [1, 2, 3]\nlet t = []\nfn cb(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    for x in xs\n      let a = x + v\n      if x == 2\n        return a + len(pad)\n      end\n    end\n  end\n  return v\nend\nfn keep(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    while true\n      let k = v\n      return k > 1\n    end\n  end\n  return v > len(pad)\nend\nfn bad(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    for x in xs\n      let d = x\n      if x == v\n        let z = d / 0\n      end\n    end\n  end\n  return v + len(pad)\nend\nfn note(v)\n  let pad = [v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v]\n  if on\n    try\n      let n = v\n      push(t, n)\n    catch e\n      push(t, 0)\n    end\n  end\nend\nlet r = map(xs, cb)\nlet f = filter(xs, keep)\neach(xs, note)\ntry\n  map(xs, bad)\ncatch e\n  push(t, e[\"type\"])\nend\nprint(r)\nprint(f)\nprint(t)\n";
     let single = |name: &str, source: String| {
         switched_case("scope/", name, Mode::Single, &[source.as_str()])
     };
@@ -1206,6 +1211,10 @@ fn scope_cases() -> Vec<Case> {
                 unwind.trim_end().replace('\n', "\n  ")
             ),
         ),
+        // `map`・`filter`・`each` の callback（audit-vm-slice-fuel-b1 の明示の状態で回す呼び出し）の中の
+        // block から `return` で抜ける経路と、callback の中の error が block を抜けて外側の `catch` に届く経路
+        // （spec の「ほかのスライスとの関係」の、後に入る方が足す戻す経路の test）。
+        single("callback_unwind", callback.to_string()),
         // 捕捉の後（closure を持ったまま）と、持ち出した closure を捨てた後。
         single("capture_keep", capture.to_string()),
         single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
@@ -2356,6 +2365,7 @@ fn fih_at_03_04_scope_unwind_and_capture() {
     for name in [
         "scope/unwind",
         "scope/unwind_in_fn",
+        "scope/callback_unwind",
         "scope/capture_keep",
         "scope/capture_drop",
         "scope/capture_repl",
