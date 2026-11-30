@@ -9347,15 +9347,18 @@ let y = 2
     /// 繰り返さない。
     #[test]
     fn avt_at_13_tiny_limit_makes_progress_on_vm() {
+        // VBE-AT-04（audit-vm-block-end-boundary）: 前進と有界に加え、列と outcome が tree と一致する。
         let text =
             "let i = 0\nwhile i < 5\n    write_file(\"@data/a.txt\", \"x\")\n    i = i + 1\nend\n";
         for limit in [0u64, 1, 64] {
+            let mut tree = side_full(Backend::TreeWalk, None, None, Some(limit));
             let mut vm = side_full(Backend::VmExperimental, None, None, Some(limit));
-            let (envs, out) = run(
+            let (envs, out) = assert_parity_on(
+                &format!("tiny limit {limit}"),
+                &mut tree,
                 &mut vm,
                 &input(text, Grant::ReadWrite),
                 1302,
-                &Arc::new(FakeClock::new()),
             );
             assert!(
                 matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
@@ -10021,6 +10024,236 @@ let y = 2
                 .build()
                 .expect_err("拒否は残す");
             assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
+        }
+
+        /// audit-vm-block-end-boundary（VBE-AT-03・04）。VBE-AT-01・02 は `tests/vm_parity.rs` の監査の軸。
+        mod audit_vm_block_end_boundary_tests {
+            use super::*;
+
+            /// `Resumed` 1 件の計上 byte 数より小さい queue の上限。
+            const BELOW_RESUMED: [u64; 3] = [0, 1, 64];
+
+            /// VBE-AT-01・02 の source（block の末尾・数える到着・関数本体・式の operand・callback）。
+            const VBE_SOURCES: &[&str] = &[
+                "let i = 0\nwhile i < 3\n  write_file(\"@data/a.txt\", \"x\")\n  i = i + 1\nend\nlet done = 1\n",
+                "write_file(\"@data/a.txt\", \"x\")\nlet a = 1\nif a == 2\n  a = 3\nend\nlet b = 1\n",
+                "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\n  if a == 2\n    a = 5\n  end\nend\nlet b = 1\n",
+                "write_file(\"@data/a.txt\", \"x\")\nlet a = 1\nif a == 1\nend\nif a == 2\nelse\nend\nlet b = 1\n",
+                "let i = 0\nwhile i < 3\n  append_file(\"@data/a.txt\", \"x\")\n  i = i + 1\n  if i == 2\n    continue\n  end\nend\nfor x in [1, 2, 3]\n  append_file(\"@data/a.txt\", \"y\")\n  if x == 2\n    break\n  end\nend\n",
+                "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\n  let i = 0\n  while i < 2\n    i = i + 1\n  end\nend\nlet b = a and false\n",
+                "write_file(\"@data/a.txt\", \"x\")\ntry\n  read_file(\"@data/missing.txt\")\ncatch e\nend\nlet b = 1\n",
+                "try\n  write_file(\"@data/a.txt\", \"x\")\n  if false\n    let a = 3\n  end\ncatch e\nend\ntry\n  read_file(\"@data/missing.txt\")\ncatch e\n  append_file(\"@data/a.txt\", \"y\")\n  if false\n    let c = 1\n  end\nend\n",
+                "fn f(n)\n  append_file(\"@data/a.txt\", \"f\")\n  if n == 1\n    let z = 1\n  end\n  return n\nend\nfn g(n)\n  append_file(\"@data/a.txt\", \"g\")\n  if n == 1\n    let z = 1\n  end\n  return n\nend\nlet a = f(1) + g(2)\nlet b = [f(2), g(1)]\n",
+                "fn w(n)\n  append_file(\"@data/a.txt\", \"a\")\n  if n == 1\n    append_file(\"@data/a.txt\", \"b\")\n  end\n  let i = 0\n  while i < 2\n    append_file(\"@data/a.txt\", \"c\")\n    i = i + 1\n  end\nend\nw(1)\nw(2)\nlet b = 1\n",
+            ];
+
+            /// callback（`map`・`each`）の中の host call の source（VBE-AT-02）。callback の中の slice fuel の
+            /// yield 可能点は audit-vm-slice-fuel-b の範囲なので、slice fuel との組み合わせは、callback の中で
+            /// 使い切らない大きい slice でだけ比べる（強制 yield フックは callback の中でも tree が yield する）。
+            const VBE_CALLBACK_SOURCE: &str = "let r = map([1, 2], fn(x)\n  append_file(\"@data/a.txt\", \"z\")\n  if x == 1\n    let q = 1\n  end\n  return x\nend)\neach([1, 2], fn(x)\n  append_file(\"@data/a.txt\", \"w\")\nend)\nlet done = 1\n";
+
+            /// VBE-AT-03: slice fuel と `Resumed` より小さい queue の上限を同時に設定した実行が tree と同じ
+            /// 列と outcome になる（同じ要素で両方に当たれば `SliceFuelExhausted` が先。関数本体・式の operand
+            /// の境界の slice fuel の yield から resume した後の最初のトップレベルの判定点での queue の yield
+            /// の有無も一致する）。
+            #[test]
+            fn vbe_at_03_slice_fuel_with_below_resumed_queue_limit_matches_tree() {
+                for limit in BELOW_RESUMED {
+                    for slice_fuel in [1, 2, 3, 5, 16] {
+                        for (i, source) in VBE_SOURCES.iter().enumerate() {
+                            let mut tree = slice_side_full(
+                                Backend::TreeWalk,
+                                Some(slice_fuel),
+                                false,
+                                None,
+                                Some(limit),
+                            );
+                            let mut vm = slice_side_full(
+                                Backend::VmExperimental,
+                                Some(slice_fuel),
+                                false,
+                                None,
+                                Some(limit),
+                            );
+                            let (envs, out) = assert_parity_on(
+                                &format!("vbe slice {slice_fuel} limit {limit} case {i}"),
+                                &mut tree,
+                                &mut vm,
+                                &input(source, Grant::ReadWrite),
+                                1401,
+                            );
+                            assert!(
+                                matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
+                                "slice {slice_fuel} limit {limit} case {i}: {out:?}"
+                            );
+                            if slice_fuel <= 3 {
+                                assert!(count_slice_yields(&envs) > 0, "case {i}: slice の yield");
+                            }
+                        }
+                    }
+                    // 強制 yield フック（すべての yield 可能点で slice fuel を使い切る）と queue の上限。
+                    for (i, source) in VBE_SOURCES.iter().enumerate() {
+                        let mut tree =
+                            slice_side_full(Backend::TreeWalk, None, true, None, Some(limit));
+                        let mut vm =
+                            slice_side_full(Backend::VmExperimental, None, true, None, Some(limit));
+                        let (envs, _) = assert_parity_on(
+                            &format!("vbe forced limit {limit} case {i}"),
+                            &mut tree,
+                            &mut vm,
+                            &input(source, Grant::ReadWrite),
+                            1402,
+                        );
+                        assert!(count_slice_yields(&envs) > 0, "case {i}: 強制 yield");
+                    }
+                    // callback の中で使い切らない slice（slice fuel を設定したまま queue の上限で yield する）。
+                    let mut tree =
+                        slice_side_full(Backend::TreeWalk, Some(1000), false, None, Some(limit));
+                    let mut vm = slice_side_full(
+                        Backend::VmExperimental,
+                        Some(1000),
+                        false,
+                        None,
+                        Some(limit),
+                    );
+                    assert_parity_on(
+                        &format!("vbe callback limit {limit}"),
+                        &mut tree,
+                        &mut vm,
+                        &input(VBE_CALLBACK_SOURCE, Grant::ReadWrite),
+                        1403,
+                    );
+                }
+                // 同じ要素で両方に当たると事由は SliceFuelExhausted（slice fuel 1 は毎回の判定点で使い切る
+                // ので、queue の上限 0 でも queue の上限の yield は出ない）。
+                let mut tree = slice_side_full(Backend::TreeWalk, Some(1), false, None, Some(0));
+                let mut vm =
+                    slice_side_full(Backend::VmExperimental, Some(1), false, None, Some(0));
+                let (envs, _) = assert_parity_on(
+                    "vbe same element",
+                    &mut tree,
+                    &mut vm,
+                    &input(VBE_SOURCES[1], Grant::ReadWrite),
+                    1404,
+                );
+                assert!(count_slice_yields(&envs) > 0, "{envs:#?}");
+            }
+
+            /// VBE-AT-04: 数える到着つきの `BlockEnd`（else の無い if の偽の経路・本体が空の catch）で yield
+            /// して resume した後も列が tree と一致する（到着を中断の状態に残している）。
+            #[test]
+            fn vbe_at_04_counted_block_end_yield_and_resume_match_tree() {
+                for source in [VBE_SOURCES[1], VBE_SOURCES[6]] {
+                    for limit in BELOW_RESUMED {
+                        let envs = assert_queue_parity(
+                            &format!("counted limit {limit}"),
+                            &input(source, Grant::ReadWrite),
+                            limit,
+                        );
+                        assert!(backpressure_pairs(&envs) >= 2, "{envs:#?}");
+                    }
+                }
+            }
+
+            /// VBE-AT-04: block の末尾で yield するケースでも、REPL の commit・rollback と `exit` の commit が
+            /// 中断しない実行と同じになる。
+            #[test]
+            fn vbe_at_04_commit_and_rollback_across_block_end_yields() {
+                let cases: [(&str, &'static str, &'static str, bool); 3] = [
+                    (
+                        "commit",
+                        "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\nend\nlet b = a + 1\n",
+                        "let c = a + b\n",
+                        false,
+                    ),
+                    (
+                        "rollback",
+                        "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\nend\nlet b = missing_name\n",
+                        "let c = a\n",
+                        false,
+                    ),
+                    (
+                        "exit",
+                        "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\nend\nlet b = 2\nif b == 2\n  exit(3)\nend\nlet d = 4\n",
+                        "let c = a + b\n",
+                        true,
+                    ),
+                ];
+                for (case, first, probe, exit) in cases {
+                    let mut source = input(first, Grant::ReadWrite);
+                    source.exit = exit;
+                    let mut probe_input = input(probe, Grant::ReadWrite);
+                    probe_input.exit = exit;
+                    for limit in [None, Some(0), Some(64)] {
+                        let mut tree = side_full(Backend::TreeWalk, None, None, limit);
+                        let mut vm = side_full(Backend::VmExperimental, None, None, limit);
+                        let (envs, _) = assert_parity_on(case, &mut tree, &mut vm, &source, 1405);
+                        if limit.is_some() {
+                            assert!(backpressure_pairs(&envs) >= 2, "{case}: yield する");
+                        }
+                        assert_parity_on(case, &mut tree, &mut vm, &probe_input, 1406);
+                    }
+                    let outcome_of = |limit: Option<u64>| {
+                        let mut vm = side_full(Backend::VmExperimental, None, None, limit);
+                        let clock = Arc::new(FakeClock::new());
+                        run(&mut vm, &source, 1407, &clock);
+                        let (_, out) = run(&mut vm, &probe_input, 1408, &clock);
+                        comparable_outcome(&out)
+                    };
+                    assert_eq!(outcome_of(None), outcome_of(Some(0)), "{case}");
+                }
+            }
+
+            /// VBE-AT-04: block の末尾を含むどの queue の上限の yield の配送で sink が `Failed` になっても、
+            /// VM は中断した位置で畳み（開始時点へ rollback）、tree と同じ `AuditFailed` を返す。
+            #[test]
+            fn vbe_at_04_failure_at_each_yield_rolls_back_like_tree() {
+                let source = input(
+                    "let a = 1\nif a == 1\n  write_file(\"@data/a.txt\", \"x\")\nend\nlet b = 2\n",
+                    Grant::ReadWrite,
+                );
+                let yields_at = |backend: Backend| -> Vec<usize> {
+                    let mut side = side_full(backend, None, None, Some(0));
+                    let (envs, _) = run(&mut side, &source, 1409, &Arc::new(FakeClock::new()));
+                    envs.iter()
+                        .enumerate()
+                        .filter(|(_, e)| matches!(e.event, AuditEvent::Yielded { .. }))
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                let tree_yields = yields_at(Backend::TreeWalk);
+                let vm_yields = yields_at(Backend::VmExperimental);
+                assert_eq!(tree_yields.len(), vm_yields.len());
+                assert!(tree_yields.len() >= 3, "{tree_yields:?}");
+                for (k, (&tree_at, &vm_at)) in tree_yields.iter().zip(&vm_yields).enumerate() {
+                    let plan = |at: usize| {
+                        let mut plan = vec![ScriptedResponse::AckCorrect; at];
+                        plan.push(ScriptedResponse::Fail);
+                        plan
+                    };
+                    let mut tree = side_full(Backend::TreeWalk, Some(plan(tree_at)), None, Some(0));
+                    let mut vm =
+                        side_full(Backend::VmExperimental, Some(plan(vm_at)), None, Some(0));
+                    let case = format!("fail at yield {k}");
+                    let (_, out) = assert_parity_on(&case, &mut tree, &mut vm, &source, 1410);
+                    match &out {
+                        AuditedOutcome::AuditFailed { withheld, failure } => {
+                            assert_eq!(*withheld, TerminalOutcome::Cancelled, "{case}");
+                            assert_eq!(*failure, AuditFailure::Sink, "{case}");
+                        }
+                        other => panic!("{case}: {other:?}"),
+                    }
+                    let probe = input("let c = a\n", Grant::None);
+                    let (_, probe_out) = assert_parity_on(&case, &mut tree, &mut vm, &probe, 1411);
+                    assert!(
+                        matches!(
+                            probe_out.outcome(),
+                            Some(ExecutionOutcome::RuntimeError { .. })
+                        ),
+                        "{case}: rollback されて a は無い: {probe_out:?}"
+                    );
+                }
+            }
         }
     }
 }

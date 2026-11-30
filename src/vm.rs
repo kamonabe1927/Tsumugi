@@ -6,7 +6,7 @@ use std::rc::Rc;
 use crate::budget::{
     BudgetConfig, BudgetLedger, ChargeKind, ControlStop, ExecutionPhase, FuelSchedule,
 };
-use crate::chunk::Chunk;
+use crate::chunk::{Chunk, YieldPointKind};
 use crate::error::TsumugiError;
 use crate::limits::MAX_USER_CALL_DEPTH;
 use crate::opcode::{CaptureDesc, MutationTarget, OpCode};
@@ -839,16 +839,34 @@ impl Vm {
         self.slice_progress = false;
     }
 
-    /// slice fuel の yield 可能点を判定する（audit-vm-slice-fuel-a）。`ip` の命令を実行する前に、
-    /// その ip の列の要素を順に判定し、slice を使い切っている（または強制 yield フックが効いていて
-    /// 前進がある）要素で `Yielded(SliceFuelExhausted)` を積んで `Ok(true)` を返す。ip と列の中の
-    /// 位置を残し、resume はその要素から判定し直す（slice を張り直し前進が無いので、その要素では
-    /// yield しない）。callback の再入（`stop_depth > 0`）の中では呼ばない（b の範囲）。
-    fn slice_fuel_boundary(&mut self, ip: usize) -> Result<bool, TsumugiError> {
-        if self.slice_fuel_limit.is_none() && !self.force_yield_every_boundary {
+    /// yield 可能点を判定する（audit-vm-slice-fuel-a、audit-vm-block-end-boundary）。`ip` の命令を実行する
+    /// 前に、その ip の列の効く要素を順に判定する。効かない `BlockEnd`（到着が合わないもの）は飛ばす。
+    /// 1 つの要素では tree の `run_driver_inner` の 1 つの周と同じ順に、
+    ///
+    /// 1. slice fuel: slice を使い切っている（または強制 yield フックが効いていて前進がある）なら
+    ///    `Yielded(SliceFuelExhausted)` を積む。
+    /// 2. queue の上限: 要素が `Statement`・`BackEdge`・`BlockEnd`（tree の文・block の frame の周に当たる。
+    ///    `ExprEntry`・`Operand` は式 frame の周なので判定しない）で、frame 1 段・計器あり（tree の
+    ///    `!in_driver_call()`）なら、前進済みかつ上限以上のとき `Yielded(AuditBackpressure)` を積む。
+    /// 3. 前進: `Statement`・`BackEdge`・`BlockEnd` を通ったら、frame の段数によらず
+    ///    `audit_queue_progress` を立てる（tree は関数本体の文と block の末尾の周でも立てる。
+    ///    audit-vm-block-end-boundary の決定記録 Q1=A）。
+    ///
+    /// と判定する。yield したら ip と列の中のその要素の位置を残して `Ok(true)` を返し、resume はその
+    /// 要素から判定し直す（slice を張り直し前進が偽なので、その要素ではどちらも yield せず、通って前進が
+    /// 立つ。tree の resume の直後の周と同じ）。yield の前に accumulator を flush する（§8 規則7）。
+    /// poll_index の枯渇は internal error。callback の再入（`stop_depth > 0`）の中では呼ばない
+    /// （audit-vm-slice-fuel-b の範囲）。slice fuel の上限・強制 yield フック・queue の計器のどれも
+    /// 無ければ列を引かない（sink の無い経路・CLI・REPL の命令ごとの費用を変えない）。
+    fn yield_point_boundary(&mut self, ip: usize) -> Result<bool, TsumugiError> {
+        let slice_active = self.slice_fuel_limit.is_some() || self.force_yield_every_boundary;
+        if !slice_active && self.audit_queue.is_none() {
             return Ok(false);
         }
         let depth = self.frames.len();
+        // queue の上限を判定するトップレベル（frame 1 段・計器あり。callback の再入の外であることは
+        // 呼び出し側の `stop_depth == 0` が保つ）。tree の `can_yield && !in_driver_call()` に当たる。
+        let queue_top_level = depth == 1 && self.audit_queue.is_some();
         let Some(chunk) = self.frames.last().map(|frame| Rc::clone(&frame.chunk)) else {
             return Ok(false);
         };
@@ -862,22 +880,36 @@ impl Vm {
             _ => 0,
         };
         while index < points.len() {
-            if !points[index].effective(self.arrival) {
+            let point = &points[index];
+            if !point.effective(self.arrival) {
                 index += 1;
                 continue;
             }
-            let forced = self.force_yield_every_boundary && self.slice_progress;
-            if self.slice_fuel.exhausted(self.budget.committed_fuel()) || forced {
-                // §8 規則7: yield の前に accumulator を flush する。poll_index の枯渇は internal error。
-                self.flush_charges_into_audit_events();
-                let event = self.yield_pairs.record_yield(
-                    crate::audit::AuditYieldReason::SliceFuelExhausted,
-                    self.budget.usage(),
-                )?;
-                self.push_audit_event(event);
-                self.slice_resume_point = Some((depth, ip, index));
-                self.yield_for_slice_fuel = true;
-                return Ok(true);
+            if slice_active {
+                let forced = self.force_yield_every_boundary && self.slice_progress;
+                if self.slice_fuel.exhausted(self.budget.committed_fuel()) || forced {
+                    self.record_boundary_yield(
+                        crate::audit::AuditYieldReason::SliceFuelExhausted,
+                        (depth, ip, index),
+                    )?;
+                    self.yield_for_slice_fuel = true;
+                    return Ok(true);
+                }
+            }
+            let driver_turn = matches!(
+                point.kind,
+                YieldPointKind::Statement | YieldPointKind::BackEdge | YieldPointKind::BlockEnd
+            );
+            if driver_turn {
+                if queue_top_level && self.audit_queue_exceeded() {
+                    self.record_boundary_yield(
+                        crate::audit::AuditYieldReason::AuditBackpressure,
+                        (depth, ip, index),
+                    )?;
+                    self.yield_for_audit_queue = true;
+                    return Ok(true);
+                }
+                self.audit_queue_progress = true;
             }
             // 効く要素を通った（tree は block を畳む周で前進を立てる）。
             self.slice_progress = true;
@@ -886,31 +918,18 @@ impl Vm {
         Ok(false)
     }
 
-    /// トップレベル境界で queue 上限を判定し、必要なら `Yielded(AuditBackpressure)` を積む
-    /// （audit-vm-triple-c）。yield したら `Ok(true)`。しなかったらこの境界を前進として数える。
-    ///
-    /// tree の `run_driver` と同じく、判定（前進済みかつ上限以上）→ 前進の記録の順で、yield の前に
-    /// accumulator を flush する（§8 規則7）。poll_index の枯渇は internal error。
-    fn audit_queue_boundary(&mut self) -> Result<bool, TsumugiError> {
-        if self.audit_queue_exceeded() {
-            self.flush_charges_into_audit_events();
-            let event = self.yield_pairs.record_yield(
-                crate::audit::AuditYieldReason::AuditBackpressure,
-                self.budget.usage(),
-            )?;
-            self.push_audit_event(event);
-            self.yield_for_audit_queue = true;
-            // resume は同じ ip の slice fuel の要素を判定し直さない（前進が無いので yield しない
-            // 判定を省くだけで、tree の resume 直後の周と同じ）。
-            if let Some(frame) = self.frames.last() {
-                let ip = frame.ip;
-                let len = frame.chunk.yield_points_at(ip).len();
-                self.slice_resume_point = Some((self.frames.len(), ip, len));
-            }
-            return Ok(true);
-        }
-        self.audit_queue_progress = true;
-        Ok(false)
+    /// yield 可能点での yield を積み、再開位置を残す（[`Self::yield_point_boundary`] の共通部分）。
+    fn record_boundary_yield(
+        &mut self,
+        reason: crate::audit::AuditYieldReason,
+        resume_point: (usize, usize, usize),
+    ) -> Result<(), TsumugiError> {
+        // §8 規則7: yield の前に accumulator を flush する。poll_index の枯渇は internal error。
+        self.flush_charges_into_audit_events();
+        let event = self.yield_pairs.record_yield(reason, self.budget.usage())?;
+        self.push_audit_event(event);
+        self.slice_resume_point = Some(resume_point);
+        Ok(())
     }
 
     /// 蓄積済みの host-call 監査 event を temporal 順のまま drain して返す（audit-vm-triple-a。
@@ -1165,11 +1184,10 @@ impl Vm {
             if frame.ip >= frame.chunk.code.len() {
                 // フレームの命令が尽きた = 暗黙 null return
                 if self.frames.len() <= stop_depth + 1 {
-                    // トップレベルの末尾も queue 上限の判定点（tree の root frame の末尾と同じ）。
-                    if stop_depth == 0 && self.slice_fuel_boundary(ip_before)? {
-                        return Ok(Value::Null);
-                    }
-                    if self.at_audit_queue_top_level(stop_depth) && self.audit_queue_boundary()? {
+                    // compiler の出力は root の末尾に `BlockEnd` と `Return` を置くので、ここへは
+                    // 届かない（root の末尾の判定はその `BlockEnd` の要素で 1 回だけ行う）。手で組んだ
+                    // chunk でも、この位置に要素があればそれを判定する。
+                    if stop_depth == 0 && self.yield_point_boundary(ip_before)? {
                         return Ok(Value::Null);
                     }
                     // トップレベルまたは stop_depth に戻った
@@ -1198,23 +1216,12 @@ impl Vm {
                 .get(frame.ip)
                 .copied()
                 .ok_or_else(|| internal_error(0, "命令に対応する行番号がありません"))?;
-            // audit drain queue 上限（audit-vm-triple-c、tree の `run_driver` と同じ判定点）。トップレベル
-            // （frame 1 段で callback の再入の中ではない）の文の境界（`Charge(Statement)` の前）と反復の
-            // 境界（back-edge の `Loop` の前）と末尾（`Return` の前）でだけ判定する。yield するときは ip を
-            // 進めずに戻り、resume でこの命令から続ける（前進保証で同じ境界では再 yield しない）。
-            // slice fuel の yield 可能点（audit-vm-slice-fuel-a）。同じ位置で queue の上限にも当たれば
-            // slice fuel を先に判定する（tree の `run_driver_inner` と同じ順）。callback の再入
+            // yield 可能点（audit-vm-slice-fuel-a・audit-vm-block-end-boundary）。slice fuel と audit drain
+            // queue の上限を、tree の `run_driver_inner` の周に当たる side table の要素で判定する（queue は
+            // トップレベルの `Statement`・`BackEdge`・`BlockEnd` だけ。同じ要素で両方に当たれば slice fuel
+            // が先）。yield するときは ip を進めずに戻り、resume はその要素から判定し直す。callback の再入
             // （`stop_depth > 0`）の中では判定しない（audit-vm-slice-fuel-b の範囲）。
-            if stop_depth == 0 && self.slice_fuel_boundary(ip_before)? {
-                return Ok(Value::Null);
-            }
-            if self.at_audit_queue_top_level(stop_depth)
-                && matches!(
-                    instruction,
-                    OpCode::Charge(ChargeKind::Statement) | OpCode::Loop(_) | OpCode::Return
-                )
-                && self.audit_queue_boundary()?
-            {
+            if stop_depth == 0 && self.yield_point_boundary(ip_before)? {
                 return Ok(Value::Null);
             }
             self.frame_mut(line)?.ip += 1;
@@ -1362,13 +1369,6 @@ impl Vm {
             }
         }
         Ok(Value::Null)
-    }
-
-    /// queue 上限を判定するトップレベルにいるか（audit-vm-triple-c）。計器があり、callback の再入
-    /// （`stop_depth > 0`）ではなく、frame が 1 段（関数本体の中ではない）のとき。tree の
-    /// `can_yield && !in_driver_call()` に当たる。
-    fn at_audit_queue_top_level(&self, stop_depth: usize) -> bool {
-        stop_depth == 0 && self.frames.len() == 1 && self.audit_queue.is_some()
     }
 
     /// 保留中の heap 超過を表に出す（REV-015 PR-d）。全命令の dispatch 前に呼ぶ。

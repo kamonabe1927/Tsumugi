@@ -2769,6 +2769,81 @@ append_file(\"@data/a.txt\", \"c\")\n\
 append_file(\"@data/a.txt\", \"d\")\n\
 let done = 1\n";
 
+/// `Resumed` 1 件の計上 byte 数より小さい queue の上限（VBE-AT-01・02。`audit_budget_for_test` でだけ届く）。
+const AUDIT_BELOW_RESUMED_LIMITS: [u64; 3] = [0, 1, 64];
+
+/// VBE-AT-01 の block の matrix（名前, source）。どれも上限 0 の tree の列に、
+/// `Resumed(AuditBackpressure)` の直後に `Yielded(AuditBackpressure)` が来る対を 1 つ以上持つ。
+const VBE_BLOCK_SOURCES: &[(&str, &str)] = &[
+    ("loop", AUDIT_LOOP_SOURCE),
+    (
+        "while3",
+        "let i = 0\nwhile i < 3\n    append_file(\"@data/a.txt\", \"x\")\n    i = i + 1\nend\nlet done = 1\n",
+    ),
+    (
+        "if_false_no_else",
+        "append_file(\"@data/a.txt\", \"x\")\nlet a = 1\nif a == 2\n    a = 3\nend\nlet b = 1\n",
+    ),
+    (
+        "nested_inner_false",
+        "let a = 1\nif a == 1\n    append_file(\"@data/a.txt\", \"x\")\n    if a == 2\n        a = 5\n    end\nend\nlet b = 1\n",
+    ),
+    (
+        "empty_bodies",
+        "append_file(\"@data/a.txt\", \"x\")\nlet a = 1\nif a == 1\nend\nif a == 2\nelse\nend\nlet b = 1\n",
+    ),
+    (
+        "local_and_plain_bodies",
+        "let a = 1\nif a == 1\n    append_file(\"@data/a.txt\", \"x\")\n    let c = 2\nend\nif a == 1\n    append_file(\"@data/a.txt\", \"y\")\n    a = 2\nend\nlet b = 1\n",
+    ),
+    (
+        "loop_last_if_continue_break",
+        "let i = 0\nwhile i < 3\n    append_file(\"@data/a.txt\", \"x\")\n    i = i + 1\n    if i == 2\n        continue\n    end\nend\nfor x in [1, 2, 3]\n    append_file(\"@data/a.txt\", \"y\")\n    if x == 2\n        break\n    end\nend\nlet b = 1\n",
+    ),
+    (
+        "branch_last_while",
+        "let a = 1\nif a == 1\n    append_file(\"@data/a.txt\", \"x\")\n    let i = 0\n    while i < 2\n        i = i + 1\n    end\nend\nlet b = 1\n",
+    ),
+    (
+        "branch_last_short_circuit",
+        "let a = true\nif a\n    append_file(\"@data/a.txt\", \"x\")\n    let b = a and false\nend\nif a\n    append_file(\"@data/a.txt\", \"y\")\n    a = a or false\nend\nlet c = 1\n",
+    ),
+    (
+        "empty_catch",
+        "append_file(\"@data/a.txt\", \"x\")\ntry\n    read_file(\"@data/missing.txt\")\ncatch e\nend\nlet b = 1\n",
+    ),
+    (
+        "try_catch_last_if",
+        "try\n    append_file(\"@data/a.txt\", \"x\")\n    let a = 1\n    if a == 2\n        a = 3\n    end\ncatch e\nend\ntry\n    read_file(\"@data/missing.txt\")\ncatch e\n    append_file(\"@data/a.txt\", \"y\")\n    if false\n        let c = 1\n    end\nend\nlet b = 1\n",
+    ),
+    (
+        "root_end",
+        "let a = 1\nif a == 1\n    append_file(\"@data/a.txt\", \"x\")\nend\n",
+    ),
+];
+
+/// VBE-AT-02 の判定しない位置の source（名前, source）。式の中のユーザー関数の呼び出し・関数本体の中の
+/// block の末尾・callback の中の host call。
+const VBE_NO_YIELD_SOURCES: &[(&str, &str)] = &[
+    (
+        "expr_calls",
+        "fn f(n)\n    append_file(\"@data/a.txt\", \"f\")\n    if n == 1\n        let z = 1\n    end\n    return n\nend\nfn g(n)\n    append_file(\"@data/a.txt\", \"g\")\n    if n == 1\n        let z = 1\n    end\n    return n\nend\nlet a = f(1) + g(2)\nlet b = 1\n",
+    ),
+    (
+        "fn_body_blocks",
+        "fn w(n)\n    append_file(\"@data/a.txt\", \"a\")\n    if n == 1\n        append_file(\"@data/a.txt\", \"b\")\n    end\n    let i = 0\n    while i < 2\n        append_file(\"@data/a.txt\", \"c\")\n        i = i + 1\n    end\nend\nw(1)\nw(2)\nlet b = 1\n",
+    ),
+    (
+        "callbacks",
+        "let r = map([1, 2], fn(x)\n    append_file(\"@data/a.txt\", \"z\")\n    if x == 1\n        let q = 1\n    end\n    return x\nend)\neach([1, 2], fn(x)\n    append_file(\"@data/a.txt\", \"w\")\nend)\nlet done = 1\n",
+    ),
+];
+
+/// VBE-AT-01・02 のケース名。
+fn vbe_case_name(group: &str, name: &str, limit: u64) -> String {
+    format!("vbe_{group}_{name}_{limit}")
+}
+
 fn audit_case(
     name: &str,
     source: &'static str,
@@ -2886,6 +2961,23 @@ fn audit_cases() -> Vec<AuditCase> {
         Vec::new(),
         Some(AUDIT_MEDIUM_LIMIT),
     ));
+    // VBE-AT-01・02: `Resumed` より小さい上限（audit-vm-block-end-boundary）。
+    for (group, sources) in [
+        ("block", VBE_BLOCK_SOURCES),
+        ("noyield", VBE_NO_YIELD_SOURCES),
+    ] {
+        for &(name, source) in sources {
+            for limit in AUDIT_BELOW_RESUMED_LIMITS {
+                cases.push(audit_case(
+                    &vbe_case_name(group, name, limit),
+                    source,
+                    AuditGrant::ReadWrite,
+                    Vec::new(),
+                    Some(limit),
+                ));
+            }
+        }
+    }
     cases.push(AuditCase {
         import: true,
         ..audit_case(
@@ -3188,4 +3280,131 @@ fn vpd_at_01_compare_reports_audit_axis() {
     assert_eq!(diff.axis, Axis::Audit);
     assert_ne!(diff.tree, diff.vm);
     assert!(diff.tree.starts_with("envelope"), "{diff}");
+}
+
+// audit-vm-block-end-boundary（VBE-AT-01・02。VBE-AT-03・04 は `src/embedding.rs` の crate 内の test）。
+// VBE-AT-05（非破壊）は、`tests/` の既存の期待値と golden fixture を変えずに `cargo test` 全体が緑で
+// あること（このファイルの変更はケースと test の追加だけ）で確かめる。
+
+/// 比較の除外（`HeapBytes` の `BudgetCharged`）を当てた後の列で、`Resumed(AuditBackpressure)` の直後に
+/// `Yielded(AuditBackpressure)` が来る対の数。
+fn resumed_then_yielded(run: &AuditRun) -> usize {
+    run.envelopes
+        .windows(2)
+        .filter(|w| {
+            w[0].contains("Resumed { previous_reason: AuditBackpressure")
+                && w[1].contains("Yielded { reason: AuditBackpressure")
+        })
+        .count()
+}
+
+fn vbe_cases(group: &str) -> Vec<AuditCase> {
+    let prefix = format!("audit/vbe_{group}_");
+    audit_cases()
+        .into_iter()
+        .filter(|c| c.name.starts_with(&prefix))
+        .collect()
+}
+
+/// VBE-AT-01: `Resumed` より小さい上限（0・1・64 byte）で block の matrix の source が tree と一致し
+/// （`KNOWN_DIFFS` に項目を足さない。一覧との完全一致は AVT-AT-15 の gate）、上限 0 の tree の列には
+/// resume の直後の同じ位置で yield する対が 1 つ以上ある。
+#[test]
+fn vbe_at_01_below_resumed_limits_match_tree() {
+    assert!(
+        KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit),
+        "監査の軸の既知の差を足さない"
+    );
+    let cases = vbe_cases("block");
+    assert_eq!(
+        cases.len(),
+        VBE_BLOCK_SOURCES.len() * AUDIT_BELOW_RESUMED_LIMITS.len()
+    );
+    let diffs = with_stack(move || audit_diffs(cases));
+    assert!(diffs.is_empty(), "VBE-AT-01 の差: {diffs:#?}");
+    let zero: Vec<AuditCase> = vbe_cases("block")
+        .into_iter()
+        .filter(|c| c.limit == Some(0))
+        .collect();
+    let runs = with_stack(move || {
+        zero.iter()
+            .map(|case| {
+                let clock = fake_clock();
+                let run = run_audited_case(case, tsumugi::Backend::TreeWalk, "tree-vbe", &clock);
+                (case.name.clone(), run)
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(runs.len(), VBE_BLOCK_SOURCES.len());
+    for (name, run) in &runs {
+        assert!(
+            resumed_then_yielded(run) >= 1,
+            "{name}: 上限 0 の tree に Resumed の直後の Yielded が無い（matrix の確かめにならない）\n{:#?}",
+            run.envelopes
+        );
+        assert!(
+            run.outcome.contains("Completed"),
+            "{name}: 完了する: {}",
+            run.outcome
+        );
+    }
+}
+
+/// VBE-AT-02: 式の中のユーザー関数の呼び出し・関数本体の中の block の末尾・callback の中の host call は、
+/// `Resumed` より小さい上限でも tree と一致し、関数・callback の中では queue の上限で yield しない。
+#[test]
+fn vbe_at_02_no_yield_positions_match_tree() {
+    let cases = vbe_cases("noyield");
+    assert_eq!(
+        cases.len(),
+        VBE_NO_YIELD_SOURCES.len() * AUDIT_BELOW_RESUMED_LIMITS.len()
+    );
+    let diffs = with_stack(move || audit_diffs(cases));
+    assert!(diffs.is_empty(), "VBE-AT-02 の差: {diffs:#?}");
+    // 関数・callback の中の host call のあいだには、queue の上限の yield が入らない。
+    let zero: Vec<AuditCase> = vbe_cases("noyield")
+        .into_iter()
+        .filter(|c| c.limit == Some(0))
+        .collect();
+    let runs = with_stack(move || {
+        zero.iter()
+            .map(|case| {
+                let clock = fake_clock();
+                let run =
+                    run_audited_case(case, tsumugi::Backend::VmExperimental, "vm-vbe", &clock);
+                (case.name.clone(), run)
+            })
+            .collect::<Vec<_>>()
+    });
+    // (ケース, 最初のトップレベル文の中の host call の数): その文の最初の `HostCallStarted` から
+    // 最後の `HostCallFinished` までのあいだに、queue の上限の yield が入らない。
+    let expected = [
+        ("audit/vbe_noyield_expr_calls_0", 2),
+        ("audit/vbe_noyield_fn_body_blocks_0", 4),
+        ("audit/vbe_noyield_callbacks_0", 2),
+    ];
+    for (name, calls) in expected {
+        let (_, run) = runs.iter().find(|(n, _)| n == name).expect(name);
+        let first_started = run
+            .envelopes
+            .iter()
+            .position(|e| e.contains("HostCallStarted"))
+            .expect("host call");
+        let last_finished = run
+            .envelopes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.contains("HostCallFinished"))
+            .map(|(i, _)| i)
+            .nth(calls - 1)
+            .expect("host call");
+        assert!(
+            run.envelopes[first_started..last_finished]
+                .iter()
+                .all(|e| !e.contains("Yielded { reason: AuditBackpressure")),
+            "{name}: 関数・callback の中では yield しない\n{:#?}",
+            run.envelopes
+        );
+        assert!(run.outcome.contains("Completed"), "{name}: {}", run.outcome);
+    }
 }
