@@ -995,7 +995,7 @@ order      = 78
 #   order: vm-parity-for-iter-peak-heap と同じ理由で、その次の 34（33 は done の fix-repl-submission-budget）。
 # 設計 PR: 分けずに 1 本（原因は rollback_repl_chunk の restore_fuel の 1 か所で、試作で KD-4 が消えることを確かめた）。
 #   flag repl_rollback_keeps_fuel を撤去し、どの経路でも rollback で fuel を戻さない（tree と同じ）。
-#   見積もり src/ 約 15〜40 行、tests 約 80〜160 行、受入基準 4（RFE-AT-01..04）。§6.7 のとおり §14.1 の上限は当てない。判断の候補なし。
+#   見積もり src/ 約 15〜40 行、tests 約 80〜160 行、受入基準 4（RFE-AT-01..04）。§6.7 のとおり §14.1 の上限は当てない。判断の候補なし（PR #598）。
 [[slice]]
 id         = "vm-parity-repl-error-fuel"
 title      = "REPL で error で終わった入力の committed.fuel を tree と VM で一致させ、既知の差分一覧の KD-4 を消す"
@@ -1004,6 +1004,7 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-repl-error-fuel 実装スライス（VM の REPL の入力の rollback で committed fuel を戻さず、既知の差分一覧の KD-4 を消す）" }
 acceptance = ["RFE-AT-01..04"]
+design_pr  = 598
 order      = 34
 
 # loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:
