@@ -10048,7 +10048,7 @@ let y = 2
             ];
 
             /// callback（`map`・`each`）の中の host call の source（VBE-AT-02）。callback の中の slice fuel の
-            /// yield 可能点は audit-vm-slice-fuel-b の範囲なので、slice fuel との組み合わせは、callback の中で
+            /// yield 可能点は audit-vm-slice-fuel-b1 の範囲なので、slice fuel との組み合わせは、callback の中で
             /// 使い切らない大きい slice でだけ比べる（強制 yield フックは callback の中でも tree が yield する）。
             const VBE_CALLBACK_SOURCE: &str = "let r = map([1, 2], fn(x)\n  append_file(\"@data/a.txt\", \"z\")\n  if x == 1\n    let q = 1\n  end\n  return x\nend)\neach([1, 2], fn(x)\n  append_file(\"@data/a.txt\", \"w\")\nend)\nlet done = 1\n";
 

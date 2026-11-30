@@ -856,7 +856,7 @@ impl Vm {
     /// 要素から判定し直す（slice を張り直し前進が偽なので、その要素ではどちらも yield せず、通って前進が
     /// 立つ。tree の resume の直後の周と同じ）。yield の前に accumulator を flush する（§8 規則7）。
     /// poll_index の枯渇は internal error。callback の再入（`stop_depth > 0`）の中では呼ばない
-    /// （audit-vm-slice-fuel-b の範囲）。slice fuel の上限・強制 yield フック・queue の計器のどれも
+    /// （audit-vm-slice-fuel-b1 の範囲）。slice fuel の上限・強制 yield フック・queue の計器のどれも
     /// 無ければ列を引かない（sink の無い経路・CLI・REPL の命令ごとの費用を変えない）。
     fn yield_point_boundary(&mut self, ip: usize) -> Result<bool, TsumugiError> {
         let slice_active = self.slice_fuel_limit.is_some() || self.force_yield_every_boundary;
