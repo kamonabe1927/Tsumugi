@@ -74,6 +74,9 @@ pub enum ChunkVerifyError {
     BadTryStructure,
     /// bytecode に出てはならない種別の `Charge`（builtin callback・host function 呼び出し。V10）。
     BadChargeKind,
+    /// block の scope の heap 課金の frame（`HeapFrameEnter` / `HeapFrameExit` / `HeapBinding`）が
+    /// 釣り合わない（V11。vm-parity-for-iter-peak-heap）。
+    BadHeapFrame,
 }
 
 impl ChunkVerifyError {
@@ -106,6 +109,9 @@ impl ChunkVerifyError {
             ChunkVerifyError::BadTryStructure => "bytecode 検証に失敗しました: try 構造が不正です",
             ChunkVerifyError::BadChargeKind => {
                 "bytecode 検証に失敗しました: Charge の種別が不正です"
+            }
+            ChunkVerifyError::BadHeapFrame => {
+                "bytecode 検証に失敗しました: heap の frame の入口と出口が釣り合いません"
             }
         }
     }
@@ -263,6 +269,9 @@ fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyEr
         }
     }
 
+    // (V11) block の scope の heap 課金の frame の釣り合い（vm-parity-for-iter-peak-heap）。
+    verify_heap_frames(chunk)?;
+
     // (V5) 各プロトタイプの capture 記述子が親（この chunk）の範囲内であること。
     // Local(slot) は親の宣言 local 数、Upvalue(index) は親の upvalue 数で検査する。
     for proto in &chunk.prototypes {
@@ -284,6 +293,93 @@ fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyEr
         verify_chunk(&proto.chunk, proto.captures.len())?;
     }
 
+    Ok(())
+}
+
+/// (V11) block の scope の heap 課金の frame の釣り合いを、到達できる命令の上で検査する
+/// （vm-parity-for-iter-peak-heap）。
+///
+/// 各命令の入口で開いている frame の数（深さ）を、命令の列と飛び先に沿って伝える。
+/// `HeapFrameEnter` は 1 つ開き、`HeapFrameExit(n)` は n 個閉じる（開いている数を超えて閉じない）。
+/// `HeapBinding` は frame の中でしか置けない。`SetupTry` の catch の飛び先は、例外の配送が catch の
+/// 本体の frame を開くので、`SetupTry` の時点の深さ + 1 で着く。`Return`・`ReturnValue`（call frame を
+/// 畳むときに開いている frame を戻す）と、到達で必ず error になる命令には後続が無い。合流点の深さは
+/// どの経路からも同じで、命令の列の末尾（暗黙の終わり）には深さ 0 で着く。jump の飛び先の範囲は V6 が
+/// 先に検査している。
+fn verify_heap_frames(chunk: &Chunk) -> Result<(), ChunkVerifyError> {
+    let code_len = chunk.code.len();
+    let mut depth_at: Vec<Option<usize>> = vec![None; code_len + 1];
+    let mut work: Vec<usize> = Vec::new();
+    let reach = |ip: usize,
+                 depth: usize,
+                 depth_at: &mut Vec<Option<usize>>,
+                 work: &mut Vec<usize>|
+     -> Result<(), ChunkVerifyError> {
+        let slot = depth_at
+            .get_mut(ip)
+            .ok_or(ChunkVerifyError::BadJumpTarget)?;
+        match slot {
+            Some(known) if *known != depth => Err(ChunkVerifyError::BadHeapFrame),
+            Some(_) => Ok(()),
+            None => {
+                *slot = Some(depth);
+                work.push(ip);
+                Ok(())
+            }
+        }
+    };
+    reach(0, 0, &mut depth_at, &mut work)?;
+    while let Some(ip) = work.pop() {
+        let depth = depth_at[ip].unwrap_or(0);
+        if ip == code_len {
+            if depth != 0 {
+                return Err(ChunkVerifyError::BadHeapFrame);
+            }
+            continue;
+        }
+        let next = ip + 1;
+        match &chunk.code[ip] {
+            OpCode::HeapFrameEnter(_) => reach(next, depth + 1, &mut depth_at, &mut work)?,
+            OpCode::HeapFrameExit(count) => {
+                let rest = depth
+                    .checked_sub(*count)
+                    .ok_or(ChunkVerifyError::BadHeapFrame)?;
+                if *count == 0 {
+                    return Err(ChunkVerifyError::BadHeapFrame);
+                }
+                reach(next, rest, &mut depth_at, &mut work)?;
+            }
+            OpCode::HeapBinding(_, slot) => {
+                if depth == 0 {
+                    return Err(ChunkVerifyError::BadHeapFrame);
+                }
+                if *slot >= chunk.max_locals {
+                    return Err(ChunkVerifyError::BadLocalSlot);
+                }
+                reach(next, depth, &mut depth_at, &mut work)?;
+            }
+            OpCode::Jump(target) | OpCode::Loop(target) => {
+                reach(*target, depth, &mut depth_at, &mut work)?
+            }
+            OpCode::JumpIfFalse(target)
+            | OpCode::JumpIfFalseKeep(target)
+            | OpCode::JumpIfTrueKeep(target)
+            | OpCode::JumpIfGlobalDefined(_, target)
+            | OpCode::JumpIfBuiltinMark(_, target) => {
+                reach(*target, depth, &mut depth_at, &mut work)?;
+                reach(next, depth, &mut depth_at, &mut work)?;
+            }
+            OpCode::SetupTry(target) => {
+                reach(*target, depth + 1, &mut depth_at, &mut work)?;
+                reach(next, depth, &mut depth_at, &mut work)?;
+            }
+            OpCode::Return
+            | OpCode::ReturnValue
+            | OpCode::BreakOutsideLoop
+            | OpCode::ContinueOutsideLoop => {}
+            _ => reach(next, depth, &mut depth_at, &mut work)?,
+        }
+    }
     Ok(())
 }
 
@@ -577,5 +673,172 @@ mod tests {
             Some(ChunkVerifyError::BadChargeKind),
             "HostCallAttempt は拒否されるはず"
         );
+    }
+
+    /// FIH-AT-05: block の scope の heap 課金の命令を含む compiler の出力（`if`・else の無い `if`・
+    /// `while`・`for`・`try`/`catch`・`break`・`continue`・`return`・入れ子・関数の中の block）は
+    /// V11 を通る（vm-parity-for-iter-peak-heap）。
+    #[test]
+    fn fih_at_05_accepts_heap_frame_compiler_output() {
+        let source = r#"
+            let xs = [1, 2, 3]
+            for x in xs
+                if x == 1
+                    continue
+                end
+                let s = x
+                while true
+                    let w = s
+                    break
+                end
+                try
+                    let t = 1 / 0
+                catch e
+                    let c = e
+                end
+            end
+            fn f(n)
+                for y in [n]
+                    if y > 0
+                        let z = y
+                        return z
+                    end
+                end
+                while n > 0
+                    try
+                        return n
+                    catch err
+                        return 0
+                    end
+                end
+                return -1
+            end
+            if xs
+                let fs = []
+                push(fs, fn() return xs end)
+            elif false
+                let q = 1
+            end
+            print(f(2))
+        "#;
+        let chunk = compile(source);
+        let has = |chunk: &Chunk| {
+            chunk
+                .code
+                .iter()
+                .any(|op| matches!(op, OpCode::HeapFrameEnter(_)))
+        };
+        assert!(has(&chunk));
+        assert!(chunk.prototypes.iter().any(|proto| has(&proto.chunk)));
+        assert!(verify(chunk).is_ok());
+    }
+
+    /// FIH-AT-05: 入口と出口の釣り合わない chunk を V11 で拒否する（vm-parity-for-iter-peak-heap）。
+    #[test]
+    fn fih_at_05_rejects_unbalanced_heap_frames() {
+        let build = |ops: Vec<OpCode>, max_locals: usize| {
+            let mut chunk = Chunk::new();
+            for op in ops {
+                chunk.emit(op, 1);
+            }
+            chunk.max_locals = max_locals;
+            chunk
+        };
+        // 釣り合っているもの（基準）は通る。
+        assert!(
+            verify(build(
+                vec![
+                    OpCode::HeapFrameEnter(0),
+                    OpCode::HeapFrameExit(1),
+                    OpCode::Return,
+                ],
+                0,
+            ))
+            .is_ok()
+        );
+        // catch の飛び先（配送が frame を開く）で binding を置き、閉じてから合流する。
+        assert!(
+            verify(build(
+                vec![
+                    OpCode::SetupTry(3),
+                    OpCode::TeardownTry,
+                    OpCode::Jump(5),
+                    OpCode::HeapBinding("e".to_string(), 0),
+                    OpCode::HeapFrameExit(1),
+                    OpCode::Return,
+                ],
+                1,
+            ))
+            .is_ok()
+        );
+        assert!(
+            verify(build(
+                vec![
+                    OpCode::HeapFrameEnter(1),
+                    OpCode::HeapBinding("x".to_string(), 0),
+                    OpCode::HeapFrameExit(1),
+                    OpCode::Return,
+                ],
+                1,
+            ))
+            .is_ok()
+        );
+        let rejected = [
+            // 開いたまま末尾に着く。
+            build(vec![OpCode::HeapFrameEnter(0)], 0),
+            // 開いていない frame を閉じる。
+            build(vec![OpCode::HeapFrameExit(1), OpCode::Return], 0),
+            // 開いている数より多く閉じる。
+            build(
+                vec![
+                    OpCode::HeapFrameEnter(0),
+                    OpCode::HeapFrameExit(2),
+                    OpCode::Return,
+                ],
+                0,
+            ),
+            // frame の外の binding。
+            build(
+                vec![OpCode::HeapBinding("x".to_string(), 0), OpCode::Return],
+                1,
+            ),
+            // 合流点の深さが経路で違う（片方の経路だけ frame を開く）。
+            build(
+                vec![
+                    OpCode::JumpIfFalse(2),
+                    OpCode::HeapFrameEnter(0),
+                    OpCode::HeapFrameExit(1),
+                    OpCode::Return,
+                ],
+                0,
+            ),
+            build(
+                vec![
+                    OpCode::JumpIfFalse(2),
+                    OpCode::HeapFrameEnter(0),
+                    OpCode::Return,
+                ],
+                0,
+            ),
+            // catch の飛び先は配送が frame を開くので、閉じずに合流すると釣り合わない。
+            build(
+                vec![
+                    OpCode::SetupTry(3),
+                    OpCode::TeardownTry,
+                    OpCode::Jump(4),
+                    OpCode::Pop,
+                    OpCode::Return,
+                ],
+                0,
+            ),
+        ];
+        for chunk in rejected {
+            let shown = format!("{:?}", chunk.code);
+            assert_eq!(
+                verify(chunk).err(),
+                Some(ChunkVerifyError::BadHeapFrame),
+                "{shown}"
+            );
+        }
     }
 }

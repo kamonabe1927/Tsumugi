@@ -10121,6 +10121,60 @@ let y = 2
             assert_eq!(err, ConfigError::AuditSliceFuelWithExperimentalBackend);
         }
 
+        /// FIH-AT-03（vm-parity-for-iter-peak-heap）: slice fuel の yield を block の本体の途中で起こして resume
+        /// する実行で、各 yield の時点の `live_heap_bytes` と `peak_heap_bytes` の、最初の yield の時点からの差が
+        /// tree と一致する（yield の間も block の frame と binding の課金を持ち、resume の後に同じ時点で戻す）。
+        /// source 全体を `if true` で囲み、binding をすべて block の中にする（関数・トップレベルの binding の
+        /// 課金の差は `vm-parity-binding-slot-heap` の範囲）。code artifact の課金は最初の yield より前に済むので、
+        /// 差を取ると打ち消し合う。
+        #[test]
+        fn fih_at_03_scope_heap_across_slice_yields_matches_tree() {
+            const SOURCES: &[&str] = &[
+                "if true\n  let xs = [1, 2, 3]\n  for x in xs\n    let y = x\n    if x == 2\n      continue\n    end\n    let z = y\n  end\nend\n",
+                "if true\n  let i = 0\n  while i < 3\n    let w = i\n    if w == 1\n      let v = w\n    end\n    i = i + 1\n  end\nend\n",
+                "if true\n  try\n    let a = 1\n    let b = a / 0\n  catch e\n    let c = e\n  end\n  for x in [1, 2]\n    let d = x\n    if x == 2\n      break\n    end\n  end\nend\n",
+            ];
+            let heap_trace = |envs: &[AuditEnvelope]| -> Vec<(i128, i128)> {
+                let usages: Vec<&BudgetUsage> = envs
+                    .iter()
+                    .filter_map(|env| match &env.event {
+                        AuditEvent::Yielded { usage, .. } => Some(usage),
+                        _ => None,
+                    })
+                    .collect();
+                let first = usages.first().map_or(0, |u| u.live_heap_bytes as i128);
+                usages
+                    .iter()
+                    .map(|u| {
+                        (
+                            u.live_heap_bytes as i128 - first,
+                            u.peak_heap_bytes as i128 - first,
+                        )
+                    })
+                    .collect()
+            };
+            for (i, source) in SOURCES.iter().enumerate() {
+                for (label, slice_fuel, forced) in [
+                    ("forced", None, true),
+                    ("slice 2", Some(2), false),
+                    ("slice 5", Some(5), false),
+                ] {
+                    let mut tree = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                    let mut vm = slice_side(Backend::VmExperimental, slice_fuel, forced);
+                    let clock = Arc::new(FakeClock::new());
+                    let (tree_envs, _) = run(&mut tree, &input(source, Grant::None), 611, &clock);
+                    let (vm_envs, _) = run(&mut vm, &input(source, Grant::None), 611, &clock);
+                    let (tree_trace, vm_trace) = (heap_trace(&tree_envs), heap_trace(&vm_envs));
+                    assert!(tree_trace.len() > 1, "case {i} {label}: yield が出る");
+                    assert_eq!(tree_trace, vm_trace, "case {i} {label}");
+                    assert!(
+                        tree_trace.iter().any(|(live, _)| *live > 0),
+                        "case {i} {label}: block の課金を持ったまま yield する"
+                    );
+                }
+            }
+        }
+
         /// audit-vm-block-end-boundary（VBE-AT-03・04）。VBE-AT-01・02 は `tests/vm_parity.rs` の監査の軸。
         mod audit_vm_block_end_boundary_tests {
             use super::*;

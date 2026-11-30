@@ -1496,12 +1496,13 @@ impl Vm {
         // 変数の名前と slot は catch の先頭の `HeapBinding` が持つ（compiler が必ず置く）。配送がここで
         // 実行し、飛び先をその次にする。
         let err_line = e.line();
-        let catch_binding = self.frames.last().and_then(|frame| {
-            match frame.chunk.code.get(handler.catch_ip) {
-                Some(OpCode::HeapBinding(name, slot)) => Some((name.clone(), *slot)),
-                _ => None,
-            }
-        });
+        let catch_binding =
+            self.frames
+                .last()
+                .and_then(|frame| match frame.chunk.code.get(handler.catch_ip) {
+                    Some(OpCode::HeapBinding(name, slot)) => Some((name.clone(), *slot)),
+                    _ => None,
+                });
         let mut catch_ip = handler.catch_ip;
         if let Err(heap_error) = self.enter_heap_scope(1, err_line) {
             return Err(self.attach_trace(heap_error));
@@ -1851,11 +1852,14 @@ impl Vm {
             })?;
         // tree の `Env.scopes` の絶対の位置: global が 0、関数の呼び出しごとに 1、block の frame ごとに 1。
         let scope_index = self.frames.len().saturating_sub(1) + self.heap_scopes.len();
-        let key_unseen = self.repl_stack_checkpoint.as_ref().is_some_and(|checkpoint| {
-            !checkpoint
-                .scope_entry_keys
-                .contains(&(scope_index, name.to_string()))
-        });
+        let key_unseen = self
+            .repl_stack_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| {
+                !checkpoint
+                    .scope_entry_keys
+                    .contains(&(scope_index, name.to_string()))
+            });
         if key_unseen {
             match Value::new_heap_token(
                 crate::budget::heap_size::rollback_journal_entry(0),
@@ -5328,8 +5332,11 @@ mod avsf_side_table_tests {
                 .compile_repl_line(&parse(&nested_ifs(d)))
                 .expect("compile");
             let expected = expected_chunk_bytes(chunk.chunk());
-            // 飛び元は入れ子の段数の 2 乗で増える（審査が挙げた形）。
-            assert!(chunk.chunk().yield_jump_source_count() >= d * (d + 1) / 2);
+            // 飛び元は入れ子の段数とともに増える。vm-parity-for-iter-peak-heap で else の無い `if` の偽の経路に
+            // 空の `else` の frame の入口と出口（`HeapFrameEnter`・`HeapFrameExit`）が入り、段ごとの block の
+            // 末尾が別の命令の位置に分かれたので、段数の 2 乗ではなく段数に比例して増える（内側の段の
+            // `then` の末尾から外側の段の `then` の末尾へ飛ぶ `Jump` が段ごとに 1 つ）。
+            assert_eq!(chunk.chunk().yield_jump_source_count(), d - 1);
             let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 1_000_000));
             let before = vm.budget_usage().live_heap_bytes;
             let root = Rc::new(chunk.into_inner());
