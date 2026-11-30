@@ -958,6 +958,10 @@ order      = 77
 #   （fix-closure-capture-chain-stack の 32）より前」が両立しないので後者を優先した。31 以下に空きが無いので、この PR の中で
 #   32〜55 の todo・blocked を、done の order を変えず todo・blocked どうしの相対順を保つよう 2 つ後ろの todo・blocked の値へ、
 #   最後の 2 本を空いている 56・57 へ送った（新旧の対応は PR 本文）。
+# needs-design issue #599（実装役が止まった件。REPL・context の置き場所の for_* 16 ケースに、tree の Env::set が block の中の
+#   binding ごとに 1 回課金する rollback journal entry（48）の peak の差が残る）の Q1=A を反映した設計 PR で、VM も REPL・context の
+#   journal を張っている間、block の中の binding に tree と同じ鍵（scope の番号、名前）で 1 回だけ journal entry を課金する項を
+#   spec の小節に足し、design_pr をその PR（#600）にした（初版の設計 PR は #596）。status・order・acceptance は変えない。
 [[slice]]
 id         = "vm-parity-for-iter-peak-heap"
 title      = "for で List・Dict を反復したときの peak_heap_bytes を tree と VM で一致させ、既知の差分一覧の KD-2・KD-3 を消す"
@@ -966,8 +970,9 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-iter-peak-heap 実装スライス（VM も block の scope の continuation frame と block の中の binding を tree と同じ点・量で heap に課金し、既知の差分一覧の KD-2・KD-3 を消す）" }
 acceptance = ["FIH-AT-01..05"]
-design_pr  = 596
+design_pr  = 600
 order      = 32
+issues     = [599]
 
 # vm-parity-for-iter-peak-heap の設計 PR #596 の判断 Q2=A（判断役が選択（PR #596））で足したスライス。
 #   VM は、関数の引数・関数の本体の直下の let・トップレベルの binding・REPL と ExecutionContext に残る binding を heap に課金しない
@@ -993,12 +998,19 @@ order      = 78
 #   見積もり: src/ 約 20〜120 行（VM の REPL 入力の rollback）、触る仕組み 1（VM の REPL 入力の rollback）、受入基準 3 前後。
 #   §6.7 のフェーズのスライス。未設計（todo）。
 #   order: vm-parity-for-iter-peak-heap と同じ理由で、その次の 34（33 は done の fix-repl-submission-budget）。
+# 設計 PR: 分けずに 1 本（原因は rollback_repl_chunk の restore_fuel の 1 か所で、試作で KD-4 が消えることを確かめた）。
+#   flag repl_rollback_keeps_fuel を撤去し、どの経路でも rollback で fuel を戻さない（tree と同じ）。
+#   見積もり src/ 約 15〜40 行、tests 約 80〜160 行、受入基準 4（RFE-AT-01..04）。§6.7 のとおり §14.1 の上限は当てない。判断の候補なし（PR #598）。
 [[slice]]
 id         = "vm-parity-repl-error-fuel"
 title      = "REPL で error で終わった入力の committed.fuel を tree と VM で一致させ、既知の差分一覧の KD-4 を消す"
-status     = "todo"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-repl-error-fuel 実装スライス（VM の REPL の入力の rollback で committed fuel を戻さず、既知の差分一覧の KD-4 を消す）" }
+acceptance = ["RFE-AT-01..04"]
+design_pr  = 598
+impl_pr    = 601
 order      = 34
 
 # loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:
