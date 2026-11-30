@@ -70,7 +70,38 @@ pub struct Chunk {
     /// フックのある実行で、この ip の呼び出しの chunk 境界を yield 可能点にする。opcode の列は変えない。
     /// 要素はどれも 1 つの `CallBuiltin` 命令に対応し、命令の数（`code`）で有界なので、chunk の heap の
     /// 課金には含めない（heap の課金を変えない。b2a の小節の「変えないもの」）。
-    pub(crate) bulk_yield_calls: Vec<usize>,
+    ///
+    /// 要素は経路の条件の番号（[`Self::route_conds`]）を高々 1 つ持つ（audit-vm-slice-fuel-b2b）。
+    pub(crate) bulk_yield_calls: Vec<BulkYieldCall>,
+
+    /// 経路の条件の表（audit-vm-slice-fuel-b2b、determinism-and-audit の同名の小節。判断役が Q1=B を選んだ
+    /// （PR #606））。静的な束縛を持たない builtin 名の呼び出しで builtin 経路と user 経路の式 frame の判定が
+    /// 違うとき、一方の経路でしか効かない yield 可能点と印は、ここの要素の番号を持つ。要素は固定長で、
+    /// 経路を分ける `JumpIfGlobalDefined` 1 つにつき経路ごとに高々 1 個（表の要素の数 ≤ 2 ×
+    /// `JumpIfGlobalDefined` の数）。その命令は opcode として課金されるので、表は chunk の heap の課金に
+    /// 含めない（§5.1 の式と `HEAP_ACCOUNTING_REVISION` は変えない）。
+    pub(crate) route_conds: Vec<RouteCond>,
+}
+
+/// 経路の条件の表の要素（audit-vm-slice-fuel-b2b）。固定長で、builtin 名は `jump_ip` の
+/// `JumpIfGlobalDefined` の命令から読む（表に文字列を持たない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RouteCond {
+    /// 経路を分ける `JumpIfGlobalDefined` の ip。
+    pub(crate) jump_ip: usize,
+    /// 真なら user 経路（その名前の大域の束縛があるとき）、偽なら builtin 経路（無いとき）に効く。
+    pub(crate) user: bool,
+    /// 外側の条件の番号（入れ子の積。無ければ `None`）。
+    pub(crate) outer: Option<u32>,
+}
+
+/// `bulk_yield_calls` の要素（audit-vm-slice-fuel-b2b）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BulkYieldCall {
+    /// `CallBuiltin` の ip。
+    pub(crate) ip: usize,
+    /// 経路の条件の番号（無ければ条件なしで効く）。
+    pub(crate) cond: Option<u32>,
 }
 
 /// slice fuel の yield 可能点の種類（audit-vm-slice-fuel-a）。
@@ -97,6 +128,8 @@ pub(crate) struct YieldPoint {
     pub(crate) kind: YieldPointKind,
     /// 効く到着（`BlockEnd` の数える到着。ほかの種類は到着を問わない）。
     pub(crate) arrival: YieldArrival,
+    /// 経路の条件の番号（[`Chunk::route_conds`]。無ければ条件なしで効く。audit-vm-slice-fuel-b2b）。
+    pub(crate) cond: Option<u32>,
 }
 
 /// yield 可能点に効く到着（audit-vm-slice-fuel-a の「数える到着」）。
@@ -161,6 +194,7 @@ impl Chunk {
             ip: self.code.len(),
             kind,
             arrival,
+            cond: None,
         }
     }
 
@@ -200,8 +234,50 @@ impl Chunk {
 
     /// `ip` の `CallBuiltin` が chunk 境界を yield 可能点にする bulk builtin の呼び出しか
     /// （audit-vm-slice-fuel-b2a）。
-    pub(crate) fn is_bulk_yield_call(&self, ip: usize) -> bool {
-        self.bulk_yield_calls.binary_search(&ip).is_ok()
+    ///
+    /// 印が経路の条件を持つなら、`global_defined`（名前の大域の束縛の有無）で条件を評価し、成り立つ
+    /// ときだけ真（audit-vm-slice-fuel-b2b）。
+    pub(crate) fn is_bulk_yield_call(
+        &self,
+        ip: usize,
+        global_defined: impl Fn(&str) -> bool,
+    ) -> bool {
+        match self
+            .bulk_yield_calls
+            .binary_search_by_key(&ip, |call| call.ip)
+        {
+            Ok(index) => self.route_cond_holds(self.bulk_yield_calls[index].cond, global_defined),
+            Err(_) => false,
+        }
+    }
+
+    /// 経路の条件 `cond` が成り立つか（audit-vm-slice-fuel-b2b）。外側の条件へたどり、すべての条件の
+    /// 名前ごとに `global_defined`（`JumpIfGlobalDefined` と同じ大域の束縛の有無）を引いて、どれも
+    /// 効く経路と合うときだけ真。条件が無ければ真。表や命令が壊れていれば偽（compiler が作る chunk では
+    /// 起きない）。
+    pub(crate) fn route_cond_holds(
+        &self,
+        mut cond: Option<u32>,
+        global_defined: impl Fn(&str) -> bool,
+    ) -> bool {
+        // 外側の番号は必ず内側より小さい（外側を先に積む）ので、たどる回数は表の長さで有界。
+        while let Some(index) = cond {
+            let Some(entry) = self.route_conds.get(index as usize) else {
+                return false;
+            };
+            let Some(OpCode::JumpIfGlobalDefined(name, _)) = self.code.get(entry.jump_ip) else {
+                return false;
+            };
+            if global_defined(name) != entry.user {
+                return false;
+            }
+            match entry.outer {
+                Some(outer) if outer < index => cond = Some(outer),
+                Some(_) => return false,
+                None => cond = None,
+            }
+        }
+        true
     }
 
     /// heap の課金に含める飛び元の数（`BlockEnd` の数える到着の飛び元の合計）。
@@ -241,6 +317,7 @@ impl Chunk {
             max_locals: 0,
             yield_points: Vec::new(),
             bulk_yield_calls: Vec::new(),
+            route_conds: Vec::new(),
         }
     }
 
