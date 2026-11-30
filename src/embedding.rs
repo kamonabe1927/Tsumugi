@@ -2144,12 +2144,8 @@ impl VmContextState {
         Self {
             compiler: crate::compiler::Compiler::new(),
             // budget は run が request のものへ据え直す（tree の Evaluator::new と同じ bootstrap 値）。
-            vm: {
-                let mut vm = crate::vm::Vm::new_repl();
-                // rollback した実行でも消費した fuel を usage に残す（tree と同じ。VRR-AT-03）。
-                vm.set_repl_rollback_keeps_fuel(true);
-                vm
-            },
+            // rollback した実行でも消費した fuel は usage に残る（tree と同じ。VRR-AT-03）。
+            vm: crate::vm::Vm::new_repl(),
             expanded: std::collections::HashMap::new(),
             module_tokens: Vec::new(),
         }
@@ -6736,6 +6732,43 @@ mod tests {
             matches!(outcome, ExecutionOutcome::RuntimeError { .. }),
             "{outcome:?}"
         );
+    }
+
+    /// RFE-AT-03（vm-parity-repl-error-fuel）: `Engine::run` の VM 経路でも、runtime error で終わった実行の
+    /// 後の committed fuel が 0 でなく tree と同じ値で、次の実行で前の実行の binding が rollback された値で
+    /// 見える（VM の `Vm` から fuel を残す flag を撤去した後も、どの経路も同じ rollback を通る）。
+    #[test]
+    fn rfe_at_03_engine_run_vm_error_keeps_fuel_like_tree() {
+        let sources = [
+            "let n = 10\nlet xs = [1]\n",
+            "let i = 0\nwhile i < 20\n  push(xs, i)\n  i = i + 1\nend\nn = 20\nlet boom = 1 / 0\n",
+            "if n != 10\n  let fail = 1 / 0\nend\nlet probe = n + 1\n",
+        ];
+        let observe = |engine: &Engine| {
+            let mut ctx = ExecutionContext::new(engine);
+            sources
+                .iter()
+                .map(|text| {
+                    let linked = compile_link(engine, "m", text);
+                    let outcome = engine.run(&linked, &mut ctx, standard_request());
+                    let completed = match outcome {
+                        ExecutionOutcome::Completed { .. } => true,
+                        ExecutionOutcome::RuntimeError { .. } => false,
+                        other => panic!("{other:?}"),
+                    };
+                    (completed, ctx.budget_usage().committed.fuel)
+                })
+                .collect::<Vec<_>>()
+        };
+        let tree = observe(&Engine::builder().build().unwrap());
+        let vm = observe(&vm_engine_builder().build().unwrap());
+        assert_eq!(
+            tree.iter().map(|(ok, _)| *ok).collect::<Vec<_>>(),
+            vec![true, false, true],
+            "error の実行の次の実行は rollback された n を読む"
+        );
+        assert_eq!(vm, tree, "実行ごとの結果と committed fuel");
+        assert!(vm[1].1 > 0, "error の実行の消費した fuel が残る: {vm:?}");
     }
 
     /// VRR-AT-05: `VmExperimental` で空でない registry を設定した build は

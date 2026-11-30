@@ -901,7 +901,8 @@ fn repl_cases() -> Vec<Case> {
                 "for x in xs\n  push(xs, x)\nend\nprint(len(xs))\n",
             ],
         ),
-        // compile 時に見つかる error（loop の外の break など）の後も session が続く。
+        // loop の外の break・continue（到達時の runtime error）と、compile 時に見つかる error
+        // （未定義の名前）の後も session が続く。
         case(
             "compile_error_then_continue",
             &[
@@ -911,6 +912,59 @@ fn repl_cases() -> Vec<Case> {
                 "fn f()\n  continue\nend\nprint(a)\n",
                 "print(undefined_name)\n",
                 "print(a + 1)\n",
+            ],
+        ),
+        // vm-parity-repl-error-fuel（RFE-AT-02）: error で終わる入力の形を広げる。どの case も error の
+        // 入力の次に、前の入力の binding を読む入力と fuel を消費する入力を続け、rollback した入力の
+        // 消費した fuel が usage に残ることと、次の入力の fuel の数え直しを同時に見る。
+        // (1) `while` で数十回回した後の未捕捉の `1 / 0`。
+        case(
+            "error_after_while",
+            &[
+                "let total = 0\nlet xs = [1]\n",
+                "let i = 0\nwhile i < 40\n  total = total + i\n  i = i + 1\nend\npush(xs, total)\nlet boom = 1 / 0\n",
+                "print(total)\nprint(xs)\n",
+                "let j = 0\nwhile j < 10\n  j = j + 1\nend\nprint(j)\n",
+            ],
+        ),
+        // (2) ループの中から関数を呼び、その関数の中の未捕捉の error。
+        case(
+            "error_in_function_called_from_loop",
+            &[
+                "let seen = []\nfn check(v)\n  push(seen, v)\n  if v == 3\n    return v / 0\n  end\n  return v\nend\n",
+                "for k in range(0, 6)\n  check(k)\nend\n",
+                "print(seen)\n",
+                "let acc = 0\nfor k in range(0, 3)\n  acc = acc + check(k)\nend\nprint(acc)\nprint(len(seen))\n",
+            ],
+        ),
+        // (3) `try`/`catch` で 1 回捕まえた後の未捕捉の error。
+        case(
+            "uncaught_after_caught",
+            &[
+                "let log = []\nlet n = 1\n",
+                "try\n  push(log, \"in try\")\n  let bad = 1 / 0\ncatch e\n  push(log, e[\"type\"])\nend\nn = 2\nlet again = 1 / 0\n",
+                "print(log)\nprint(n)\n",
+                "try\n  let bad = 1 / 0\ncatch e\n  push(log, \"caught\")\nend\nprint(log)\n",
+            ],
+        ),
+        // (4) builtin の引数の型 error。
+        case(
+            "builtin_type_error",
+            &[
+                "let words = [\"a\", \"bb\"]\nlet d = {\"k\": 1}\n",
+                "push(words, \"ccc\")\nd[\"k\"] = 2\nlet bad = len(1)\n",
+                "print(words)\nprint(d)\n",
+                "let sizes = []\nfor w in words\n  push(sizes, len(w))\nend\nprint(sizes)\n",
+            ],
+        ),
+        // (5) 前の入力の List を `for` で回している本体の中の error。
+        case(
+            "error_in_for_over_previous_list",
+            &[
+                "let items = [3, 2, 1, 0, 5]\nlet out = []\n",
+                "for v in items\n  push(out, 6 / v)\nend\n",
+                "print(out)\nprint(items)\n",
+                "for v in items\n  if v > 0\n    push(out, v * 2)\n  end\nend\nprint(out)\n",
             ],
         ),
     ]
@@ -1879,12 +1933,6 @@ const KNOWN_DIFFS: &[KnownDiff] = &[
         pattern: "matrix/*/for_dict_*",
         description: "for で Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい（単発で 160〜192 bytes、REPL で 208〜288 bytes。live は一致）",
     },
-    KnownDiff {
-        id: "KD-4",
-        axis: Axis::Fuel,
-        pattern: "repl/*",
-        description: "REPL で error で終わった入力の committed.fuel が、VM は 0（run_repl_chunk が入力開始時点へ戻す。compile error は実行しない）、tree は消費した分を残す",
-    },
 ];
 
 /// `diffs` を `known` と突き合わせ、問題（一覧に無い差・差の出ない項目）を返す。
@@ -2023,6 +2071,8 @@ fn vpd_at_02_matrix_matches_known_diffs() {
 }
 
 /// VPD-AT-03・05: REPL 継続のケースを入力ごとに全軸で比べ、差が既知の差分一覧と完全一致する。
+/// RFE-AT-01・02・04（vm-parity-repl-error-fuel）: 一覧に `repl/` の項目は無く、error で終わる入力の
+/// case を足しても差は出ない（この file の `cli/` の case も一覧に項目を足さずに緑）。
 #[test]
 fn vpd_at_03_repl_continuation_matches_known_diffs() {
     let cases = repl_cases();
@@ -2038,6 +2088,20 @@ fn vpd_at_03_repl_continuation_matches_known_diffs() {
             .iter()
             .any(|c| c.name == "repl/rewrite_previous_bindings")
     );
+    // RFE-AT-01（vm-parity-repl-error-fuel）: REPL の error の入力の fuel の差（旧 KD-4）は一覧に無く、
+    // error で終わった入力の committed fuel も tree と一致する。
+    assert!(KNOWN_DIFFS.iter().all(|k| k.id != "KD-4"));
+    assert!(KNOWN_DIFFS.iter().all(|k| !k.pattern.starts_with("repl/")));
+    // RFE-AT-02: error で終わる入力の形を広げた (1)〜(5) の case も、項目を足さずに全軸で一致する。
+    for name in [
+        "repl/error_after_while",
+        "repl/error_in_function_called_from_loop",
+        "repl/uncaught_after_caught",
+        "repl/builtin_type_error",
+        "repl/error_in_for_over_previous_list",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
     assert_gate("repl/", repl_cases);
 }
 
