@@ -1866,26 +1866,12 @@ impl KnownDiff {
 
 /// 今ある tree と VM の差（vm-parity-diff-a の実装 PR で test を流して作った）。
 /// 差を直すスライスは、同じ PR でその項目を消す。0 件になったらフェーズの終わり（手順書 §6.7）。
-const KNOWN_DIFFS: &[KnownDiff] = &[
-    KnownDiff {
-        id: "KD-2",
-        axis: Axis::Heap,
-        pattern: "matrix/*/for_list_*",
-        description: "for で List を反復すると、基準との peak_heap_bytes の差が tree の方が大きい（単発で 160〜192 bytes、REPL で 208〜288 bytes。live は一致）",
-    },
-    KnownDiff {
-        id: "KD-3",
-        axis: Axis::Heap,
-        pattern: "matrix/*/for_dict_*",
-        description: "for で Dict を反復すると、基準との peak_heap_bytes の差が tree の方が大きい（単発で 160〜192 bytes、REPL で 208〜288 bytes。live は一致）",
-    },
-    KnownDiff {
-        id: "KD-4",
-        axis: Axis::Fuel,
-        pattern: "repl/*",
-        description: "REPL で error で終わった入力の committed.fuel が、VM は 0（run_repl_chunk が入力開始時点へ戻す。compile error は実行しない）、tree は消費した分を残す",
-    },
-];
+const KNOWN_DIFFS: &[KnownDiff] = &[KnownDiff {
+    id: "KD-4",
+    axis: Axis::Fuel,
+    pattern: "repl/*",
+    description: "REPL で error で終わった入力の committed.fuel が、VM は 0（run_repl_chunk が入力開始時点へ戻す。compile error は実行しない）、tree は消費した分を残す",
+}];
 
 /// `diffs` を `known` と突き合わせ、問題（一覧に無い差・差の出ない項目）を返す。
 /// `scope` は今回流したケースの名前の接頭辞で、その範囲の項目だけを「差の出ない項目」の対象にする。

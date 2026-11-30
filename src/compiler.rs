@@ -45,6 +45,9 @@ struct LoopState {
     /// ループ内で現在アクティブな try ブロックの深さ
     /// break/continue 時にこの数だけ TeardownTry を発行する
     try_depth: usize,
+    /// ループ開始時に開いていた block の scope の heap 課金の frame の数（vm-parity-for-iter-peak-heap）。
+    /// break/continue 時に、これより内側の frame を `HeapFrameExit` で閉じる。
+    heap_frames: usize,
     /// ループ文の行。while の continue が発行する back-edge `Loop` に付ける。fuel 上限に
     /// 達したときの行を tree（ループ文の行で課金する）と揃えるため（execution-control §14 F-1）。
     line: usize,
@@ -76,6 +79,10 @@ pub struct Compiler {
     /// この関数本体で開いている `try` の数。ループの外の `break` / `continue` が
     /// 同じ関数本体の handler を外すために使う（ループの中は `LoopState.try_depth`）。
     try_depth: usize,
+    /// この関数本体で開いている block の scope の heap 課金の frame の数（vm-parity-for-iter-peak-heap）。
+    /// tree が scope を作る frame（`if` の分岐・`while` と `for` の反復・`try` と `catch` の本体）だけを
+    /// 数える（`for` の隠しローカルの scope は数えない）。0 なら関数の本体の直下かトップレベル。
+    heap_frames: usize,
     /// この関数がキャプチャする upvalue のリスト
     upvalues: Vec<Upvalue>,
     /// 親コンパイラのローカル変数（クロージャ用）
@@ -126,6 +133,7 @@ impl Compiler {
             scope_depth: 0,
             loops: Vec::new(),
             try_depth: 0,
+            heap_frames: 0,
             upvalues: Vec::new(),
             enclosing_locals: None,
             enclosing_upvalues: None,
@@ -143,6 +151,7 @@ impl Compiler {
             scope_depth: 0,
             loops: Vec::new(),
             try_depth: 0,
+            heap_frames: 0,
             upvalues: Vec::new(),
             enclosing_locals: Some(enclosing_locals),
             enclosing_upvalues: Some(enclosing_upvalues),
@@ -510,12 +519,14 @@ impl Compiler {
 
         // try ブロック
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let try_start = self.chunk.len();
         for stmt in try_body {
             self.compile_stmt(stmt)?;
         }
         // try の本体の末尾（audit-vm-slice-fuel-a。例外で途中から抜けた経路では通らない）。
         self.mark_block_end(try_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // try 正常完了: ハンドラを解除して catch をスキップ
@@ -537,6 +548,9 @@ impl Compiler {
 
         // catch ブロック: エラーメッセージがスタックトップに積まれた状態で開始
         self.begin_scope();
+        // catch の本体の frame（continuation frame の slot 1）と error の変数の binding は、例外の配送が
+        // tree と同じ行（error の行）で課金して開く（vm-parity-for-iter-peak-heap）。
+        self.heap_frames += 1;
         // エラーメッセージをローカル変数として登録
         self.add_local(var.to_string());
         for stmt in catch_body {
@@ -544,6 +558,7 @@ impl Compiler {
         }
         // catch の本体の末尾（audit-vm-slice-fuel-a）。本体が空なら例外の配送で直接着く。
         self.mark_block_end(catch_start, true, true)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // catch 後への合流点
@@ -567,42 +582,37 @@ impl Compiler {
 
         // then ブロック
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let then_start = self.chunk.len();
         for stmt in then_body {
             self.compile_stmt(stmt)?;
         }
         // then の本体の末尾（audit-vm-slice-fuel-a）。この if 自身の `JumpIfFalse` は本体の範囲の外。
         self.mark_block_end(then_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
-        // then の末尾で else の後ろへジャンプ（else がある場合のみ）
-        if !else_body.is_empty() {
+        // then の末尾で else の後ろへジャンプする。else の無い if も、偽の経路で空の else の frame を
+        // 開いて閉じる（tree は空の else の continuation frame を課金して戻す。vm-parity-for-iter-peak-heap）。
+        {
             let jump_over_else = self.chunk.emit_jump(OpCode::Jump(0), line);
             self.patch_jump(jump_to_else)?;
 
             // else ブロック（elif は Parser が再帰的に If ノードに変換済み）
             self.begin_scope();
+            self.enter_heap_frame(0, line);
             let else_start = self.chunk.len();
             for stmt in else_body {
                 self.compile_stmt(stmt)?;
             }
-            // else の本体の末尾（audit-vm-slice-fuel-a）。
+            // else の本体の末尾（audit-vm-slice-fuel-a）。else の無い if の空の else の末尾（tree は
+            // 偽の経路で空の else の frame を積む）も同じで、then の経路は前の `Jump` で飛び越すので、
+            // 偽の経路で `HeapFrameEnter` から順に進んで来たときだけ効く。
             self.mark_block_end(else_start, true, false)?;
+            self.exit_heap_frame(line);
             self.end_scope(line);
 
             self.patch_jump(jump_over_else)?;
-        } else {
-            self.patch_jump(jump_to_else)?;
-            // else の無い if の空の else の末尾（tree は偽の経路で空の else の frame を積む。
-            // audit-vm-slice-fuel-a）。この if の `JumpIfFalse` で飛んで来たときだけ効く。
-            self.mark_yield_point_with(
-                YieldPointKind::BlockEnd,
-                YieldArrival::Counted {
-                    fallthrough: false,
-                    sources: vec![jump_to_else],
-                    exception: false,
-                },
-            )?;
         }
 
         Ok(())
@@ -625,6 +635,7 @@ impl Compiler {
             locals_count: self.locals.len(),
             continue_resolved: true,
             try_depth: 0,
+            heap_frames: self.heap_frames,
             line,
         });
 
@@ -637,6 +648,7 @@ impl Compiler {
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
+        self.enter_heap_frame(0, line);
         let body_start = self.chunk.len();
         for stmt in body {
             self.compile_stmt(stmt)?;
@@ -644,6 +656,7 @@ impl Compiler {
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
         self.mark_block_end(body_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // ループ先頭に戻る
@@ -688,6 +701,7 @@ impl Compiler {
 
         // ループ変数をnullで初期化
         self.chunk.emit_constant(Value::Null, line);
+        let var_slot = self.locals.len();
         self.add_local(var.to_string());
 
         // ループ先頭。最初の反復へ入る前（tree の for の frame の最初の周）も yield 可能点で、
@@ -710,6 +724,7 @@ impl Compiler {
             locals_count: self.locals.len(),
             continue_resolved: false,
             try_depth: 0,
+            heap_frames: self.heap_frames,
             line,
         });
 
@@ -730,6 +745,10 @@ impl Compiler {
         self.chunk.emit(OpCode::Pop, line);
         self.chunk.emit(OpCode::GetLocal(index_slot), line);
         self.chunk.emit(OpCode::IndexLocal(collection_slot), line);
+        // 反復の frame（tree の `begin_for_iteration`: continuation frame の slot 1 → ループ変数の
+        // binding）。外側の隠しローカルの scope は frame に数えない（vm-parity-for-iter-peak-heap）。
+        self.enter_heap_frame(1, line);
+        self.chunk.emit(OpCode::HeapBinding(var_slot), line);
 
         // ループ本体（ブロックスコープあり）
         self.begin_scope();
@@ -740,6 +759,7 @@ impl Compiler {
         // 1 反復の本体の末尾（tree の本体の block を畳む前の周。audit-vm-slice-fuel-a）。このループの
         // `continue`・`break` の飛び先では効かない。
         self.mark_block_end(body_start, true, false)?;
+        self.exit_heap_frame(line);
         self.end_scope(line);
 
         // continue の飛び先 = インクリメント処理の先頭
@@ -791,6 +811,12 @@ impl Compiler {
             self.chunk.emit(OpCode::TeardownTry, line);
         }
 
+        // ループの中で開いた block の scope の frame を閉じる（vm-parity-for-iter-peak-heap）
+        let frames_to_exit = self.heap_frames - loop_state.heap_frames;
+        if frames_to_exit > 0 {
+            self.chunk.emit(OpCode::HeapFrameExit(frames_to_exit), line);
+        }
+
         // ループ内で宣言されたローカル変数をクリーンアップ
         let locals_to_pop = self.locals.len() - loop_state.locals_count;
         if locals_to_pop > 0 {
@@ -827,6 +853,12 @@ impl Compiler {
         let try_depth = loop_state.try_depth;
         for _ in 0..try_depth {
             self.chunk.emit(OpCode::TeardownTry, line);
+        }
+
+        // ループの中で開いた block の scope の frame を閉じる（vm-parity-for-iter-peak-heap）
+        let frames_to_exit = self.heap_frames - loop_state.heap_frames;
+        if frames_to_exit > 0 {
+            self.chunk.emit(OpCode::HeapFrameExit(frames_to_exit), line);
         }
 
         // ループ内で宣言されたローカル変数をクリーンアップ
@@ -1572,6 +1604,23 @@ impl Compiler {
         if is_script_top_level {
             self.chunk.emit(OpCode::RegisterGlobal(name, slot), line);
         }
+        // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
+        // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
+        if self.heap_frames > 0 {
+            self.chunk.emit(OpCode::HeapBinding(slot), line);
+        }
+    }
+
+    /// tree が scope を作る frame を開く（`HeapFrameEnter`。vm-parity-for-iter-peak-heap）。
+    fn enter_heap_frame(&mut self, slots: usize, line: usize) {
+        self.chunk.emit(OpCode::HeapFrameEnter(slots), line);
+        self.heap_frames += 1;
+    }
+
+    /// 最も内側の frame を閉じる（`HeapFrameExit(1)`）。
+    fn exit_heap_frame(&mut self, line: usize) {
+        self.chunk.emit(OpCode::HeapFrameExit(1), line);
+        self.heap_frames -= 1;
     }
 
     fn add_local(&mut self, name: String) {
