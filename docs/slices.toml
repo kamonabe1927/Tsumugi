@@ -952,7 +952,7 @@ order      = 77
 #   見積もり: src/ 約 30〜200 行（for の反復の heap の課金。tree・VM のどちらを動かすかで変わる）、触る仕組み 1（for の反復の heap 会計）、
 #   受入基準 3 前後。どちらの backend に揃えるか（§2.1 の tree が規範・§15.5 の heap の比べ方）は設計 PR で決める（spec に無ければ判断の候補）。
 #   §6.7 のフェーズのスライス。設計 PR で ready（原因は for の反復列ではなく、tree だけが課金する scope の frame の continuation frame と
-#   block の中の binding の cell。VM を tree に揃える。判断の候補 Q1〜Q3 は spec の小節）。
+#   block の中の binding の cell。VM を tree に揃える。判断役が Q1=A・Q2=A・Q3=A を選んだ（PR #596）。決定記録は spec の小節）。
 #   order: §10 の差し込み方で 32。「すべての ready（75・76）より後」と「優先順の低い P の項目・どの P にも結びつかない todo の最小
 #   （fix-closure-capture-chain-stack の 32）より前」が両立しないので後者を優先した。31 以下に空きが無いので、この PR の中で
 #   32〜55 の todo・blocked を、done の order を変えず todo・blocked どうしの相対順を保つよう 2 つ後ろの todo・blocked の値へ、
@@ -967,6 +967,22 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-for-i
 acceptance = ["FIH-AT-01..05"]
 design_pr  = 596
 order      = 32
+
+# vm-parity-for-iter-peak-heap の設計 PR #596 の判断 Q2=A（判断役が選択（PR #596））で足したスライス。
+#   VM は、関数の引数・関数の本体の直下の let・トップレベルの binding・REPL と ExecutionContext に残る binding を heap に課金しない
+#   （tree は Env::set の cell で 32 を課金する。execution-control §5.1 の Value slot / captured cell）。block に閉じる binding は
+#   vm-parity-for-iter-peak-heap が揃える。寿命が scope の外に及ぶので、呼び出しと return・REPL の commit / rollback・context の baseline（§5.2）を触る。
+#   既知の差分一覧には項目が無い（matrix の基準のケースと打ち消し合うため）ので、このスライスの設計 PR で差を出すケースを足す。
+#   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は vm-parity-for-iter-peak-heap より後で、空いている 78。
+#   既存のスライスの order は変えない。
+[[slice]]
+id         = "vm-parity-binding-slot-heap"
+title      = "VM も関数の引数・関数の本体の直下・トップレベル・REPL と context に残る binding を tree と同じく heap に課金し、tree との peak の差をなくす"
+status     = "todo"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+depends_on = ["vm-parity-for-iter-peak-heap"]
+order      = 78
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
 #   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
