@@ -9509,6 +9509,66 @@ let y = 2
         );
     }
 
+    /// RFE-AT-03（vm-parity-repl-error-fuel）: audit-vm-triple-c の監査の失敗の test
+    /// （`avt_at_13_mid_run_failure_rolls_back_like_tree`）と同じ組み立てで、yield の配送で sink が失敗し
+    /// `abort_suspended_repl_chunk` で畳んだ実行の後も、context の committed fuel が 0 でなく tree と同じ値
+    /// （畳む時に fuel を戻さない）。次の実行では畳んだ実行の binding は見えない。
+    #[test]
+    fn rfe_at_03_audit_failure_abort_keeps_fuel_like_tree() {
+        let source = input(
+            "let a = 1\nwrite_file(\"@data/a.txt\", \"x\")\nlet b = 2\n",
+            Grant::ReadWrite,
+        );
+        let yielded_at = |backend: Backend| {
+            let mut side = side_full(backend, None, None, Some(TINY_LIMIT));
+            let (envs, _) = run(&mut side, &source, 700, &Arc::new(FakeClock::new()));
+            envs.iter()
+                .position(|e| matches!(e.event, AuditEvent::Yielded { .. }))
+                .expect("Yielded")
+        };
+        let plan = |backend: Backend| {
+            let mut plan = vec![ScriptedResponse::AckCorrect; yielded_at(backend)];
+            plan.push(ScriptedResponse::Fail);
+            plan
+        };
+        let mut tree = side_full(
+            Backend::TreeWalk,
+            Some(plan(Backend::TreeWalk)),
+            None,
+            Some(TINY_LIMIT),
+        );
+        let mut vm = side_full(
+            Backend::VmExperimental,
+            Some(plan(Backend::VmExperimental)),
+            None,
+            Some(TINY_LIMIT),
+        );
+        let (_, out) = assert_parity_on("rfe-abort", &mut tree, &mut vm, &source, 1311);
+        assert!(
+            matches!(
+                out,
+                AuditedOutcome::AuditFailed {
+                    failure: AuditFailure::Sink,
+                    ..
+                }
+            ),
+            "rfe-abort: {out:?}"
+        );
+        let tree_fuel = tree.ctx.budget_usage().committed.fuel;
+        let vm_fuel = vm.ctx.budget_usage().committed.fuel;
+        assert!(vm_fuel > 0, "畳んだ実行の消費した fuel が残る");
+        assert_eq!(vm_fuel, tree_fuel, "畳んだ実行の後の committed fuel");
+        let probe = input("let c = a\n", Grant::None);
+        let (_, probe_out) = assert_parity_on("rfe-abort-probe", &mut tree, &mut vm, &probe, 1312);
+        assert!(
+            matches!(
+                probe_out.outcome(),
+                Some(ExecutionOutcome::RuntimeError { .. })
+            ),
+            "畳んだ実行の a は残らない: {probe_out:?}"
+        );
+    }
+
     /// `Yielded(AuditBackpressure)` の数（対の `Resumed` が同じ poll_index で続くことも確かめる）。
     fn backpressure_pairs(envs: &[AuditEnvelope]) -> usize {
         use crate::audit::AuditYieldReason;
