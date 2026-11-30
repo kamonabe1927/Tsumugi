@@ -923,12 +923,13 @@ issues     = [563, 565]
 [[slice]]
 id         = "audit-vm-slice-fuel-b1"
 title      = "VM の map・filter・each の callback を明示の状態で回し、callback の段の間と本体の中を slice fuel の yield 可能点にして Yielded/Resumed(SliceFuelExhausted) を tree と同じ位置に出す"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b1 実装スライス（VM の `map`・`filter`・`each` の callback を明示の状態で回し、slice fuel の yield 可能点にする）" }
 acceptance = ["VSB1-AT-01..05"]
 design_pr  = 593
+impl_pr    = 597
 depends_on = ["audit-vm-slice-fuel-a"]
 order      = 76
 
