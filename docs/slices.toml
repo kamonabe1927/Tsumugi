@@ -915,14 +915,35 @@ issues     = [563, 565]
 #   識別子 callee の静的な束縛で決めるので、builtin 名を global のユーザー関数で上書きした呼び出しでは式の入口・operand の
 #   yield 可能点が tree とずれうる。b は ConfigError::AuditSliceFuelWithExperimentalBackend を外す前にこの差を解消し、
 #   上書きのケースを差分テストに足す（spec「audit-vm-slice-fuel のスライス分割」の追記、a の小節の決定記録）。
+# 設計 PR（main 5026a38）で audit-vm-slice-fuel-b を b1・b2 に分けた（spec「audit-vm-slice-fuel-b のスライス分割」小節に理由。
+#   判断の候補 Q1（分けるか）・Q2（callback の明示の状態をどの実行で使うか）は推奨案 A で書いた）。元の id は置き換えて残さない。§6.7 のフェーズのスライス。
+# b1: VM の map・filter・each を Rust の再帰（run_frames(target_depth)）をやめて明示の状態で回し、tree の step_callback_call の段の間と
+#   callback 本体の中を slice fuel の yield 可能点にする。公開の build の拒否は残す。見積もり src/ 約 180〜340 行、tests 約 350〜550 行、
+#   受入基準 5（VSB1-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。order は元の b の 76。
 [[slice]]
-id         = "audit-vm-slice-fuel-b"
-title      = "VM の map・filter・each の callback と join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、builtin 名を上書きした呼び出しの式の yield 可能点の差を解消してから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
+id         = "audit-vm-slice-fuel-b1"
+title      = "VM の map・filter・each の callback を明示の状態で回し、callback の段の間と本体の中を slice fuel の yield 可能点にして Yielded/Resumed(SliceFuelExhausted) を tree と同じ位置に出す"
+status     = "ready"
+parent     = "VM parity"
+spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b1 実装スライス（VM の `map`・`filter`・`each` の callback を明示の状態で回し、slice fuel の yield 可能点にする）" }
+acceptance = ["VSB1-AT-01..05"]
+design_pr  = 0
+depends_on = ["audit-vm-slice-fuel-a"]
+order      = 76
+
+# b2: join・contains・sort の chunk 境界の yield 可能点、builtin 名を global のユーザー関数で上書きした呼び出しの式の yield 可能点の差の解消
+#   （a の実装 PR #577 の判断 Q1=A で b に足したもの）、callback の中の queue の前進（audit-vm-block-end-boundary の決定記録 Q1=A（PR #592）が
+#   b へ送ったもの）、ConfigError::AuditSliceFuelWithExperimentalBackend の撤去と tests/vm_parity.rs の Axis::Audit の slice fuel のケース。
+#   b1 と audit-vm-block-end-boundary の done の後に設計し、受入基準を採番する。order は空いている 77。
+[[slice]]
+id         = "audit-vm-slice-fuel-b2"
+title      = "VM の join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、builtin 名を上書きした呼び出しの式の yield 可能点の差と callback の中の queue の前進を tree に合わせてから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
 status     = "todo"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
-depends_on = ["audit-vm-slice-fuel-a"]
-order      = 76
+depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
+order      = 77
 
 # loop:drift #570 の D-155 の修正で登録（kamonabe の決定、回答箱 #492 の要確認 3 への回答 A:
 #   https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7247382754 ）。§12.3 の流入の弁の例外（kamonabe が回答箱で求めた fix。§8）。
