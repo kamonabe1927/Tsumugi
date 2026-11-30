@@ -916,7 +916,7 @@ issues     = [563, 565]
 #   yield 可能点が tree とずれうる。b は ConfigError::AuditSliceFuelWithExperimentalBackend を外す前にこの差を解消し、
 #   上書きのケースを差分テストに足す（spec「audit-vm-slice-fuel のスライス分割」の追記、a の小節の決定記録）。
 # 設計 PR #593（main 5026a38）で audit-vm-slice-fuel-b を b1・b2 に分けた（spec「audit-vm-slice-fuel-b のスライス分割」小節に理由。
-#   判断の候補 Q1（分けるか）・Q2（callback の明示の状態をどの実行で使うか）は推奨案 A で書いた）。元の id は置き換えて残さない。§6.7 のフェーズのスライス。
+#   判断の候補 Q1（分けるか）・Q2（callback の明示の状態をどの実行で使うか）は判断役が Q1=A・Q2=A を選んだ（PR #593）。決定記録は spec の b1 の小節）。元の id は置き換えて残さない。§6.7 のフェーズのスライス。
 # b1: VM の map・filter・each を Rust の再帰（run_frames(target_depth)）をやめて明示の状態で回し、tree の step_callback_call の段の間と
 #   callback 本体の中を slice fuel の yield 可能点にする。公開の build の拒否は残す。見積もり src/ 約 180〜340 行、tests 約 350〜550 行、
 #   受入基準 5（VSB1-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。order は元の b の 76。
