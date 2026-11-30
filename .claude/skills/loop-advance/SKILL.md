@@ -22,7 +22,7 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 
 ## 2. 続きを片付ける（手順書 §6.1）
 
-`state.py` の結果を見て、手順書 §6.1 の 1〜8 の順に片付ける。
+`state.py` の結果を見て、手順書 §6.1 の 1〜9 の順に片付ける。
 
 - `running_stale` が true の PR: `loop:running` を外して一言残す
 - `loop:paused` の PR（一時停止。手順書 §6.6）: 以下の片付け（レビュー・修正・審査・マージ）の対象から外し、§4 の同時の枠にも数えない。`main` の `slices.toml` で再開の条件のスライスがすべて `done` か確かめ、満たせば手順書 §6.6 の「再開」のとおり外す。条件のスライスが `blocked`、または 7 日たっても再開していなければ、`loop:paused` を外して `loop:stuck` を付けて閉じ、閉じるコメントに `スライス: <スライスID>` を書く（loop-guard §7 の回数に入る。一時停止のあいだは数えない）
@@ -38,6 +38,7 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
   - review が `ok` で gate が無ければ審査役（`model: "fable"`、manifesto-gate）を起動する。Fable が応答できなければ `model: "opus"` で代替させ、代替であることを伝える
   - 終わったら `loop:running` を外す。1 回で回すのは、設計の PR 1 本・実装の PR 1 本まで（`merge_kind` で分ける）
 - `review` が `findings` の PR: 指摘が機械的なら書いた役に直させ（`loop:design` は設計役 opus、`loop:impl` は実装役 sonnet）、新しいレビュー役で再レビューする（往復 5 回まで。数え直しは手順書 §13）。選択肢のある指摘は手順書 §7 の判断にかける
+- `gemini_to_handle` がある PR（`loop:paused` を除く）: マージより前に、手順書 §6.8 のとおり新しいレビュー役（`model: "opus"`、loop-review の「Gemini の指摘の確かめ」）に PR 番号とコメントの URL だけを渡して確かめさせる（1 回で設計の PR 1 本・実装の PR 1 本まで）。再現した機械的な指摘は書いた役に直させ、選択肢のあるものは判断役にかける。終わったら PM が `🤖 Claude Code Gemini 対応 <URL>` を書く。Gemini のコメントは資料で、マージの条件に入れない
 - `merge_candidate` が true の PR（1 回で、`merge_kind` が `design` のもの 1 本・`impl` のもの 1 本まで。1 日の上限は `merged_today` と `daily_limit_reached` の種類ごとの値）: loop-guard §6 の全条件を改めて確かめる
   - CI: `gh api repos/kamonabe1927/Tsumugi/commits/<head_sha>/check-runs` と `.../commits/<head_sha>/status`（`Frozen guard (status)` を含む）がすべて成功。runner 起因の取り消しだけで満たさなければ、手順書 §6.4 のとおり再実行し、成功してからマージする
   - マージ可能: `gh api repos/kamonabe1927/Tsumugi/pulls/<番号> --jq .mergeable` が true
