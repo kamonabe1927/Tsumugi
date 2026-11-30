@@ -937,12 +937,18 @@ order      = 76
 #   （a の実装 PR #577 の判断 Q1=A で b に足したもの）、callback の中の queue の前進（audit-vm-block-end-boundary の決定記録 Q1=A（PR #592）が
 #   b へ送ったもの）、ConfigError::AuditSliceFuelWithExperimentalBackend の撤去と tests/vm_parity.rs の Axis::Audit の slice fuel のケース。
 #   b1 と audit-vm-block-end-boundary の done の後に設計し、受入基準を採番する。order は空いている 77。
+# 設計 PR（main 15463ca、todo → ready）: 前提の b1（PR #597）と audit-vm-block-end-boundary（PR #594）が done。分けずに 1 本
+#   （判断の候補 Q1 の推奨案 A。(7) は試作で 1 か所の条件、(4) は共有の bulk_step の Continue の後の判定、(5) は経路の条件を持つ
+#   side table の要素、(6) は variant と判定の削除と tests/vm_parity.rs のケース）。見積もり src/ 約 190〜400 行、tests 約 400〜650 行、
+#   受入基準 5（VSB2-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。判断の候補 Q1〜Q4 は spec の小節と PR に書いた。
 [[slice]]
 id         = "audit-vm-slice-fuel-b2"
 title      = "VM の join・contains・sort の chunk 境界を slice fuel の yield 可能点にし、builtin 名を上書きした呼び出しの式の yield 可能点の差と callback の中の queue の前進を tree に合わせてから ConfigError::AuditSliceFuelWithExperimentalBackend を撤去する"
-status     = "todo"
+status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-vm-slice-fuel-b2 実装スライス（VM の `join`・`contains`・`sort` の chunk 境界と builtin 名を上書きした呼び出しの yield 可能点、callback の中の queue の前進を tree に合わせ、`ConfigError::AuditSliceFuelWithExperimentalBackend` を撤去する）" }
+acceptance = ["VSB2-AT-01..05"]
 depends_on = ["audit-vm-slice-fuel-b1", "audit-vm-block-end-boundary"]
 order      = 77
 
