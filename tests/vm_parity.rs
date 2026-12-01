@@ -2432,7 +2432,7 @@ fn fih_at_01_02_scope_heap_ops_in_matrix() {
     assert_gate("matrix/", matrix_cases);
 }
 
-/// BSH-AT-01・02（vm-parity-binding-slot-heap）: トップレベル・関数の呼び出し（名前付き・lambda・再帰・
+/// BSH-AT-01・BSH-AT-02（vm-parity-binding-slot-heap）: トップレベル・関数の呼び出し（名前付き・lambda・再帰・
 /// callback・self-binding と同じ名前の引数）・再宣言の binding の cell の課金と、closure の捕捉・例外の
 /// unwind・`return` で戻す経路で、基準との heap の差を含む全軸が tree と一致する（`KNOWN_DIFFS` は 0 件のまま）。
 #[test]
@@ -2460,7 +2460,8 @@ fn bsh_at_01_02_binding_cells_match() {
 
 /// BSH-AT-03（vm-parity-binding-slot-heap）: REPL と `ExecutionContext` で、トップレベルの `let`・`fn` の定義、
 /// 前の入力の binding の再宣言、同じ入力の中での 2 回以上の再宣言（前の入力にその binding がある場合と無い場合）、
-/// 前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む）、次の入力での読み出しを流し、
+/// 前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む。前の入力のトップレベルの binding を
+/// closure で捕捉して cell へ昇格させてから error で終わる入力を含む）、次の入力での読み出しを流し、
 /// 入力ごとの値・出力・error・fuel・budget の各カウンタと、`live_heap_bytes` の基準との差が tree と一致する。
 ///
 /// 基準は、再宣言を同じ長さの別の名前の宣言に替えた列（AST と chunk の大きさを打ち消す）。peak（と per-input の
@@ -2476,6 +2477,8 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
         "let k = 1\nlet a = 6\nlet z = 1 / 0\n",
         "print(a)\nprint(c)\n",
         "let a = 7\nprint(g(a))\n",
+        "let w = fn()\n  return a\nend\nlet z = 1 / 0\n",
+        "let y = a\nprint(y)\n",
     ];
     let baseline = [
         "let a = 1\nfn g(p)\n  let q = p\n  return q\nend\n",
@@ -2486,6 +2489,8 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
         "let k = 1\nlet m = 6\nlet z = 1 / 0\n",
         "print(a)\nprint(c)\n",
         "let n = 7\nprint(g(a))\n",
+        "let w = fn()\n  return 1\nend\nlet z = 1 / 0\n",
+        "let y = a\nprint(y)\n",
     ];
     let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
     let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
@@ -2516,10 +2521,141 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
         });
         assert!(problems.is_empty(), "{mode:?}: {problems:#?}");
         let (tree_live, vm_live) = live;
-        assert_eq!(tree_live.len(), 8, "{mode:?}");
-        assert_eq!(tree_live, vm_live, "{mode:?}: 入力ごとの live の基準との差");
+        assert_eq!(tree_live.len(), 10, "{mode:?}");
+        // 9 番目（index 8）の error の入力は、終わった時点でその入力の code artifact（tree の AST・VM の chunk）が
+        // まだ live に残り、`return a` と `return 1` の大きさの差が engine ごとに違う（§15.5 の engine 固有の値。
+        // 次の入力の開始で戻る）ので比べない。捕捉で昇格した前の入力の binding の 32 が rollback で持ち越される
+        // ことは、次の入力（index 9）の live で確かめる。
+        let skip_artifact = |live: &[i128]| {
+            live.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 8)
+                .map(|(_, d)| *d)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            skip_artifact(&tree_live),
+            skip_artifact(&vm_live),
+            "{mode:?}: 入力ごとの live の基準との差"
+        );
+        assert_eq!(tree_live[9], tree_live[7], "{mode:?}");
         // 再宣言で置き換えた前の入力の binding は commit で戻る（基準は binding が 1 つ多い）。
         assert_eq!(tree_live[1], -32, "{mode:?}");
+    }
+}
+
+/// BSH-AT-03（vm-parity-binding-slot-heap）: REPL で、前の入力のトップレベルの binding を closure で捕捉して cell へ
+/// 昇格させた入力が heap の上限で失敗して rollback したとき、上限の近くでも、その binding の 32 が次の入力へ
+/// 正しく持ち越される（PR #613 の Gemini 対応 G1・G2）。
+///
+/// 入力の列は「`let x = 1`」「x を捕捉する lambda の後に `let` を 60 個（上限で失敗する）」「`let y = x`」。基準は
+/// lambda が x を捕捉しない同じ長さの列。engine ごとに上限を 1 ずつ動かし、入力 1・3 が完了して入力 2 が
+/// `HeapLimit` で失敗するどの上限でも、入力 3 の後の `live_heap_bytes` が基準と等しいことを確かめる（tree は cell を
+/// drop した後に binding を戻すので常に等しい）。上限は engine ごとに、入力 1 だけの列が完了する最小の上限から、
+/// 列全体が完了する最小の上限までを動かす（code artifact の大きさが engine で違うため、絶対値は揃えない）。
+#[test]
+fn bsh_at_03_repl_capture_rollback_near_heap_limit() {
+    type ReplRun = fn(&[String], u64) -> Vec<(Result<(), TsumugiError>, u64)>;
+    fn limited(heap: u64) -> BudgetConfig {
+        let mut config = config();
+        config.max_live_heap_bytes = heap;
+        config
+    }
+    fn tree_repl(inputs: &[String], heap: u64) -> Vec<(Result<(), TsumugiError>, u64)> {
+        let mut evaluator = Evaluator::with_budget(limited(heap));
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                evaluator.rearm_budget_for_repl(
+                    limited(heap),
+                    Arc::new(tsumugi::SystemMonotonicClock::new()),
+                    tsumugi::CancellationToken::new(),
+                );
+                let result = evaluator.run_repl_submission(&program, source.len() as u64);
+                (result, evaluator.budget_usage().live_heap_bytes)
+            })
+            .collect()
+    }
+    fn vm_repl(inputs: &[String], heap: u64) -> Vec<(Result<(), TsumugiError>, u64)> {
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(limited(heap));
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                vm.begin_repl_submission(limited(heap));
+                let result = vm
+                    .charge_link_graph(source.len() as u64, &[])
+                    .map(|_| ())
+                    .and_then(|()| {
+                        let checkpoint = compiler.clone();
+                        let result = compiler
+                            .compile_repl_line(&program)
+                            .and_then(|chunk| vm.run_repl_chunk(chunk));
+                        if result.is_err() {
+                            compiler = checkpoint;
+                        }
+                        result
+                    });
+                (result, vm.budget_usage().live_heap_bytes)
+            })
+            .collect()
+    }
+    fn min_ok(run: ReplRun, inputs: &[String]) -> u64 {
+        let all_ok = |heap| run(inputs, heap).iter().all(|(r, _)| r.is_ok());
+        let (mut lo, mut hi) = (0u64, 1_000_000u64);
+        assert!(all_ok(hi));
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if all_ok(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+    let lets: String = (0..60).map(|i| format!("let v{i} = {i}\n")).collect();
+    let capture = vec![
+        "let x = 1\n".to_string(),
+        format!("let f = fn()\n  return x\nend\n{lets}"),
+        "let y = x\n".to_string(),
+    ];
+    let baseline = vec![
+        "let x = 1\n".to_string(),
+        format!("let f = fn()\n  return 1\nend\n{lets}"),
+        "let y = x\n".to_string(),
+    ];
+    for (engine, run) in [("tree", tree_repl as ReplRun), ("vm", vm_repl as ReplRun)] {
+        let (capture, baseline) = (capture.clone(), baseline.clone());
+        let (checked, mismatches) = with_stack(move || {
+            let lo = min_ok(run, &capture[..1]).max(min_ok(run, &baseline[..1]));
+            let hi = min_ok(run, &capture).min(min_ok(run, &baseline));
+            let shape = |steps: &[(Result<(), TsumugiError>, u64)]| {
+                steps[0].0.is_ok()
+                    && steps[1].0.as_ref().err().and_then(|e| e.kind())
+                        == Some(tsumugi::error::ErrorKind::HeapLimit)
+                    && steps[2].0.is_ok()
+            };
+            let (mut checked, mut mismatches) = (0usize, Vec::new());
+            for heap in lo..hi {
+                let (c, b) = (run(&capture, heap), run(&baseline, heap));
+                if !(shape(&c) && shape(&b)) {
+                    continue;
+                }
+                checked += 1;
+                if c[2].1 != b[2].1 {
+                    mismatches.push((heap, c[2].1, b[2].1));
+                }
+            }
+            (checked, mismatches)
+        });
+        assert!(checked >= 64, "{engine}: 確かめた上限の数 {checked}");
+        assert!(
+            mismatches.is_empty(),
+            "{engine}: 入力 3 の後の live が基準と違う (上限, 捕捉, 基準): {mismatches:?}"
+        );
     }
 }
 

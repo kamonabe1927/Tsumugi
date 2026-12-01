@@ -1258,8 +1258,12 @@ impl Vm {
         let stack_checkpoint = self.repl_stack_checkpoint.take();
         self.frames = checkpoint.frames;
         if let Some(mut stack_checkpoint) = stack_checkpoint {
-            self.rollback_global_bindings(&mut stack_checkpoint);
+            let promoted = self.rollback_global_bindings(&mut stack_checkpoint);
+            // 入力の中で作った closure と昇格した cell は stack を畳むと捨てられ、cell の 32 が戻る。
+            // 昇格した開始時点の binding の 32 は、その後で課金し直す（先に課金し直すと cell の分と
+            // 重なって上限で失敗しうる。PR #613 の Gemini 対応 G1）。
             self.restore_repl_stack(stack_checkpoint);
+            self.recharge_promoted_globals(promoted);
         }
         self.globals = checkpoint.globals;
         self.try_handlers = checkpoint.try_handlers;
@@ -1281,9 +1285,10 @@ impl Vm {
     ///
     /// この入力で作った binding（開始時点の stack より後ろの位置）の 32 を戻す（tree は binding を消して
     /// cell を drop する）。置き換えた開始時点の binding は課金を持ったまま binding に戻し、cell へ昇格した
-    /// 開始時点の binding は、作った cell が捨てられるので 32 を課金し直す。block・呼び出しの単位の課金は
-    /// 呼び出し元が先に `release_heap_scopes_to(0)` で戻している。
-    fn rollback_global_bindings(&mut self, checkpoint: &mut ReplStackCheckpoint) {
+    /// 開始時点の binding は、作った cell が捨てられるので 32 を課金し直す（課金し直しは stack を畳んで
+    /// cell が戻った後に [`Self::recharge_promoted_globals`] で行うので、その位置を返す）。block・呼び出しの
+    /// 単位の課金は呼び出し元が先に `release_heap_scopes_to(0)` で戻している。
+    fn rollback_global_bindings(&mut self, checkpoint: &mut ReplStackCheckpoint) -> Vec<usize> {
         let start = checkpoint.stack_len.min(self.binding_charged.len());
         let mut created = 0usize;
         for charged in &mut self.binding_charged[start..] {
@@ -1298,8 +1303,14 @@ impl Vm {
         for at in std::mem::take(&mut checkpoint.replaced_globals) {
             self.mark_binding_charged(at);
         }
-        for at in std::mem::take(&mut checkpoint.promoted_globals) {
-            // 作った cell の 32 は rollback で戻っているので、上限の内に収まる。
+        std::mem::take(&mut checkpoint.promoted_globals)
+    }
+
+    /// rollback で、この入力で cell へ昇格した開始時点のトップレベルの binding の 32 を課金し直す
+    /// （vm-parity-binding-slot-heap）。stack を開始時点へ畳んだ後に呼ぶ。
+    fn recharge_promoted_globals(&mut self, promoted: Vec<usize>) {
+        for at in promoted {
+            // 作った cell は stack を畳んだ時点で捨てられ、その 32 は戻っているので、上限の内に収まる。
             if self
                 .budget
                 .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
