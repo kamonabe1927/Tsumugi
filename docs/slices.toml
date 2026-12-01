@@ -2035,7 +2035,9 @@ order      = 139
 #   VM の時間を #607 の前の水準に戻す。観測値は変えない。#607 の決定記録「CI の件の 2 回目、Q1=A」の未解決事項を解く。
 #   parent は VM parity（§6.7 のフェーズのスライス。§14.1 の上限は当てず 90 分に収める）。見積もり src/ 約 80〜250 行、tests 約 200〜350 行、
 #   受入基準 5（HSC-AT-01..05）。判断の候補 Q1（手をどこまでにするか）・Q2（時間の基準と測り方）は推奨案 A で小節を書き、
-#   判断役が Q1=A・Q2=A を選んだ（PR #616）。決定記録は spec の小節。
+#   判断役が Q1=A・Q2=A を選び、レビューの指摘から出した Q3 で Q3=A（HSC-AT-05 の 4 本同時の条件を a206844 との比 1.10 倍以内にする）、
+#   Gemini 対応 G1 で Q1=A（HSC-AT-01 は tree と VM を comparable_audit で比べ、HeapBytes の 4 つの field と位置は main の VM の raw 列と数値で一致させる）を選んだ
+#   （いずれも PR #616）。決定記録は spec の小節。
 #   PR #612 はこのスライスが done になるまで一時停止（再開の条件 fix-vm-heap-scope-charge-cost が done）。
 # order は loop-runbook §8 の「優先」の既定（今あるすべての ready・todo より前）で 35。0〜34 に空きが無いので、この PR の中で付け直した。
 #   done のスライスの order は変えず、todo・blocked・ready どうしの相対順を保つよう、35〜57 の todo・blocked を 1 つ後ろの todo・blocked の値へ、
