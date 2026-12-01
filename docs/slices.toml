@@ -2060,10 +2060,11 @@ order      = 139
 [[slice]]
 id         = "fix-vm-heap-scope-charge-cost"
 title      = "VM の block の scope の heap の課金と戻しと命令ごとの共通処理の固定費を下げ、計装ビルドの重いループの時間を #607 の前の水準に戻す（観測値は変えない）"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-vm-heap-scope-charge-cost 実装スライス（VM の block の scope の heap の課金と戻しの 1 回あたりの固定費を下げ、計装ビルドの重いループの時間を vm-parity-for-iter-peak-heap の前の水準に戻す）" }
 acceptance = ["HSC-AT-01..05"]
 design_pr  = 616
+impl_pr    = 621
 order      = 35
