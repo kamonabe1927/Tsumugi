@@ -1032,7 +1032,7 @@ issues     = [599, 603]
 #   charge_call_bindings の引数の名前の探索が引数の数の 2 乗）で #613 を閉じ、needs-design issue #618 と状態整理の PR #619 で blocked にした。
 #   kamonabe が回答箱 #492 で #618 の A を選んだ（https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7309517053 ）ので、
 #   blocked を解き（loop-guard §4.3）、設計 PR で spec の小節に審査の事実・実装範囲の 2 項・BSH-AT-06（cancel・deadline の rollback の
-#   会計）・BSH-AT-07（引数の名前の解決を compile 時に）を足して ready にし、design_pr をその PR にした（初版の設計 PR は #608、
+#   会計）・BSH-AT-07（引数の名前の解決を compile 時に）を足して ready にし、design_pr をその PR（#620）にした（初版の設計 PR は #608、
 #   判断の反映は #617）。実装し直しは #613 の head c6d4d22（refs/pull/613/head）を土台にする。見積もりの追加は src/ 約 40〜110 行・
 #   tests 約 150〜250 行、受入基準 7（BSH-AT-01..07）。order は変えない。
 [[slice]]
@@ -1043,7 +1043,7 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-slot-heap 実装スライス（VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する）" }
 acceptance = ["BSH-AT-01..07"]
-design_pr  = 608
+design_pr  = 620
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
 issues     = [614, 618]
