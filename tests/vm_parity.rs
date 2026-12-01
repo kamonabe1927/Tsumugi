@@ -2883,6 +2883,8 @@ struct AuditCase {
     limit: Option<u64>,
     /// 公開の `audit_slice_fuel`（audit-vm-slice-fuel-b2b の VSB2B-AT-04）。`None` は設定しない。
     slice_fuel: Option<u64>,
+    /// run の request の fuel の上限（fix-vm-heap-scope-charge-cost の HSC-AT-01）。`None` は既定。
+    fuel: Option<u64>,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -3067,7 +3069,11 @@ fn run_audited_case(
             ),
         )
         .expect("link");
-    let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(clock))
+    let mut run_budget = tree_budget(clock.as_ref());
+    if let Some(fuel) = case.fuel {
+        run_budget.total_fuel = fuel;
+    }
+    let request = EmbeddingRequest::new(run_budget, Arc::clone(clock))
         .expect("request")
         .with_capabilities(capabilities())
         .with_execution_id(ExecutionId::new(policy(77)));
@@ -3237,6 +3243,7 @@ fn audit_case(
         plan,
         limit,
         slice_fuel: None,
+        fuel: None,
     }
 }
 
@@ -3898,4 +3905,147 @@ fn vbe_at_02_no_yield_positions_match_tree() {
         );
         assert!(run.outcome.contains("Completed"), "{name}: {}", run.outcome);
     }
+}
+
+// -----------------------------------------------------------------------------
+// fix-vm-heap-scope-charge-cost（HSC-AT-01）
+// -----------------------------------------------------------------------------
+// HSC-AT-02 は `src/vm.rs` の `heap_scope_charge_cost_tests`。HSC-AT-03（テストを緩めていない）・
+// HSC-AT-04（命令数）・HSC-AT-05（計装ビルドの時間）は test にせず、spec の小節の「時間の測り方」の
+// 手順で確かめた結果を実装 PR 本文と小節の後の「実装の結果」に残す（壁時計の assert は CI を揺らすため）。
+
+/// HSC-AT-01 の source（名前, source）。どれも fuel の上限で止まる。本体が空の `while`・本体に `let` の
+/// ある `while`・`for`・`try` の中の `while`。
+const HEAP_COST_SOURCES: &[(&str, &str)] = &[
+    ("empty_while", "while true\nend\n"),
+    (
+        "let_while",
+        "let i = 0\nwhile true\n  let a = i\n  i = i + 1\nend\n",
+    ),
+    (
+        "for",
+        "let xs = [1, 2, 3]\nwhile true\n  for x in xs\n    let a = x\n  end\nend\n",
+    ),
+    (
+        "try_while",
+        "try\n  while true\n  end\ncatch e\n  print(\"caught\")\nend\nprint(\"after\")\n",
+    ),
+];
+
+/// HSC-AT-01 の fuel の上限（止まる点を変えて 2 通り）。
+const HEAP_COST_FUELS: [u64; 2] = [5000, 5003];
+
+/// HSC-AT-01: fuel の上限で止まる 4 つの source を埋め込み API の context で流すケース。
+fn heap_cost_cases() -> Vec<Case> {
+    HEAP_COST_SOURCES
+        .iter()
+        .flat_map(|&(name, source)| {
+            HEAP_COST_FUELS.iter().map(move |&fuel| Case {
+                name: format!("heapcost/{name}/{fuel}"),
+                mode: Mode::Context(ContextSetup::Fuel { input: 0, fuel }),
+                inputs: vec![source.to_string()],
+                baseline: None,
+            })
+        })
+        .collect()
+}
+
+/// HSC-AT-01: 同じ 4 つの source を監査付きで流すケース（fuel の上限 3000）。
+fn heap_cost_audit_cases() -> Vec<AuditCase> {
+    HEAP_COST_SOURCES
+        .iter()
+        .map(|&(name, source)| AuditCase {
+            fuel: Some(3000),
+            ..audit_case(
+                &format!("heap_cost_{name}"),
+                source,
+                AuditGrant::None,
+                Vec::new(),
+                None,
+            )
+        })
+        .collect()
+}
+
+/// VM の raw の envelope 列の中の `BudgetCharged { resource: HeapBytes }` の (列の中の位置,
+/// charge_count, released_delta, usage_after, peak_after)。
+fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
+    use tsumugi::{AuditEvent, BudgetResource};
+    raw.iter()
+        .enumerate()
+        .filter_map(|(i, env)| match env.event {
+            AuditEvent::BudgetCharged {
+                resource: BudgetResource::HeapBytes,
+                charge_count,
+                released_delta,
+                usage_after,
+                peak_after,
+                ..
+            } => Some([
+                i as u64,
+                charge_count,
+                released_delta,
+                usage_after,
+                peak_after.unwrap_or(u64::MAX),
+            ]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// HSC-AT-01 の VM の raw 列の `HeapBytes` の期待値（実装の前の main `aaa9d63` で同じケースを流した値。
+/// ケースの名前, raw 列の件数, `heap_charged_in_raw` の値）。
+const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
+    (
+        "audit/heap_cost_empty_while",
+        13,
+        &[[9, 999, 95904, 304, 400]],
+    ),
+    (
+        "audit/heap_cost_let_while",
+        16,
+        &[[12, 500, 32000, 816, 944]],
+    ),
+    ("audit/heap_cost_for", 15, &[[11, 1496, 100576, 1544, 1832]]),
+    (
+        "audit/heap_cost_try_while",
+        13,
+        &[[9, 1000, 96000, 928, 1120]],
+    ),
+];
+
+/// HSC-AT-01（fix-vm-heap-scope-charge-cost）: fuel の上限で止まる本体が空の `while`・本体に `let` のある
+/// `while`・`for`・`try` の中の `while` が、全軸で tree と VM で一致する。監査付きでも、`comparable_audit`
+/// で比べて一致し、VM の raw 列の `HeapBytes` の 4 つの field と位置が実装の前の main の値と一致する。
+#[test]
+fn hsc_at_01_heap_scope_cost_cases_match() {
+    assert!(KNOWN_DIFFS.is_empty());
+    assert_gate("heapcost/", heap_cost_cases);
+    let diffs = with_stack(|| audit_diffs(heap_cost_audit_cases()));
+    let problems = gate(&diffs, KNOWN_DIFFS, "audit/heap_cost_");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let observed = with_stack(|| {
+        heap_cost_audit_cases()
+            .iter()
+            .map(|case| {
+                let clock = fake_clock();
+                let vm = run_audited_case(case, tsumugi::Backend::VmExperimental, "vm-raw", &clock);
+                (
+                    case.name.clone(),
+                    vm.raw.len(),
+                    heap_charged_in_raw(&vm.raw),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    if std::env::var_os("HSC_PRINT").is_some() {
+        for (name, len, heap) in &observed {
+            println!("    (\"{name}\", {len}, &{heap:?}),");
+        }
+    }
+    let expected: Vec<(String, usize, Vec<[u64; 5]>)> = HEAP_COST_VM_RAW
+        .iter()
+        .map(|(name, len, heap)| (name.to_string(), *len, heap.to_vec()))
+        .collect();
+    assert_eq!(observed, expected);
 }
