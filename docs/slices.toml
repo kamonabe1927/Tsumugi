@@ -1023,6 +1023,11 @@ issues     = [599, 603]
 #   と分かった。判断 Q1=A（判断役が選択（PR #608））で、このスライスは cell だけ（REPL・context の commit / rollback の寿命を含む）にし、
 #   journal entry は新しい todo の vm-parity-binding-journal-heap へ送った（title をそれに合わせた）。Q2=A・Q3=A も判断役が選択（PR #608）。決定記録は spec の小節。
 #   見積もり src/ 約 180〜380 行、tests 約 250〜400 行、受入基準 5（BSH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
+# 実装 PR #613 の途中の needs-design issue #614 の判断 Q1=A（判断役が選択（issue #614））で、BSH-AT-02 の後半（slice fuel の yield を
+#   またぐ live_heap_bytes の tree との比較。FIH-AT-03 と同じ組み立ては journal のある経路で、差は延期した journal entry の 48 だけ）を
+#   vm-parity-binding-journal-heap の受入基準へ移した。PR #613 の Gemini 対応 G3 の判断 Q1=C（判断役が選択（PR #613））で、BSH-AT-04 の
+#   確かめ方を観測できる値（error の種類・line・live の差）と置き場所（tests/vm_parity.rs）に直した（phase はどちらの engine からも
+#   観測できず、課金点はどれも ExecutionPhase::Run）。受入基準の数は 5 のまま。決定記録は spec の小節。状態は ready のまま。
 [[slice]]
 id         = "vm-parity-binding-slot-heap"
 title      = "VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する"
@@ -1034,6 +1039,7 @@ acceptance = ["BSH-AT-01..05"]
 design_pr  = 608
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
+issues     = [614]
 
 # vm-parity-binding-slot-heap の設計 PR #608 の判断 Q1=A（判断役が選択（PR #608））で足したスライス。REPL・ExecutionContext の journal を張っている間、
 #   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
@@ -1041,6 +1047,10 @@ order      = 78
 #   トップレベルで定義した関数ではトップレベルの binding を含む）の entry を課金しない。差は peak に出る（commit で戻る）。
 #   §6.7 のフェーズのスライス。未設計で見積もりは設計 PR で書く。order は vm-parity-binding-slot-heap より後で、空いている 81。
 #   既存のスライスの order は変えない。
+# issue #614 の判断 Q1=A（判断役が選択（issue #614））で、vm-parity-binding-slot-heap の BSH-AT-02 の後半をこのスライスへ移した。
+#   設計 PR は、FIH-AT-03 と同じ組み立て（journal を張った ExecutionContext の Engine::run）で、引数を持つ関数の本体の途中の
+#   slice fuel の yield をまたぐ各時点の live_heap_bytes の基準との差が tree と一致することを受入基準に入れる（呼び出しの単位の
+#   binding を yield と resume で持ったまま止まることは、それまで未検証）。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
 title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
