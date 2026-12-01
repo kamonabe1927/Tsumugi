@@ -2051,4 +2051,5 @@ parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-vm-heap-scope-charge-cost 実装スライス（VM の block の scope の heap の課金と戻しの 1 回あたりの固定費を下げ、計装ビルドの重いループの時間を vm-parity-for-iter-peak-heap の前の水準に戻す）" }
 acceptance = ["HSC-AT-01..05"]
+design_pr  = 616
 order      = 35
