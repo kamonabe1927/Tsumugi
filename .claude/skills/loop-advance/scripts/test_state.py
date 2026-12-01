@@ -218,6 +218,48 @@ class Stuck(unittest.TestCase):
         self.assertEqual(s.stuck_counts(stuck_closed), {"e4": 150})
 
 
+class GateDoubt(unittest.TestCase):
+    def iss(self, n, title, user=LOOP, body="🤖 Claude Code（PM）", pr=False):
+        d = {"number": n, "title": title, "user": user, "body": body, "labels": [{"name": "needs-design"}]}
+        if pr:
+            d["pull_request"] = {}
+        return d
+
+    def test_counts_by_slice_and_d(self):
+        issues = [self.iss(1, "[needs-design] a: manifesto 疑い"),
+                  self.iss(2, "[needs-design] a: manifesto 疑い"),
+                  self.iss(3, "[needs-design] b・c: manifesto 疑い"),
+                  self.iss(4, "[needs-design] D-124: manifesto 疑い"),
+                  self.iss(5, "[needs-design] a: 判断が要る")]  # 審査の疑いでない needs-design は数えない
+        out = s.judge([], [], [], NOW, (), issues)
+        self.assertEqual(out["gate_doubt_counts"], {"a": 2, "b": 1, "c": 1, "D-124": 1})
+        self.assertEqual(out["gate_doubt_limit"], 3)
+
+    def test_only_agent_issues_count(self):
+        issues = [self.iss(1, "[needs-design] a: manifesto 疑い", user=OWNER, body="自分で立てた"),
+                  self.iss(2, "[needs-design] a: manifesto 疑い", user=IMPOSTOR),
+                  self.iss(3, "[needs-design] a: manifesto 疑い", body="🔷 Gemini review"),
+                  self.iss(4, "[needs-design] a: manifesto 疑い", pr=True)]
+        self.assertEqual(s.gate_doubt_counts(issues), {})
+
+    def test_collect_reads_closed_needs_design(self):
+        calls = []
+
+        def fake_gh(path, paginate=True):
+            calls.append(path)
+            return [{"number": 1, "pull_request": {}}, {"number": 2}]
+
+        orig = s.gh
+        s.gh = fake_gh
+        try:
+            got = s.collect_gate_doubts("o/r")
+        finally:
+            s.gh = orig
+        self.assertEqual([i["number"] for i in got], [2])
+        self.assertIn("state=all", calls[0])
+        self.assertIn("labels=needs-design", calls[0])
+
+
 class MergedToday(unittest.TestCase):
     def test_jst_boundary(self):
         merged = [
