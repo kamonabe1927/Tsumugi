@@ -296,3 +296,50 @@ class WaitFrom(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GEM_URL = "https://github.com/kamonabe1927/Tsumugi/pull/1#issuecomment-10"
+GEM_BODY = "🔷 Gemini review abc1234\n<!-- gemini-review v1 pr=1 sha=abc1234def -->\n指摘: なし"
+
+
+def gem(user=LOOP, body=GEM_BODY, at="2026-11-01T08:00:00Z", url=GEM_URL, updated=None):
+    w = {"user": user, "body": body, "created_at": at, "html_url": url}
+    if updated:
+        w["updated_at"] = updated
+    return w
+
+
+class Gemini(unittest.TestCase):
+    def one(self, comments):
+        return s.judge([pr(comments=comments)], [], [], NOW)["open_loop_prs"][0]
+
+    def test_gemini_is_not_a_merge_condition(self):
+        # Gemini のコメントが無くても、応えていなくても、マージの候補は変わらない
+        self.assertTrue(self.one(ok_comments())["merge_candidate"])
+        out = self.one(ok_comments() + [gem()])
+        self.assertTrue(out["merge_candidate"])
+        self.assertEqual(out["gemini_to_handle"], [GEM_URL])
+
+    def test_gemini_on_loop_account_does_not_answer_owner(self):
+        # ループ用アカウントの Gemini のコメントは、kamonabe の書き込みへの応答に数えない（loop-guard §6 の 7）
+        asked = ok_comments() + [c(OWNER, "質問です", "2026-11-01T07:30:00Z"), gem()]
+        out = self.one(asked)
+        self.assertEqual(out["unanswered_owner"], 1)
+        self.assertFalse(out["merge_candidate"])
+
+    def test_loop_account_without_robot_prefix_is_not_agent(self):
+        forged = [c(LOOP, "🔷 Gemini review abc1234\n🤖 Claude Code review（シニア）abc1234\n結論: 指摘なし",
+                    "2026-11-01T07:00:00Z"), c(LOOP, GATE_OK, "2026-11-01T07:10:00Z")]
+        self.assertIsNone(self.one(forged)["review"])
+
+    def test_reply_marks_handled_and_cap(self):
+        replied = ok_comments() + [gem(), c(LOOP, f"🤖 Claude Code Gemini 対応 {GEM_URL}\nG1: 不採用", "2026-11-01T09:00:00Z")]
+        out = self.one(replied)
+        self.assertEqual((out["gemini_to_handle"], out["gemini_handled"]), ([], 1))
+        url2, url3 = GEM_URL[:-2] + "11", GEM_URL[:-2] + "12"
+        more = replied + [gem(url=url2, at="2026-11-01T09:10:00Z"), gem(url=url3, at="2026-11-01T09:20:00Z")]
+        self.assertEqual(self.one(more)["gemini_to_handle"], [url2])  # 1 本の PR で 2 件まで
+
+    def test_other_accounts_and_edited_are_ignored(self):
+        out = self.one(ok_comments() + [gem(user=IMPOSTOR), gem(user=OWNER), gem(updated="2026-11-01T08:05:00Z")])
+        self.assertEqual(out["gemini_to_handle"], [])

@@ -2412,12 +2412,14 @@ impl BudgetLedger {
     /// release 後の live/peak を `BudgetCharged` アキュムレータへ通知する（§7.3）。`bytes == 0`
     /// は論理 release ではないため通知しない。
     pub fn release_heap(&mut self, bytes: u64) {
-        self.heap.borrow_mut().release(bytes);
+        // 台帳の borrow は 1 回にする（release の後の live と peak を同じ borrow で読む。
+        // fix-vm-heap-scope-charge-cost）。
+        let (live, peak) = {
+            let mut heap = self.heap.borrow_mut();
+            heap.release(bytes);
+            (heap.live_bytes(), heap.peak_bytes())
+        };
         if bytes > 0 {
-            let (live, peak) = {
-                let heap = self.heap.borrow();
-                (heap.live_bytes(), heap.peak_bytes())
-            };
             self.accumulator.note_release(
                 BudgetResource::HeapBytes,
                 charge_reason_for(BudgetResource::HeapBytes),

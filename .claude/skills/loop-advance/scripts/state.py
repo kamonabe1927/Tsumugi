@@ -31,6 +31,9 @@ GATE_NG = "判定: 疑いあり"
 REVIEW_OK = "結論: 指摘なし"
 CANDIDATES_HEAD = "🤖 Claude Code 判断の候補"
 DECISION_HEAD = "🤖 Claude Code 判断:"
+GEMINI_HEAD = "🔷 Gemini review"  # ループ用アカウントで投稿される Gemini（Antigravity）のレビュー（loop-guard §2、手順書 §6.8）
+GEMINI_REPLY_HEAD = "🤖 Claude Code Gemini 対応"
+GEMINI_MAX_PER_PR = 2  # 1 本の PR で確かめる Gemini のコメントの数（手順書 §6.8）
 JST = timezone(timedelta(hours=9))
 RUNNING_STALE = timedelta(hours=2)
 MERGE_WAIT = timedelta(minutes=90)  # loop-guard §6 の 6
@@ -56,7 +59,18 @@ def who(user: dict | None) -> str:
 
 
 def is_agent(w: dict) -> bool:
-    return w["who"] == "loop" or (w["who"] == "owner" and w["body"].lstrip().startswith("🤖"))
+    """エージェント（ループの各役）の書き込みか。
+
+    ループ用アカウントの書き込みでも、先頭が `🤖` でないもの（Gemini のレビューなど）はエージェントの応答に数えない
+    （loop-guard §2・§9。数えると、kamonabe の書き込みに応えたことになり §6 の 7 をすり抜けうる）。
+    """
+    return w["who"] in ("loop", "owner") and w["body"].lstrip().startswith("🤖")
+
+
+def is_gemini(w: dict) -> bool:
+    """ループ用アカウントで投稿された Gemini のレビュー（手順書 §6.8）。ほかのアカウントのものは読まない。"""
+    return (w["who"] == "loop" and w["kind"] == "comment" and not w["edited"]
+            and w["body"].lstrip().startswith(GEMINI_HEAD))
 
 
 def is_owner(w: dict) -> bool:
@@ -67,17 +81,17 @@ def writes(item: dict) -> list[dict]:
     """PR・issue に付いた書き込み（コメント・レビュー・行コメント）を時刻順に並べる。本文は含めない。"""
     out = []
 
-    def add(user, body, created, updated, kind):
+    def add(user, body, created, updated, kind, url=None):
         if not user or not created:
             return
         w = {"who": who(user), "body": body or "", "at": parse_time(created), "kind": kind,
-             "edited": bool(updated) and updated != created}
+             "edited": bool(updated) and updated != created, "url": url}
         if is_owner(w) and updated:  # kamonabe が後から編集したものは、編集した時刻に書かれたものとして扱う
             w["at"] = max(w["at"], parse_time(updated))
         out.append(w)
 
     for c in item.get("comments", []):
-        add(c.get("user"), c.get("body"), c.get("created_at"), c.get("updated_at"), "comment")
+        add(c.get("user"), c.get("body"), c.get("created_at"), c.get("updated_at"), "comment", c.get("html_url"))
     for r in item.get("reviews", []):
         if r.get("state") != "PENDING":
             add(r.get("user"), r.get("body"), r.get("submitted_at"), None, "review")
@@ -170,6 +184,23 @@ def pending_candidates(ws: list[dict]) -> bool:
 def unanswered_owner(ws: list[dict]) -> list[dict]:
     """エージェントがまだ応えていない kamonabe の書き込み（`保留解除:` は除く。loop-guard §6 の 7）。"""
     return [w for w in owner_after_last_agent(ws) if not w["body"].lstrip().startswith("保留解除:")]
+
+
+def gemini_to_handle(ws: list[dict]) -> tuple[list[str], int]:
+    """まだ応えていない Gemini のレビューの URL と、応えた数（手順書 §6.8）。
+
+    応えたものは、後に書かれた `🤖 Claude Code Gemini 対応 <URL>` の 1 行目にその URL があるもの。
+    応えた数と合わせて GEMINI_MAX_PER_PR に届くまでの分だけを返す（古い順）。URL の無いものは数えない。
+    """
+    replied = set()
+    for w in ws:
+        body = w["body"].lstrip()
+        if is_agent(w) and body.startswith(GEMINI_REPLY_HEAD):
+            replied.update(body.splitlines()[0].split())
+    gem = [w for w in ws if is_gemini(w) and w["url"]]
+    done = sum(1 for w in gem if w["url"] in replied)
+    todo = [w["url"] for w in gem if w["url"] not in replied]
+    return todo[: max(0, GEMINI_MAX_PER_PR - done)], done
 
 
 def stuck_counts(closed: list[dict]) -> dict[str, int]:
@@ -275,6 +306,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
         review = verdict(ws, head_sha, REVIEW_HEAD, REVIEW_OK)
         gate = verdict(ws, head_sha, GATE_HEAD, GATE_OK, GATE_NG)
         new_owner = unanswered_owner(ws)
+        gemini, gemini_done = gemini_to_handle(ws)
         held = hold(ws)
         pending = pending_candidates(ws)
         # 取り消しの例外は、形（ブランチ revert/<N>・commit 1 本）を満たすものだけ（loop-guard §4.4）
@@ -311,6 +343,9 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
                                     for w in ws if is_agent(w) and w["body"].lstrip().startswith(GATE_HEAD)),
             "hold": held,
             "unanswered_owner": len(new_owner),
+            # Gemini のレビューは参考で、マージの条件に入れない（merge_candidate に使わない。手順書 §6.8）
+            "gemini_to_handle": gemini,
+            "gemini_handled": gemini_done,
             # CI・凍結ファイル・マージ可能かは含まない。候補でも loop-guard §6 を改めて確かめる
             "merge_candidate": candidate,
         })

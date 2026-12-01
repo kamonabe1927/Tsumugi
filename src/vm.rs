@@ -58,6 +58,15 @@ struct TryHandler {
     heap_scope_depth: usize,
 }
 
+/// 実行ループが取り出した命令（[`Vm::run_frames_loop`]）。値を持たない block の scope の heap の
+/// frame の入口・出口は命令を複製せずに実行し、ほかは複製して `dispatch` へ渡す
+/// （fix-vm-heap-scope-charge-cost）。
+enum FastOp {
+    HeapFrameEnter(usize),
+    HeapFrameExit(usize),
+    Other(OpCode),
+}
+
 /// VM が開いている block の scope の heap 課金の frame（vm-parity-for-iter-peak-heap）。
 ///
 /// tree が scope を作る frame（`if` の分岐・`while` の反復・`for` の反復・`try` の本体・`catch` の本体）
@@ -1311,7 +1320,8 @@ impl Vm {
         loop {
             // bulk builtin の chunk の段（audit-vm-slice-fuel-b2a）。呼び出し元の命令を進めずに、段の前の
             // slice fuel の判定と chunk 1 つを進める（tree の `step_bulk_call` の 1 段）。
-            if let Some(bulk_line) = self.bulk_call.as_ref().map(|bulk| bulk.line) {
+            if let Some(bulk) = &self.bulk_call {
+                let bulk_line = bulk.line;
                 match self.bulk_call_turn() {
                     Ok(true) => return Ok(Value::Null),
                     Ok(false) => {
@@ -1323,12 +1333,10 @@ impl Vm {
             }
             // callback の状態の段（audit-vm-slice-fuel-b1）。呼び出し元の frame が最上位のあいだは、
             // 呼び出し元の命令を進めずに状態の段だけを進める（tree の `step_callback_call` の 1 段）。
-            if let Some(callback_line) = self
-                .callback_states
-                .last()
-                .filter(|state| state.wait_depth == self.frames.len())
-                .map(|state| state.line)
+            if let Some(state) = self.callback_states.last()
+                && state.wait_depth == self.frames.len()
             {
+                let callback_line = state.line;
                 match self.callback_step() {
                     Ok(true) => return Ok(Value::Null),
                     Ok(false) => {
@@ -1338,7 +1346,11 @@ impl Vm {
                 }
                 continue;
             }
-            let frame = self.frame(0)?;
+            // 命令ごとの共通処理は固定費を抑えるため、frame と行番号を 1 回で引き、`Result` を
+            // 介さずに分岐する（fix-vm-heap-scope-charge-cost。判定の順と返す error は変えない）。
+            let Some(frame) = self.frames.last() else {
+                return Err(internal_error(0, "実行中のframeがありません"));
+            };
             // instruction watchdog (W1) の比較用に、dispatch 前の frame 深さと ip を控える。
             let depth_before = self.frames.len();
             let ip_before = frame.ip;
@@ -1364,29 +1376,37 @@ impl Vm {
                 continue;
             }
 
-            let instruction = frame
-                .chunk
-                .code
-                .get(frame.ip)
-                .cloned()
-                .ok_or_else(|| internal_error(0, "命令の参照が不正です"))?;
             // 行番号表が命令列と対応していないChunkでもpanicさせない
-            let line = frame
-                .chunk
-                .lines
-                .get(frame.ip)
-                .copied()
-                .ok_or_else(|| internal_error(0, "命令に対応する行番号がありません"))?;
+            let Some(&line) = frame.chunk.lines.get(ip_before) else {
+                return Err(internal_error(0, "命令に対応する行番号がありません"));
+            };
             // yield 可能点（audit-vm-slice-fuel-a・audit-vm-block-end-boundary）。slice fuel と audit drain
             // queue の上限を、tree の `run_driver_inner` の周に当たる side table の要素で判定する（queue は
             // トップレベルの `Statement`・`BackEdge`・`BlockEnd` だけ。同じ要素で両方に当たれば slice fuel
             // が先）。yield するときは ip を進めずに戻り、resume はその要素から判定し直す。callback の本体の
             // 中でも同じく判定する（audit-vm-slice-fuel-b1。queue の上限は callback の外だけで判定し、前進は
             // callback の中でも立てる。audit-vm-slice-fuel-b2a）。
-            if self.yield_point_boundary(ip_before)? {
+            // 判定する列が無い経路（slice fuel の上限・強制 yield フック・queue の計器のどれも無い）
+            // では呼ばない（呼んでも `Ok(false)` を返すだけ。fix-vm-heap-scope-charge-cost）。
+            if (self.slice_fuel_limit.is_some()
+                || self.force_yield_every_boundary
+                || self.audit_queue.is_some())
+                && self.yield_point_boundary(ip_before)?
+            {
                 return Ok(Value::Null);
             }
-            self.frame_mut(line)?.ip += 1;
+            // 命令を取り出して ip を進める。block の scope の heap の frame の入口・出口は値を持たない
+            // 命令なので、命令を複製せずにここで実行する（`dispatch` の該当の腕と同じ処理）。
+            let Some(frame) = self.frames.last_mut() else {
+                return Err(internal_error(line, "実行中のframeがありません"));
+            };
+            frame.ip += 1;
+            let fast = match frame.chunk.code.get(ip_before) {
+                Some(OpCode::HeapFrameEnter(slots)) => FastOp::HeapFrameEnter(*slots),
+                Some(OpCode::HeapFrameExit(count)) => FastOp::HeapFrameExit(*count),
+                Some(other) => FastOp::Other(other.clone()),
+                None => return Err(internal_error(0, "命令の参照が不正です")),
+            };
             // 命令を 1 つ実行する（強制 yield フックの前進保証）。
             self.slice_progress = true;
 
@@ -1394,6 +1414,25 @@ impl Vm {
             // （execution-control §14 F-1）。全命令ごとには、保留中の heap 超過を表に出す
             // 検査だけを行う。停止性は fuel ではなく instruction watchdog が担う（下記 (W1)、
             // および push_call_frame の (W2)）。
+            let instruction = match fast {
+                FastOp::Other(instruction) => instruction,
+                FastOp::HeapFrameEnter(slots) => {
+                    let result = match self.surface_pending_heap_stop(line) {
+                        Err(heap_error) => Err(heap_error),
+                        Ok(()) => self.enter_heap_scope(slots, line),
+                    };
+                    self.finish_instruction(result, line, depth_before, ip_before)?;
+                    continue;
+                }
+                FastOp::HeapFrameExit(count) => {
+                    let result = match self.surface_pending_heap_stop(line) {
+                        Err(heap_error) => Err(heap_error),
+                        Ok(()) => self.exit_heap_scopes(count, line),
+                    };
+                    self.finish_instruction(result, line, depth_before, ip_before)?;
+                    continue;
+                }
+            };
             let result = match self.surface_pending_heap_stop(line) {
                 Err(heap_error) => Err(heap_error),
                 Ok(()) => match &instruction {
@@ -1461,33 +1500,48 @@ impl Vm {
                     _ => self.dispatch(instruction, line),
                 },
             };
+            self.finish_instruction(result, line, depth_before, ip_before)?;
+        }
+        Ok(Value::Null)
+    }
 
-            let result_is_ok = result.is_ok();
-            if let Err(e) = result {
+    /// 1 つの命令の実行の後始末（[`Self::run_frames_loop`] の命令の周の後半）。error を try handler へ
+    /// 渡し、直前の到着を記録し、instruction watchdog の (W1) を判定する。
+    fn finish_instruction(
+        &mut self,
+        result: Result<(), TsumugiError>,
+        line: usize,
+        depth_before: usize,
+        ip_before: usize,
+    ) -> Result<(), TsumugiError> {
+        match result {
+            Err(e) => {
                 self.recover_run_error(e, line)?;
+                self.jumped = false;
             }
-
             // 直前の到着を記録する（audit-vm-slice-fuel-a）。例外の配送は上で書き換え済み。
-            let jumped = std::mem::take(&mut self.jumped);
-            if result_is_ok {
+            Ok(()) => {
+                let jumped = self.jumped;
+                self.jumped = false;
                 self.arrival = if jumped && self.frames.len() == depth_before {
                     crate::chunk::Arrival::Jump(ip_before)
                 } else {
                     crate::chunk::Arrival::Fallthrough
                 };
             }
-
-            // (W1) 同じ frame のまま ip が dispatch 前以下になった（後退・停滞）。命令の種類は
-            // 見ない（semantic-decisions §17.7）。frame 深さが変わった命令は (W2) か frame の
-            // 減少なので、ここでは数えない。
-            if self.frames.len() == depth_before
-                && self.frames.last().is_some_and(|f| f.ip <= ip_before)
-                && let Err(e) = self.watchdog_tick(line)
-            {
-                return Err(self.attach_trace(e));
-            }
         }
-        Ok(Value::Null)
+
+        // (W1) 同じ frame のまま ip が dispatch 前以下になった（後退・停滞）。命令の種類は
+        // 見ない（semantic-decisions §17.7）。frame 深さが変わった命令は (W2) か frame の
+        // 減少なので、ここでは数えない。
+        if self.frames.len() == depth_before
+            && let Some(frame) = self.frames.last()
+            && frame.ip <= ip_before
+            && let Err(e) = self.watchdog_tick(line)
+        {
+            return Err(self.attach_trace(e));
+        }
+        Ok(())
     }
 
     /// 実行中の error を try handler へ渡す（[`Self::run_frames`] の命令と callback の状態の段で共有する）。
@@ -1811,6 +1865,11 @@ impl Vm {
     /// rollback journal entry の heap 課金は infallible な checkpoint 経路で起き、超過は
     /// `pending_heap_stop` に退避される。fuel を課金しない命令でも次の命令で必ず表に出す。
     fn surface_pending_heap_stop(&mut self, line: usize) -> Result<(), TsumugiError> {
+        // 保留が無い（ほとんどの命令）ときは大きな `ControlStop` を `take` で動かさずに返す
+        // （fix-vm-heap-scope-charge-cost）。
+        if self.pending_heap_stop.is_none() {
+            return Ok(());
+        }
         match self.pending_heap_stop.take() {
             Some(stop) => Err(Self::control_stop_to_error(
                 &self.budget,
@@ -1950,6 +2009,10 @@ impl Vm {
     /// binding（`truncate_scopes` で落ちる cell）を後に戻す。
     fn release_heap_scope(&mut self, scope: HeapScope) {
         self.budget.release_heap(scope.frame_bytes);
+        // binding の無い frame（本体に `let` の無い block）は走査しない（fix-vm-heap-scope-charge-cost）。
+        if scope.bindings.is_empty() {
+            return;
+        }
         for at in scope.bindings {
             if let Some(charged) = self.binding_charged.get_mut(at)
                 && std::mem::take(charged)
@@ -1958,6 +2021,18 @@ impl Vm {
                     .release_heap(crate::budget::heap_size::CAPTURED_CELL);
             }
         }
+    }
+
+    /// 最も内側から `count` 個の block の scope の frame を閉じる（`HeapFrameExit`）。
+    fn exit_heap_scopes(&mut self, count: usize, line: usize) -> Result<(), TsumugiError> {
+        let Some(len) = self.heap_scopes.len().checked_sub(count) else {
+            return Err(internal_error(
+                line,
+                "閉じる block の scope の frame がありません",
+            ));
+        };
+        self.release_heap_scopes_to(len);
+        Ok(())
     }
 
     /// block の scope の frame を開き、continuation frame を課金する（`HeapFrameEnter`・catch の入口）。
@@ -3182,10 +3257,7 @@ impl Vm {
                 self.charge_heap_binding(&name, slot, previous, line)?;
             }
             OpCode::HeapFrameExit(count) => {
-                let len = self.heap_scopes.len().checked_sub(count).ok_or_else(|| {
-                    internal_error(line, "閉じる block の scope の frame がありません")
-                })?;
-                self.release_heap_scopes_to(len);
+                self.exit_heap_scopes(count, line)?;
             }
             OpCode::ReturnValue | OpCode::Return => {
                 // 通常は run_frames() が処理する。不正な呼び出しでもpanicさせない。
@@ -6210,5 +6282,143 @@ mod repl_error_fuel_tests {
         ] {
             assert!(!text.contains(&flag), "{file} に {flag} が残っている");
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_scope_charge_cost_tests {
+    //! fix-vm-heap-scope-charge-cost（HSC-AT-02）: block の scope の heap の課金と戻しの点が、実行ループと
+    //! heap の会計の内部を軽くした前後で変わらない。block の frame の入口・出口・`break`・`continue`・
+    //! 例外での巻き戻し・`return` での畳み込みのそれぞれを通る source を、fuel の上限を 1 から最後まで
+    //! 1 ずつ変えて流し、止まった点ごとの `BudgetLedger` の live・peak と accumulator の `HeapBytes` の
+    //! グループの `charge_count` を足し合わせた値と、最後まで流した値を、実装の前の main（`aaa9d63`）で
+    //! 同じ test を流した数値と比べる。
+
+    use super::*;
+    use crate::audit::AuditEvent;
+    use crate::budget::BudgetResource;
+    use crate::compiler::Compiler;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// 1 回の run の後の (live, peak, `HeapBytes` の charge_count, released_delta, 使った fuel)。
+    fn observe(source: &str, fuel: u64) -> [u64; 5] {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗");
+        let chunk = Compiler::new().compile(&program).expect("compile に失敗");
+        let mut vm = Vm::with_budget(chunk, BudgetConfig::for_legacy(fuel, 1_000_000));
+        let _ = vm.run();
+        let usage = vm.budget_usage();
+        let (count, released) = vm
+            .drain_budget_charges()
+            .into_iter()
+            .find_map(|event| match event {
+                AuditEvent::BudgetCharged {
+                    resource: BudgetResource::HeapBytes,
+                    charge_count,
+                    released_delta,
+                    ..
+                } => Some((charge_count, released_delta)),
+                _ => None,
+            })
+            .unwrap_or((0, 0));
+        [
+            usage.live_heap_bytes,
+            usage.peak_heap_bytes,
+            count,
+            released,
+            usage.committed.fuel,
+        ]
+    }
+
+    /// fuel の上限を 1 から最後まで流したときの (live, peak, charge_count, released_delta) の和と、
+    /// 最後まで流した値。
+    fn sweep(source: &str) -> ([u64; 4], [u64; 5]) {
+        let full = observe(source, 1_000_000);
+        let mut sums = [0u64; 4];
+        for fuel in 1..=full[4] {
+            let at = observe(source, fuel);
+            for (sum, value) in sums.iter_mut().zip(at) {
+                *sum += value;
+            }
+        }
+        (sums, full)
+    }
+
+    /// (名前, source)。各 source は対象の点を何度か通る。
+    const SOURCES: &[(&str, &str)] = &[
+        (
+            "enter_exit",
+            "let i = 0\nwhile i < 3\n  if i > 0\n    let a = [i, i]\n  else\n    let b = i\n  end\n  i = i + 1\nend\n",
+        ),
+        (
+            "break",
+            "let xs = [1, 2, 3, 4]\nfor x in xs\n  let a = [x]\n  if x == 3\n    let c = x\n    break\n  end\nend\nwhile true\n  let d = 1\n  break\nend\n",
+        ),
+        (
+            "continue",
+            "let i = 0\nwhile i < 4\n  i = i + 1\n  let a = [i]\n  if i % 2 == 0\n    let c = i\n    continue\n  end\n  let b = i\nend\n",
+        ),
+        (
+            "unwind",
+            "let xs = [1, 2, 3]\ntry\n  for x in xs\n    let a = [x, x]\n    if x == 2\n      let z = x / 0\n    end\n  end\ncatch e\n  let m = e\nend\nlet k = 1\n",
+        ),
+        (
+            "return",
+            "fn f(n)\n  while true\n    let a = [n]\n    if n > 0\n      let b = n\n      return a\n    end\n  end\nend\nlet r = f(1)\nlet s = f(2)\n",
+        ),
+        ("empty_while", "let i = 0\nwhile i < 5\n  i = i + 1\nend\n"),
+    ];
+
+    /// 実装の前の main（`aaa9d63`）で同じ test を流した値（名前, 和, 最後まで流した値）。
+    const EXPECTED: &[(&str, [u64; 4], [u64; 5])] = &[
+        (
+            "enter_exit",
+            [100560, 116584, 338, 26112],
+            [1392, 1704, 9, 672, 72],
+        ),
+        (
+            "break",
+            [129136, 142152, 374, 26400],
+            [2376, 2752, 15, 1024, 54],
+        ),
+        (
+            "continue",
+            [197360, 224408, 892, 58752],
+            [1648, 1960, 16, 1024, 118],
+        ),
+        (
+            "unwind",
+            [103776, 117160, 250, 18784],
+            [2328, 2800, 12, 864, 44],
+        ),
+        (
+            "return",
+            [97176, 106352, 186, 12352],
+            [1824, 2080, 8, 512, 55],
+        ),
+        (
+            "empty_while",
+            [50048, 55712, 175, 16800],
+            [736, 832, 5, 480, 68],
+        ),
+    ];
+
+    #[test]
+    fn hsc_at_02_scope_charge_points_unchanged() {
+        let observed: Vec<(&str, [u64; 4], [u64; 5])> = SOURCES
+            .iter()
+            .map(|(name, source)| {
+                let (sums, full) = sweep(source);
+                (*name, sums, full)
+            })
+            .collect();
+        if std::env::var_os("HSC_PRINT").is_some() {
+            for (name, sums, full) in &observed {
+                println!("        (\"{name}\", {sums:?}, {full:?}),");
+            }
+        }
+        assert_eq!(observed.as_slice(), EXPECTED);
     }
 }
