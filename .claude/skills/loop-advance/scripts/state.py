@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,8 @@ JST = timezone(timedelta(hours=9))
 RUNNING_STALE = timedelta(hours=2)
 MERGE_WAIT = timedelta(minutes=90)  # loop-guard §6 の 6
 DAILY_MERGES = {"impl": 9, "design": 12}  # loop-guard §7（種類ごと。loop:revert は数えない）
+GATE_DOUBT_TITLE = re.compile(r"^\[needs-design\] (.+?): manifesto 疑い")  # loop-guard §4.3 の issue のタイトル
+GATE_DOUBT_LIMIT = 3  # 同じスライス・D-N の疑いがこの件数（その issue を含む）に達したら blocked（loop-guard §4.3）
 
 
 # ---------------------------------------------------------------- 判定（純粋関数）
@@ -218,6 +221,26 @@ def stuck_counts(closed: list[dict]) -> dict[str, int]:
     return out
 
 
+def gate_doubt_counts(issues: list[dict]) -> dict[str, int]:
+    """審査の疑いで立てた `needs-design` issue（開閉を問わない）の数を、スライス ID・`D-N` ごとに数える（loop-guard §4.3）。
+
+    タイトル `[needs-design] <ID>: manifesto 疑い` の issue のうち、エージェントが立てたものだけを数える。
+    1 件に複数の ID が `・` で並ぶときは、それぞれに 1 と数える。PR は数えない。
+    """
+    out: dict[str, int] = {}
+    for iss in issues:
+        if "pull_request" in iss:
+            continue
+        if not is_agent({"who": who(iss.get("user")), "body": iss.get("body") or ""}):
+            continue
+        m = GATE_DOUBT_TITLE.match(iss.get("title") or "")
+        if not m:
+            continue
+        for sid in {x.strip() for x in m.group(1).split("・") if x.strip()}:
+            out[sid] = out.get(sid, 0) + 1
+    return out
+
+
 COMPARE_FILES_MAX = 300  # compare API が返すファイルの上限。これに届けば数えきれないとみなす
 
 
@@ -290,7 +313,8 @@ def merged_today(merged: list[dict], now: datetime) -> dict[str, int]:
     return n
 
 
-def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime, closed: list[dict] = ()) -> dict:
+def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime, closed: list[dict] = (),
+          doubt_issues: list[dict] = ()) -> dict:
     halt = [i["number"] for i in issues if "loop:halt" in {lb["name"] for lb in i.get("labels", [])}]
     today = merged_today(merged, now)
     out_prs, owner_new, triage, decisions = [], [], [], []
@@ -375,6 +399,9 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
         "issues_to_triage": triage,
         "pending_decisions": decisions,
         "stuck_counts": stuck_counts(list(closed)),
+        # 審査の疑いの回数。新しい疑いの issue を立てたあと、その ID の値が GATE_DOUBT_LIMIT 以上なら blocked（loop-guard §4.3）
+        "gate_doubt_counts": gate_doubt_counts(list(doubt_issues)),
+        "gate_doubt_limit": GATE_DOUBT_LIMIT,
     }
 
 
@@ -454,6 +481,11 @@ def collect(repo: str, now: datetime):
     return prs, issues, merged, stuck_closed
 
 
+def collect_gate_doubts(repo: str) -> list[dict]:
+    """`needs-design` の issue を開閉を問わずすべてたどる（審査の疑いの回数。loop-guard §4.3）。"""
+    return [i for i in gh(f"repos/{repo}/issues?state=all&labels=needs-design&per_page=100") if "pull_request" not in i]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default="kamonabe1927/Tsumugi")
@@ -462,7 +494,8 @@ def main() -> int:
     now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
     try:
         prs, issues, merged, stuck_closed = collect(args.repo, now)
-        result = judge(prs, issues, merged, now, stuck_closed)
+        doubts = collect_gate_doubts(args.repo)
+        result = judge(prs, issues, merged, now, stuck_closed, doubts)
     except Exception as e:  # noqa: BLE001
         detail = getattr(e, "stderr", "") or repr(e)
         print(json.dumps({"error": str(detail).strip()[:500]}, ensure_ascii=False))
