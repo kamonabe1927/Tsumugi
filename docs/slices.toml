@@ -1039,8 +1039,8 @@ acceptance = ["BSH-AT-01..05"]
 design_pr  = 608
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
-blocked_reason = "manifesto: 原則3（すべての実行に予算）・原則1（ホストの安定性）— 実装 PR #613 で、REPL・context の rollback の promoted binding の 32 の課金し直しが cancel・deadline の確認で失敗して is_ok() で捨てられ、cancel で終わった入力の後の VM の live が tree より 32 少ない（原則 3・5・9）。また charge_call_bindings が呼び出しごとに引数の名前を探し、1 命令の重さが引数の数の 2 乗に比例しうる（spec の Q2「名前の探索をしない」と衝突しうる。原則 1）（実装 PR #613 の審査、issue #618）"
-issues     = [614, 618]
+blocked_reason = "manifesto: 守りを弱めていないか（loop-guard §2・§4.3）— 回答箱の kamonabe の回答（#618 に A）を反映した設計 PR #620 で、回答の「1 命令の重さを引数の数によらない定数にする」を判断役が「引数 1 つあたり定数（Call 全体は引数の数に比例）」と読み替えて blocked を解く形になり、審査が疑いとした（issue #622）。前の理由: 原則3・原則1（実装 PR #613 の審査、issue #618）"
+issues     = [614, 618, 622]
 
 # vm-parity-binding-slot-heap の設計 PR #608 の判断 Q1=A（判断役が選択（PR #608））で足したスライス。REPL・ExecutionContext の journal を張っている間、
 #   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
