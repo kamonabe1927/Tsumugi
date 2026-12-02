@@ -21,19 +21,11 @@ pub struct FunctionPrototype {
     pub chunk: Rc<Chunk>,
     /// capture する変数セルの明示記述子（隣接 opcode からの逆算を廃止）。
     pub captures: Vec<CaptureDesc>,
-    /// 同じ名前の前の binding を持つ引数の「(その引数の slot, 前の slot)」の対の列（vm-parity-binding-slot-heap、
-    /// 判断役が選択（PR #620）、Q1=A・Q2=A）。slot は呼び出しの frame の中の位置で、名前付きの関数の
-    /// self-binding が 0、引数が 1 から。前の slot は同じ名前の直前の binding（self-binding と同じ名前の引数なら 0、
-    /// 重複した引数の名前なら直前の同じ名前の引数）。引数の slot の昇順に並び、重複が無い関数では空。
-    /// compiler が prototype を作るときに決め、VM の呼び出しの入口は実行時に名前の文字列を比べずにこの列だけを
-    /// 見て、前の binding の §5.1 の 32 を戻す。対の数は引数の数以下で入れ子や呼び出しで増えず、今も課金して
-    /// いない `params` より小さいので、heap の課金には含めない（§5.1 の表・`HEAP_ACCOUNTING_REVISION` は変えない）。
-    pub same_name_params: Vec<(usize, usize)>,
 }
 
 /// 名前付きの関数（`<lambda>` でないもの）の self-binding と引数の名前から、
-/// [`FunctionPrototype::same_name_params`] を作る（vm-parity-binding-slot-heap）。compile 時に 1 回だけ走る。
-pub fn same_name_param_pairs(name: &str, params: &[String]) -> Vec<(usize, usize)> {
+/// [`Chunk::same_name_params`] を作る（vm-parity-binding-slot-heap）。compile 時に 1 回だけ走る。
+pub(crate) fn same_name_param_pairs(name: &str, params: &[String]) -> Vec<(usize, usize)> {
     let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     if name != "<lambda>" {
         last.insert(name, 0);
@@ -106,6 +98,18 @@ pub struct Chunk {
     /// `JumpIfGlobalDefined` の数）。その命令は opcode として課金されるので、表は chunk の heap の課金に
     /// 含めない（§5.1 の式と `HEAP_ACCOUNTING_REVISION` は変えない）。
     pub(crate) route_conds: Vec<RouteCond>,
+
+    /// 関数の本体の chunk で、同じ名前の前の binding を持つ引数の「(その引数の slot, 前の slot)」の対の列
+    /// （vm-parity-binding-slot-heap。置き場所は判断役が選択（issue #628）Q1=A、上限と課金は（PR #620）Q2=A）。
+    /// slot は呼び出しの frame の中の位置で、名前付きの関数の self-binding が 0、引数が 1 から。前の slot は
+    /// 同じ名前の直前の binding（self-binding と同じ名前の引数なら 0、重複した引数の名前なら直前の同じ名前の
+    /// 引数）。引数の slot の昇順に並び、重複が無い関数と、関数の本体でない chunk（トップレベル）では空。
+    /// compiler が prototype を作るときに決め、VM の呼び出しの入口（`Call` と callback の入口）は
+    /// `Value::VmFn` が持つ本体の chunk のこの列だけを見て、実行時に名前の文字列を比べずに前の binding の
+    /// §5.1 の 32 を戻す。要素は固定長の slot の対で、対の数は引数の数以下、1 関数に 1 つで入れ子や呼び出しで
+    /// 増えず、今も課金していない prototype の `params` より小さいので、chunk の heap の課金には含めない
+    /// （§5.1 の表・`HEAP_ACCOUNTING_REVISION` は変えない）。verifier は prototype ごとに `arity` で検査する。
+    pub(crate) same_name_params: Vec<(usize, usize)>,
 }
 
 /// 経路の条件の表の要素（audit-vm-slice-fuel-b2b）。固定長で、builtin 名は `jump_ip` の
@@ -343,6 +347,7 @@ impl Chunk {
             yield_points: Vec::new(),
             bulk_yield_calls: Vec::new(),
             route_conds: Vec::new(),
+            same_name_params: Vec::new(),
         }
     }
 

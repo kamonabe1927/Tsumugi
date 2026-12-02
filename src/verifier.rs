@@ -294,11 +294,12 @@ fn verify_chunk(
                 }
             }
         }
-        // (V12) 同じ名前の前の binding の対の列（vm-parity-binding-slot-heap、BSH-AT-07）。引数の slot は
+        // (V12) 同じ名前の前の binding の対の列（vm-parity-binding-slot-heap、BSH-AT-07）。列は関数の本体の
+        // chunk が持ち（判断役が選択（issue #628）Q1=A）、prototype の `arity` で見る。引数の slot は
         // 1..=arity の範囲にあり、前の slot はその slot より小さく、引数の slot は昇順に並ぶ（VM の呼び出しの
         // 入口は列を先頭から 1 つずつ進めて引く）。
         let mut last_slot = 0usize;
-        for &(slot, previous) in &proto.same_name_params {
+        for &(slot, previous) in &proto.chunk.same_name_params {
             if slot == 0 || slot > proto.arity || previous >= slot || slot <= last_slot {
                 return Err(ChunkVerifyError::BadLocalSlot);
             }
@@ -554,7 +555,6 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: vec![CaptureDesc::Local(9)],
-            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.max_locals = 1;
@@ -576,7 +576,6 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: Vec::new(),
-            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.add_prototype(proto);
@@ -597,7 +596,6 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: vec![CaptureDesc::Local(0)],
-            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.max_locals = 1;
@@ -607,10 +605,11 @@ mod tests {
         assert!(verify(chunk).is_ok());
     }
 
-    /// BSH-AT-07（vm-parity-binding-slot-heap）の (2): `same_name_params` を持つ prototype の chunk。
+    /// BSH-AT-07（vm-parity-binding-slot-heap）の (2): 本体の chunk に `same_name_params` を持つ prototype。
     fn chunk_with_pairs(arity: usize, pairs: Vec<(usize, usize)>) -> Chunk {
         let mut body = Chunk::new();
         body.max_locals = arity + 1;
+        body.same_name_params = pairs;
         body.emit(OpCode::Return, 1);
         let proto = FunctionPrototype {
             name: "g".to_string(),
@@ -618,7 +617,6 @@ mod tests {
             params: (0..arity).map(|i| format!("p{i}")).collect(),
             chunk: Rc::new(body),
             captures: Vec::new(),
-            same_name_params: pairs,
         };
         let mut chunk = Chunk::new();
         chunk.add_prototype(proto);

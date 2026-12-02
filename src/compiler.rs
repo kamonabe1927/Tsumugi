@@ -199,7 +199,7 @@ impl Compiler {
         name: String,
         arity: usize,
         params: Vec<String>,
-        fn_chunk: Chunk,
+        mut fn_chunk: Chunk,
         upvalues: &[Upvalue],
     ) -> usize {
         let captures = upvalues
@@ -212,14 +212,14 @@ impl Compiler {
                 }
             })
             .collect();
-        let same_name_params = crate::chunk::same_name_param_pairs(&name, &params);
+        // 同じ名前の対の列は関数の本体の chunk に持たせる（判断役が選択（issue #628）Q1=A）。
+        fn_chunk.same_name_params = crate::chunk::same_name_param_pairs(&name, &params);
         self.chunk.add_prototype(FunctionPrototype {
             name,
             arity,
             params,
             chunk: Rc::new(fn_chunk),
             captures,
-            same_name_params,
         })
     }
 
@@ -2234,15 +2234,17 @@ mod tests {
 
 #[cfg(test)]
 mod same_name_params_tests {
-    //! BSH-AT-07（vm-parity-binding-slot-heap）の (1): compiler が作る `FunctionPrototype` の同じ名前の
-    //! 対の列（`same_name_params`）が、重複の無い関数では空、self-binding と同じ名前の引数・重複した引数の
-    //! 名前では「(引数の slot, 同じ名前の直前の slot)」になる。
+    //! BSH-AT-07（vm-parity-binding-slot-heap）の (1): compiler が関数の本体の `Chunk` に作る同じ名前の
+    //! 対の列（`same_name_params`。置き場所は issue #628 の Q1=A）が、重複の無い関数では空、
+    //! self-binding と同じ名前の引数・重複した引数の名前では「(引数の slot, 同じ名前の直前の slot)」になる。
+    //! トップレベルの chunk の列はどの場合も空。
 
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
 
-    /// source を compile し、トップレベルの prototype の (名前, 対の列) を並べて返す。
+    /// source を compile し、トップレベルの prototype の (名前, 本体の chunk の対の列) を並べて返す。
+    /// トップレベルの chunk の列が空であることもここで確かめる。
     fn pairs(source: &str) -> Vec<(String, Vec<(usize, usize)>)> {
         let program = Parser::new(Lexer::new(source).tokenize())
             .parse()
@@ -2251,10 +2253,11 @@ mod same_name_params_tests {
             .compile(&program)
             .expect("compile に失敗")
             .into_inner();
+        assert!(chunk.same_name_params.is_empty());
         chunk
             .prototypes
             .iter()
-            .map(|proto| (proto.name.clone(), proto.same_name_params.clone()))
+            .map(|proto| (proto.name.clone(), proto.chunk.same_name_params.clone()))
             .collect()
     }
 

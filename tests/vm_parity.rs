@@ -4534,6 +4534,13 @@ fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
 
 /// HSC-AT-01 の VM の raw 列の `HeapBytes` の期待値（実装の前の main `aaa9d63` で同じケースを流した値。
 /// ケースの名前, raw 列の件数, `heap_charged_in_raw` の値）。
+///
+/// vm-parity-binding-slot-heap で、VM もトップレベルの binding の cell（§5.1 の 32）を `RegisterGlobal` で
+/// 課金するようになったので、その分だけ更新した（決定記録 Q3=A）。`let_while` の `i` と `for` の `xs` の
+/// 1 つずつで、charge_count +1、peak_after +32。fuel で止まった context の入力は rollback され、作った
+/// binding の 32 が戻るので released_delta +32、usage_after は変わらない（更新前は `let_while` が
+/// `[12, 500, 32000, 816, 944]`、`for` が `[11, 1496, 100576, 1544, 1832]`）。トップレベルの binding を
+/// 持たない `empty_while`・`try_while` は変わらない。
 const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_empty_while",
@@ -4543,9 +4550,9 @@ const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_let_while",
         16,
-        &[[12, 500, 32000, 816, 944]],
+        &[[12, 501, 32032, 816, 976]],
     ),
-    ("audit/heap_cost_for", 15, &[[11, 1496, 100576, 1544, 1832]]),
+    ("audit/heap_cost_for", 15, &[[11, 1497, 100608, 1544, 1864]]),
     (
         "audit/heap_cost_try_while",
         13,

@@ -1996,12 +1996,11 @@ impl Vm {
         frame: CallFrame,
         name: &str,
         arity: usize,
-        same_name_params: &[(usize, usize)],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.watchdog_tick(line)?;
         self.frames.push(frame);
-        self.charge_call_bindings(name, arity, same_name_params, line)
+        self.charge_call_bindings(name, arity, line)
     }
 
     /// これまでの instruction watchdog の tick 数（テスト・診断用。fuel とは別の内部カウンタ）。
@@ -2154,7 +2153,8 @@ impl Vm {
     /// `bind_user_call` と同じ順に self-binding（名前付きの関数だけ）と引数の cell の 32 を課金する
     /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数、重複した
     /// 引数の名前）は、tree の `Env::set` と同じく新しい 32 の後に戻す。前の binding は compiler が決めた
-    /// [`crate::chunk::FunctionPrototype::same_name_params`]（slot の昇順）を先頭から 1 つずつ進めて引き、
+    /// 積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の昇順。置き場所は
+    /// 判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
     /// 実行時に名前の文字列を比べず探索もしない（引数 1 つあたりの処理は定数。issue #618 の疑い 2、
     /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。超過のときは、それまでに課金した
     /// 分を戻し、積んだ call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
@@ -2162,7 +2162,6 @@ impl Vm {
         &mut self,
         name: &str,
         arity: usize,
-        same_name_params: &[(usize, usize)],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.heap_scopes.push(HeapScope {
@@ -2173,6 +2172,10 @@ impl Vm {
         });
         self.heap_call_units += 1;
         let base = self.frames.last().map_or(0, |frame| frame.base);
+        // 本体の chunk の参照を 1 つ増やすだけ（O(1)）。列の要素は写さない。
+        let body = self.frames.last().map(|frame| Rc::clone(&frame.chunk));
+        let same_name_params: &[(usize, usize)] =
+            body.as_deref().map_or(&[], |chunk| &chunk.same_name_params);
         // binding の並び: 名前付きの関数は self-binding（slot 0）と引数（slot 1 から）、lambda は引数だけ
         // （lambda の slot 0 は値の slot で、tree は binding を作らない）。
         let first = usize::from(name == "<lambda>");
@@ -3077,7 +3080,6 @@ impl Vm {
                     name: prototype.name.clone(),
                     arity: prototype.arity,
                     params: prototype.params.clone(),
-                    same_name_params: prototype.same_name_params.clone(),
                     chunk: prototype.chunk.clone(),
                     upvalues: upvalue_cells,
                     header,
@@ -3123,7 +3125,6 @@ impl Vm {
                 if let Value::VmFn {
                     name,
                     arity,
-                    same_name_params,
                     chunk,
                     upvalues,
                     ..
@@ -3145,7 +3146,6 @@ impl Vm {
                         },
                         &name,
                         arity,
-                        &same_name_params,
                         line,
                     )?;
                 } else {
@@ -4155,7 +4155,6 @@ impl Vm {
         if let Value::VmFn {
             name,
             arity,
-            same_name_params,
             chunk,
             upvalues,
             ..
@@ -4180,7 +4179,6 @@ impl Vm {
                 },
                 &name,
                 arity,
-                &same_name_params,
                 line,
             )
         } else {
@@ -4403,7 +4401,6 @@ mod tests {
             name: "malformed_recursive".to_string(),
             arity: 0,
             params: Vec::new(),
-            same_name_params: Vec::new(),
             chunk: Rc::new(recursive),
             upvalues: Vec::new(),
             header: Value::fn_header_untracked(),

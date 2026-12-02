@@ -278,7 +278,6 @@ fn prepare_call_less_recursion_halts() {
         params: Vec::new(),
         chunk: std::rc::Rc::new(recursive),
         captures: Vec::new(),
-        same_name_params: Vec::new(),
     };
     body.add_prototype(proto);
     body.emit(OpCode::MakeClosure(0), 1);
