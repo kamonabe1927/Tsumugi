@@ -3439,6 +3439,7 @@ b2b の設計の材料（b2b の設計 PR で小節にする。判断役が Q2=A
 
 置き換える範囲外と変えないもの:
 
+- 上の「範囲外」の 1 項目目「journal を張っていない実行（`Mode::Single`）の heap の会計。vm-parity-binding-slot-heap で一致しており、このスライスは変えない」を、「journal を張っていない実行（`Mode::Single`）の journal entry・binding・closure の header の heap の会計（chunk の列の項を除く）。vm-parity-binding-slot-heap で一致しており、このスライスは変えない」に狭める。`Mode::Single` でも、chunk の課金は列の要素の分だけ変わりうる（上の「chunk の課金」）。
 - 上の「範囲外」の「§5.1 の表・`HEAP_ACCOUNTING_REVISION`・tree の会計。VM の closure ごとの名前の集合（Q1）と chunk の名前の列は heap の課金に含めない」を、「tree の会計」だけにする（§5.1 の表と版は上の「会計の版」のとおり変える）。
 - 上の「変えないもの」の「`Mode::Single` の heap の値」を外す。`Mode::Single` の VM の heap の値は、chunk の列の要素の分だけ変わりうる（closure の集合の分は変わらない）。tree の会計と挙動、VM の値・出力・error・fuel、公開 API の振る舞いは変えない（`BudgetConfig::validate` が受理する版の値を除く）。
 
