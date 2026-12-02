@@ -1069,14 +1069,21 @@ issues     = [614, 618, 622, 628]
 #   設計 PR は、FIH-AT-03 と同じ組み立て（journal を張った ExecutionContext の Engine::run）で、引数を持つ関数の本体の途中の
 #   slice fuel の yield をまたぐ各時点の live_heap_bytes の基準との差が tree と一致することを受入基準に入れる（呼び出しの単位の
 #   binding を yield と resume で持ったまま止まることは、それまで未検証）。
+# 設計 PR（下の design_pr）で ready。分けずに 1 本（課金点 4 つのうち 3 つは VM がすでに cell を課金している点で、
+#   新しい仕組みは set_shared の名前の集合（定義の時点の捕捉）だけ）。issue #614 の Q1=A の要求は BJH-AT-03 にした。
+#   判断の候補 Q1（closure ごとの名前の集合の置き場所）・Q2（鍵の持ち方）は推奨案 A で書いた。
+#   見積もり src/ 約 150〜330 行、tests 約 250〜450 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
 title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
-status     = "todo"
+status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
+spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-journal-heap 実装スライス（VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じ鍵・点・量で heap に課金する）" }
+acceptance = ["BJH-AT-01..05"]
 depends_on = ["vm-parity-binding-slot-heap"]
 order      = 81
+issues     = [614]
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
 #   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
