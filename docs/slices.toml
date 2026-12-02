@@ -1071,7 +1071,8 @@ issues     = [614, 618, 622, 628]
 #   binding を yield と resume で持ったまま止まることは、それまで未検証）。
 # 設計 PR #631 で ready。分けずに 1 本（課金点 4 つのうち 3 つは VM がすでに cell を課金している点で、
 #   新しい仕組みは set_shared の名前の集合（定義の時点の捕捉）だけ）。issue #614 の Q1=A の要求は BJH-AT-03 にした。
-#   判断の候補 Q1（closure ごとの名前の集合の置き場所）・Q2（鍵の持ち方）は推奨案 A で書いた。
+#   判断 Q1=A（closure ごとの名前の集合は VmFn の header の Rc の中。Value の大きさは変えない）・Q2=A（鍵は既存の
+#   scope_entry_keys）は判断役が選択（PR #631）。決定記録は spec の小節。
 #   見積もり src/ 約 150〜330 行、tests 約 250〜450 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
