@@ -1076,6 +1076,12 @@ issues     = [614, 618, 622, 628]
 #   実行時は添字で引く）・Q4=A（BJH-AT-03 の基準は関数の値をすべて作った後の最初の呼び出しの前のトップレベルの yield）は
 #   判断役が選択（PR #631）。決定記録は spec の小節。
 #   見積もり src/ 約 200〜420 行、tests 約 280〜500 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
+# 実装 PR #632 は審査（manifesto-gate 23ad58f）で原則 1・3・9 の疑い（compile が定義ごとに作る名前の列が「名前の数 × 入れ子の深さ」で
+#   課金にも compile の上限にも入らない、closure ごとの集合も課金しない、量の test が無い）が出て閉じた（needs-design issue #633）。
+#   判断役が Q1=A（名前表と固定長の列の要素、内側からの組み立て、SideTableBudget と bytecode_chunk の項。HEAP_ACCOUNTING_REVISION 3）・
+#   Q2=A（closure ごとの集合を添字の列にし header に 16×k）・Q3=A（BJH-AT-06）を選んだ。設計し直す PR で spec の小節に
+#   「名前の列と closure ごとの集合の課金の再設計」を足し、status は ready のまま、design_pr をその PR にした（初版は #631）。
+#   見積もり src/ 約 430〜650 行、tests 約 380〜650 行、受入基準 6（BJH-AT-01..06）。order は変えない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
 title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
@@ -1083,11 +1089,11 @@ status     = "ready"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-journal-heap 実装スライス（VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じ鍵・点・量で heap に課金する）" }
-acceptance = ["BJH-AT-01..05"]
+acceptance = ["BJH-AT-01..06"]
 design_pr  = 631
 depends_on = ["vm-parity-binding-slot-heap"]
 order      = 81
-issues     = [614]
+issues     = [614, 633]
 
 # 週次計画 #587 の P-1 を元にしたスライス（loop-runbook §10.1 の空振りの拾い、PM が分割）。切った部分: KD-4
 #   （tests/vm_parity.rs の KNOWN_DIFFS。REPL で error で終わった入力の committed.fuel が、VM は 0、tree は消費した分を残す）。
