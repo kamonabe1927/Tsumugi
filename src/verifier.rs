@@ -141,7 +141,7 @@ pub fn verify_or_internal_error(chunk: Chunk) -> Result<VerifiedChunk, crate::er
 /// 成功なら `VerifiedChunk`、失敗なら最初の違反を `ChunkVerifyError` で返す。
 pub fn verify(chunk: Chunk) -> Result<VerifiedChunk, ChunkVerifyError> {
     // top-level chunk は upvalue を持たない。
-    verify_chunk(&chunk, 0)?;
+    verify_chunk(&chunk, 0, false)?;
     Ok(VerifiedChunk { inner: chunk })
 }
 
@@ -149,7 +149,12 @@ pub fn verify(chunk: Chunk) -> Result<VerifiedChunk, ChunkVerifyError> {
 ///
 /// `upvalue_count` は、この chunk を参照する親プロトタイプの capture 数（top-level は 0）。
 /// 関数本体の `GetUpvalue` / `SetUpvalue` / `SetIndex(Upvalue)` はこの数で範囲検査する（V4）。
-fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyError> {
+/// `function_body` は関数のプロトタイプの chunk か（V11 で本体の直下の `HeapBinding` を許す）。
+fn verify_chunk(
+    chunk: &Chunk,
+    upvalue_count: usize,
+    function_body: bool,
+) -> Result<(), ChunkVerifyError> {
     let code_len = chunk.code.len();
 
     // (V1) 行番号表整合
@@ -270,7 +275,7 @@ fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyEr
     }
 
     // (V11) block の scope の heap 課金の frame の釣り合い（vm-parity-for-iter-peak-heap）。
-    verify_heap_frames(chunk)?;
+    verify_heap_frames(chunk, function_body)?;
 
     // (V5) 各プロトタイプの capture 記述子が親（この chunk）の範囲内であること。
     // Local(slot) は親の宣言 local 数、Upvalue(index) は親の upvalue 数で検査する。
@@ -289,8 +294,19 @@ fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyEr
                 }
             }
         }
+        // (V12) 同じ名前の前の binding の対の列（vm-parity-binding-slot-heap、BSH-AT-07）。列は関数の本体の
+        // chunk が持ち（判断役が選択（issue #628）Q1=A）、prototype の `arity` で見る。引数の slot は
+        // 1..=arity の範囲にあり、前の slot はその slot より小さく、引数の slot は昇順に並ぶ（VM の呼び出しの
+        // 入口は列を先頭から 1 つずつ進めて引く）。
+        let mut last_slot = 0usize;
+        for &(slot, previous) in &proto.chunk.same_name_params {
+            if slot == 0 || slot > proto.arity || previous >= slot || slot <= last_slot {
+                return Err(ChunkVerifyError::BadLocalSlot);
+            }
+            last_slot = slot;
+        }
         // プロトタイプ木を再帰検査する。子の upvalue 数はこのプロトタイプの capture 数。
-        verify_chunk(&proto.chunk, proto.captures.len())?;
+        verify_chunk(&proto.chunk, proto.captures.len(), true)?;
     }
 
     Ok(())
@@ -301,12 +317,13 @@ fn verify_chunk(chunk: &Chunk, upvalue_count: usize) -> Result<(), ChunkVerifyEr
 ///
 /// 各命令の入口で開いている frame の数（深さ）を、命令の列と飛び先に沿って伝える。
 /// `HeapFrameEnter` は 1 つ開き、`HeapFrameExit(n)` は n 個閉じる（開いている数を超えて閉じない）。
-/// `HeapBinding` は frame の中でしか置けない。`SetupTry` の catch の飛び先は、例外の配送が catch の
+/// `HeapBinding` は frame の中か、関数の本体の直下（`function_body`。VM が呼び出しの単位の frame に持つ。
+/// vm-parity-binding-slot-heap）でしか置けない。`SetupTry` の catch の飛び先は、例外の配送が catch の
 /// 本体の frame を開くので、`SetupTry` の時点の深さ + 1 で着く。`Return`・`ReturnValue`（call frame を
 /// 畳むときに開いている frame を戻す）と、到達で必ず error になる命令には後続が無い。合流点の深さは
 /// どの経路からも同じで、命令の列の末尾（暗黙の終わり）には深さ 0 で着く。jump の飛び先の範囲は V6 が
 /// 先に検査している。
-fn verify_heap_frames(chunk: &Chunk) -> Result<(), ChunkVerifyError> {
+fn verify_heap_frames(chunk: &Chunk, function_body: bool) -> Result<(), ChunkVerifyError> {
     let code_len = chunk.code.len();
     let mut depth_at: Vec<Option<usize>> = vec![None; code_len + 1];
     let mut work: Vec<usize> = Vec::new();
@@ -350,7 +367,7 @@ fn verify_heap_frames(chunk: &Chunk) -> Result<(), ChunkVerifyError> {
                 reach(next, rest, &mut depth_at, &mut work)?;
             }
             OpCode::HeapBinding(_, slot, previous) => {
-                if depth == 0 {
+                if depth == 0 && !function_body {
                     return Err(ChunkVerifyError::BadHeapFrame);
                 }
                 if *slot >= chunk.max_locals || previous.is_some_and(|p| p >= *slot) {
@@ -588,6 +605,57 @@ mod tests {
         assert!(verify(chunk).is_ok());
     }
 
+    /// BSH-AT-07（vm-parity-binding-slot-heap）の (2): 本体の chunk に `same_name_params` を持つ prototype。
+    fn chunk_with_pairs(arity: usize, pairs: Vec<(usize, usize)>) -> Chunk {
+        let mut body = Chunk::new();
+        body.max_locals = arity + 1;
+        body.same_name_params = pairs;
+        body.emit(OpCode::Return, 1);
+        let proto = FunctionPrototype {
+            name: "g".to_string(),
+            arity,
+            params: (0..arity).map(|i| format!("p{i}")).collect(),
+            chunk: Rc::new(body),
+            captures: Vec::new(),
+        };
+        let mut chunk = Chunk::new();
+        chunk.add_prototype(proto);
+        chunk.emit(OpCode::MakeClosure(0), 1);
+        chunk.emit(OpCode::Return, 1);
+        chunk
+    }
+
+    #[test]
+    fn bsh_at_07_verifier_checks_same_name_params() {
+        // 範囲の中で前の slot が後の slot より小さい対の列（compiler が作る形）は受ける。
+        assert!(verify(chunk_with_pairs(4, Vec::new())).is_ok());
+        assert!(verify(chunk_with_pairs(4, vec![(1, 0), (3, 1), (4, 3)])).is_ok());
+        // 範囲の外の slot（引数の slot は 1..=arity）。
+        for pairs in [vec![(5, 1)], vec![(0, 0)], vec![(9, 0)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
+        // 前の slot が後の slot 以上。
+        for pairs in [vec![(2, 2)], vec![(2, 3)], vec![(3, 7)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
+        // 引数の slot が昇順でない（呼び出しの入口は先頭から 1 つずつ進めて引く）。
+        for pairs in [vec![(3, 1), (2, 1)], vec![(3, 1), (3, 2)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
+    }
+
     #[test]
     fn verify_or_internal_error_maps_rejection_to_internal() {
         // 不正な jump target を verify_or_internal_error に通すと internal error になる。
@@ -731,6 +799,28 @@ mod tests {
         assert!(has(&chunk));
         assert!(chunk.prototypes.iter().any(|proto| has(&proto.chunk)));
         assert!(verify(chunk).is_ok());
+    }
+
+    /// BSH-AT-05（vm-parity-binding-slot-heap）: 関数の本体の直下に `HeapBinding`（再宣言の前の slot の operand を
+    /// 含む）を出した chunk を verifier が受け、トップレベルの chunk の frame の外の `HeapBinding` は拒否したままにする。
+    #[test]
+    fn bsh_at_05_accepts_function_body_heap_binding() {
+        let chunk = compile("fn g(p)\n  let a = p\n  let a = 2\n  return a\nend\nprint(g(1))\n");
+        let body = &chunk.prototypes[0].chunk;
+        assert!(
+            body.code
+                .contains(&OpCode::HeapBinding("a".to_string(), 2, None))
+        );
+        assert!(
+            body.code
+                .contains(&OpCode::HeapBinding("a".to_string(), 3, Some(2)))
+        );
+        assert!(verify(chunk).is_ok());
+        let mut top = Chunk::new();
+        top.max_locals = 1;
+        top.emit(OpCode::HeapBinding("x".to_string(), 0, None), 1);
+        top.emit(OpCode::Return, 1);
+        assert_eq!(verify(top).err(), Some(ChunkVerifyError::BadHeapFrame));
     }
 
     /// FIH-AT-05: 入口と出口の釣り合わない chunk を V11 で拒否する（vm-parity-for-iter-peak-heap）。

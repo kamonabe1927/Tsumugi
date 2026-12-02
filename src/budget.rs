@@ -2406,6 +2406,23 @@ impl BudgetLedger {
         self.heap.borrow_mut().charge(bytes, phase)
     }
 
+    /// REPL・`ExecutionContext` の入力の rollback の中で、同じ rollback で戻した heap の分だけを付け直す
+    /// （vm-parity-binding-slot-heap、BSH-AT-06。kamonabe の回答（回答箱 #492、issue #618 の A）の (b)）。
+    ///
+    /// rollback は cancel・deadline を含むどの終わり方の後にも走り、会計を開始時点へ戻す処理なので失敗しては
+    /// ならない。[`Self::charge_heap`] は cancel・deadline を先に確かめるので（§7-1）、停止で終わった入力の
+    /// rollback では必ず失敗する。この入口は cancel・deadline・上限を確かめずに live を足す。呼び出し元は、
+    /// 同じ rollback の中で先に戻した分（捨てた cell の 32 など）だけを付け直す用途に限り、付け直した後の
+    /// live は rollback の前の live を超えない（したがって上限も peak も超えない）。`BudgetCharged` の
+    /// accumulator には [`Self::charge_heap`] と同じく通知しない。
+    pub(crate) fn reattach_heap_in_rollback(&mut self, bytes: u64) {
+        let mut heap = self.heap.borrow_mut();
+        heap.live_bytes = heap.live_bytes.saturating_add(bytes);
+        if heap.live_bytes > heap.peak_bytes {
+            heap.peak_bytes = heap.live_bytes;
+        }
+    }
+
     /// object の最後の execution 内参照が消えたときに live heap を戻す（§5.2 / §7-6）。
     ///
     /// cumulative counter は減らさない。二重 release でも 0 未満へ回らない。

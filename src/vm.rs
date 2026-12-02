@@ -82,6 +82,11 @@ struct HeapScope {
     /// [`Vm::binding_charged`] が持つ（cell へ昇格したもの・再宣言で置き換えたものは偽になり、閉じるときに
     /// 戻さない）。判断役が選択（PR #607）、Q1=A: 名前の探索をせず O(1) で引く。
     bindings: Vec<usize>,
+    /// 関数の呼び出しの単位の frame か（vm-parity-binding-slot-heap）。呼び出しの入口で積み
+    /// （continuation frame の課金は持たない）、self-binding・引数・関数の本体の直下の `let` の cell の
+    /// 32 を持つ。call frame を畳むとき（`return`・本体の末尾・例外の unwind・terminal・rollback）に
+    /// 上の block の frame と同じ経路で戻す。tree の scope の番号は数えない（呼び出しの scope は call frame で数える）。
+    call_unit: bool,
 }
 
 /// binding の値が置かれている場所
@@ -126,6 +131,15 @@ struct ReplStackCheckpoint {
     /// `seen_scope_entries` と同じ `(tree の scope の番号, 名前)`）。submission ごとに 1 回だけ課金する
     /// （vm-parity-for-iter-peak-heap、issue #599 の Q1=A）。
     scope_entry_keys: HashSet<(usize, String)>,
+    /// 入力の開始時点にあったトップレベルの binding のうち、この入力で再宣言して置き換えた binding の
+    /// stack の位置（vm-parity-binding-slot-heap）。tree の `Env::journal_scope_entry` の undo log が
+    /// 古い cell を commit まで持つのと同じく、その 32 を commit で戻し、rollback では課金を残したまま
+    /// binding に戻す。
+    replaced_globals: Vec<usize>,
+    /// 入力の開始時点にあったトップレベルの binding のうち、この入力で cell へ昇格して宣言の課金を
+    /// cell へ移した stack の位置（vm-parity-binding-slot-heap）。rollback では作った cell が捨てられるので、
+    /// binding の 32 を課金し直す。
+    promoted_globals: Vec<usize>,
 }
 
 /// スタックベースの仮想マシン
@@ -158,8 +172,14 @@ pub struct Vm {
     /// 開いている block の scope の heap 課金の frame（内側が末尾。vm-parity-for-iter-peak-heap）。
     heap_scopes: Vec<HeapScope>,
 
-    /// stack の位置ごとの、block の中の binding の 32 の課金が残っているか（[`HeapScope::bindings`]）。
+    /// stack の位置ごとの、binding の 32 の課金が残っているか（[`HeapScope::bindings`]）。block の中の
+    /// binding に加え、関数の呼び出しの単位の binding と、トップレベルの binding（`RegisterGlobal`。
+    /// どの frame にも属さず、再宣言・cell への昇格・REPL の rollback で戻す）も持つ（vm-parity-binding-slot-heap）。
     binding_charged: Vec<bool>,
+
+    /// `heap_scopes` のうち関数の呼び出しの単位の frame（[`HeapScope::call_unit`]）の数。tree の scope の
+    /// 番号を O(1) で求めるのに使う（vm-parity-binding-slot-heap）。
+    heap_call_units: usize,
 
     /// rollback journal entry の heap 課金が上限を超えたとき、次の per-instruction step
     /// 課金境界で surface する保留エラー（REV-015 PR-d）。checkpoint 記録は `pop` など
@@ -443,6 +463,7 @@ impl Vm {
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
             binding_charged: Vec::new(),
+            heap_call_units: 0,
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -498,6 +519,7 @@ impl Vm {
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
             binding_charged: Vec::new(),
+            heap_call_units: 0,
             pending_heap_stop: None,
             watchdog_ticks: 0,
             chunk_tokens: Vec::new(),
@@ -1147,6 +1169,8 @@ impl Vm {
             created_cells: HashSet::new(),
             entry_tokens: Vec::new(),
             scope_entry_keys: HashSet::new(),
+            replaced_globals: Vec::new(),
+            promoted_globals: Vec::new(),
         });
 
         // top-levelでcell化された変数は入力間でも同じcellを使う。
@@ -1242,11 +1266,74 @@ impl Vm {
         self.release_heap_scopes_to(0);
         let stack_checkpoint = self.repl_stack_checkpoint.take();
         self.frames = checkpoint.frames;
-        if let Some(stack_checkpoint) = stack_checkpoint {
+        if let Some(mut stack_checkpoint) = stack_checkpoint {
+            let promoted = self.rollback_global_bindings(&mut stack_checkpoint);
+            // 入力の中で作った closure と昇格した cell は stack を畳むと捨てられ、cell の 32 が戻る。
+            // 昇格した開始時点の binding の 32 は、その後で失敗しない入口で付け直す（先に付け直すと cell の分と
+            // 重なる。PR #613 の Gemini 対応 G1。cancel・deadline で終わった入力でも落とさない。BSH-AT-06）。
             self.restore_repl_stack(stack_checkpoint);
+            self.recharge_promoted_globals(promoted);
         }
         self.globals = checkpoint.globals;
         self.try_handlers = checkpoint.try_handlers;
+    }
+
+    /// 入力の journal を commit する（`repl_stack_checkpoint` を捨てる）。この入力で置き換えた、開始時点に
+    /// あったトップレベルの binding の 32 をここで戻す（tree の undo log が古い cell を commit で落とすのと
+    /// 同じ。vm-parity-binding-slot-heap）。
+    fn commit_repl_stack_checkpoint(&mut self) {
+        if let Some(checkpoint) = self.repl_stack_checkpoint.take() {
+            for _ in &checkpoint.replaced_globals {
+                self.budget
+                    .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            }
+        }
+    }
+
+    /// rollback する入力のトップレベルの binding の課金を開始時点へ戻す（vm-parity-binding-slot-heap）。
+    ///
+    /// この入力で作った binding（開始時点の stack より後ろの位置）の 32 を戻す（tree は binding を消して
+    /// cell を drop する）。置き換えた開始時点の binding は課金を持ったまま binding に戻し、cell へ昇格した
+    /// 開始時点の binding は、作った cell が捨てられるので 32 を課金し直す（課金し直しは stack を畳んで
+    /// cell が戻った後に [`Self::recharge_promoted_globals`] で行うので、その位置を返す）。block・呼び出しの
+    /// 単位の課金は呼び出し元が先に `release_heap_scopes_to(0)` で戻している。
+    fn rollback_global_bindings(&mut self, checkpoint: &mut ReplStackCheckpoint) -> Vec<usize> {
+        let start = checkpoint.stack_len.min(self.binding_charged.len());
+        let mut created = 0usize;
+        for charged in &mut self.binding_charged[start..] {
+            if std::mem::take(charged) {
+                created += 1;
+            }
+        }
+        for _ in 0..created {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+        }
+        for at in std::mem::take(&mut checkpoint.replaced_globals) {
+            self.mark_binding_charged(at);
+        }
+        std::mem::take(&mut checkpoint.promoted_globals)
+    }
+
+    /// rollback で、この入力で cell へ昇格した開始時点のトップレベルの binding の 32 を付け直す
+    /// （vm-parity-binding-slot-heap）。stack を開始時点へ畳み、作った cell が捨てられてその 32 が戻った後に
+    /// 呼ぶ。付け直しは cancel・deadline・上限を確かめない失敗しない入口
+    /// （[`BudgetLedger::reattach_heap_in_rollback`]）で行い、結果を捨てる箇所を持たない（issue #618 の疑い 1、
+    /// BSH-AT-06）。付け直す分は同じ rollback で戻した cell の分なので、rollback の前の live を超えない。
+    fn recharge_promoted_globals(&mut self, promoted: Vec<usize>) {
+        for at in promoted {
+            self.budget
+                .reattach_heap_in_rollback(crate::budget::heap_size::CAPTURED_CELL);
+            self.mark_binding_charged(at);
+        }
+    }
+
+    /// stack の位置 `at` の binding の課金が残っている印を立てる。
+    fn mark_binding_charged(&mut self, at: usize) {
+        if self.binding_charged.len() <= at {
+            self.binding_charged.resize(at + 1, false);
+        }
+        self.binding_charged[at] = true;
     }
 
     /// 入力の frame を回し、終わったら commit・rollback する。queue 上限の yield では checkpoint を
@@ -1263,7 +1350,7 @@ impl Vm {
         }
         VmRunStep::Done(match result {
             Ok(_) => {
-                self.repl_stack_checkpoint = None;
+                self.commit_repl_stack_checkpoint();
                 Ok(())
             }
             Err(error) if error.kind() == Some(crate::error::ErrorKind::ProcessExit) => {
@@ -1273,7 +1360,7 @@ impl Vm {
                 // local と、`exit` の呼び出し途中の一時値・callee frame は残さない。`exit` までに
                 // 実行した global・cell の書き換えと fuel は残す。CLI の VM REPL は `exit` で session
                 // を終えるので、CLI の観測挙動は変わらない。
-                self.repl_stack_checkpoint = None;
+                self.commit_repl_stack_checkpoint();
                 let initialized = self.repl_top_level_initialized;
                 self.frames.truncate(1);
                 if let Some(frame) = self.frames.first_mut() {
@@ -1902,11 +1989,18 @@ impl Vm {
         Ok(())
     }
 
-    /// call frame を積む唯一の経路。(W2) として watchdog を 1 進めてから積む。
-    fn push_call_frame(&mut self, frame: CallFrame, line: usize) -> Result<(), TsumugiError> {
+    /// call frame を積む唯一の経路。(W2) として watchdog を 1 進めてから積み、self-binding と引数の
+    /// cell を課金する（[`Self::charge_call_bindings`]。vm-parity-binding-slot-heap）。
+    fn push_call_frame(
+        &mut self,
+        frame: CallFrame,
+        name: &str,
+        arity: usize,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
         self.watchdog_tick(line)?;
         self.frames.push(frame);
-        Ok(())
+        self.charge_call_bindings(name, arity, line)
     }
 
     /// これまでの instruction watchdog の tick 数（テスト・診断用。fuel とは別の内部カウンタ）。
@@ -2008,6 +2102,9 @@ impl Vm {
     /// 1 つの frame の課金を戻す。tree の `pop_frame` と同じく frame の課金を先に、scope の中の
     /// binding（`truncate_scopes` で落ちる cell）を後に戻す。
     fn release_heap_scope(&mut self, scope: HeapScope) {
+        if scope.call_unit {
+            self.heap_call_units = self.heap_call_units.saturating_sub(1);
+        }
         self.budget.release_heap(scope.frame_bytes);
         // binding の無い frame（本体に `let` の無い block）は走査しない（fix-vm-heap-scope-charge-cost）。
         if scope.bindings.is_empty() {
@@ -2047,7 +2144,72 @@ impl Vm {
             call_depth: self.frames.len(),
             frame_bytes: bytes,
             bindings: Vec::new(),
+            call_unit: false,
         });
+        Ok(())
+    }
+
+    /// 関数の呼び出しの入口で、積んだ call frame の呼び出しの単位の frame を開き、tree の
+    /// `bind_user_call` と同じ順に self-binding（名前付きの関数だけ）と引数の cell の 32 を課金する
+    /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数、重複した
+    /// 引数の名前）は、tree の `Env::set` と同じく新しい 32 の後に戻す。前の binding は compiler が決めた
+    /// 積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の昇順。置き場所は
+    /// 判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
+    /// 実行時に名前の文字列を比べず探索もしない（引数 1 つあたりの処理は定数。issue #618 の疑い 2、
+    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。超過のときは、それまでに課金した
+    /// 分を戻し、積んだ call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
+    fn charge_call_bindings(
+        &mut self,
+        name: &str,
+        arity: usize,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        self.heap_scopes.push(HeapScope {
+            call_depth: self.frames.len(),
+            frame_bytes: 0,
+            bindings: Vec::with_capacity(arity + 1),
+            call_unit: true,
+        });
+        self.heap_call_units += 1;
+        let base = self.frames.last().map_or(0, |frame| frame.base);
+        // 本体の chunk の参照を 1 つ増やすだけ（O(1)）。列の要素は写さない。
+        let body = self.frames.last().map(|frame| Rc::clone(&frame.chunk));
+        let same_name_params: &[(usize, usize)] =
+            body.as_deref().map_or(&[], |chunk| &chunk.same_name_params);
+        // binding の並び: 名前付きの関数は self-binding（slot 0）と引数（slot 1 から）、lambda は引数だけ
+        // （lambda の slot 0 は値の slot で、tree は binding を作らない）。
+        let first = usize::from(name == "<lambda>");
+        let mut pairs = same_name_params.iter().peekable();
+        for slot in first..=arity {
+            if let Err(stop) = self
+                .budget
+                .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
+            {
+                let error = Self::control_stop_to_error(
+                    &self.budget,
+                    &self.last_budget_resource,
+                    stop,
+                    line,
+                );
+                let keep = self.heap_scopes.len() - 1;
+                self.release_heap_scopes_to(keep);
+                self.frames.pop();
+                return Err(error);
+            }
+            let at = base.saturating_add(slot);
+            self.mark_binding_charged(at);
+            if let Some(scope) = self.heap_scopes.last_mut() {
+                scope.bindings.push(at);
+            }
+            // 同じ名前の前の binding（self-binding か前の引数）の 32 を戻す。
+            if let Some(&(_, previous)) = pairs.next_if(|&&(pair_slot, _)| pair_slot == slot)
+                && let Some(charged) = self.binding_charged.get_mut(base.saturating_add(previous))
+                && std::mem::take(charged)
+            {
+                self.budget
+                    .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            }
+        }
         Ok(())
     }
 
@@ -2075,16 +2237,22 @@ impl Vm {
             .map_err(|stop| {
                 Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
             })?;
-        // tree の `Env.scopes` の絶対の位置: global が 0、関数の呼び出しごとに 1、block の frame ごとに 1。
-        let scope_index = self.frames.len().saturating_sub(1) + self.heap_scopes.len();
-        let key_unseen = self
-            .repl_stack_checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| {
-                !checkpoint
-                    .scope_entry_keys
-                    .contains(&(scope_index, name.to_string()))
-            });
+        // tree の `Env.scopes` の絶対の位置: global が 0、関数の呼び出しごとに 1、block の frame ごとに 1
+        // （呼び出しの単位の frame は call frame で数えているので除く）。
+        let scope_index =
+            self.frames.len().saturating_sub(1) + self.heap_scopes.len() - self.heap_call_units;
+        // 関数の本体の直下の binding の rollback journal entry は vm-parity-binding-journal-heap の範囲
+        // （vm-parity-binding-slot-heap の決定記録 Q1=A）で、ここでは課金しない。
+        let body_direct = self.heap_scopes.last().is_some_and(|scope| scope.call_unit);
+        let key_unseen = !body_direct
+            && self
+                .repl_stack_checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| {
+                    !checkpoint
+                        .scope_entry_keys
+                        .contains(&(scope_index, name.to_string()))
+                });
         if key_unseen {
             match Value::new_heap_token(
                 crate::budget::heap_size::rollback_journal_entry(0),
@@ -2118,10 +2286,7 @@ impl Vm {
         // binding は課金が cell へ移っていて残っておらず、cell の寿命のまま変えない。
         let base = self.frames.last().map_or(0, |frame| frame.base);
         let at = base.saturating_add(slot);
-        if self.binding_charged.len() <= at {
-            self.binding_charged.resize(at + 1, false);
-        }
-        self.binding_charged[at] = true;
+        self.mark_binding_charged(at);
         if let Some(scope) = self.heap_scopes.last_mut() {
             scope.bindings.push(at);
         }
@@ -2136,14 +2301,24 @@ impl Vm {
     }
 
     /// 今の call frame の `slot` の binding の課金を取り除いて戻す（cell へ昇格するとき。cell が同じ
-    /// 32 を課金するので、二重に数えない）。課金していない slot（関数の本体の直下・トップレベル）は何もしない。
+    /// 32 を課金するので、二重に数えない）。課金が残っていない slot は何もしない。REPL の入力の開始時点に
+    /// あったトップレベルの binding なら、rollback で課金し直すために位置を journal に記録する
+    /// （vm-parity-binding-slot-heap）。
     fn take_heap_binding(&mut self, slot: usize) {
         let base = self.frames.last().map_or(0, |frame| frame.base);
-        if let Some(charged) = self.binding_charged.get_mut(base.saturating_add(slot))
+        let at = base.saturating_add(slot);
+        if let Some(charged) = self.binding_charged.get_mut(at)
             && std::mem::take(charged)
         {
             self.budget
                 .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            let top_level = self.frames.len() == 1;
+            if top_level
+                && let Some(checkpoint) = self.repl_stack_checkpoint.as_mut()
+                && at < checkpoint.stack_len
+            {
+                checkpoint.promoted_globals.push(at);
+            }
         }
     }
 
@@ -2543,9 +2718,42 @@ impl Vm {
                 format!("global登録対象のslotが不正です: {}", name),
             ));
         }
-        self.globals.insert(name, slot);
+        // tree の `Env::set` と同じく、global の scope の cell の 32 を宣言の時点で課金する
+        // （vm-parity-binding-slot-heap）。課金は binding である間持ち、実行の終わりでは戻さない。
+        self.budget
+            .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })?;
+        self.mark_binding_charged(stack_index);
+        if let Some(previous) = self.globals.insert(name, slot)
+            && previous != slot
+        {
+            self.release_replaced_global(previous);
+        }
         self.repl_top_level_initialized = self.repl_top_level_initialized.max(stack_index + 1);
         Ok(())
+    }
+
+    /// 再宣言で置き換えたトップレベルの binding（stack の位置 `at`）の 32 を戻す
+    /// （vm-parity-binding-slot-heap）。cell へ昇格済みなら課金は cell にあり、何もしない。REPL・context の
+    /// 入力の開始時点にあった binding は、tree の undo log と同じく commit まで課金を持つ
+    /// （[`ReplStackCheckpoint::replaced_globals`]）。同じ入力で作った binding はその場で戻す。
+    fn release_replaced_global(&mut self, at: usize) {
+        let Some(charged) = self.binding_charged.get_mut(at) else {
+            return;
+        };
+        if !std::mem::take(charged) {
+            return;
+        }
+        if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut()
+            && at < checkpoint.stack_len
+        {
+            checkpoint.replaced_globals.push(at);
+            return;
+        }
+        self.budget
+            .release_heap(crate::budget::heap_size::CAPTURED_CELL);
     }
 
     /// 命令をディスパッチ（ReturnValue / Return 以外）
@@ -2936,6 +3144,8 @@ impl Vm {
                             upvalues,
                             locals_cells: Vec::new(),
                         },
+                        &name,
+                        arity,
                         line,
                     )?;
                 } else {
@@ -3943,6 +4153,7 @@ impl Vm {
         }
         let self_value = func.clone();
         if let Value::VmFn {
+            name,
             arity,
             chunk,
             upvalues,
@@ -3966,6 +4177,8 @@ impl Vm {
                     upvalues,
                     locals_cells: Vec::new(),
                 },
+                &name,
+                arity,
                 line,
             )
         } else {
@@ -5985,7 +6198,9 @@ mod vsb2b_route_cond_tests {
         const OPERAND: &str =
             "Operand:Counted { fallthrough: true, sources: [], exception: false }";
         // (source, 調べる chunk の名前, 導入前の列, 導入後の列, 導入前の課金値, 導入後の課金値)。導入前の値は
-        // main `9469a8c` で compile して測ったもの。
+        // main `9469a8c` で compile して測ったもの。関数 `g` の 2 件は、vm-parity-binding-slot-heap が本体の
+        // 直下の `let xs` に `HeapBinding` を 1 つ出すので、導入前・導入後のどちらも、その命令より後ろの ip が
+        // 1 ずれ、課金値が 16（§5.1 の opcode 1 つ）増える（決定記録 Q3=A）。
         let cases: [(&str, &str, String, String, u64, u64); 4] = [
             (
                 "fn h(n)\n  return n\nend\nlet xs = [1]\npush(xs, h(2))\n",
@@ -6005,15 +6220,15 @@ mod vsb2b_route_cond_tests {
                 "fn h(n)\n  return n\nend\nfn g()\n  let xs = [1]\n  push(xs, h(2))\nend\n",
                 "g",
                 format!(
-                    "0:Statement:Any 7:Statement:Any 8:ExprEntry:Any 22:ExprEntry:Any 29:{OPERAND} \
-                     30:{OPERAND} 35:BlockEnd:Any"
+                    "0:Statement:Any 8:Statement:Any 9:ExprEntry:Any 23:ExprEntry:Any 30:{OPERAND} \
+                     31:{OPERAND} 36:BlockEnd:Any"
                 ),
                 format!(
-                    "0:Statement:Any 7:Statement:Any 8:ExprEntry:Any 22:{OPERAND} 22:ExprEntry:Any \
-                     29:{OPERAND} 30:{OPERAND} 35:BlockEnd:Any"
+                    "0:Statement:Any 8:Statement:Any 9:ExprEntry:Any 23:{OPERAND} 23:ExprEntry:Any \
+                     30:{OPERAND} 31:{OPERAND} 36:BlockEnd:Any"
                 ),
-                1376,
                 1392,
+                1408,
             ),
             (
                 "let xs = [1]\npush(xs, 1)\n",
@@ -6026,10 +6241,10 @@ mod vsb2b_route_cond_tests {
             (
                 "fn g()\n  let xs = [1]\n  push(xs, 1)\nend\n",
                 "g",
-                "0:Statement:Any 7:Statement:Any 29:BlockEnd:Any".to_string(),
-                "0:Statement:Any 7:Statement:Any 29:BlockEnd:Any".to_string(),
-                928,
-                928,
+                "0:Statement:Any 8:Statement:Any 30:BlockEnd:Any".to_string(),
+                "0:Statement:Any 8:Statement:Any 30:BlockEnd:Any".to_string(),
+                944,
+                944,
             ),
         ];
         for (source, name, before, after, before_bytes, after_bytes) in cases {
@@ -6372,36 +6587,45 @@ mod heap_scope_charge_cost_tests {
     ];
 
     /// 実装の前の main（`aaa9d63`）で同じ test を流した値（名前, 和, 最後まで流した値）。
+    ///
+    /// vm-parity-binding-slot-heap で、トップレベルの binding（`RegisterGlobal`）と関数の呼び出しの
+    /// self-binding・引数の cell の 32 を課金するようになったので、その分だけ更新した（決定記録 Q3=A。
+    /// fuel と block の scope の課金の点は変わらない）。最後まで流した値の差の内訳:
+    /// `enter_exit`・`continue`・`empty_while` は `i`、`break` は `xs` の 32（live・peak とも +32）。
+    /// `unwind` は live が `xs`・`k` の +64、peak は `k` が peak の後なので +32。`return` は live が
+    /// `f`・`r`・`s` の +96、peak は `f`・`r` と `f(2)` の self-binding `f`・引数 `n` の +128、
+    /// 2 回の呼び出しの self-binding と引数の戻しで charge_count +4・released_delta +128。
+    /// 和は fuel の上限ごとの途中の実行の同じ課金の和（更新前は 和 `[100560, 116584, 338, 26112]` など）。
     const EXPECTED: &[(&str, [u64; 4], [u64; 5])] = &[
         (
             "enter_exit",
-            [100560, 116584, 338, 26112],
-            [1392, 1704, 9, 672, 72],
+            [102800, 118824, 338, 26112],
+            [1424, 1736, 9, 672, 72],
         ),
         (
             "break",
-            [129136, 142152, 374, 26400],
-            [2376, 2752, 15, 1024, 54],
+            [130672, 143688, 374, 26400],
+            [2408, 2784, 15, 1024, 54],
         ),
         (
             "continue",
-            [197360, 224408, 892, 58752],
-            [1648, 1960, 16, 1024, 118],
+            [201072, 228120, 892, 58752],
+            [1680, 1992, 16, 1024, 118],
         ),
         (
             "unwind",
-            [103776, 117160, 250, 18784],
-            [2328, 2800, 12, 864, 44],
+            [105056, 118408, 250, 18784],
+            [2392, 2832, 12, 864, 44],
         ),
         (
             "return",
-            [97176, 106352, 186, 12352],
-            [1824, 2080, 8, 512, 55],
+            [99864, 111344, 320, 16640],
+            [1920, 2208, 12, 640, 55],
         ),
         (
             "empty_while",
-            [50048, 55712, 175, 16800],
-            [736, 832, 5, 480, 68],
+            [52160, 57824, 175, 16800],
+            [768, 864, 5, 480, 68],
         ),
     ];
 
@@ -6420,5 +6644,197 @@ mod heap_scope_charge_cost_tests {
             }
         }
         assert_eq!(observed.as_slice(), EXPECTED);
+    }
+}
+
+#[cfg(test)]
+mod binding_slot_heap_repl_stop_tests {
+    //! BSH-AT-06（vm-parity-binding-slot-heap。issue #618 の疑い 1）の REPL の側: 前の入力のトップレベルの
+    //! binding を closure が捕捉して cell へ昇格させた後に、入力の途中（`print` の中で host が止める）で
+    //! cancel・deadline で終わる REPL の入力を流し、続く入力でその binding を読み出す。停止で終わった入力の後の
+    //! どの入力の後でも、`live_heap_bytes` の基準との差・committed（journal entry を含まない値）・出力・error の
+    //! 種類が tree と一致する。
+    //!
+    //! VM の REPL の公開の入口（`Vm::begin_repl_submission`）は cancellation token と clock を外から渡す口を
+    //! 持たないので、`tests/vm_parity.rs` ではなくここで、埋め込み API と同じ crate 内の入口
+    //! （`Vm::begin_execution`）で token と `FakeClock` を据えて REPL の入力を流す。tree は
+    //! `Evaluator::rearm_budget_for_repl` に同じ token と clock を渡す。context の側は
+    //! `tests/vm_parity.rs` の `bsh_at_06_context_rollback_after_mid_stop`。
+
+    use super::*;
+    use crate::budget::{BudgetUsage, CancellationToken, FakeClock, MonotonicClock};
+    use crate::capability::{AdapterError, CapabilitySet, Output};
+    use crate::compiler::Compiler;
+    use crate::error::ErrorKind;
+    use crate::eval::Evaluator;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+    use std::num::NonZeroU128;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Cancel,
+        Deadline,
+    }
+
+    /// 止める入力の止め方・token・clock。
+    type Armed = Arc<Mutex<Option<(Stop, CancellationToken, Arc<FakeClock>)>>>;
+
+    /// stdout の書き込みの中で、止める入力なら cancel する、または clock を deadline の後まで進める。
+    struct Stdout {
+        sink: Arc<Mutex<Vec<u8>>>,
+        armed: Armed,
+    }
+
+    impl Output for Stdout {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::new(1).expect("non-zero")
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+            self.sink.lock().expect("lock").extend_from_slice(bytes);
+            if let Some((stop, token, clock)) = self.armed.lock().expect("lock").as_ref() {
+                match stop {
+                    Stop::Cancel => {
+                        token.cancel();
+                    }
+                    Stop::Deadline => clock.advance(u64::MAX / 2),
+                }
+            }
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    type Observed = (Option<ErrorKind>, Vec<u8>, BudgetUsage);
+
+    fn program(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("parse に失敗")
+    }
+
+    /// `inputs` を 1 つの REPL session で流し、`stop_at` 番目の入力だけ `stop` で止める。
+    fn run(vm_backend: bool, inputs: &[&str], stop_at: usize, stop: Stop) -> Vec<Observed> {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let armed: Armed = Arc::new(Mutex::new(None));
+        let capabilities = CapabilitySet::builder()
+            .stdout(Arc::new(Stdout {
+                sink: Arc::clone(&sink),
+                armed: Arc::clone(&armed),
+            }))
+            .expect("stdout grant")
+            .build();
+        let base = BudgetConfig::for_legacy(1_000_000, 1_000_000);
+        let mut evaluator = Evaluator::with_budget(base);
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(base);
+        if vm_backend {
+            vm.set_capabilities(capabilities);
+        } else {
+            evaluator.set_capabilities(capabilities);
+        }
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let fake = Arc::new(FakeClock::new());
+                let clock: Arc<dyn MonotonicClock> = Arc::clone(&fake) as Arc<dyn MonotonicClock>;
+                let token = CancellationToken::new();
+                let config = BudgetConfig {
+                    deadline: BudgetConfig::standard(clock.as_ref())
+                        .expect("budget")
+                        .deadline,
+                    ..base
+                };
+                *armed.lock().expect("lock") =
+                    (i == stop_at).then(|| (stop, token.clone(), Arc::clone(&fake)));
+                let program = program(source);
+                let (result, usage) = if vm_backend {
+                    vm.begin_execution(config, clock, token);
+                    let result = vm
+                        .charge_link_graph(source.len() as u64, &[])
+                        .map(|_| ())
+                        .and_then(|()| {
+                            let checkpoint = compiler.clone();
+                            let result = compiler
+                                .compile_repl_line(&program)
+                                .and_then(|chunk| vm.run_repl_chunk(chunk));
+                            if result.is_err() {
+                                compiler = checkpoint;
+                            }
+                            result
+                        });
+                    (result, vm.budget_usage())
+                } else {
+                    evaluator.rearm_budget_for_repl(config, clock, token);
+                    let result = evaluator.run_repl_submission(&program, source.len() as u64);
+                    (result, evaluator.budget_usage())
+                };
+                let output = std::mem::take(&mut *sink.lock().expect("lock"));
+                (result.err().and_then(|e| e.kind()), output, usage)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bsh_at_06_repl_rollback_after_mid_stop() {
+        // 止める入力（index 1）は、昇格した開始時点の binding `a`、置き換えた開始時点の binding `b`、
+        // その入力で作った binding `k` を含む。基準は、捕捉と再宣言を同じ長さの別の形に替えた列。
+        let inputs = [
+            "let a = 1\nlet b = 2\n",
+            "let w = fn()\n  return a\nend\nlet b = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+            "let y = a\nprint(y)\nprint(b)\n",
+            "let x = a + b\nprint(x)\n",
+            "print(a)\n",
+        ];
+        let baseline = [
+            "let a = 1\nlet b = 2\n",
+            "let w = fn()\n  return 1\nend\nlet c = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+            "let y = a\nprint(y)\nprint(b)\n",
+            "let x = a + b\nprint(x)\n",
+            "print(a)\n",
+        ];
+        for stop in [Stop::Cancel, Stop::Deadline] {
+            let (tree, vm) = (run(false, &inputs, 1, stop), run(true, &inputs, 1, stop));
+            let (bt, bv) = (
+                run(false, &baseline, 1, stop),
+                run(true, &baseline, 1, stop),
+            );
+            let expected = match stop {
+                Stop::Cancel => ErrorKind::Cancelled,
+                Stop::Deadline => ErrorKind::DeadlineExceeded,
+            };
+            let kinds: Vec<_> = tree.iter().map(|o| o.0).collect();
+            assert_eq!(
+                kinds,
+                vec![None, Some(expected), None, None, None],
+                "{stop:?}"
+            );
+            for (i, ((t, v), (b_t, b_v))) in
+                tree.iter().zip(&vm).zip(bt.iter().zip(&bv)).enumerate()
+            {
+                assert_eq!(t.0, v.0, "{stop:?} {i}: error の種類");
+                assert_eq!(t.1, v.1, "{stop:?} {i}: 出力");
+                assert_eq!(
+                    t.2.committed, v.2.committed,
+                    "{stop:?} {i}: committed（journal entry を含まない）"
+                );
+                // 止めた入力（index 1）は、終わった時点でその入力の code artifact（`return a` と `return 1` の
+                // 大きさの差が engine ごとに違う）が live に残るので比べない。
+                if i != 1 {
+                    let delta = |c: &BudgetUsage, b: &BudgetUsage| {
+                        i128::from(c.live_heap_bytes) - i128::from(b.live_heap_bytes)
+                    };
+                    assert_eq!(
+                        delta(&t.2, &b_t.2),
+                        delta(&v.2, &b_v.2),
+                        "{stop:?} {i}: live の基準との差"
+                    );
+                }
+            }
+        }
     }
 }

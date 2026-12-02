@@ -199,7 +199,7 @@ impl Compiler {
         name: String,
         arity: usize,
         params: Vec<String>,
-        fn_chunk: Chunk,
+        mut fn_chunk: Chunk,
         upvalues: &[Upvalue],
     ) -> usize {
         let captures = upvalues
@@ -212,6 +212,8 @@ impl Compiler {
                 }
             })
             .collect();
+        // 同じ名前の対の列は関数の本体の chunk に持たせる（判断役が選択（issue #628）Q1=A）。
+        fn_chunk.same_name_params = crate::chunk::same_name_param_pairs(&name, &params);
         self.chunk.add_prototype(FunctionPrototype {
             name,
             arity,
@@ -1742,13 +1744,21 @@ impl Compiler {
                 .emit(OpCode::RegisterGlobal(name.clone(), slot), line);
         }
         // block の中の binding は tree の `Env::set` の cell と同じく §5.1 の 32 を課金する
-        // （関数の本体の直下・トップレベルは vm-parity-binding-slot-heap の範囲。vm-parity-for-iter-peak-heap）。
-        if self.heap_frames > 0 {
+        // （vm-parity-for-iter-peak-heap）。関数の本体の直下の binding も同じく `HeapBinding` を出し、VM は
+        // 呼び出しの単位の frame に持つ（vm-parity-binding-slot-heap、決定記録 Q2=A）。トップレベルは
+        // `RegisterGlobal` の実行の中で課金する。
+        let function_body_direct = self.heap_frames == 0 && self.enclosing_locals.is_some();
+        if self.heap_frames > 0 || function_body_direct {
             // 同じ heap の frame の中の同じ名前の前の宣言（再宣言）を静的に探し、その slot を operand に
             // 持たせる（判断役が選択（PR #607）、Q1=A）。frame の中の文は順に実行され、分岐・反復は別の
             // frame を開くので、前の宣言は必ず先に実行されている。閉じた内側の scope の local は
-            // `end_scope` で `locals` から外れている。
-            let start = self.heap_frame_starts.last().copied().unwrap_or(slot);
+            // `end_scope` で `locals` から外れている。関数の本体の直下は slot 0（self-binding）と引数を
+            // 含む本体の scope 全体が範囲になる（tree は self-binding・引数と同じ scope に束縛する）。
+            let start = if function_body_direct {
+                0
+            } else {
+                self.heap_frame_starts.last().copied().unwrap_or(slot)
+            };
             let previous = self
                 .locals
                 .get(start..slot)
@@ -2219,5 +2229,73 @@ mod tests {
         // while と for の body の先頭 1 か所ずつ、呼び出し 2 か所。
         assert_eq!(iterations, 2);
         assert_eq!(calls, 2);
+    }
+}
+
+#[cfg(test)]
+mod same_name_params_tests {
+    //! BSH-AT-07（vm-parity-binding-slot-heap）の (1): compiler が関数の本体の `Chunk` に作る同じ名前の
+    //! 対の列（`same_name_params`。置き場所は issue #628 の Q1=A）が、重複の無い関数では空、
+    //! self-binding と同じ名前の引数・重複した引数の名前では「(引数の slot, 同じ名前の直前の slot)」になる。
+    //! トップレベルの chunk の列はどの場合も空。
+
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// source を compile し、トップレベルの prototype の (名前, 本体の chunk の対の列) を並べて返す。
+    /// トップレベルの chunk の列が空であることもここで確かめる。
+    fn pairs(source: &str) -> Vec<(String, Vec<(usize, usize)>)> {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("parse に失敗");
+        let chunk = Compiler::new()
+            .compile(&program)
+            .expect("compile に失敗")
+            .into_inner();
+        assert!(chunk.same_name_params.is_empty());
+        chunk
+            .prototypes
+            .iter()
+            .map(|proto| (proto.name.clone(), proto.chunk.same_name_params.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn bsh_at_07_same_name_params_from_compiler() {
+        let none: Vec<(usize, usize)> = Vec::new();
+        // 重複の無い関数（名前付き・lambda）では空。
+        assert_eq!(
+            pairs("fn g(a, b)\n  return a\nend\n"),
+            vec![("g".to_string(), none.clone())]
+        );
+        assert_eq!(
+            pairs("let h = fn(a, b)\n  return a\nend\n"),
+            vec![("<lambda>".to_string(), none.clone())]
+        );
+        assert_eq!(
+            pairs("fn g()\n  return 1\nend\n"),
+            vec![("g".to_string(), none.clone())]
+        );
+        // self-binding と同じ名前の引数: 引数 slot 1 の前は self-binding の slot 0。
+        assert_eq!(
+            pairs("fn g(g)\n  return g\nend\n"),
+            vec![("g".to_string(), vec![(1, 0)])]
+        );
+        // 3 回以上の重複: 前の slot は同じ名前の直前の slot。
+        assert_eq!(
+            pairs("fn g(a, b, a, a)\n  return a\nend\n"),
+            vec![("g".to_string(), vec![(3, 1), (4, 3)])]
+        );
+        // self-binding と同じ名前の引数の重複と、ほかの名前の重複が混ざる。
+        assert_eq!(
+            pairs("fn g(g, b, g, b)\n  return g\nend\n"),
+            vec![("g".to_string(), vec![(1, 0), (3, 1), (4, 2)])]
+        );
+        // lambda は self-binding を作らないので、名前と同じ `<lambda>` を数えない。
+        assert_eq!(
+            pairs("let h = fn(a, a, a)\n  return a\nend\n"),
+            vec![("<lambda>".to_string(), vec![(2, 1), (3, 2)])]
+        );
     }
 }

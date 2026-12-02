@@ -1194,6 +1194,57 @@ fn switched_case(prefix: &str, name: &str, mode: Mode, inputs: &[&str]) -> Case 
     }
 }
 
+/// 関数の引数・self-binding・関数の本体の直下・トップレベルの binding の cell（§5.1 の 32）の課金の差を出す
+/// case 群（vm-parity-binding-slot-heap の BSH-AT-01・02）。
+///
+/// これらの binding は基準の側にもあって打ち消し合うので、peak の時点が binding の前に来るか（(1)）、binding が
+/// `if on` の中の呼び出しで作られる形（(2)〜(6)・(8)〜(11)）にする。(7) は `on` で切り替えられないトップレベルの
+/// 再宣言なので、基準を「別の名前の宣言」にした組（名前の長さを揃えて AST と chunk の大きさを打ち消す）で比べる。
+fn binding_cases() -> Vec<Case> {
+    const BIG: &str = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]";
+    let single = |name: &str, source: String| {
+        switched_case("binding/", name, Mode::Single, &[source.as_str()])
+    };
+    // (9) の基準は、同じ数の closure（捕捉 2 つ）を作り、捕捉する binding だけを block の中の binding に替える
+    // （function instance の大きさは engine ごとに違うので、基準の側でも同じ数を作って打ち消す）。
+    let capture = "fn mk(p)\n  let q = p + 1\n  if on\n    return fn()\n      return p + q\n    end\n  end\n  let r = p\n  if true\n    let u = r\n    let v = q\n    return fn()\n      return u + v\n    end\n  end\nend\nlet fs = []\npush(fs, mk(1))\nprint(fs[0]())\nlet tmp = mk(2)\nprint(tmp())\nprint(len(fs))\n";
+    vec![
+        // (1) block の中で List を作った後にトップレベルの `let` を続ける。
+        // tree の `if` の評価は終わった後に 96 の一時的な peak を残すので、`let` は 3 つ（32 × 3 = 96）でなく 4 つに
+        // して、基準の peak が `let` の cell の側で決まるようにする。
+        single("top_let_after_alloc", "if on\n  let big = range(0, 100)\n  print(len(big))\nend\nlet a = 1\nlet b = 2\nlet c = 3\nlet d = 4\nprint(a + b + c + d)\n".to_string()),
+        // (2) 外で定義した名前付きの関数（引数あり・なし。本体の直下に `let` と List）を `if on` の中で呼ぶ。
+        single("named_call", "fn g(p)\n  let q = p\n  let l = [p, q, p, q]\n  return len(l)\nend\nfn g0()\n  let l = [1, 2, 3, 4]\n  return len(l)\nend\nif on\n  print(g(1))\n  print(g0())\nend\n".to_string()),
+        // (3) lambda の呼び出し（self-binding を作らない）。
+        single("lambda_call", "let h = fn(p)\n  let q = [p, p, p]\n  return len(q)\nend\nif on\n  print(h(2))\nend\n".to_string()),
+        // (4) 再帰（段ごとに引数と本体の直下の `let`）。
+        single("recursion", "fn r(n)\n  let m = n - 1\n  if n == 0\n    return 0\n  end\n  return r(m) + 1\nend\nif on\n  print(r(5))\nend\n".to_string()),
+        // (5) `map`・`filter`・`each` の callback（引数と本体の直下の `let`）。
+        single("callbacks", "let xs = [1, 2, 3]\nfn cb(v)\n  let w = [v, v, v]\n  return len(w) + v\nend\nfn keep(v)\n  let w = [v, v]\n  return v > 1\nend\nfn note(v)\n  let w = [v]\n  print(len(w))\nend\nif on\n  print(map(xs, cb))\n  print(filter(xs, keep))\n  each(xs, note)\nend\n".to_string()),
+        // (6) self-binding と同じ名前の引数（tree は引数の cell が self-binding の cell を置き換える）。
+        single("param_shadows_self", "fn g(g)\n  let l = [g, g, g, g]\n  return len(l)\nend\nif on\n  print(g(3))\nend\n".to_string()),
+        // (7) トップレベルの再宣言の後に List を作る（基準は別の名前の宣言）。
+        Case {
+            name: "binding/top_redeclare_then_alloc".to_string(),
+            mode: Mode::Single,
+            inputs: vec![format!("let a = 1\nlet a = 2\nlet big = {BIG}\nprint(len(big) + a)\n")],
+            baseline: Some(vec![format!("let a = 1\nlet b = 2\nlet big = {BIG}\nprint(len(big) + a)\n")]),
+        },
+        // (8) 関数の本体の直下の再宣言の後に List を作る。
+        single("fn_redeclare_then_alloc", format!("fn g(p)\n  let a = 1\n  let a = 2\n  let p = 3\n  let big = {BIG}\n  return len(big) + a + p\nend\nif on\n  print(g(0))\nend\n")),
+        // (9) 引数・本体の直下の `let` を closure が捕捉して持ち出す（持ったまま・捨てた後）。
+        single("capture_keep", capture.to_string()),
+        single("capture_drop", format!("{capture}fs = []\nprint(len(fs))\n")),
+        // (10) 引数を持つ関数の中の捕まらない例外が外側の `catch` に届く。
+        single("throw_to_outer_catch", "fn bad(p)\n  let q = p\n  let l = [p, p, p, p]\n  return q / 0\nend\nfn mid(p)\n  let r = p\n  return bad(r)\nend\nif on\n  try\n    mid(1)\n  catch e\n    print(e[\"type\"])\n  end\nend\n".to_string()),
+        // (11) `return` を本体の直下と block の中から行う。
+        single("return_paths", "fn r1(p)\n  let q = [p, p]\n  return len(q)\nend\nfn r2(p)\n  let q = [p]\n  if p > 0\n    let z = [q, q]\n    return len(z)\n  end\n  return 0\nend\nif on\n  print(r1(1))\n  print(r2(1))\nend\n".to_string()),
+        // BSH-AT-07: 重複した引数の名前を 3 回以上持つ関数と、self-binding と同じ名前の引数を持つ関数（名前付き・
+        // callback）・lambda を `if on` の中で呼ぶ（VM は compile 時に決めた同じ名前の対の列で前の binding を戻す）。
+        single("duplicate_params", "fn d(a, b, a, a, b)\n  let l = [a, b, a, b]\n  return len(l) + a + b\nend\nfn s(s, t, s)\n  let l = [s, t]\n  return len(l) + s\nend\nlet h = fn(x, x, x)\n  let l = [x, x]\n  return len(l) + x\nend\nfn cb(cb)\n  let w = [cb, cb]\n  return len(w) + cb\nend\nif on\n  print(d(1, 2, 3, 4, 5))\n  print(s(1, 2, 3))\n  print(h(1, 2, 3))\n  print(map([1, 2], cb))\nend\n".to_string()),
+    ]
+}
+
 /// `return` と捕まらない例外が block の中から関数を抜ける経路（FIH-AT-03）と、ループ変数・block の中の
 /// `let` を closure が捕捉して持ち出す経路（FIH-AT-04）。
 ///
@@ -2382,6 +2433,428 @@ fn fih_at_01_02_scope_heap_ops_in_matrix() {
         }
     }
     assert_gate("matrix/", matrix_cases);
+}
+
+/// BSH-AT-01・BSH-AT-02（vm-parity-binding-slot-heap）: トップレベル・関数の呼び出し（名前付き・lambda・再帰・
+/// callback・self-binding と同じ名前の引数）・再宣言の binding の cell の課金と、closure の捕捉・例外の
+/// unwind・`return` で戻す経路で、基準との heap の差を含む全軸が tree と一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn bsh_at_01_02_binding_cells_match() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = binding_cases();
+    for name in [
+        "binding/top_let_after_alloc",
+        "binding/named_call",
+        "binding/lambda_call",
+        "binding/recursion",
+        "binding/callbacks",
+        "binding/param_shadows_self",
+        "binding/top_redeclare_then_alloc",
+        "binding/fn_redeclare_then_alloc",
+        "binding/capture_keep",
+        "binding/capture_drop",
+        "binding/throw_to_outer_catch",
+        "binding/return_paths",
+        "binding/duplicate_params",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    assert_gate("binding/", binding_cases);
+}
+
+/// BSH-AT-03（vm-parity-binding-slot-heap）: REPL と `ExecutionContext` で、トップレベルの `let`・`fn` の定義、
+/// 前の入力の binding の再宣言、同じ入力の中での 2 回以上の再宣言（前の入力にその binding がある場合と無い場合）、
+/// 前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む。前の入力のトップレベルの binding を
+/// closure で捕捉して cell へ昇格させてから error で終わる入力を含む）、次の入力での読み出しを流し、
+/// 入力ごとの値・出力・error・fuel・budget の各カウンタと、`live_heap_bytes` の基準との差が tree と一致する。
+///
+/// 基準は、再宣言を同じ長さの別の名前の宣言に替えた列（AST と chunk の大きさを打ち消す）。peak（と per-input の
+/// peaks）は `vm-parity-binding-journal-heap` の範囲の rollback journal entry の差が残るので比べない。
+#[test]
+fn bsh_at_03_repl_and_context_binding_lifetime() {
+    let inputs = [
+        "let a = 1\nfn g(p)\n  let q = p\n  return q\nend\n",
+        "let a = 2\n",
+        "let c = 1\nlet c = 2\nlet c = 3\n",
+        "let a = 4\nlet a = 5\n",
+        "print(g(a))\n",
+        "let k = 1\nlet a = 6\nlet z = 1 / 0\n",
+        "print(a)\nprint(c)\n",
+        "let a = 7\nprint(g(a))\n",
+        "let w = fn()\n  return a\nend\nlet z = 1 / 0\n",
+        "let y = a\nprint(y)\n",
+    ];
+    let baseline = [
+        "let a = 1\nfn g(p)\n  let q = p\n  return q\nend\n",
+        "let b = 2\n",
+        "let c = 1\nlet d = 2\nlet e = 3\n",
+        "let f = 4\nlet h = 5\n",
+        "print(g(a))\n",
+        "let k = 1\nlet m = 6\nlet z = 1 / 0\n",
+        "print(a)\nprint(c)\n",
+        "let n = 7\nprint(g(a))\n",
+        "let w = fn()\n  return 1\nend\nlet z = 1 / 0\n",
+        "let y = a\nprint(y)\n",
+    ];
+    let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
+    let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
+    for mode in [Mode::Repl, Mode::Context(ContextSetup::Plain)] {
+        let (inputs, baseline) = (inputs.clone(), baseline.clone());
+        let (problems, live) = with_stack(move || {
+            let (tree, vm) = (run_tree(mode, &inputs), run_vm(mode, &inputs));
+            let (bt, bv) = (run_tree(mode, &baseline), run_vm(mode, &baseline));
+            let problems: Vec<String> = compare("binding/lifetime", &tree, &vm, None)
+                .into_iter()
+                .filter(|d| d.axis != Axis::Heap && d.axis != Axis::Peaks)
+                .map(|d| format!("{d:?}"))
+                .collect();
+            let live = |run: &Run| match run {
+                Run::Steps(steps) => steps.iter().map(|s| s.usage.live_heap_bytes).collect(),
+                Run::NoRoute(_) => Vec::new(),
+            };
+            let delta = |c: Vec<u64>, b: Vec<u64>| {
+                c.iter()
+                    .zip(&b)
+                    .map(|(c, b)| i128::from(*c) - i128::from(*b))
+                    .collect::<Vec<_>>()
+            };
+            (
+                problems,
+                (delta(live(&tree), live(&bt)), delta(live(&vm), live(&bv))),
+            )
+        });
+        assert!(problems.is_empty(), "{mode:?}: {problems:#?}");
+        let (tree_live, vm_live) = live;
+        assert_eq!(tree_live.len(), 10, "{mode:?}");
+        // 9 番目（index 8）の error の入力は、終わった時点でその入力の code artifact（tree の AST・VM の chunk）が
+        // まだ live に残り、`return a` と `return 1` の大きさの差が engine ごとに違う（§15.5 の engine 固有の値。
+        // 次の入力の開始で戻る）ので比べない。捕捉で昇格した前の入力の binding の 32 が rollback で持ち越される
+        // ことは、次の入力（index 9）の live で確かめる。
+        let skip_artifact = |live: &[i128]| {
+            live.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 8)
+                .map(|(_, d)| *d)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            skip_artifact(&tree_live),
+            skip_artifact(&vm_live),
+            "{mode:?}: 入力ごとの live の基準との差"
+        );
+        assert_eq!(tree_live[9], tree_live[7], "{mode:?}");
+        // 再宣言で置き換えた前の入力の binding は commit で戻る（基準は binding が 1 つ多い）。
+        assert_eq!(tree_live[1], -32, "{mode:?}");
+    }
+}
+
+/// BSH-AT-03（vm-parity-binding-slot-heap）: REPL で、前の入力のトップレベルの binding を closure で捕捉して cell へ
+/// 昇格させた入力が heap の上限で失敗して rollback したとき、上限の近くでも、その binding の 32 が次の入力へ
+/// 正しく持ち越される（PR #613 の Gemini 対応 G1・G2）。
+///
+/// 入力の列は「`let x = 1`」「x を捕捉する lambda の後に `let` を 60 個（上限で失敗する）」「`let y = x`」。基準は
+/// lambda が x を捕捉しない同じ長さの列。engine ごとに上限を 1 ずつ動かし、入力 1・3 が完了して入力 2 が
+/// `HeapLimit` で失敗するどの上限でも、入力 3 の後の `live_heap_bytes` が基準と等しいことを確かめる（tree は cell を
+/// drop した後に binding を戻すので常に等しい）。上限は engine ごとに、入力 1 だけの列が完了する最小の上限から、
+/// 列全体が完了する最小の上限までを動かす（code artifact の大きさが engine で違うため、絶対値は揃えない）。
+#[test]
+fn bsh_at_03_repl_capture_rollback_near_heap_limit() {
+    type ReplRun = fn(&[String], u64) -> Vec<(Result<(), TsumugiError>, u64)>;
+    fn limited(heap: u64) -> BudgetConfig {
+        let mut config = config();
+        config.max_live_heap_bytes = heap;
+        config
+    }
+    fn tree_repl(inputs: &[String], heap: u64) -> Vec<(Result<(), TsumugiError>, u64)> {
+        let mut evaluator = Evaluator::with_budget(limited(heap));
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                evaluator.rearm_budget_for_repl(
+                    limited(heap),
+                    Arc::new(tsumugi::SystemMonotonicClock::new()),
+                    tsumugi::CancellationToken::new(),
+                );
+                let result = evaluator.run_repl_submission(&program, source.len() as u64);
+                (result, evaluator.budget_usage().live_heap_bytes)
+            })
+            .collect()
+    }
+    fn vm_repl(inputs: &[String], heap: u64) -> Vec<(Result<(), TsumugiError>, u64)> {
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(limited(heap));
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                vm.begin_repl_submission(limited(heap));
+                let result = vm
+                    .charge_link_graph(source.len() as u64, &[])
+                    .map(|_| ())
+                    .and_then(|()| {
+                        let checkpoint = compiler.clone();
+                        let result = compiler
+                            .compile_repl_line(&program)
+                            .and_then(|chunk| vm.run_repl_chunk(chunk));
+                        if result.is_err() {
+                            compiler = checkpoint;
+                        }
+                        result
+                    });
+                (result, vm.budget_usage().live_heap_bytes)
+            })
+            .collect()
+    }
+    fn min_ok(run: ReplRun, inputs: &[String]) -> u64 {
+        let all_ok = |heap| run(inputs, heap).iter().all(|(r, _)| r.is_ok());
+        let (mut lo, mut hi) = (0u64, 1_000_000u64);
+        assert!(all_ok(hi));
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if all_ok(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+    let lets: String = (0..60).map(|i| format!("let v{i} = {i}\n")).collect();
+    let capture = vec![
+        "let x = 1\n".to_string(),
+        format!("let f = fn()\n  return x\nend\n{lets}"),
+        "let y = x\n".to_string(),
+    ];
+    let baseline = vec![
+        "let x = 1\n".to_string(),
+        format!("let f = fn()\n  return 1\nend\n{lets}"),
+        "let y = x\n".to_string(),
+    ];
+    for (engine, run) in [("tree", tree_repl as ReplRun), ("vm", vm_repl as ReplRun)] {
+        let (capture, baseline) = (capture.clone(), baseline.clone());
+        let (checked, mismatches) = with_stack(move || {
+            let lo = min_ok(run, &capture[..1]).max(min_ok(run, &baseline[..1]));
+            let hi = min_ok(run, &capture).min(min_ok(run, &baseline));
+            let shape = |steps: &[(Result<(), TsumugiError>, u64)]| {
+                steps[0].0.is_ok()
+                    && steps[1].0.as_ref().err().and_then(|e| e.kind())
+                        == Some(tsumugi::error::ErrorKind::HeapLimit)
+                    && steps[2].0.is_ok()
+            };
+            let (mut checked, mut mismatches) = (0usize, Vec::new());
+            for heap in lo..hi {
+                let (c, b) = (run(&capture, heap), run(&baseline, heap));
+                if !(shape(&c) && shape(&b)) {
+                    continue;
+                }
+                checked += 1;
+                if c[2].1 != b[2].1 {
+                    mismatches.push((heap, c[2].1, b[2].1));
+                }
+            }
+            (checked, mismatches)
+        });
+        assert!(checked >= 64, "{engine}: 確かめた上限の数 {checked}");
+        assert!(
+            mismatches.is_empty(),
+            "{engine}: 入力 3 の後の live が基準と違う (上限, 捕捉, 基準): {mismatches:?}"
+        );
+    }
+}
+
+/// BSH-AT-06（vm-parity-binding-slot-heap）で入力を途中で止める方法。止める入力の stdout への書き込み
+/// （`print`）の中で host が止める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidStop {
+    /// host が request の cancellation token を cancel する。
+    Cancel,
+    /// host が request の `FakeClock` を deadline の後まで進める。
+    Deadline,
+}
+
+/// 書き込みの中で cancel する、または `FakeClock` を進める stdout（BSH-AT-06）。書いた byte 列は残す。
+struct StoppingOutput {
+    sink: Arc<Mutex<Vec<u8>>>,
+    token: tsumugi::CancellationToken,
+    clock: Arc<tsumugi::FakeClock>,
+    stop: MidStop,
+}
+
+impl Output for StoppingOutput {
+    fn policy_id(&self) -> NonZeroU128 {
+        NonZeroU128::new(1).expect("non-zero")
+    }
+    fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+        self.sink.lock().expect("lock").extend_from_slice(bytes);
+        match self.stop {
+            MidStop::Cancel => {
+                self.token.cancel();
+            }
+            MidStop::Deadline => self.clock.advance(u64::MAX / 2),
+        }
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), AdapterError> {
+        Ok(())
+    }
+}
+
+/// `backend` の埋め込み API で 1 つの `EmbeddingContext` を使い回して `inputs` を流し、`stop_at` 番目の入力だけ
+/// stdout の書き込みの中で `stop` で止める（BSH-AT-06。組み立ては `run_context` の `Plain` と同じ）。
+fn run_context_mid_stop(
+    backend: tsumugi::Backend,
+    inputs: &[String],
+    stop_at: usize,
+    stop: MidStop,
+) -> Run {
+    use tsumugi::{
+        CompileOptions, EmbeddingContext, EmbeddingEngine, EmbeddingRequest, EngineConfig,
+        ExecutionId, FakeClock, LanguageRevision, LinkRequest, MonotonicClock, Source, SourceId,
+    };
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .build()
+        .expect("engine");
+    let mut context = EmbeddingContext::new(&engine);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let steps = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let script = engine
+                .compile(
+                    Source::new(SourceId::new("main").expect("id"), source),
+                    &CompileOptions {
+                        retain_source: true,
+                    },
+                )
+                .expect("compile");
+            let fake = Arc::new(FakeClock::new());
+            let clock: Arc<dyn MonotonicClock> = Arc::clone(&fake) as Arc<dyn MonotonicClock>;
+            let token = tsumugi::CancellationToken::new();
+            let stdout: Arc<dyn Output> = if i == stop_at {
+                Arc::new(StoppingOutput {
+                    sink: Arc::clone(&sink),
+                    token: token.clone(),
+                    clock: Arc::clone(&fake),
+                    stop,
+                })
+            } else {
+                Arc::new(CaptureOutput(Arc::clone(&sink)))
+            };
+            let capabilities = CapabilitySet::builder()
+                .stdout(stdout)
+                .expect("stdout grant")
+                .build();
+            let link_request = LinkRequest::new(
+                ExecutionId::new(policy(1)),
+                CapabilitySet::empty(),
+                tree_budget(clock.as_ref()),
+            );
+            let linked = engine.link(&script, link_request).expect("link");
+            let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(&clock))
+                .expect("request")
+                .with_capabilities(capabilities)
+                .cancellation(token);
+            let (result, usage) = context_outcome(engine.run(&linked, &mut context, request));
+            Step {
+                result,
+                output: take_output(&sink),
+                usage,
+            }
+        })
+        .collect();
+    Run::Steps(steps)
+}
+
+/// BSH-AT-06（vm-parity-binding-slot-heap。issue #618 の疑い 1）: `ExecutionContext` で、前の入力のトップレベルの
+/// binding を closure が捕捉して cell へ昇格させた後に、入力の途中（`print` の中で host が止める）で cancel・
+/// deadline で終わる入力を流し、続く入力でその binding を読み出す。停止で終わった入力の後のどの入力の後でも、
+/// `live_heap_bytes` の基準との差・budget の各カウンタ（journal entry を含まない committed）・出力・error・停止の
+/// 種類（`ExecutionOutcome` の `Cancelled`・`DeadlineExceeded`）が tree と一致する。
+///
+/// 止める入力は、昇格した開始時点の binding（`a`）、置き換えた開始時点の binding（`b` の再宣言）、その入力で
+/// 作った binding（`k`）の 3 つを含む。基準は、捕捉と再宣言を同じ長さの捕捉しない・別の名前の宣言に替えた列。
+/// REPL（`Mode::Repl`）の VM の入口（`Vm::begin_repl_submission`）は cancellation token と clock を外から
+/// 渡す口を持たないので、REPL の側は crate 内の test（`src/vm.rs` の
+/// `bsh_at_06_repl_rollback_after_mid_stop`）で、同じ REPL の rollback の経路を tree と比べる。
+#[test]
+fn bsh_at_06_context_rollback_after_mid_stop() {
+    let inputs = [
+        "let a = 1\nlet b = 2\n",
+        "let w = fn()\n  return a\nend\nlet b = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+        "let y = a\nprint(y)\nprint(b)\n",
+        "let x = a + b\nprint(x)\n",
+        "print(a)\n",
+    ];
+    let baseline = [
+        "let a = 1\nlet b = 2\n",
+        "let w = fn()\n  return 1\nend\nlet c = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+        "let y = a\nprint(y)\nprint(b)\n",
+        "let x = a + b\nprint(x)\n",
+        "print(a)\n",
+    ];
+    let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
+    let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
+    for stop in [MidStop::Cancel, MidStop::Deadline] {
+        let (inputs, baseline) = (inputs.clone(), baseline.clone());
+        let (problems, tree, vm, kinds) = with_stack(move || {
+            use tsumugi::Backend::{TreeWalk, VmExperimental};
+            let tree = run_context_mid_stop(TreeWalk, &inputs, 1, stop);
+            let vm = run_context_mid_stop(VmExperimental, &inputs, 1, stop);
+            let bt = run_context_mid_stop(TreeWalk, &baseline, 1, stop);
+            let bv = run_context_mid_stop(VmExperimental, &baseline, 1, stop);
+            let problems: Vec<String> = compare("binding/mid_stop", &tree, &vm, None)
+                .into_iter()
+                .filter(|d| d.axis != Axis::Heap && d.axis != Axis::Peaks)
+                .map(|d| format!("{d:?}"))
+                .collect();
+            let steps = |run: &Run| match run {
+                Run::Steps(steps) => steps.clone(),
+                Run::NoRoute(_) => Vec::new(),
+            };
+            let delta = |c: &Run, b: &Run| {
+                steps(c)
+                    .iter()
+                    .zip(&steps(b))
+                    .map(|(c, b)| {
+                        i128::from(c.usage.live_heap_bytes) - i128::from(b.usage.live_heap_bytes)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let kinds: Vec<_> = steps(&tree)
+                .iter()
+                .map(|s| s.result.as_ref().err().and_then(|e| e.kind()))
+                .collect();
+            (problems, delta(&tree, &bt), delta(&vm, &bv), kinds)
+        });
+        assert!(problems.is_empty(), "{stop:?}: {problems:#?}");
+        let expected_kind = match stop {
+            MidStop::Cancel => tsumugi::error::ErrorKind::Cancelled,
+            MidStop::Deadline => tsumugi::error::ErrorKind::DeadlineExceeded,
+        };
+        assert_eq!(
+            kinds,
+            vec![None, Some(expected_kind), None, None, None],
+            "{stop:?}"
+        );
+        // 止めた入力（index 1）は、終わった時点でその入力の code artifact（`return a` と `return 1` の大きさの差が
+        // engine ごとに違う）が live に残るので比べず、その後のどの入力の後でも比べる。
+        assert_eq!(tree.len(), 5, "{stop:?}");
+        assert_eq!(
+            tree[2..],
+            vm[2..],
+            "{stop:?}: 停止の後の入力ごとの live の基準との差"
+        );
+        assert_eq!(tree[0], vm[0], "{stop:?}");
+    }
 }
 
 /// FIH-AT-03・04（vm-parity-for-iter-peak-heap）: `return`・捕まらない例外で block の中から関数を抜ける経路、
@@ -3907,6 +4380,72 @@ fn vbe_at_02_no_yield_positions_match_tree() {
     }
 }
 
+/// BSH-AT-04（vm-parity-binding-slot-heap）: トップレベルの `let`・引数の束縛・関数の本体の直下の `let` のそれぞれで
+/// ちょうど上限を超える `max_live_heap_bytes`（engine ごとに、完了する最小の上限から 1 引いた値。どの source も
+/// peak がその binding の課金の時点に来る形）を与えると、`BudgetExceeded(HeapBytes)` の種類・行と、終わった後の
+/// `live_heap_bytes` の完了した実行との差が tree と一致する。
+#[test]
+fn bsh_at_04_binding_charge_exceeds_heap_limit() {
+    type LimitedRun = fn(&str, u64) -> (Result<(), TsumugiError>, u64);
+    fn limited(heap: u64) -> BudgetConfig {
+        let mut config = config();
+        config.max_live_heap_bytes = heap;
+        config
+    }
+    fn tree_at(source: &str, heap: u64) -> (Result<(), TsumugiError>, u64) {
+        let program = parse(source).expect("parse");
+        let mut evaluator = Evaluator::with_budget(limited(heap));
+        let result = evaluator.run(&program, source.len() as u64).map(|_| ());
+        (result, evaluator.budget_usage().live_heap_bytes)
+    }
+    fn vm_at(source: &str, heap: u64) -> (Result<(), TsumugiError>, u64) {
+        let program = parse(source).expect("parse");
+        let chunk = Compiler::new().compile(&program).expect("compile");
+        let mut vm = Vm::with_budget(chunk, limited(heap));
+        let result = vm.run().map(|_| ());
+        (result, vm.budget_usage().live_heap_bytes)
+    }
+    /// 完了する最小の上限（二分探索）。
+    fn min_ok(run: LimitedRun, source: &str) -> u64 {
+        let (mut lo, mut hi) = (0u64, 1_000_000u64);
+        assert!(run(source, hi).0.is_ok(), "{source}");
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if run(source, mid).0.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+    let cases = [
+        ("top_level_let", "let a = 1\nlet b = 2\n", 2),
+        ("argument", "fn g(p)\n  return p\nend\ng(1)\n", 4),
+        ("body_let", "fn g()\n  let q = 1\n  return q\nend\ng()\n", 2),
+    ];
+    for (name, source, line) in cases {
+        let outcome = with_stack(move || {
+            let observe = |run: LimitedRun| {
+                let ok = min_ok(run, source);
+                let (_, ok_live) = run(source, ok);
+                let (result, live) = run(source, ok - 1);
+                let error = result.expect_err("上限の 1 下では失敗する");
+                (
+                    error.kind(),
+                    error.line(),
+                    i128::from(live) - i128::from(ok_live),
+                )
+            };
+            (observe(tree_at), observe(vm_at))
+        });
+        let (tree, vm) = outcome;
+        assert_eq!(tree.0, Some(tsumugi::error::ErrorKind::HeapLimit), "{name}");
+        assert_eq!(tree.1, line, "{name}: tree の行");
+        assert_eq!(tree, vm, "{name}: (種類, 行, live の差)");
+    }
+}
+
 // -----------------------------------------------------------------------------
 // fix-vm-heap-scope-charge-cost（HSC-AT-01）
 // -----------------------------------------------------------------------------
@@ -3995,6 +4534,13 @@ fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
 
 /// HSC-AT-01 の VM の raw 列の `HeapBytes` の期待値（実装の前の main `aaa9d63` で同じケースを流した値。
 /// ケースの名前, raw 列の件数, `heap_charged_in_raw` の値）。
+///
+/// vm-parity-binding-slot-heap で、VM もトップレベルの binding の cell（§5.1 の 32）を `RegisterGlobal` で
+/// 課金するようになったので、その分だけ更新した（決定記録 Q3=A）。`let_while` の `i` と `for` の `xs` の
+/// 1 つずつで、charge_count +1、peak_after +32。fuel で止まった context の入力は rollback され、作った
+/// binding の 32 が戻るので released_delta +32、usage_after は変わらない（更新前は `let_while` が
+/// `[12, 500, 32000, 816, 944]`、`for` が `[11, 1496, 100576, 1544, 1832]`）。トップレベルの binding を
+/// 持たない `empty_while`・`try_while` は変わらない。
 const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_empty_while",
@@ -4004,9 +4550,9 @@ const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_let_while",
         16,
-        &[[12, 500, 32000, 816, 944]],
+        &[[12, 501, 32032, 816, 976]],
     ),
-    ("audit/heap_cost_for", 15, &[[11, 1496, 100576, 1544, 1832]]),
+    ("audit/heap_cost_for", 15, &[[11, 1497, 100608, 1544, 1864]]),
     (
         "audit/heap_cost_try_while",
         13,
