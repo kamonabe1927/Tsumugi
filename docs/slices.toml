@@ -1035,6 +1035,12 @@ issues     = [599, 603]
 #   会計）・BSH-AT-07（引数の名前の解決を compile 時に）を足して ready にし、design_pr をその PR（#620）にした（初版の設計 PR は #608、
 #   判断の反映は #617）。実装し直しは #613 の head c6d4d22（refs/pull/613/head）を土台にする。見積もりの追加は src/ 約 40〜110 行・
 #   tests 約 150〜250 行、受入基準 7（BSH-AT-01..07）。order は変えない。
+# 設計 PR #620 は審査（manifesto-gate 8890edc）の疑い（守りを弱めていないか。回答の「1 命令の重さを引数の数によらない定数」を
+#   判断役が「引数 1 つあたり定数（Call 全体は引数の数に比例）」と読み替えて blocked を解く形）で閉じ、needs-design issue #622 と
+#   状態整理の PR #623 で blocked のまま理由を更新した。kamonabe が回答箱 #492 の要確認 6 に A（引数 1 つあたりが定数でよい）と答えた
+#   （https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7329683371 ）ので、blocked を解き（loop-guard §4.3）、#620 の内容
+#   （BSH-AT-06・07、判断 Q1=A・Q2=A（PR #620））で設計を出し直して ready にし、blocked_reason を消して design_pr をその出し直しの PR にした。
+#   spec の小節に #620 の審査の事実と回答の記録を足した。見積もり・受入基準の数・order・depends_on は #620 のまま。
 [[slice]]
 id         = "vm-parity-binding-slot-heap"
 title      = "VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する"
