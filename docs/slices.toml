@@ -1072,8 +1072,9 @@ issues     = [614, 618, 622, 628]
 # 設計 PR #631 で ready。分けずに 1 本（課金点 4 つのうち 3 つは VM がすでに cell を課金している点で、
 #   新しい仕組みは set_shared の名前の集合（定義の時点の捕捉）だけ）。issue #614 の Q1=A の要求は BJH-AT-03 にした。
 #   判断 Q1=A（closure ごとの名前の集合は VmFn の header の Rc の中。Value の大きさは変えない）・Q2=A（鍵は既存の
-#   scope_entry_keys）は判断役が選択（PR #631）。決定記録は spec の小節。
-#   見積もり src/ 約 150〜330 行、tests 約 250〜450 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
+#   scope_entry_keys）・Q3=A（CallFrame に呼ばれた関数の集合の Rc、compiler が子の列に親の列の添字を持たせ verifier で範囲を検査、
+#   実行時は添字で引く）は判断役が選択（PR #631）。決定記録は spec の小節。
+#   見積もり src/ 約 200〜420 行、tests 約 280〜500 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
 title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
