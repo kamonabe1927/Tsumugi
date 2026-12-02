@@ -1081,6 +1081,8 @@ issues     = [614, 618, 622, 628]
 #   判断役が Q1=A（名前表と固定長の列の要素、内側からの組み立て、SideTableBudget と bytecode_chunk の項。HEAP_ACCOUNTING_REVISION 3）・
 #   Q2=A（closure ごとの集合を添字の列にし header に 16×k）・Q3=A（BJH-AT-06）を選んだ。設計し直す PR で spec の小節に
 #   「名前の列と closure ごとの集合の課金の再設計」を足し、status は ready のまま、design_pr をその PR（#634）にした（初版は #631）。
+#   設計し直す PR #634 の判断 Q1=A（MakeClosure の (b) の判定は集合の列の二分探索）・Q2=A（名前表の文字列は課金しない）は
+#   判断役が選択（PR #634）。決定記録は spec の小節。
 #   見積もり src/ 約 430〜650 行、tests 約 380〜650 行、受入基準 6（BJH-AT-01..06）。order は変えない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
