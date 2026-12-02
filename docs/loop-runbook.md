@@ -94,6 +94,7 @@ issue は §8 の仕分けの対象になる。
 5. 閉じた `loop:stuck` の PR があれば、スライスごとに数え直し、2 本以上のスライスを `blocked`（理由 `stuck: <原因>`）にする状態整理の PR を出す（loop-guard §7）。`stuck_counts` はその手がかりで、値が 2 未満でも数え直しは省かない。`stuck_counts` はブランチ名の `/` より後ろをそのまま ID にするので、出し直しの接尾辞の付いたブランチ（例: `feat/fuel-bulk-charge-a-2`）は別の ID に分かれ、1 本ずつに見えることがある。スライス ID は、閉じるコメントの `スライス: <スライスID>`（§6.6）を主にし、無ければブランチ名から読む。どちらも `slices.toml` にある ID と突き合わせて決める（`B-2` のように `-<数字>` で終わる正規の ID があるので、接尾辞を機械的に除かない）。数え直しで、`slices.toml` にあるスライスの回数が `stuck_counts` より減ることはない（判断役が選択（PR #532）。§6.6 の決定記録）
 6. 進まなくなった PR を扱う
    - CI のジョブが runner 起因で取り消された（runner が割り当てられず、step が 0 件のまま `cancelled` になった）: §6.4 のとおり、そのジョブを再実行する。同じ commit について 2 回まで。2 回再実行しても通らなければ、PR に状況を書き、「要確認」を出す
+   - 最新 commit に CI の run・`Frozen guard (status)` が無い（GitHub が起動し損ねた）: §6.4 の「CI の run が無いとき」のとおり起こし直す。同じ commit について 2 回まで
    - CI が赤（テストの失敗 `failure`、step が始まってからの取り消しを含む。再実行しない）: 書いた役に直させる（§14.3 の push 2 回まで）。直らなければ §13 の末尾のとおり止める
    - `main` と競合: 書いた役に `main` を取り込ませ（merge。force push しない）、再レビュー・再審査に回す。競合を解消した取り込みは 1.5 時間待ちの時計を戻す。競合しないファイルだけの取り込みは時計を戻さない（loop-guard §6 の 6）ので、取り込みの merge commit には解消以外の変更を混ぜず、直しは別の commit にする
    - 審査の結果の形が崩れている（`gate` が `findings`）: 新しい審査役で審査し直す
@@ -217,6 +218,28 @@ kamonabe の issue #437 による試行である。§6.1 の 6・8、§9.1 の�
 - **変わらないもの**: 再実行は commit を足さないので、1.5 時間待ちの時計（loop-guard §6 の 6。`state.py` は check suite の作成時刻で数え、再実行しても run と check suite は同じまま）・レビュー・審査の対象（最新 commit）には触れない。loop-guard §6 の 2「CI がすべて成功している」は変えず、再実行が成功してからマージする。再実行は §6.1 の冒頭の「再レビュー・再審査・マージは 1 回で設計 1 本・実装 1 本まで」の数に入れない。
 - **あとで決めること**: `state.py` で判定を機械化するか、GitHub Actions の側で自動で再実行するかは、この試行のあとに別に決める（どちらも凍結ファイルに触れるため、kamonabe が決める）。
 - **振り返り**: 週次の振り返り（§9.1）の「CI 再実行」の行で、再実行した回数と、そのあと通ったかどうかを見る。数は PR の `🤖 Claude Code: CI 再実行` のコメントから数える。
+
+#### CI の run が無いとき（起こし直し）
+
+この小節は上の試行の期間とは別に、常に使う（kamonabe の依頼、12/3）。
+
+- **背景**: 12/2、PR #634 の最新 commit 9cc650c（17:25Z push）に、CodeQL の run だけが作られ、`CI`（`pull_request`）と `Frozen guard`（`pull_request_target`）の run が作られなかった。15:39Z より後は、どの PR にも `pull_request` の run が作られておらず、GitHub が push のイベントを取りこぼしたとみられる。再実行する run が無いので上の再実行は使えず、CI を起こすためだけの空 commit・PR の閉じ直しはエージェントの実行環境の決まりでできない（閉じると `delete-closed-branch.yml` がブランチを消す）。ループはそこで止まり、kamonabe の手が要った。kamonabe が長く不在でも止まらないよう、ループが起こし直す道を置く。
+- **対象**: マージの候補（`merge_candidate`）か、レビュー・審査に回す PR で、最新 commit（`head_sha`）が push されてから（`state.py` の `head_pushed_at`）60 分以上たっているのに、次のどちらかが無いもの。
+  - `CI`: workflow `CI` の run（event は問わない）が `head_sha` に 1 件も無い
+  - `Frozen guard`: `head_sha` の commit status に `Frozen guard (status)` が無い
+
+  ```bash
+  gh api "repos/kamonabe1927/Tsumugi/actions/runs?head_sha=<head_sha>&per_page=100" \
+    --jq '.workflow_runs[] | {name, event, status, conclusion}'
+  gh api "repos/kamonabe1927/Tsumugi/commits/<head_sha>/status" --jq '.statuses[] | {context, state}'
+  ```
+
+- **起こし直し**:
+  - `CI`: `gh api -X POST repos/kamonabe1927/Tsumugi/actions/workflows/ci.yml/dispatches -f ref=<PR の head.ref>`。`ci.yml` の `workflow_dispatch` で、そのブランチの最新 commit に対して走り、check run は `head_sha` に付く。起こす直前に、`head.ref` の先頭が `head_sha` であることを確かめる（違えば起こさず、次の回に回す）
+  - `Frozen guard`: PR に `loop:running` が付いていなければ、付けてすぐ外す（付いていれば、その作業が外すときに走り直すので何もしない）。`frozen-guard.yml` は `pull_request_target` の `labeled`・`unlabeled` で、`main` 側の定義のまま走り直す（守りの本体なので、`workflow_dispatch` は足さない。手で起動できる形にすると、ブランチ側の定義で走らせられるため）。`loop:running` 以外のラベル（`frozen-ok`・`manifesto-change`・`loop:halt` など）には触れない
+- **回数**: 同じ commit について、`CI` の起こし直し（event `workflow_dispatch` の `CI` の run の数）と `Frozen guard` の付け外しは、それぞれ 2 回まで。2 回起こしても run・status が付かなければ、それ以上起こさず、PR に状況を書いて「要確認」を出す（GitHub Actions の障害が続いているとみなす）。
+- **起こし直したら**: PR に `🤖 Claude Code: CI 起こし直し（run が無い、n/2 回目）<CI / Frozen guard>` と残す。結果は待たない。起こし直した `CI` の run のジョブが runner 起因で取り消されたら、上の再実行の規則をそのまま当てる（event `workflow_dispatch` の run も対象に含める）。
+- **変わらないもの**: commit を足さないので、1.5 時間待ちの時計（`state.py` は check suite の最も早い作成時刻で数えるので、起こし直しで作られた check suite では戻らない）・レビュー・審査の対象には触れない。loop-guard §6 の 2「CI がすべて成功している」は変えず、起こし直した CI が成功してからマージする。起こし直しは §6.1 の冒頭の「1 回で設計 1 本・実装 1 本まで」の数に入れない。
 
 ### 6.5 試行: 回答箱（issue #492）
 
@@ -640,6 +663,7 @@ tree と VM の両方に当てる変更（2026-11-25、kamonabe の決定。§6.
 | 機械チェックの修正 | 1 つのチェックにつき 3 回 |
 | CI が赤のときの修正 push | 1 回の実行で 2 回 |
 | runner 起因の取り消しの再実行（§6.4） | 同じ commit につき 2 回 |
+| run が無いときの起こし直し（§6.4） | 同じ commit につき `CI`・`Frozen guard` それぞれ 2 回 |
 | レビューの往復 | 5 回 |
 
 開始時刻を控え、区切り（実装・チェック・PR 作成・レビューの各周）ごとに経過時間を確かめる。上限を超えたら次の区切りに進まず、状況を PR（無ければ issue）に残して報告する。
@@ -663,7 +687,7 @@ Jev（参考）: Q1 推奨の裏付け 0.74 ／ 反しうる度合い A（採用
 
 ```
 🤖 Claude Code 進行 M/D HH:MM
-片付け: <マージ #N / 再レビュー #N / 修正依頼への対応 #N / CI 再実行 #N（runner 起因、n/2 回目）…>（無ければ省略。CI 再実行は §6.4）
+片付け: <マージ #N / 再レビュー #N / 修正依頼への対応 #N / CI 再実行 #N（runner 起因、n/2 回目）/ CI 起こし直し #N（n/2 回目）…>（無ければ省略。CI 再実行は §6.4）
 対象: <週次計画 / 仕分け / ずれの修正 / 実装 / 設計 / 分割> <ID> <タイトル>
 PR: <URL>（機械チェック・規模）／ レビュー: <結論> ／ 審査: <判定>（代替なら明記）
 判断: <件数>（#tsumugi-loop に通知済み）／ blocked: <スライスと原則>（無ければ省略）
