@@ -1870,8 +1870,9 @@ impl Evaluator {
     /// `stop_depth` はこの活性が回すべき下限深度で、`drive_body` / `drive_call_body` が
     /// frame を積む前の `self.frames.len()`。`self.frames.len() <= stop_depth` になったら、
     /// この活性の本体を（return なしで）実行し切ったとして `Ok(EvalResult::Val)` を返す。
-    /// VM の `run_frames(stop_depth)` をミラーする。return / break / continue / エラーの
-    /// 巻き戻しはすべて `stop_depth` を下限に行い、外側の活性の frame を侵さない。
+    /// return / break / continue / エラーの巻き戻しはすべて `stop_depth` を下限に行い、
+    /// 外側の活性の frame を侵さない。VM の `run_frames` に当たるが、VM は下限深度を引数に
+    /// 取らず、builtin の callback も `callback_states` で同じループに載せる（audit-vm-slice-fuel-b1）。
     fn run_driver(
         &mut self,
         stop_depth: usize,
