@@ -1239,6 +1239,9 @@ fn binding_cases() -> Vec<Case> {
         single("throw_to_outer_catch", "fn bad(p)\n  let q = p\n  let l = [p, p, p, p]\n  return q / 0\nend\nfn mid(p)\n  let r = p\n  return bad(r)\nend\nif on\n  try\n    mid(1)\n  catch e\n    print(e[\"type\"])\n  end\nend\n".to_string()),
         // (11) `return` を本体の直下と block の中から行う。
         single("return_paths", "fn r1(p)\n  let q = [p, p]\n  return len(q)\nend\nfn r2(p)\n  let q = [p]\n  if p > 0\n    let z = [q, q]\n    return len(z)\n  end\n  return 0\nend\nif on\n  print(r1(1))\n  print(r2(1))\nend\n".to_string()),
+        // BSH-AT-07: 重複した引数の名前を 3 回以上持つ関数と、self-binding と同じ名前の引数を持つ関数（名前付き・
+        // callback）・lambda を `if on` の中で呼ぶ（VM は compile 時に決めた同じ名前の対の列で前の binding を戻す）。
+        single("duplicate_params", "fn d(a, b, a, a, b)\n  let l = [a, b, a, b]\n  return len(l) + a + b\nend\nfn s(s, t, s)\n  let l = [s, t]\n  return len(l) + s\nend\nlet h = fn(x, x, x)\n  let l = [x, x]\n  return len(l) + x\nend\nfn cb(cb)\n  let w = [cb, cb]\n  return len(w) + cb\nend\nif on\n  print(d(1, 2, 3, 4, 5))\n  print(s(1, 2, 3))\n  print(h(1, 2, 3))\n  print(map([1, 2], cb))\nend\n".to_string()),
     ]
 }
 
@@ -2452,6 +2455,7 @@ fn bsh_at_01_02_binding_cells_match() {
         "binding/capture_drop",
         "binding/throw_to_outer_catch",
         "binding/return_paths",
+        "binding/duplicate_params",
     ] {
         assert!(cases.iter().any(|c| c.name == name), "{name}");
     }
@@ -2656,6 +2660,200 @@ fn bsh_at_03_repl_capture_rollback_near_heap_limit() {
             mismatches.is_empty(),
             "{engine}: 入力 3 の後の live が基準と違う (上限, 捕捉, 基準): {mismatches:?}"
         );
+    }
+}
+
+/// BSH-AT-06（vm-parity-binding-slot-heap）で入力を途中で止める方法。止める入力の stdout への書き込み
+/// （`print`）の中で host が止める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidStop {
+    /// host が request の cancellation token を cancel する。
+    Cancel,
+    /// host が request の `FakeClock` を deadline の後まで進める。
+    Deadline,
+}
+
+/// 書き込みの中で cancel する、または `FakeClock` を進める stdout（BSH-AT-06）。書いた byte 列は残す。
+struct StoppingOutput {
+    sink: Arc<Mutex<Vec<u8>>>,
+    token: tsumugi::CancellationToken,
+    clock: Arc<tsumugi::FakeClock>,
+    stop: MidStop,
+}
+
+impl Output for StoppingOutput {
+    fn policy_id(&self) -> NonZeroU128 {
+        NonZeroU128::new(1).expect("non-zero")
+    }
+    fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+        self.sink.lock().expect("lock").extend_from_slice(bytes);
+        match self.stop {
+            MidStop::Cancel => {
+                self.token.cancel();
+            }
+            MidStop::Deadline => self.clock.advance(u64::MAX / 2),
+        }
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), AdapterError> {
+        Ok(())
+    }
+}
+
+/// `backend` の埋め込み API で 1 つの `EmbeddingContext` を使い回して `inputs` を流し、`stop_at` 番目の入力だけ
+/// stdout の書き込みの中で `stop` で止める（BSH-AT-06。組み立ては `run_context` の `Plain` と同じ）。
+fn run_context_mid_stop(
+    backend: tsumugi::Backend,
+    inputs: &[String],
+    stop_at: usize,
+    stop: MidStop,
+) -> Run {
+    use tsumugi::{
+        CompileOptions, EmbeddingContext, EmbeddingEngine, EmbeddingRequest, EngineConfig,
+        ExecutionId, FakeClock, LanguageRevision, LinkRequest, MonotonicClock, Source, SourceId,
+    };
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .build()
+        .expect("engine");
+    let mut context = EmbeddingContext::new(&engine);
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let steps = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let script = engine
+                .compile(
+                    Source::new(SourceId::new("main").expect("id"), source),
+                    &CompileOptions {
+                        retain_source: true,
+                    },
+                )
+                .expect("compile");
+            let fake = Arc::new(FakeClock::new());
+            let clock: Arc<dyn MonotonicClock> = Arc::clone(&fake) as Arc<dyn MonotonicClock>;
+            let token = tsumugi::CancellationToken::new();
+            let stdout: Arc<dyn Output> = if i == stop_at {
+                Arc::new(StoppingOutput {
+                    sink: Arc::clone(&sink),
+                    token: token.clone(),
+                    clock: Arc::clone(&fake),
+                    stop,
+                })
+            } else {
+                Arc::new(CaptureOutput(Arc::clone(&sink)))
+            };
+            let capabilities = CapabilitySet::builder()
+                .stdout(stdout)
+                .expect("stdout grant")
+                .build();
+            let link_request = LinkRequest::new(
+                ExecutionId::new(policy(1)),
+                CapabilitySet::empty(),
+                tree_budget(clock.as_ref()),
+            );
+            let linked = engine.link(&script, link_request).expect("link");
+            let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(&clock))
+                .expect("request")
+                .with_capabilities(capabilities)
+                .cancellation(token);
+            let (result, usage) = context_outcome(engine.run(&linked, &mut context, request));
+            Step {
+                result,
+                output: take_output(&sink),
+                usage,
+            }
+        })
+        .collect();
+    Run::Steps(steps)
+}
+
+/// BSH-AT-06（vm-parity-binding-slot-heap。issue #618 の疑い 1）: `ExecutionContext` で、前の入力のトップレベルの
+/// binding を closure が捕捉して cell へ昇格させた後に、入力の途中（`print` の中で host が止める）で cancel・
+/// deadline で終わる入力を流し、続く入力でその binding を読み出す。停止で終わった入力の後のどの入力の後でも、
+/// `live_heap_bytes` の基準との差・budget の各カウンタ（journal entry を含まない committed）・出力・error・停止の
+/// 種類（`ExecutionOutcome` の `Cancelled`・`DeadlineExceeded`）が tree と一致する。
+///
+/// 止める入力は、昇格した開始時点の binding（`a`）、置き換えた開始時点の binding（`b` の再宣言）、その入力で
+/// 作った binding（`k`）の 3 つを含む。基準は、捕捉と再宣言を同じ長さの捕捉しない・別の名前の宣言に替えた列。
+/// REPL（`Mode::Repl`）の VM の入口（`Vm::begin_repl_submission`）は cancellation token と clock を外から
+/// 渡す口を持たないので、REPL の側は crate 内の test（`src/vm.rs` の
+/// `bsh_at_06_repl_rollback_after_mid_stop`）で、同じ REPL の rollback の経路を tree と比べる。
+#[test]
+fn bsh_at_06_context_rollback_after_mid_stop() {
+    let inputs = [
+        "let a = 1\nlet b = 2\n",
+        "let w = fn()\n  return a\nend\nlet b = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+        "let y = a\nprint(y)\nprint(b)\n",
+        "let x = a + b\nprint(x)\n",
+        "print(a)\n",
+    ];
+    let baseline = [
+        "let a = 1\nlet b = 2\n",
+        "let w = fn()\n  return 1\nend\nlet c = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+        "let y = a\nprint(y)\nprint(b)\n",
+        "let x = a + b\nprint(x)\n",
+        "print(a)\n",
+    ];
+    let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
+    let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
+    for stop in [MidStop::Cancel, MidStop::Deadline] {
+        let (inputs, baseline) = (inputs.clone(), baseline.clone());
+        let (problems, tree, vm, kinds) = with_stack(move || {
+            use tsumugi::Backend::{TreeWalk, VmExperimental};
+            let tree = run_context_mid_stop(TreeWalk, &inputs, 1, stop);
+            let vm = run_context_mid_stop(VmExperimental, &inputs, 1, stop);
+            let bt = run_context_mid_stop(TreeWalk, &baseline, 1, stop);
+            let bv = run_context_mid_stop(VmExperimental, &baseline, 1, stop);
+            let problems: Vec<String> = compare("binding/mid_stop", &tree, &vm, None)
+                .into_iter()
+                .filter(|d| d.axis != Axis::Heap && d.axis != Axis::Peaks)
+                .map(|d| format!("{d:?}"))
+                .collect();
+            let steps = |run: &Run| match run {
+                Run::Steps(steps) => steps.clone(),
+                Run::NoRoute(_) => Vec::new(),
+            };
+            let delta = |c: &Run, b: &Run| {
+                steps(c)
+                    .iter()
+                    .zip(&steps(b))
+                    .map(|(c, b)| {
+                        i128::from(c.usage.live_heap_bytes) - i128::from(b.usage.live_heap_bytes)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let kinds: Vec<_> = steps(&tree)
+                .iter()
+                .map(|s| s.result.as_ref().err().and_then(|e| e.kind()))
+                .collect();
+            (problems, delta(&tree, &bt), delta(&vm, &bv), kinds)
+        });
+        assert!(problems.is_empty(), "{stop:?}: {problems:#?}");
+        let expected_kind = match stop {
+            MidStop::Cancel => tsumugi::error::ErrorKind::Cancelled,
+            MidStop::Deadline => tsumugi::error::ErrorKind::DeadlineExceeded,
+        };
+        assert_eq!(
+            kinds,
+            vec![None, Some(expected_kind), None, None, None],
+            "{stop:?}"
+        );
+        // 止めた入力（index 1）は、終わった時点でその入力の code artifact（`return a` と `return 1` の大きさの差が
+        // engine ごとに違う）が live に残るので比べず、その後のどの入力の後でも比べる。
+        assert_eq!(tree.len(), 5, "{stop:?}");
+        assert_eq!(
+            tree[2..],
+            vm[2..],
+            "{stop:?}: 停止の後の入力ごとの live の基準との差"
+        );
+        assert_eq!(tree[0], vm[0], "{stop:?}");
     }
 }
 

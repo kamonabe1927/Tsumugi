@@ -21,6 +21,31 @@ pub struct FunctionPrototype {
     pub chunk: Rc<Chunk>,
     /// capture する変数セルの明示記述子（隣接 opcode からの逆算を廃止）。
     pub captures: Vec<CaptureDesc>,
+    /// 同じ名前の前の binding を持つ引数の「(その引数の slot, 前の slot)」の対の列（vm-parity-binding-slot-heap、
+    /// 判断役が選択（PR #620）、Q1=A・Q2=A）。slot は呼び出しの frame の中の位置で、名前付きの関数の
+    /// self-binding が 0、引数が 1 から。前の slot は同じ名前の直前の binding（self-binding と同じ名前の引数なら 0、
+    /// 重複した引数の名前なら直前の同じ名前の引数）。引数の slot の昇順に並び、重複が無い関数では空。
+    /// compiler が prototype を作るときに決め、VM の呼び出しの入口は実行時に名前の文字列を比べずにこの列だけを
+    /// 見て、前の binding の §5.1 の 32 を戻す。対の数は引数の数以下で入れ子や呼び出しで増えず、今も課金して
+    /// いない `params` より小さいので、heap の課金には含めない（§5.1 の表・`HEAP_ACCOUNTING_REVISION` は変えない）。
+    pub same_name_params: Vec<(usize, usize)>,
+}
+
+/// 名前付きの関数（`<lambda>` でないもの）の self-binding と引数の名前から、
+/// [`FunctionPrototype::same_name_params`] を作る（vm-parity-binding-slot-heap）。compile 時に 1 回だけ走る。
+pub fn same_name_param_pairs(name: &str, params: &[String]) -> Vec<(usize, usize)> {
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if name != "<lambda>" {
+        last.insert(name, 0);
+    }
+    let mut pairs = Vec::new();
+    for (index, param) in params.iter().enumerate() {
+        let slot = index + 1;
+        if let Some(previous) = last.insert(param.as_str(), slot) {
+            pairs.push((slot, previous));
+        }
+    }
+    pairs
 }
 
 /// builder（`Chunk` の可変組み立て API）が返すエラー（REV-004）。

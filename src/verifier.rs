@@ -294,6 +294,16 @@ fn verify_chunk(
                 }
             }
         }
+        // (V12) 同じ名前の前の binding の対の列（vm-parity-binding-slot-heap、BSH-AT-07）。引数の slot は
+        // 1..=arity の範囲にあり、前の slot はその slot より小さく、引数の slot は昇順に並ぶ（VM の呼び出しの
+        // 入口は列を先頭から 1 つずつ進めて引く）。
+        let mut last_slot = 0usize;
+        for &(slot, previous) in &proto.same_name_params {
+            if slot == 0 || slot > proto.arity || previous >= slot || slot <= last_slot {
+                return Err(ChunkVerifyError::BadLocalSlot);
+            }
+            last_slot = slot;
+        }
         // プロトタイプ木を再帰検査する。子の upvalue 数はこのプロトタイプの capture 数。
         verify_chunk(&proto.chunk, proto.captures.len(), true)?;
     }
@@ -544,6 +554,7 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: vec![CaptureDesc::Local(9)],
+            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.max_locals = 1;
@@ -565,6 +576,7 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: Vec::new(),
+            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.add_prototype(proto);
@@ -585,6 +597,7 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(body),
             captures: vec![CaptureDesc::Local(0)],
+            same_name_params: Vec::new(),
         };
         let mut chunk = Chunk::new();
         chunk.max_locals = 1;
@@ -592,6 +605,57 @@ mod tests {
         chunk.emit(OpCode::MakeClosure(0), 1);
         chunk.emit(OpCode::Return, 1);
         assert!(verify(chunk).is_ok());
+    }
+
+    /// BSH-AT-07（vm-parity-binding-slot-heap）の (2): `same_name_params` を持つ prototype の chunk。
+    fn chunk_with_pairs(arity: usize, pairs: Vec<(usize, usize)>) -> Chunk {
+        let mut body = Chunk::new();
+        body.max_locals = arity + 1;
+        body.emit(OpCode::Return, 1);
+        let proto = FunctionPrototype {
+            name: "g".to_string(),
+            arity,
+            params: (0..arity).map(|i| format!("p{i}")).collect(),
+            chunk: Rc::new(body),
+            captures: Vec::new(),
+            same_name_params: pairs,
+        };
+        let mut chunk = Chunk::new();
+        chunk.add_prototype(proto);
+        chunk.emit(OpCode::MakeClosure(0), 1);
+        chunk.emit(OpCode::Return, 1);
+        chunk
+    }
+
+    #[test]
+    fn bsh_at_07_verifier_checks_same_name_params() {
+        // 範囲の中で前の slot が後の slot より小さい対の列（compiler が作る形）は受ける。
+        assert!(verify(chunk_with_pairs(4, Vec::new())).is_ok());
+        assert!(verify(chunk_with_pairs(4, vec![(1, 0), (3, 1), (4, 3)])).is_ok());
+        // 範囲の外の slot（引数の slot は 1..=arity）。
+        for pairs in [vec![(5, 1)], vec![(0, 0)], vec![(9, 0)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
+        // 前の slot が後の slot 以上。
+        for pairs in [vec![(2, 2)], vec![(2, 3)], vec![(3, 7)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
+        // 引数の slot が昇順でない（呼び出しの入口は先頭から 1 つずつ進めて引く）。
+        for pairs in [vec![(3, 1), (2, 1)], vec![(3, 1), (3, 2)]] {
+            assert_eq!(
+                verify(chunk_with_pairs(4, pairs.clone())).unwrap_err(),
+                ChunkVerifyError::BadLocalSlot,
+                "{pairs:?}"
+            );
+        }
     }
 
     #[test]

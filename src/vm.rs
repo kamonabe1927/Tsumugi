@@ -1269,8 +1269,8 @@ impl Vm {
         if let Some(mut stack_checkpoint) = stack_checkpoint {
             let promoted = self.rollback_global_bindings(&mut stack_checkpoint);
             // 入力の中で作った closure と昇格した cell は stack を畳むと捨てられ、cell の 32 が戻る。
-            // 昇格した開始時点の binding の 32 は、その後で課金し直す（先に課金し直すと cell の分と
-            // 重なって上限で失敗しうる。PR #613 の Gemini 対応 G1）。
+            // 昇格した開始時点の binding の 32 は、その後で失敗しない入口で付け直す（先に付け直すと cell の分と
+            // 重なる。PR #613 の Gemini 対応 G1。cancel・deadline で終わった入力でも落とさない。BSH-AT-06）。
             self.restore_repl_stack(stack_checkpoint);
             self.recharge_promoted_globals(promoted);
         }
@@ -1315,18 +1315,16 @@ impl Vm {
         std::mem::take(&mut checkpoint.promoted_globals)
     }
 
-    /// rollback で、この入力で cell へ昇格した開始時点のトップレベルの binding の 32 を課金し直す
-    /// （vm-parity-binding-slot-heap）。stack を開始時点へ畳んだ後に呼ぶ。
+    /// rollback で、この入力で cell へ昇格した開始時点のトップレベルの binding の 32 を付け直す
+    /// （vm-parity-binding-slot-heap）。stack を開始時点へ畳み、作った cell が捨てられてその 32 が戻った後に
+    /// 呼ぶ。付け直しは cancel・deadline・上限を確かめない失敗しない入口
+    /// （[`BudgetLedger::reattach_heap_in_rollback`]）で行い、結果を捨てる箇所を持たない（issue #618 の疑い 1、
+    /// BSH-AT-06）。付け直す分は同じ rollback で戻した cell の分なので、rollback の前の live を超えない。
     fn recharge_promoted_globals(&mut self, promoted: Vec<usize>) {
         for at in promoted {
-            // 作った cell は stack を畳んだ時点で捨てられ、その 32 は戻っているので、上限の内に収まる。
-            if self
-                .budget
-                .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
-                .is_ok()
-            {
-                self.mark_binding_charged(at);
-            }
+            self.budget
+                .reattach_heap_in_rollback(crate::budget::heap_size::CAPTURED_CELL);
+            self.mark_binding_charged(at);
         }
     }
 
@@ -1997,12 +1995,13 @@ impl Vm {
         &mut self,
         frame: CallFrame,
         name: &str,
-        params: &[String],
+        arity: usize,
+        same_name_params: &[(usize, usize)],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.watchdog_tick(line)?;
         self.frames.push(frame);
-        self.charge_call_bindings(name, params, line)
+        self.charge_call_bindings(name, arity, same_name_params, line)
     }
 
     /// これまでの instruction watchdog の tick 数（テスト・診断用。fuel とは別の内部カウンタ）。
@@ -2153,19 +2152,23 @@ impl Vm {
 
     /// 関数の呼び出しの入口で、積んだ call frame の呼び出しの単位の frame を開き、tree の
     /// `bind_user_call` と同じ順に self-binding（名前付きの関数だけ）と引数の cell の 32 を課金する
-    /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数など）は、
-    /// tree の `Env::set` と同じく新しい 32 の後に戻す。超過のときは、それまでに課金した分を戻し、積んだ
-    /// call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
+    /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数、重複した
+    /// 引数の名前）は、tree の `Env::set` と同じく新しい 32 の後に戻す。前の binding は compiler が決めた
+    /// [`crate::chunk::FunctionPrototype::same_name_params`]（slot の昇順）を先頭から 1 つずつ進めて引き、
+    /// 実行時に名前の文字列を比べず探索もしない（引数 1 つあたりの処理は定数。issue #618 の疑い 2、
+    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。超過のときは、それまでに課金した
+    /// 分を戻し、積んだ call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
     fn charge_call_bindings(
         &mut self,
         name: &str,
-        params: &[String],
+        arity: usize,
+        same_name_params: &[(usize, usize)],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.heap_scopes.push(HeapScope {
             call_depth: self.frames.len(),
             frame_bytes: 0,
-            bindings: Vec::with_capacity(params.len() + 1),
+            bindings: Vec::with_capacity(arity + 1),
             call_unit: true,
         });
         self.heap_call_units += 1;
@@ -2173,14 +2176,8 @@ impl Vm {
         // binding の並び: 名前付きの関数は self-binding（slot 0）と引数（slot 1 から）、lambda は引数だけ
         // （lambda の slot 0 は値の slot で、tree は binding を作らない）。
         let first = usize::from(name == "<lambda>");
-        let name_at = |slot: usize| {
-            if slot == 0 {
-                name
-            } else {
-                params[slot - 1].as_str()
-            }
-        };
-        for slot in first..=params.len() {
+        let mut pairs = same_name_params.iter().peekable();
+        for slot in first..=arity {
             if let Err(stop) = self
                 .budget
                 .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
@@ -2202,8 +2199,7 @@ impl Vm {
                 scope.bindings.push(at);
             }
             // 同じ名前の前の binding（self-binding か前の引数）の 32 を戻す。
-            let binding = name_at(slot);
-            if let Some(previous) = (first..slot).rev().find(|&p| name_at(p) == binding)
+            if let Some(&(_, previous)) = pairs.next_if(|&&(pair_slot, _)| pair_slot == slot)
                 && let Some(charged) = self.binding_charged.get_mut(base.saturating_add(previous))
                 && std::mem::take(charged)
             {
@@ -3081,6 +3077,7 @@ impl Vm {
                     name: prototype.name.clone(),
                     arity: prototype.arity,
                     params: prototype.params.clone(),
+                    same_name_params: prototype.same_name_params.clone(),
                     chunk: prototype.chunk.clone(),
                     upvalues: upvalue_cells,
                     header,
@@ -3126,7 +3123,7 @@ impl Vm {
                 if let Value::VmFn {
                     name,
                     arity,
-                    params,
+                    same_name_params,
                     chunk,
                     upvalues,
                     ..
@@ -3147,7 +3144,8 @@ impl Vm {
                             locals_cells: Vec::new(),
                         },
                         &name,
-                        &params,
+                        arity,
+                        &same_name_params,
                         line,
                     )?;
                 } else {
@@ -4157,7 +4155,7 @@ impl Vm {
         if let Value::VmFn {
             name,
             arity,
-            params,
+            same_name_params,
             chunk,
             upvalues,
             ..
@@ -4181,7 +4179,8 @@ impl Vm {
                     locals_cells: Vec::new(),
                 },
                 &name,
-                &params,
+                arity,
+                &same_name_params,
                 line,
             )
         } else {
@@ -4404,6 +4403,7 @@ mod tests {
             name: "malformed_recursive".to_string(),
             arity: 0,
             params: Vec::new(),
+            same_name_params: Vec::new(),
             chunk: Rc::new(recursive),
             upvalues: Vec::new(),
             header: Value::fn_header_untracked(),
@@ -6590,36 +6590,45 @@ mod heap_scope_charge_cost_tests {
     ];
 
     /// 実装の前の main（`aaa9d63`）で同じ test を流した値（名前, 和, 最後まで流した値）。
+    ///
+    /// vm-parity-binding-slot-heap で、トップレベルの binding（`RegisterGlobal`）と関数の呼び出しの
+    /// self-binding・引数の cell の 32 を課金するようになったので、その分だけ更新した（決定記録 Q3=A。
+    /// fuel と block の scope の課金の点は変わらない）。最後まで流した値の差の内訳:
+    /// `enter_exit`・`continue`・`empty_while` は `i`、`break` は `xs` の 32（live・peak とも +32）。
+    /// `unwind` は live が `xs`・`k` の +64、peak は `k` が peak の後なので +32。`return` は live が
+    /// `f`・`r`・`s` の +96、peak は `f`・`r` と `f(2)` の self-binding `f`・引数 `n` の +128、
+    /// 2 回の呼び出しの self-binding と引数の戻しで charge_count +4・released_delta +128。
+    /// 和は fuel の上限ごとの途中の実行の同じ課金の和（更新前は 和 `[100560, 116584, 338, 26112]` など）。
     const EXPECTED: &[(&str, [u64; 4], [u64; 5])] = &[
         (
             "enter_exit",
-            [100560, 116584, 338, 26112],
-            [1392, 1704, 9, 672, 72],
+            [102800, 118824, 338, 26112],
+            [1424, 1736, 9, 672, 72],
         ),
         (
             "break",
-            [129136, 142152, 374, 26400],
-            [2376, 2752, 15, 1024, 54],
+            [130672, 143688, 374, 26400],
+            [2408, 2784, 15, 1024, 54],
         ),
         (
             "continue",
-            [197360, 224408, 892, 58752],
-            [1648, 1960, 16, 1024, 118],
+            [201072, 228120, 892, 58752],
+            [1680, 1992, 16, 1024, 118],
         ),
         (
             "unwind",
-            [103776, 117160, 250, 18784],
-            [2328, 2800, 12, 864, 44],
+            [105056, 118408, 250, 18784],
+            [2392, 2832, 12, 864, 44],
         ),
         (
             "return",
-            [97176, 106352, 186, 12352],
-            [1824, 2080, 8, 512, 55],
+            [99864, 111344, 320, 16640],
+            [1920, 2208, 12, 640, 55],
         ),
         (
             "empty_while",
-            [50048, 55712, 175, 16800],
-            [736, 832, 5, 480, 68],
+            [52160, 57824, 175, 16800],
+            [768, 864, 5, 480, 68],
         ),
     ];
 
@@ -6638,5 +6647,197 @@ mod heap_scope_charge_cost_tests {
             }
         }
         assert_eq!(observed.as_slice(), EXPECTED);
+    }
+}
+
+#[cfg(test)]
+mod binding_slot_heap_repl_stop_tests {
+    //! BSH-AT-06（vm-parity-binding-slot-heap。issue #618 の疑い 1）の REPL の側: 前の入力のトップレベルの
+    //! binding を closure が捕捉して cell へ昇格させた後に、入力の途中（`print` の中で host が止める）で
+    //! cancel・deadline で終わる REPL の入力を流し、続く入力でその binding を読み出す。停止で終わった入力の後の
+    //! どの入力の後でも、`live_heap_bytes` の基準との差・committed（journal entry を含まない値）・出力・error の
+    //! 種類が tree と一致する。
+    //!
+    //! VM の REPL の公開の入口（`Vm::begin_repl_submission`）は cancellation token と clock を外から渡す口を
+    //! 持たないので、`tests/vm_parity.rs` ではなくここで、埋め込み API と同じ crate 内の入口
+    //! （`Vm::begin_execution`）で token と `FakeClock` を据えて REPL の入力を流す。tree は
+    //! `Evaluator::rearm_budget_for_repl` に同じ token と clock を渡す。context の側は
+    //! `tests/vm_parity.rs` の `bsh_at_06_context_rollback_after_mid_stop`。
+
+    use super::*;
+    use crate::budget::{BudgetUsage, CancellationToken, FakeClock, MonotonicClock};
+    use crate::capability::{AdapterError, CapabilitySet, Output};
+    use crate::compiler::Compiler;
+    use crate::error::ErrorKind;
+    use crate::eval::Evaluator;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+    use std::num::NonZeroU128;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Cancel,
+        Deadline,
+    }
+
+    /// 止める入力の止め方・token・clock。
+    type Armed = Arc<Mutex<Option<(Stop, CancellationToken, Arc<FakeClock>)>>>;
+
+    /// stdout の書き込みの中で、止める入力なら cancel する、または clock を deadline の後まで進める。
+    struct Stdout {
+        sink: Arc<Mutex<Vec<u8>>>,
+        armed: Armed,
+    }
+
+    impl Output for Stdout {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::new(1).expect("non-zero")
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+            self.sink.lock().expect("lock").extend_from_slice(bytes);
+            if let Some((stop, token, clock)) = self.armed.lock().expect("lock").as_ref() {
+                match stop {
+                    Stop::Cancel => {
+                        token.cancel();
+                    }
+                    Stop::Deadline => clock.advance(u64::MAX / 2),
+                }
+            }
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    type Observed = (Option<ErrorKind>, Vec<u8>, BudgetUsage);
+
+    fn program(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("parse に失敗")
+    }
+
+    /// `inputs` を 1 つの REPL session で流し、`stop_at` 番目の入力だけ `stop` で止める。
+    fn run(vm_backend: bool, inputs: &[&str], stop_at: usize, stop: Stop) -> Vec<Observed> {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let armed: Armed = Arc::new(Mutex::new(None));
+        let capabilities = CapabilitySet::builder()
+            .stdout(Arc::new(Stdout {
+                sink: Arc::clone(&sink),
+                armed: Arc::clone(&armed),
+            }))
+            .expect("stdout grant")
+            .build();
+        let base = BudgetConfig::for_legacy(1_000_000, 1_000_000);
+        let mut evaluator = Evaluator::with_budget(base);
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(base);
+        if vm_backend {
+            vm.set_capabilities(capabilities);
+        } else {
+            evaluator.set_capabilities(capabilities);
+        }
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let fake = Arc::new(FakeClock::new());
+                let clock: Arc<dyn MonotonicClock> = Arc::clone(&fake) as Arc<dyn MonotonicClock>;
+                let token = CancellationToken::new();
+                let config = BudgetConfig {
+                    deadline: BudgetConfig::standard(clock.as_ref())
+                        .expect("budget")
+                        .deadline,
+                    ..base
+                };
+                *armed.lock().expect("lock") =
+                    (i == stop_at).then(|| (stop, token.clone(), Arc::clone(&fake)));
+                let program = program(source);
+                let (result, usage) = if vm_backend {
+                    vm.begin_execution(config, clock, token);
+                    let result = vm
+                        .charge_link_graph(source.len() as u64, &[])
+                        .map(|_| ())
+                        .and_then(|()| {
+                            let checkpoint = compiler.clone();
+                            let result = compiler
+                                .compile_repl_line(&program)
+                                .and_then(|chunk| vm.run_repl_chunk(chunk));
+                            if result.is_err() {
+                                compiler = checkpoint;
+                            }
+                            result
+                        });
+                    (result, vm.budget_usage())
+                } else {
+                    evaluator.rearm_budget_for_repl(config, clock, token);
+                    let result = evaluator.run_repl_submission(&program, source.len() as u64);
+                    (result, evaluator.budget_usage())
+                };
+                let output = std::mem::take(&mut *sink.lock().expect("lock"));
+                (result.err().and_then(|e| e.kind()), output, usage)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bsh_at_06_repl_rollback_after_mid_stop() {
+        // 止める入力（index 1）は、昇格した開始時点の binding `a`、置き換えた開始時点の binding `b`、
+        // その入力で作った binding `k` を含む。基準は、捕捉と再宣言を同じ長さの別の形に替えた列。
+        let inputs = [
+            "let a = 1\nlet b = 2\n",
+            "let w = fn()\n  return a\nend\nlet b = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+            "let y = a\nprint(y)\nprint(b)\n",
+            "let x = a + b\nprint(x)\n",
+            "print(a)\n",
+        ];
+        let baseline = [
+            "let a = 1\nlet b = 2\n",
+            "let w = fn()\n  return 1\nend\nlet c = 3\nlet k = 1\nprint(k)\nlet z = 1\n",
+            "let y = a\nprint(y)\nprint(b)\n",
+            "let x = a + b\nprint(x)\n",
+            "print(a)\n",
+        ];
+        for stop in [Stop::Cancel, Stop::Deadline] {
+            let (tree, vm) = (run(false, &inputs, 1, stop), run(true, &inputs, 1, stop));
+            let (bt, bv) = (
+                run(false, &baseline, 1, stop),
+                run(true, &baseline, 1, stop),
+            );
+            let expected = match stop {
+                Stop::Cancel => ErrorKind::Cancelled,
+                Stop::Deadline => ErrorKind::DeadlineExceeded,
+            };
+            let kinds: Vec<_> = tree.iter().map(|o| o.0).collect();
+            assert_eq!(
+                kinds,
+                vec![None, Some(expected), None, None, None],
+                "{stop:?}"
+            );
+            for (i, ((t, v), (b_t, b_v))) in
+                tree.iter().zip(&vm).zip(bt.iter().zip(&bv)).enumerate()
+            {
+                assert_eq!(t.0, v.0, "{stop:?} {i}: error の種類");
+                assert_eq!(t.1, v.1, "{stop:?} {i}: 出力");
+                assert_eq!(
+                    t.2.committed, v.2.committed,
+                    "{stop:?} {i}: committed（journal entry を含まない）"
+                );
+                // 止めた入力（index 1）は、終わった時点でその入力の code artifact（`return a` と `return 1` の
+                // 大きさの差が engine ごとに違う）が live に残るので比べない。
+                if i != 1 {
+                    let delta = |c: &BudgetUsage, b: &BudgetUsage| {
+                        i128::from(c.live_heap_bytes) - i128::from(b.live_heap_bytes)
+                    };
+                    assert_eq!(
+                        delta(&t.2, &b_t.2),
+                        delta(&v.2, &b_v.2),
+                        "{stop:?} {i}: live の基準との差"
+                    );
+                }
+            }
+        }
     }
 }

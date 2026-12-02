@@ -806,6 +806,9 @@ pub enum Value {
         name: String,
         arity: usize,
         params: Vec<String>,
+        /// prototype の [`crate::chunk::FunctionPrototype::same_name_params`] の写し（vm-parity-binding-slot-heap）。
+        /// 呼び出しの入口が self-binding と引数の同じ名前の前の binding を名前の比較なしに引くのに使う。
+        same_name_params: Vec<(usize, usize)>,
         chunk: Rc<Chunk>,
         /// クロージャがキャプチャした値（参照キャプチャ方式）
         upvalues: Vec<SharedValue>,
@@ -2096,6 +2099,7 @@ mod tests {
             name: "<lambda>".to_string(),
             arity: 0,
             params: vec![],
+            same_name_params: Vec::new(),
             chunk: Rc::new(crate::chunk::Chunk::new()),
             upvalues: Vec::new(),
             header: Value::fn_header_untracked(),
