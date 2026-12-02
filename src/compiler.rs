@@ -108,6 +108,9 @@ pub struct Compiler {
     /// [`Self::compile_limited`]・[`Self::compile_repl_line_limited`] だけが張り、子の compiler
     /// （関数本体・lambda）と共有して 1 回の compile の全 chunk の合計で数える。
     side_table_budget: Option<std::rc::Rc<SideTableBudget>>,
+    /// この compiler が組み立てている関数の本体の [`crate::chunk::Chunk::capture_names`] の名前の列（昇順。
+    /// トップレベルでは空）。子の関数の列の要素の親の添字を引くのに使う（vm-parity-binding-journal-heap）。
+    capture_names: Vec<String>,
 }
 
 /// compile の途中の side table の上限と、積んだ数（要素と飛び元の合計。audit-vm-slice-fuel-a）。
@@ -153,6 +156,7 @@ impl Compiler {
             frame_next_user: false,
             route_cond: None,
             side_table_budget: None,
+            capture_names: Vec::new(),
         }
     }
 
@@ -174,6 +178,7 @@ impl Compiler {
             frame_next_user: false,
             route_cond: None,
             side_table_budget: None,
+            capture_names: Vec::new(),
         }
     }
 
@@ -189,6 +194,31 @@ impl Compiler {
             };
             TsumugiError::internal(0, detail)
         })
+    }
+
+    /// 子の関数（`FnDef`・`Lambda`）の本体の [`crate::chunk::Chunk::capture_names`] を作る
+    /// （vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A）。名前は tree が関数の値を作るときに
+    /// 捕捉の候補にする `ast::referenced_names(body)` と同じ集合を昇順に並べる。要素ごとに、この定義の点
+    /// （子の関数の名前を宣言する前）でこの compiler の local に解決できるかの印と、この compiler の列の中の
+    /// 同じ名前の添字（この compiler がトップレベルなら無し）を持たせる。compile 時に 1 回だけ走る。
+    /// 戻り値の 2 つ目は子の compiler に渡す名前の列。
+    fn child_capture_names(&self, body: &[Stmt]) -> (Vec<crate::chunk::CaptureName>, Vec<String>) {
+        let mut names: Vec<String> = crate::ast::referenced_names(body).into_iter().collect();
+        names.sort();
+        let locals: std::collections::HashSet<&str> = self
+            .locals
+            .iter()
+            .map(|local| local.name.as_str())
+            .collect();
+        let entries = names
+            .iter()
+            .map(|name| crate::chunk::CaptureName {
+                name: name.clone(),
+                outer_local: locals.contains(name.as_str()),
+                parent: self.capture_names.binary_search(name).ok(),
+            })
+            .collect();
+        (entries, names)
     }
 
     /// compiler の `Upvalue` 列を明示 capture 記述子へ変換し、プロトタイプ表へ登録する（REV-005）。
@@ -1635,6 +1665,8 @@ impl Compiler {
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
         fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = name.to_string();
+        let (capture_names, child_names) = self.child_capture_names(body);
+        fn_compiler.capture_names = child_names;
 
         // 再帰呼び出し用に関数自身の名前を slot 0 として登録
         fn_compiler.add_local(name.to_string());
@@ -1657,6 +1689,7 @@ impl Compiler {
 
         let mut fn_chunk = fn_compiler.chunk;
         fn_chunk.max_locals = fn_compiler.max_locals;
+        fn_chunk.capture_names = capture_names;
         let mut upvalues = fn_compiler.upvalues;
 
         // 子の is_local=false upvalue を解決（親が中間キャプチャを行う）
@@ -1694,6 +1727,8 @@ impl Compiler {
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
         fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = "<lambda>".to_string();
+        let (capture_names, child_names) = self.child_capture_names(body);
+        fn_compiler.capture_names = child_names;
 
         // ラムダ自身は物理slot 0を使うが、sourceから参照できない内部名にする。
         fn_compiler.add_local("<lambda>".to_string());
@@ -1713,6 +1748,7 @@ impl Compiler {
 
         let mut fn_chunk = fn_compiler.chunk;
         fn_chunk.max_locals = fn_compiler.max_locals;
+        fn_chunk.capture_names = capture_names;
         let mut upvalues = fn_compiler.upvalues;
 
         // 子の is_local=false upvalue を解決（親が中間キャプチャを行う）
@@ -2297,5 +2333,111 @@ mod same_name_params_tests {
             pairs("let h = fn(a, a, a)\n  return a\nend\n"),
             vec![("<lambda>".to_string(), vec![(2, 1), (3, 2)])]
         );
+    }
+}
+
+#[cfg(test)]
+mod capture_names_tests {
+    //! BJH-AT-05（vm-parity-binding-journal-heap）: compiler が関数の本体の `Chunk` に作る定義の時点の捕捉の名前の
+    //! 列（`capture_names`。判断役が選択（PR #631）Q1=A・Q3=A）が、`ast::referenced_names` と同じ集合を昇順に並べ、
+    //! 外側の local の印は定義の点で外側の関数（トップレベルの block を含む）の local に解決できる名前にだけ立ち、
+    //! 入れ子の関数の要素の親の添字は親の列の同じ名前を指し、トップレベルで定義した関数では添字を持たない。
+
+    use super::*;
+    use crate::chunk::CaptureName;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn compile(source: &str) -> (Chunk, crate::ast::Program) {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("parse に失敗");
+        let chunk = Compiler::new()
+            .compile(&program)
+            .expect("compile に失敗")
+            .into_inner();
+        (chunk, program)
+    }
+
+    fn entry(name: &str, outer_local: bool, parent: Option<usize>) -> CaptureName {
+        CaptureName {
+            name: name.to_string(),
+            outer_local,
+            parent,
+        }
+    }
+
+    #[test]
+    fn bjh_at_05_capture_names_from_compiler() {
+        // トップレベルで定義した関数: 定義の前に宣言した `x` だけが外側の local、後の `y` と自分の名前（定義の
+        // 時点ではまだ無い）と自分の引数・本体の中の名前は印なし。親の添字は無い。トップレベルの chunk の列は空。
+        let (chunk, program) =
+            compile("let x = 1\nfn f(p)\n  let q = p\n  return q + x + y + f(0)\nend\nlet y = 2\n");
+        assert!(chunk.capture_names.is_empty());
+        let f = &chunk.prototypes[0].chunk;
+        let crate::ast::Stmt::FnDef { body, .. } = &program[1] else {
+            panic!("fn の定義");
+        };
+        let mut expected: Vec<String> = crate::ast::referenced_names(body).into_iter().collect();
+        expected.sort();
+        assert_eq!(
+            f.capture_names
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            f.capture_names,
+            vec![
+                entry("f", false, None),
+                entry("p", false, None),
+                entry("q", false, None),
+                entry("x", true, None),
+                entry("y", false, None),
+            ]
+        );
+        // 再定義: 前の `g` が外側の local にある。
+        let (chunk, _) = compile("fn g()\n  return g\nend\nfn g()\n  return g\nend\n");
+        assert_eq!(
+            chunk.prototypes[0].chunk.capture_names,
+            vec![entry("g", false, None)]
+        );
+        assert_eq!(
+            chunk.prototypes[1].chunk.capture_names,
+            vec![entry("g", true, None)]
+        );
+        // 入れ子: 子の要素は外側の関数の self-binding・引数・本体の直下・block の中の `let` に印が立ち（block を
+        // 閉じた後の名前と、子の定義の後に宣言する名前は立たない）、親の列の同じ名前の添字を持つ。
+        let (chunk, _) = compile(
+            "let k = 1\nfn outer(a)\n  let b = a\n  if true\n    let c = b\n  end\n  let g = fn(z)\n    return a + b + c + k + z + outer + later\n  end\n  let later = 1\n  return g\nend\n",
+        );
+        let outer = &chunk.prototypes[0].chunk;
+        let names: Vec<&str> = outer
+            .capture_names
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "g", "k", "later", "outer", "z"]);
+        assert!(outer.capture_names.iter().all(|e| e.parent.is_none()));
+        let k_at_top = outer
+            .capture_names
+            .iter()
+            .find(|e| e.name == "k")
+            .expect("k");
+        assert!(k_at_top.outer_local);
+        let lambda = &outer.prototypes[0].chunk;
+        let index_in_outer = |name: &str| names.iter().position(|n| *n == name);
+        let expected: Vec<CaptureName> = ["a", "b", "c", "k", "later", "outer", "z"]
+            .iter()
+            .map(|name| {
+                let outer_local = matches!(*name, "a" | "b" | "outer");
+                entry(name, outer_local, index_in_outer(name))
+            })
+            .collect();
+        assert_eq!(lambda.capture_names, expected);
+        // 本体が名前を参照しない関数の列は空。
+        let (chunk, _) = compile("fn e()\n  return 1\nend\n");
+        assert!(chunk.prototypes[0].chunk.capture_names.is_empty());
     }
 }

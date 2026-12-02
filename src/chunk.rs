@@ -110,6 +110,30 @@ pub struct Chunk {
     /// 増えず、今も課金していない prototype の `params` より小さいので、chunk の heap の課金には含めない
     /// （§5.1 の表・`HEAP_ACCOUNTING_REVISION` は変えない）。verifier は prototype ごとに `arity` で検査する。
     pub(crate) same_name_params: Vec<(usize, usize)>,
+
+    /// 関数の本体の chunk で、tree が関数の値を作るときに定義の時点の捕捉の候補にする名前
+    /// （`ast::referenced_names(body)`）の列（vm-parity-binding-journal-heap。置き場所は判断役が選択（PR #631）
+    /// Q1=A・Q3=A）。名前の昇順で重複が無く、関数の本体でない chunk（トップレベル）では空。要素ごとに、
+    /// compiler がその定義の点で外側の関数（トップレベルの block を含む）の local に解決できるかの印と、
+    /// 外側の関数の本体の chunk の同じ列の中の同じ名前の添字（外側がトップレベルなら無し）を持つ。
+    /// VM の `MakeClosure` は、journal を張っている間だけ、要素ごとにこの印・今の call frame の集合の添字の
+    /// 印・`globals` の登録を順に見て closure ごとの捕捉の集合（[`crate::value::VmFnHeader`]）を作り、
+    /// 呼び出しの入口はその集合の名前の rollback journal entry を課金する。名前の数は本体の参照する名前の数
+    /// 以下で source の大きさに比例するので、chunk の heap の課金には含めない（§5.1 の表・
+    /// `HEAP_ACCOUNTING_REVISION` は変えない）。verifier は親の添字の範囲を (V13) で検査する。
+    pub(crate) capture_names: Vec<CaptureName>,
+}
+
+/// [`Chunk::capture_names`] の要素（vm-parity-binding-journal-heap）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptureName {
+    /// 名前。
+    pub(crate) name: String,
+    /// 定義の点で、compiler が外側の関数（トップレベルの block を含む）の local に解決できる名前か。
+    pub(crate) outer_local: bool,
+    /// 外側の関数の本体の chunk の [`Chunk::capture_names`] の中の同じ名前の添字（外側がトップレベルなら
+    /// `None`）。
+    pub(crate) parent: Option<usize>,
 }
 
 /// 経路の条件の表の要素（audit-vm-slice-fuel-b2b）。固定長で、builtin 名は `jump_ip` の
@@ -348,6 +372,7 @@ impl Chunk {
             bulk_yield_calls: Vec::new(),
             route_conds: Vec::new(),
             same_name_params: Vec::new(),
+            capture_names: Vec::new(),
         }
     }
 

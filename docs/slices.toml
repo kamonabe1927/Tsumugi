@@ -1079,12 +1079,13 @@ issues     = [614, 618, 622, 628]
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
 title      = "VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じく heap に課金する"
-status     = "ready"
+status     = "done"
 parent     = "VM parity"
 spec_slice = "determinism Slice 6"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-parity-binding-journal-heap 実装スライス（VM も REPL・context の間、トップレベル・self-binding・引数・関数の本体の直下の binding と呼び出しの入口の捕捉した名前の rollback journal entry を tree と同じ鍵・点・量で heap に課金する）" }
 acceptance = ["BJH-AT-01..05"]
 design_pr  = 631
+impl_pr    = 632
 depends_on = ["vm-parity-binding-slot-heap"]
 order      = 81
 issues     = [614]

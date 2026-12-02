@@ -305,6 +305,18 @@ fn verify_chunk(
             }
             last_slot = slot;
         }
+        // (V13) 定義の時点の捕捉の名前の列（vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A）。
+        // 要素の親の添字は、この chunk（外側の関数の本体）の同じ列の範囲にある。トップレベルの chunk は列を
+        // 持たないので、トップレベルで定義した関数の要素は添字を持たない。名前と印は 1 つの要素に並べて
+        // 持つので、列と印の長さは構造で揃う。範囲の外は capture 記述子の不正として拒否する。
+        if proto
+            .chunk
+            .capture_names
+            .iter()
+            .any(|entry| entry.parent.is_some_and(|p| p >= chunk.capture_names.len()))
+        {
+            return Err(ChunkVerifyError::BadCapture);
+        }
         // プロトタイプ木を再帰検査する。子の upvalue 数はこのプロトタイプの capture 数。
         verify_chunk(&proto.chunk, proto.captures.len(), true)?;
     }
@@ -623,6 +635,76 @@ mod tests {
         chunk.emit(OpCode::MakeClosure(0), 1);
         chunk.emit(OpCode::Return, 1);
         chunk
+    }
+
+    /// BJH-AT-05（vm-parity-binding-journal-heap）: 外側の関数の本体の chunk（列の長さ `outer_len`）の中の関数の
+    /// prototype の本体の chunk に、親の添字 `parent` を持つ捕捉の名前の要素を 1 つ置く。`outer_len` が `None` なら
+    /// トップレベルで定義した関数にする。
+    fn chunk_with_capture_parent(outer_len: Option<usize>, parent: Option<usize>) -> Chunk {
+        let mut inner = Chunk::new();
+        inner.max_locals = 1;
+        inner.capture_names = vec![crate::chunk::CaptureName {
+            name: "n".to_string(),
+            outer_local: false,
+            parent,
+        }];
+        inner.emit(OpCode::Return, 1);
+        let inner_proto = FunctionPrototype {
+            name: "inner".to_string(),
+            arity: 0,
+            params: Vec::new(),
+            chunk: Rc::new(inner),
+            captures: Vec::new(),
+        };
+        let wrap = |mut body: Chunk, proto: FunctionPrototype, name: &str| {
+            body.add_prototype(proto);
+            body.emit(OpCode::MakeClosure(0), 1);
+            body.emit(OpCode::Return, 1);
+            FunctionPrototype {
+                name: name.to_string(),
+                arity: 0,
+                params: Vec::new(),
+                chunk: Rc::new(body),
+                captures: Vec::new(),
+            }
+        };
+        let top_proto = match outer_len {
+            Some(len) => {
+                let mut outer = Chunk::new();
+                outer.max_locals = 1;
+                outer.capture_names = (0..len)
+                    .map(|i| crate::chunk::CaptureName {
+                        name: format!("o{i}"),
+                        outer_local: false,
+                        parent: None,
+                    })
+                    .collect();
+                wrap(outer, inner_proto, "outer")
+            }
+            None => inner_proto,
+        };
+        let mut chunk = Chunk::new();
+        chunk.add_prototype(top_proto);
+        chunk.emit(OpCode::MakeClosure(0), 1);
+        chunk.emit(OpCode::Return, 1);
+        chunk
+    }
+
+    #[test]
+    fn bjh_at_05_verifier_checks_capture_parent_index() {
+        // 親の列の範囲の中の添字（compiler が作る形）と、添字を持たない要素は受ける。
+        assert!(verify(chunk_with_capture_parent(Some(3), Some(2))).is_ok());
+        assert!(verify(chunk_with_capture_parent(Some(3), None)).is_ok());
+        assert!(verify(chunk_with_capture_parent(None, None)).is_ok());
+        // 親の列の範囲の外の添字と、列を持たないトップレベルの chunk を親にする添字は拒否する（(V13)）。名前と
+        // 外側の local の印は 1 つの要素に並べて持つので、列と印の長さが揃わない形は表せない。
+        for (outer_len, parent) in [(Some(3), Some(3)), (Some(0), Some(0)), (None, Some(0))] {
+            assert_eq!(
+                verify(chunk_with_capture_parent(outer_len, parent)).unwrap_err(),
+                ChunkVerifyError::BadCapture,
+                "{outer_len:?} {parent:?}"
+            );
+        }
     }
 
     #[test]

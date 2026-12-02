@@ -10202,6 +10202,100 @@ let y = 2
             }
         }
 
+        /// BJH-AT-03（vm-parity-binding-journal-heap、issue #614 の Q1=A）: FIH-AT-03 と同じ組み立て（`slice_side` →
+        /// `ExecutionContext::new` → `Engine::run`。journal を張った経路）で、引数を持つ関数の本体の途中に slice fuel
+        /// の yield を起こして resume する実行の、基準の yield 以降の各 yield の時点の `live_heap_bytes` と
+        /// `peak_heap_bytes` の、基準の yield の時点の `live_heap_bytes` との差が tree と一致する（判断役が選択
+        /// （PR #631）Q4=A）。
+        ///
+        /// 基準の yield は「最初の呼び出しの前のトップレベルの yield（source の関数の値をすべて作った後）」。関数の
+        /// 値の header の課金（§5.1 の function instance。tree と VM で式が違い、このスライスの範囲外）を比べる差に
+        /// 入れないため、source は (定義, 詰め物, 呼び出し) の 3 つに分け、関数の値はすべて定義の部分のトップレベルで
+        /// 作り、呼び出しの部分では新しい関数の値を作らない（callback には前に作った関数の値を渡す）。詰め物は
+        /// 関数の値を作らずに fuel を使うトップレベルのループで、定義の部分だけを流した実行の fuel を `F_def`、
+        /// 定義と詰め物だけを流した実行の fuel を `F_pad` として、`F_def < fuel ≤ F_pad` の最初の yield を基準に
+        /// する（定義の部分の後に少なくとも 1 つ課金した時点で、呼び出しの前）。
+        #[test]
+        fn bjh_at_03_call_binding_heap_across_slice_yields_matches_tree() {
+            // (定義, 詰め物, 呼び出し)。定義: 名前付きの関数（引数 1 つ以上・本体の直下の `let`）、lambda（引数
+            // あり）、再帰（段ごとの引数）、callback（`map` の引数あり）、外の名前を参照する関数（捕捉の entry）。
+            const DEFS: &str = "let k = 10\nfn f(p, r)\n  let q = p + r\n  let s = q * 2\n  return s + k\nend\nlet h = fn(a)\n  let b = a + 1\n  return b\nend\nfn rec(n)\n  let m = n - 1\n  if n == 0\n    return 0\n  end\n  return rec(m) + k\nend\nfn cb(v)\n  let w = v + k\n  return w\nend\n";
+            const PAD: &str = "let i = 0\nwhile i < 8\n  i = i + 1\nend\n";
+            const CALLS: &str = "let x = f(1, 2)\nlet y = h(3)\nlet z = rec(3)\nlet ys = map([1, 2, 3], cb)\nlet t = f(x, y) + rec(2)\n";
+            let prefix_def: &'static str = DEFS;
+            let prefix_pad: &'static str = Box::leak(format!("{DEFS}{PAD}").into_boxed_str());
+            let full: &'static str = Box::leak(format!("{DEFS}{PAD}{CALLS}").into_boxed_str());
+            let terminal_fuel = |envs: &[AuditEnvelope]| -> u64 {
+                envs.iter()
+                    .rev()
+                    .find_map(|env| match &env.event {
+                        AuditEvent::Terminal { usage, .. } => Some(usage.committed.fuel),
+                        _ => None,
+                    })
+                    .expect("Terminal")
+            };
+            for (label, slice_fuel, forced) in [
+                ("forced", None, true),
+                ("slice 2", Some(2), false),
+                ("slice 5", Some(5), false),
+            ] {
+                let clock = Arc::new(FakeClock::new());
+                let fuel_of = |source: &'static str| {
+                    let mut side = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                    let (envs, _) = run(&mut side, &input(source, Grant::None), 612, &clock);
+                    terminal_fuel(&envs)
+                };
+                let (f_def, f_pad) = (fuel_of(prefix_def), fuel_of(prefix_pad));
+                assert!(f_def < f_pad, "{label}: 詰め物が fuel を使う");
+                // 基準の yield 以降の (live, peak) の、基準の時点の live との差。
+                let heap_trace = |envs: &[AuditEnvelope]| -> Vec<(i128, i128)> {
+                    let usages: Vec<&BudgetUsage> = envs
+                        .iter()
+                        .filter_map(|env| match &env.event {
+                            AuditEvent::Yielded { usage, .. } => Some(usage),
+                            _ => None,
+                        })
+                        .collect();
+                    let base = usages
+                        .iter()
+                        .position(|u| u.committed.fuel > f_def && u.committed.fuel <= f_pad)
+                        .unwrap_or_else(|| panic!("{label}: 基準の yield が来ない"));
+                    let first = usages[base].live_heap_bytes as i128;
+                    usages[base..]
+                        .iter()
+                        .map(|u| {
+                            (
+                                u.live_heap_bytes as i128 - first,
+                                u.peak_heap_bytes as i128 - first,
+                            )
+                        })
+                        .collect()
+                };
+                let mut tree = slice_side(Backend::TreeWalk, slice_fuel, forced);
+                let mut vm = slice_side(Backend::VmExperimental, slice_fuel, forced);
+                let (tree_envs, _) = run(&mut tree, &input(full, Grant::None), 613, &clock);
+                let (vm_envs, _) = run(&mut vm, &input(full, Grant::None), 613, &clock);
+                assert_eq!(
+                    terminal_fuel(&tree_envs),
+                    terminal_fuel(&vm_envs),
+                    "{label}"
+                );
+                let (tree_trace, vm_trace) = (heap_trace(&tree_envs), heap_trace(&vm_envs));
+                assert!(
+                    tree_trace.len() > 2,
+                    "{label}: 基準より後に yield が 2 つ以上ある"
+                );
+                assert_eq!(tree_trace, vm_trace, "{label}");
+                // 呼び出しの単位の binding（cell の 32）と journal entry（48）を持ったまま、関数の本体の途中で止まる
+                // yield がある: 最初の `f(1, 2)` の本体の先頭で、捕捉した `k` の entry 48 と、self-binding・`p`・`r` の
+                // cell 32 + entry 48 を持つ（基準との差 48 + 3 × 80 = 288。詰め物のループの frame は閉じている）。
+                assert!(
+                    tree_trace.iter().any(|(live, _)| *live == 48 + 3 * 80),
+                    "{label}: 関数の本体の途中で binding と entry を持ったまま yield する: {tree_trace:?}"
+                );
+            }
+        }
+
         /// audit-vm-block-end-boundary（VBE-AT-03・04）。VBE-AT-01・02 は `tests/vm_parity.rs` の監査の軸。
         mod audit_vm_block_end_boundary_tests {
             use super::*;

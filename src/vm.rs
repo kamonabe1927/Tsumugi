@@ -37,6 +37,11 @@ struct CallFrame {
     /// ローカル変数のうちキャプチャされたもののセル
     /// locals_cells[slot] が Some のとき、その変数はヒープ上のセルで管理される
     locals_cells: Vec<Option<SharedValue>>,
+    /// 呼ばれた関数の値の定義の時点の捕捉の名前の集合（[`crate::value::VmFnHeader`] の data を `Rc` で共有。
+    /// vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A）。この frame の中の `MakeClosure` が、子の
+    /// 列の要素の親の添字で引く（tree では呼び出しの scope に `set_shared` されて見える名前）。トップレベルの
+    /// root frame と journal を張っていない実行では空。
+    captured: Rc<[bool]>,
 }
 
 /// 例外ハンドラ: try/catch のスタック状態を保持
@@ -452,6 +457,7 @@ impl Vm {
             base: 0,
             upvalues: Vec::new(),
             locals_cells: Vec::new(),
+            captured: Rc::from(Vec::new()),
         };
         Vm {
             frames: vec![frame],
@@ -1187,6 +1193,7 @@ impl Vm {
             base: 0,
             upvalues: Vec::new(),
             locals_cells,
+            captured: Rc::from(Vec::new()),
         };
         if self.frames.is_empty() {
             self.frames.push(frame);
@@ -1995,12 +2002,12 @@ impl Vm {
         &mut self,
         frame: CallFrame,
         name: &str,
-        arity: usize,
+        params: &[String],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.watchdog_tick(line)?;
         self.frames.push(frame);
-        self.charge_call_bindings(name, arity, line)
+        self.charge_call_bindings(name, params, line)
     }
 
     /// これまでの instruction watchdog の tick 数（テスト・診断用。fuel とは別の内部カウンタ）。
@@ -2150,20 +2157,27 @@ impl Vm {
     }
 
     /// 関数の呼び出しの入口で、積んだ call frame の呼び出しの単位の frame を開き、tree の
-    /// `bind_user_call` と同じ順に self-binding（名前付きの関数だけ）と引数の cell の 32 を課金する
-    /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数、重複した
-    /// 引数の名前）は、tree の `Env::set` と同じく新しい 32 の後に戻す。前の binding は compiler が決めた
-    /// 積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の昇順。置き場所は
-    /// 判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
+    /// `bind_user_call` と同じ順に、(1) 定義の時点の捕捉の名前の rollback journal entry だけ、(2) self-binding
+    /// （名前付きの関数だけ）、(3) 引数の、それぞれ cell の 32 を先に、REPL・`ExecutionContext` の journal を
+    /// 張っている間は鍵 `(呼び出しの scope の番号, 名前)` が未記録なら entry（48）を後に課金する
+    /// （vm-parity-binding-slot-heap・vm-parity-binding-journal-heap）。同じ名前の前の binding（self-binding と
+    /// 同じ名前の引数、重複した引数の名前）は、tree の `Env::set` と同じく新しい課金の後に戻す。前の binding は
+    /// compiler が決めた積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の
+    /// 昇順。置き場所は判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
     /// 実行時に名前の文字列を比べず探索もしない（引数 1 つあたりの処理は定数。issue #618 の疑い 2、
-    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。超過のときは、それまでに課金した
-    /// 分を戻し、積んだ call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
+    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。(1) の名前は、積んだ call frame の
+    /// 捕捉の集合（[`CallFrame::captured`]）の印の立った添字で本体の chunk の
+    /// [`crate::chunk::Chunk::capture_names`] を引く（名前を比べない。鍵の問い合わせは名前 1 つあたり hash の
+    /// 集合への 1 回。判断役が選択（PR #631）Q2=A）。超過のときは、それまでに課金した 32 を戻し、積んだ call
+    /// frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。それまでに課金した entry
+    /// と記録した鍵は submission の終わりまで残す（tree の journal と同じ）。
     fn charge_call_bindings(
         &mut self,
         name: &str,
-        arity: usize,
+        params: &[String],
         line: usize,
     ) -> Result<(), TsumugiError> {
+        let arity = params.len();
         self.heap_scopes.push(HeapScope {
             call_depth: self.frames.len(),
             frame_bytes: 0,
@@ -2172,10 +2186,32 @@ impl Vm {
         });
         self.heap_call_units += 1;
         let base = self.frames.last().map_or(0, |frame| frame.base);
-        // 本体の chunk の参照を 1 つ増やすだけ（O(1)）。列の要素は写さない。
+        // 本体の chunk と捕捉の集合の参照を 1 つずつ増やすだけ（O(1)）。列の要素は写さない。
         let body = self.frames.last().map(|frame| Rc::clone(&frame.chunk));
+        let captured = self.frames.last().map(|frame| Rc::clone(&frame.captured));
         let same_name_params: &[(usize, usize)] =
             body.as_deref().map_or(&[], |chunk| &chunk.same_name_params);
+        // tree の呼び出しの scope の番号（積んだ call frame と呼び出しの単位の frame を開いた後）。
+        let scope_index =
+            self.frames.len().saturating_sub(1) + self.heap_scopes.len() - self.heap_call_units;
+        let journaling = self.repl_stack_checkpoint.is_some();
+        // (1) 定義の時点の捕捉の名前（tree の `set_shared`）。cell は作らず entry だけ。
+        if journaling && let (Some(body), Some(captured)) = (body.as_deref(), captured.as_deref()) {
+            for (index, &taken) in captured.iter().enumerate() {
+                if !taken {
+                    continue;
+                }
+                let Some(entry) = body.capture_names.get(index) else {
+                    let error =
+                        internal_error(line, "捕捉の名前の集合が本体の名前の列と揃いません");
+                    self.abort_call_bindings();
+                    return Err(error);
+                };
+                if let Err(stop) = self.charge_scope_entry(scope_index, &entry.name) {
+                    return Err(self.fail_call_bindings(stop, line));
+                }
+            }
+        }
         // binding の並び: 名前付きの関数は self-binding（slot 0）と引数（slot 1 から）、lambda は引数だけ
         // （lambda の slot 0 は値の slot で、tree は binding を作らない）。
         let first = usize::from(name == "<lambda>");
@@ -2185,16 +2221,24 @@ impl Vm {
                 .budget
                 .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
             {
-                let error = Self::control_stop_to_error(
-                    &self.budget,
-                    &self.last_budget_resource,
-                    stop,
-                    line,
-                );
-                let keep = self.heap_scopes.len() - 1;
-                self.release_heap_scopes_to(keep);
-                self.frames.pop();
-                return Err(error);
+                return Err(self.fail_call_bindings(stop, line));
+            }
+            if journaling {
+                let binding_name = if slot == 0 {
+                    Some(name)
+                } else {
+                    params.get(slot - 1).map(String::as_str)
+                };
+                let charged = match binding_name {
+                    Some(binding_name) => self.charge_scope_entry(scope_index, binding_name),
+                    None => Ok(()),
+                };
+                if let Err(stop) = charged {
+                    // tree の `Env::set` は作った cell を捨てる（32 が戻る）。
+                    self.budget
+                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+                    return Err(self.fail_call_bindings(stop, line));
+                }
             }
             let at = base.saturating_add(slot);
             self.mark_binding_charged(at);
@@ -2209,6 +2253,46 @@ impl Vm {
                 self.budget
                     .release_heap(crate::budget::heap_size::CAPTURED_CELL);
             }
+        }
+        Ok(())
+    }
+
+    /// 呼び出しの入口の課金を途中でやめる: 呼び出しの単位の frame の 32 を戻し、積んだ call frame を外す。
+    fn abort_call_bindings(&mut self) {
+        let keep = self.heap_scopes.len().saturating_sub(1);
+        self.release_heap_scopes_to(keep);
+        self.frames.pop();
+    }
+
+    /// 呼び出しの入口の課金の超過: [`Self::abort_call_bindings`] の後に、呼び出しの line の error を返す。
+    fn fail_call_bindings(&mut self, stop: ControlStop, line: usize) -> TsumugiError {
+        let error =
+            Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line);
+        self.abort_call_bindings();
+        error
+    }
+
+    /// REPL・`ExecutionContext` の journal を張っている間、鍵 `(tree の scope の番号, 名前)` がその submission で
+    /// まだ記録されていなければ rollback journal entry（§5.1 の 48）を課金して鍵を記録する（tree の
+    /// `Env::journal_scope_entry` と同じ。issue #599 の Q1=A、vm-parity-binding-journal-heap）。課金した entry は
+    /// [`ReplStackCheckpoint::entry_tokens`] に積み、commit・rollback でほかの entry と一緒に戻す。超過のときは
+    /// 鍵を記録せずに返す。journal を張っていなければ何もしない（鍵の問い合わせもしない）。
+    fn charge_scope_entry(&mut self, scope_index: usize, name: &str) -> Result<(), ControlStop> {
+        let Some(checkpoint) = self.repl_stack_checkpoint.as_ref() else {
+            return Ok(());
+        };
+        let key = (scope_index, name.to_string());
+        if checkpoint.scope_entry_keys.contains(&key) {
+            return Ok(());
+        }
+        let token = Value::new_heap_token(
+            crate::budget::heap_size::rollback_journal_entry(0),
+            &self.budget.heap_handle(),
+            ExecutionPhase::Run,
+        )?;
+        if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
+            checkpoint.scope_entry_keys.insert(key);
+            checkpoint.entry_tokens.push(token);
         }
         Ok(())
     }
@@ -2241,43 +2325,17 @@ impl Vm {
         // （呼び出しの単位の frame は call frame で数えているので除く）。
         let scope_index =
             self.frames.len().saturating_sub(1) + self.heap_scopes.len() - self.heap_call_units;
-        // 関数の本体の直下の binding の rollback journal entry は vm-parity-binding-journal-heap の範囲
-        // （vm-parity-binding-slot-heap の決定記録 Q1=A）で、ここでは課金しない。
-        let body_direct = self.heap_scopes.last().is_some_and(|scope| scope.call_unit);
-        let key_unseen = !body_direct
-            && self
-                .repl_stack_checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| {
-                    !checkpoint
-                        .scope_entry_keys
-                        .contains(&(scope_index, name.to_string()))
-                });
-        if key_unseen {
-            match Value::new_heap_token(
-                crate::budget::heap_size::rollback_journal_entry(0),
-                &self.budget.heap_handle(),
-                ExecutionPhase::Run,
-            ) {
-                Ok(token) => {
-                    if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
-                        checkpoint
-                            .scope_entry_keys
-                            .insert((scope_index, name.to_string()));
-                        checkpoint.entry_tokens.push(token);
-                    }
-                }
-                Err(stop) => {
-                    self.budget
-                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
-                    return Err(Self::control_stop_to_error(
-                        &self.budget,
-                        &self.last_budget_resource,
-                        stop,
-                        line,
-                    ));
-                }
-            }
+        // 関数の本体の直下の binding も同じ鍵の式で entry を課金する（本体の直下の除外は
+        // vm-parity-binding-journal-heap で外した。tree は呼び出しの scope の番号の鍵で課金する）。
+        if let Err(stop) = self.charge_scope_entry(scope_index, name) {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            return Err(Self::control_stop_to_error(
+                &self.budget,
+                &self.last_budget_resource,
+                stop,
+                line,
+            ));
         }
         // 同じ frame の中の同じ名前の再宣言（`let`・block の中の `fn`）: tree の `Env::set` は新しい cell を
         // 課金した後に、同じ scope の古い cell を `insert` で置き換え、捕捉されていなければ古い 32 をその場で
@@ -2298,6 +2356,36 @@ impl Vm {
                 .release_heap(crate::budget::heap_size::CAPTURED_CELL);
         }
         Ok(())
+    }
+
+    /// `MakeClosure` で、作る closure の定義の時点の捕捉の名前の集合を選ぶ（vm-parity-binding-journal-heap、
+    /// 判断役が選択（PR #631）Q1=A・Q3=A）。tree の `capture_referenced(referenced_names(body))` が、定義の時点で
+    /// `visible_scopes` に cell のある名前を捕捉するのと同じ集合を、本体の chunk の
+    /// [`crate::chunk::Chunk::capture_names`] の要素ごとに (a) compiler の印（外側の関数の local に解決できる）、
+    /// (b) 今の call frame の集合（[`CallFrame::captured`]）を親の添字で引いた印、(c) `globals` の登録の順に
+    /// 見て作る。名前どうしを比べず探索もしない（要素 1 つあたり、添字で引くか、`globals` の hash の表への
+    /// 問い合わせ 1 回）。journal を張っていないときは空の集合を返す（呼び出しの入口でも課金しない）。親の
+    /// 添字が今の集合の範囲の外なら内部エラーにする（panic しない）。
+    fn select_captured_names(
+        &self,
+        chunk: &Chunk,
+        line: usize,
+    ) -> Result<Rc<[bool]>, TsumugiError> {
+        if self.repl_stack_checkpoint.is_none() || chunk.capture_names.is_empty() {
+            return Ok(Rc::from(Vec::new()));
+        }
+        let outer = &self.frame(line)?.captured;
+        let mut taken = Vec::with_capacity(chunk.capture_names.len());
+        for entry in &chunk.capture_names {
+            let by_outer = match entry.parent {
+                Some(index) => *outer.get(index).ok_or_else(|| {
+                    internal_error(line, "捕捉の名前の親の添字が今の集合の範囲外です")
+                })?,
+                None => false,
+            };
+            taken.push(entry.outer_local || by_outer || self.globals.contains_key(&entry.name));
+        }
+        Ok(Rc::from(taken))
     }
 
     /// 今の call frame の `slot` の binding の課金を取り除いて戻す（cell へ昇格するとき。cell が同じ
@@ -2725,6 +2813,19 @@ impl Vm {
             .map_err(|stop| {
                 Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
             })?;
+        // journal を張っている間は、鍵 `(0, 名前)` が未記録なら rollback journal entry（48）を後に課金する
+        // （vm-parity-binding-journal-heap）。超過なら先に課金した 32 を戻し、鍵を記録せずに失敗する（tree の
+        // `Env::set` は作った cell を捨てる）。
+        if let Err(stop) = self.charge_scope_entry(0, &name) {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            return Err(Self::control_stop_to_error(
+                &self.budget,
+                &self.last_budget_resource,
+                stop,
+                line,
+            ));
+        }
         self.mark_binding_charged(stack_index);
         if let Some(previous) = self.globals.insert(name, slot)
             && previous != slot
@@ -3052,6 +3153,8 @@ impl Vm {
                     upvalue_cells.push(cell);
                 }
 
+                // 定義の時点の捕捉の名前の集合（vm-parity-binding-journal-heap）。
+                let captured = self.select_captured_names(&prototype.chunk, line)?;
                 // 関数式の評価ごとに一意な FunctionId を発番する（AUD-048）。
                 let id = self.allocate_function_id(line)?;
                 // VM function instance header（§5.1 vm_function = 48 + 16×upvalue）を
@@ -3059,6 +3162,7 @@ impl Vm {
                 // ensure_local_cell / upvalue_cell 側で課金済みなので header ぶんだけ。
                 let header = crate::value::Value::new_vm_fn_header(
                     upvalue_cells.len() as u64,
+                    captured,
                     &self.budget.heap_handle(),
                     ExecutionPhase::Run,
                 )
@@ -3125,8 +3229,10 @@ impl Vm {
                 if let Value::VmFn {
                     name,
                     arity,
+                    params,
                     chunk,
                     upvalues,
+                    header,
                     ..
                 } = fn_value
                 {
@@ -3143,9 +3249,10 @@ impl Vm {
                             base,
                             upvalues,
                             locals_cells: Vec::new(),
+                            captured: Rc::clone(&**header),
                         },
                         &name,
-                        arity,
+                        &params,
                         line,
                     )?;
                 } else {
@@ -4155,8 +4262,10 @@ impl Vm {
         if let Value::VmFn {
             name,
             arity,
+            params,
             chunk,
             upvalues,
+            header,
             ..
         } = func
         {
@@ -4176,9 +4285,10 @@ impl Vm {
                     base,
                     upvalues,
                     locals_cells: Vec::new(),
+                    captured: Rc::clone(&**header),
                 },
                 &name,
-                arity,
+                &params,
                 line,
             )
         } else {
@@ -4403,7 +4513,7 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(recursive),
             upvalues: Vec::new(),
-            header: Value::fn_header_untracked(),
+            header: Value::vm_fn_header_untracked(),
             retain_tokens: Vec::new(),
         };
         let mut main = Chunk::new();
