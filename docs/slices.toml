@@ -1073,7 +1073,8 @@ issues     = [614, 618, 622, 628]
 #   新しい仕組みは set_shared の名前の集合（定義の時点の捕捉）だけ）。issue #614 の Q1=A の要求は BJH-AT-03 にした。
 #   判断 Q1=A（closure ごとの名前の集合は VmFn の header の Rc の中。Value の大きさは変えない）・Q2=A（鍵は既存の
 #   scope_entry_keys）・Q3=A（CallFrame に呼ばれた関数の集合の Rc、compiler が子の列に親の列の添字を持たせ verifier で範囲を検査、
-#   実行時は添字で引く）は判断役が選択（PR #631）。決定記録は spec の小節。
+#   実行時は添字で引く）・Q4=A（BJH-AT-03 の基準は関数の値をすべて作った後の最初の呼び出しの前のトップレベルの yield）は
+#   判断役が選択（PR #631）。決定記録は spec の小節。
 #   見積もり src/ 約 200〜420 行、tests 約 280〜500 行、受入基準 5（BJH-AT-01..05）。§6.7 のとおり §14.1 の上限は当てない。
 [[slice]]
 id         = "vm-parity-binding-journal-heap"
