@@ -1041,6 +1041,10 @@ issues     = [599, 603]
 #   （https://github.com/kamonabe1927/Tsumugi/issues/492#issuecomment-7329683371 ）ので、blocked を解き（loop-guard §4.3）、#620 の内容
 #   （BSH-AT-06・07、判断 Q1=A・Q2=A（PR #620））で設計を出し直して ready にし、blocked_reason を消して design_pr をその出し直しの PR（#626）にした。
 #   spec の小節に #620 の審査の事実と回答の記録を足した。見積もり・受入基準の数・order・depends_on は #620 のまま。
+# 実装の途中の needs-design issue #628 の判断 Q1=A（判断役が選択（issue #628））で、compile 時に決めた同じ名前の対の列の置き場所を
+#   FunctionPrototype から関数の本体の Chunk（FunctionPrototype::chunk が指し、Value::VmFn も Rc<Chunk> で持つ）に改めた
+#   （Value::VmFn に写すと Value が 128 → 152 byte になり、clippy の large_enum_variant が範囲外の src/eval.rs で落ちるため）。
+#   上限と課金の扱いは Q2=A（PR #620）のまま。決定記録は spec の小節。状態は ready のまま、design_pr・見積もり・受入基準の数・order は変えない。
 [[slice]]
 id         = "vm-parity-binding-slot-heap"
 title      = "VM も関数の引数・self-binding・関数の本体の直下・トップレベル・REPL と context に残る binding の cell を tree と同じ点・量・寿命で heap に課金する"
@@ -1052,7 +1056,7 @@ acceptance = ["BSH-AT-01..07"]
 design_pr  = 626
 depends_on = ["vm-parity-for-iter-peak-heap"]
 order      = 78
-issues     = [614, 618, 622]
+issues     = [614, 618, 622, 628]
 
 # vm-parity-binding-slot-heap の設計 PR #608 の判断 Q1=A（判断役が選択（PR #608））で足したスライス。REPL・ExecutionContext の journal を張っている間、
 #   VM はトップレベル・self-binding・引数・関数の本体の直下の binding の rollback journal entry（48。鍵 (tree の scope の番号, 名前)）と、
