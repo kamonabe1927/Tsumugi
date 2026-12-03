@@ -2889,11 +2889,26 @@ mod host_call_triple_tests {
         use crate::audit::RedactionMode;
         use crate::audit::cbor::encode_to_vec;
         let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
-        let over_limit = RedactionPolicy {
+        use crate::audit::{AuditDirection, AuditFieldKey};
+        let key = |op: &str, direction, field: &str| AuditFieldKey {
+            operation: op.to_string(),
+            direction,
+            field: field.to_string(),
+        };
+        // allow-list に載せ、上限だけで Reveal を止める（上限の比較が効いていることを確かめる）。
+        let with_limit = |limit: u64| RedactionPolicy {
             body_mode: RedactionMode::Reveal,
-            max_revealed_body_bytes: 4,
+            reveal_body_fields: [
+                key("write_file", AuditDirection::Request, "body"),
+                key("write_file", AuditDirection::Request, "1"),
+                key("read_file", AuditDirection::Response, "body"),
+            ]
+            .into_iter()
+            .collect(),
+            max_revealed_body_bytes: limit,
             ..RedactionPolicy::default()
         };
+        let over_limit = with_limit(4);
         let args = strs(&["@data/CANARYPATH.txt", "CANARYBODY"]);
         let write_ok: Result<Value, TsumugiError> = Ok(Value::Bool(true));
         let denied: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
@@ -2929,6 +2944,16 @@ mod host_call_triple_tests {
                 }
             }
         }
+        // 空振りでないこと: 上限を encode 長（15）以上にすると本文は現れ、path は現れない。
+        let roomy = with_limit(owned_len("CANARYBODY"));
+        let bytes = encode_all(
+            &roomy,
+            "write_file",
+            &write_ok,
+            Some("@data/CANARYPATH.txt"),
+        );
+        assert!(contains(&bytes, b"CANARYBODY"));
+        assert!(!contains(&bytes, b"CANARYPATH"));
     }
 
     /// read_file / read_lines の response の `original_bytes` と Reveal の境界（SC-AT-11・SC-AT-13）。
