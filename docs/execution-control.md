@@ -3485,6 +3485,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     `src/builtin_core.rs`・`src/budget.rs`・`src/value.rs` で、script の操作が Str の body を走査する箇所を `chars()`・`char_indices`・
     `matches`・`split`・`trim`・`to_uppercase`・`contains`・`parse` などで探して突き合わせた）。どの箇所も次のどれか 1 つで払うか、
     範囲外として未実装範囲の §4.1 の行に残す。
+
     | 箇所（main 2301c50） | 払い方 |
     |---|---|
     | scan だけの builtin: `len`（`src/builtin_core.rs:169`、fast path は上記）・Str の `contains`（`:410`、bulk の `bulk_start_contains` `:640` から）・`starts_with`（`:872`）・`ends_with`（`:879`）・`to_int`（`:1015`）・`to_float`（`:1040`） | 上の「scan だけの string builtin」 |
@@ -3494,7 +3495,10 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     | 文字列の連結 `+`（tree `src/eval.rs:4255-4262`、VM `src/vm.rs:4322-4329`）・予算付きの描画 `render_display` / `render_into`（`src/budget.rs:2141`・`:2192`。`to_str`・f-string・`print`・`write_file` / `append_file` の第 2 引数・`join` の要素） | 結果の body の copy（`charge_string`）か I/O の payload。結果が入力の Str をすべて含むので copy の課金が走査に比例する。`join` の要素の描画は下の「範囲外」 |
     | `print`・`input`・filesystem builtin の path と内容（capability の path の検査・`list_dir` の entry 名の検査 `is_valid_entry_name` を含む） | 上の「I/O と host payload」（request は capability 判定の前、response は受け取った後） |
     | 値どうしの比較・等価判定（`==` / `<`、`src/value.rs:863` など・`sort`・List の `contains`）、Dict の key の検索（Dict の index・`has_key`・Dict の `contains`・Dict literal の key の挿入）と `env` の key の lookup（`resolve_env`、`src/builtin_core.rs:1819-1835`。snapshot の key の検索） | 範囲外（判断 Q1 = A。下の「範囲外」と、実装 PR 後の未実装範囲の §4.1 の行） |
-    error の文言は値の型名だけを書き（`src/error.rs` の `str_index_type` など）、Str の body を走査しない。  - **I/O と host payload**: stdio と filesystem builtin が host 境界で受け渡す payload の byte 長の `ceil(bytes / 64)` を、それぞれの
+
+    error の文言は値の型名だけを書き（`src/error.rs` の `str_index_type` など）、Str の body を走査しない。
+
+  - **I/O と host payload**: stdio と filesystem builtin が host 境界で受け渡す payload の byte 長の `ceil(bytes / 64)` を、それぞれの
     byte counter と同じ 1 個の atomic reservation で課金する。`charge_output`（`print` の payload）・`charge_input`（`input` で
     受け取った payload）・`charge_host_call_request`（filesystem builtin の request。`write_file` / `append_file` の内容、path）・
     `charge_host_response_bytes`（`read_file` / `read_lines` / `list_dir` などの response）。request 側は §6.1 のとおり capability
