@@ -3401,7 +3401,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 ##### fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）
 
 > 状態: **未実装**（設計のみ。2026-12-03 の設計 PR で書いた。main 3a8d698 で確かめた）。進捗は [`slices.toml`](slices.toml) の
-> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q3 は設計 PR に書き、本小節は推奨案（各 Q の A）で書いた。判断役の選択は
+> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q3 は設計 PR #641 に書き、本小節は推奨案（各 Q の A）で書いた。判断役の選択は
 > 小節の末尾の「判断の記録」に足す。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する

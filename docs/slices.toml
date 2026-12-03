@@ -646,7 +646,7 @@ order      = 47
 
 # 見積もり: src/ 約 400〜600 行、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 # scan だけの string builtin の扱いと host function の引数・結果の serialize の数え方は、ready にする設計 PR で決める。
-# 設計 PR で小節を書き ready にした（前段 fuel-bulk-charge-a は done、PR #516）。§6.7 の VM parity フェーズの後なので、loop-runbook §14.1 の
+# 設計 PR #641 で小節を書き ready にした（前段 fuel-bulk-charge-a は done、PR #516）。§6.7 の VM parity フェーズの後なので、loop-runbook §14.1 の
 # 「tree と VM を同じスライスで」の規則で設計した（受入基準に tests/vm_parity.rs への追加を含める）。範囲は新しい String body の copy・
 # scan だけの string builtin・stdio と filesystem builtin の payload で、source の UTF-8 は fuel-bulk-charge-c へ（Q3）、登録 host function と
 # 監査の serialize・比較と key の検索の走査は範囲外（Q1・Q2）。判断の候補 Q1〜Q3 は推奨案 A で書いた。
@@ -660,6 +660,7 @@ spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）" }
 acceptance = ["FBCb-AT-01..05"]
 depends_on = ["fuel-bulk-charge-a"]
+design_pr  = 641
 order      = 52
 
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
