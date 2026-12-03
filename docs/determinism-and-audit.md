@@ -1965,7 +1965,7 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
 - **想定の変更規模**: `src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行。既存の R-1a/R-1b のテストの `original_bytes` と digest の期待値を更新する。仕組みは redaction 1 つ。
 
 **`ready` にする設計 PR の確かめ**（2026-12-03。c1 が done（実装 PR #261）、c2 が done（実装 PR #522）になった後の main 0849acc で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない。
-判断の候補 Q7〜Q9 をこの設計 PR に出した。選ばれた内容はこの下に追記する）:
+判断の候補 Q7〜Q9 を設計 PR #649 に出した。選ばれた内容はこの下に追記する）:
 
 - c3 が使う c1 の入口は `src/audit.rs` の `cbor::encoded_len`（size pass、checked）と `cbor::encode_to_vec`（HMAC の入力の byte 列）である。`cbor::Encode` は
   `AuditValue`・`AuditScalar`・`AuditField` に実装済みで、`original_bytes` はこの trait の size pass で測る（§9.2 末尾の「別実装の size 推定を持たない」）。
