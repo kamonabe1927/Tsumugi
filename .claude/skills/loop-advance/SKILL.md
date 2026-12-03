@@ -32,6 +32,7 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 - `pending_decisions`: 判断役（`model: "fable"`、loop-decide）を起動し、決まった内容を書いた役に反映させる
 - 閉じた `loop:stuck` の PR がある（`stuck_counts` が空でない）: スライスごとに数え直し、2 本以上のスライスを `blocked` にする状態整理の PR を出す。`stuck_counts` の値が 2 未満でも数え直しは省かない（出し直しの接尾辞の付いたブランチは `stuck_counts` で別の ID に分かれ、1 本ずつに見えるため。閉じるコメントの `スライス: <スライスID>` を主にし、`slices.toml` の ID と突き合わせる。`-<数字>` を機械的に除かない。手順書 §6.1 の 5）
 - CI のジョブが runner 起因で取り消された PR（`conclusion` が `cancelled`、runner が割り当てられず step が 0 件）: 手順書 §6.4 のとおり判定し、`gh api -X POST repos/kamonabe1927/Tsumugi/actions/runs/<run_id>/rerun-failed-jobs` で再実行する（同じ commit につき 2 回まで、`run_attempt` で数える）。`failure` や step が始まってからの取り消しが混じれば再実行せず「CI が赤」として扱う。`state.py` は判定しないので `gh api` で見る
+- 最新 commit に CI の run・`Frozen guard (status)` が無い PR（push から 60 分以上。GitHub が起動し損ねた）: 手順書 §6.4 の「CI の run が無いとき」のとおり起こし直す。`CI` は `gh api -X POST repos/kamonabe1927/Tsumugi/actions/workflows/ci.yml/dispatches -f ref=<head.ref>`、`Frozen guard` は `loop:running` の付け外し（同じ commit につきそれぞれ 2 回まで）。空 commit や PR の閉じ直しはしない（閉じるとブランチが消える）
 - CI が赤・`main` と競合・`gate` が `findings` の PR: 手順書 §6.1 の 6 のとおり
 - `review` または `gate` が `null` の PR（最新 commit を名指ししたものが無い）: `loop:running` を付け、
   - review が無ければレビュー役（`model: "opus"`、loop-review）を起動する
