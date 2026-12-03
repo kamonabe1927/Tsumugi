@@ -2007,6 +2007,33 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   上の見積もり（`src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行）の範囲に入る。Q9 を A にした場合の差分テストの追加は `tests/vm_parity.rs` の
   テストで、`src/` の行数に数えない。
 
+**判断 Q7〜Q9 の記録**（判断役が選択（PR #649、Q7=A、Q8=A、Q9=A）。2026-12-03 の設計 PR #649 の追加の commit で反映）:
+
+- **Q7（Identifier の field の `original_bytes`）= A**: c3 に含める。`identifier_field`（host-call payload の `function`・`capability`・`rule_id`・`action`）も
+  `Scalar(Utf8(value))` の §9.2 encode 長を `original_bytes` にする。上の実装範囲の「対象は … Path・Body・`arguments` の各要素と外側の `Sequence`」は、
+  この決定で Identifier の field を加えた範囲に置き換わる。受入基準の ID は増やさず、SC-AT-11 の確かめに Identifier の field を加える
+  （SC-AT-11 は「Path（Allow / Deny）・Body・`arguments` の各要素・Identifier の field（`function`・`capability`・`rule_id`・`action`）の `original_bytes` が、
+  redaction 前の値の §9.2 encoding の長さと一致する」と読む）。理由: §9.1 は class を問わず `original_bytes` を redaction 前の canonical subtree 長と定めており、
+  c3 の done PR が逸脱一覧の「`original_bytes` を UTF-8 byte 長で代用」の行を偽りなく削除できるのは A だけである。同じ payload の中で `original_bytes` の意味が
+  1 つになり（manifesto 原則 5）、スライスを 1 本増やさず同じ encoder の size pass で測る（原則 8）。採らなかったもの: B（同じ event の中で field ごとに長さの
+  意味が違う状態を逸脱として残し、上の「行を削除する」とも食い違う）。
+- **Q8（公開関数 `tsumugi::builtin_core::host_call_triple`）= A**: 公開面から外す（`pub(crate)` にするか削除する）。crate 内の unit test は
+  `host_call_triple_with_bodies` か `fs_host_call_triple` を使い、requested path は crate 内で `Option<&str>` 相当で受け渡す。外から呼べる関数を消す
+  破壊的変更なので、**c3 の実装 PR で [組み込みAPI仕様](embedding-api.md) §13.1 の表に 1 行記録する**（c2 の Q5 = A と同じ扱い。記録はこの決定の条件である）。
+  関数を削除する場合は、[設計](design.md) の `src/builtin_core.rs` の構成図（`is_host_call_builtin, emits_host_call_triple, host_call_triple, ...` の行）の
+  名前も同じ実装 PR で実在する関数（`fs_host_call_triple` など）に直す（`pub(crate)` で残す場合は直さなくてよい。構成図は crate 内の関数を並べたもので、
+  公開を表さない）。理由: 本番経路は tree・VM とも `pub(crate)` の `fs_host_call_triple` で、payload の組み立てという内部の形を公開面に固定し続ける理由が無い
+  （優先順位の表「小さく監査可能な中核」、原則 8）。c1 小節の範囲外「encoder の公開は行わない」と c2 の Q5 = A の前例に揃う。採らなかったもの: B（同じく
+  壊れるうえに内部の payload 組み立てを公開面に残す）、C（同じ名前・型の引数の意味が黙って変わり、外の呼び出し側は正しい値を渡せず誤りも検出されない。
+  原則 5・原則 9 に反しうる）。
+- **Q9（tree と VM の差分テスト）= A**: 受入基準の ID は増やさず、SC-AT-14 に次の確かめを加える。SC-AT-14 は「canary を入れた path・body が encode 後の
+  byte 列に平文で現れない（§15.4）。同じ入力では 100 回一致する。**加えて、`tests/vm_parity.rs` の監査の軸に redaction policy を注入するケース（Path の
+  Allow・Deny、型エラーの引数を含む `arguments`、`max_revealed_body_bytes` とちょうど等しい `original_bytes` の body の Reveal）を足し、tree と VM の
+  envelope 列が一致することを既知の差分一覧の gate（`KNOWN_DIFFS`）に載せる**」と読む。監査の軸の `AuditCase` には policy の項目を足す（`None` は既定の
+  policy で、既存のケースは変えない）。理由: 手順書 §14.1 の 2 つの条件（受入基準に §6.7 の差分テストへの追加を含める・受入基準は 5 項目以内）を両方満たすのは
+  A だけで、追加はテストだけなので `src/` の規模に効かない（原則 5・原則 9）。採らなかったもの: B（§14.1 の 5 項目の上限を超え、c4 の SC-AT-16..20 との番号の
+  並びも崩す）、C（§14.1 の条件を外し、tree と VM の差を検査にかけない。原則 5 に反しうる）。
+
 #### audit-strict-cbor-c4 実装スライス（60 KiB 縮退規則と Terminal `Emergency`）
 
 > 状態: **未実装**（設計のみ）。c2・c3 が done になってから着手する。判断 Q4 は kamonabe の選択（A: class ごと）で決まり、以下の実装範囲はその選択で書いている（§7.2 にも反映済み）。
