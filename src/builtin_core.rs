@@ -2245,6 +2245,13 @@ pub fn dispatch_filesystem_capability(
             check_arity(name, args, 1, line)?;
             let path = require_str(&args[0], name, 1, line)?;
             let (root, target) = fs_route(name, filesystem, path, FsOperation::List, line, label)?;
+            // `list_dir` は `Metadata` も事前に要求する（§8.4・§12、D-105）。path の存在は
+            // 調べず adapter call 0 のまま、`List` 不足と同じ sandbox error にする（Deny なので
+            // label を戻す）。
+            if !root.operations.contains(&FsOperation::Metadata) {
+                *label = None;
+                return Err(TsumugiError::filesystem_denied(line));
+            }
             // REV-009 §17.4（safe profile）: 個別 entry 取得失敗・非 UTF-8 名を黙殺せず、
             // それぞれ `directory_read` / `invalid_encoding` category の catch 可能な `host`
             // error へ写す（部分結果を成功 List として返さない）。
@@ -2254,6 +2261,15 @@ pub fn dispatch_filesystem_capability(
                 .map_err(|e| fs_list_error(name, e, line))?;
             let mut names = Vec::new();
             for entry in entries {
+                // adapter の契約違反（空・`.`・`..`・`/` 入り、§8.4）は catch 可能な host error
+                // （category `invalid_entry_name`）にし、部分結果を成功 List にしない（D-106・D-156）。
+                if !is_valid_entry_name(&entry.name) {
+                    return Err(TsumugiError::host_adapter_failed(
+                        line,
+                        name,
+                        "invalid_entry_name",
+                    ));
+                }
                 check_collection_size(names.len().saturating_add(1), max_collection, line)?;
                 names.push(Value::str_constant(entry.name));
             }
@@ -2312,6 +2328,12 @@ pub fn dispatch_filesystem_capability(
 /// 描画済みにするので、予算を見ない `Display` の描画はここでは行わず、`Str` 以外は型エラーにする。
 fn fs_content_arg(value: &Value, name: &str, line: usize) -> Result<String, TsumugiError> {
     Ok(require_str(value, name, 2, line)?.to_string())
+}
+
+/// adapter が返した `DirectoryEntry.name` が §8.4 の契約を満たすか。空・`.`・`..`・`/` を
+/// 含む名前は契約違反。separator は §8.2 のとおり `/` だけで、`\`・`:` などは検査しない。
+fn is_valid_entry_name(entry_name: &str) -> bool {
+    !(entry_name.is_empty() || entry_name == "." || entry_name == ".." || entry_name.contains('/'))
 }
 
 /// filesystem 操作失敗を canonical `host` error（category `filesystem`）へ写す。

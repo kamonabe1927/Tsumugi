@@ -1570,11 +1570,12 @@ order      = 103
 [[slice]]
 id         = "fix-list-dir-metadata-grant"
 title      = "list_dir が List に加えて Metadata の grant も事前に要求し、adapter の返す DirectoryEntry.name が空・`.`・`..`・区切り文字入りなら HostError にする（capability-model §8.4・§12、loop:drift #420 D-105・D-106、loop:drift #590 D-156）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-list-dir-metadata-grant 実装スライス（`list_dir` で `Metadata` も事前に要求し、adapter の返す不正な entry 名を `host` error にする）" }
 acceptance = ["LMG-AT-01..05"]
 design_pr  = 640
+impl_pr    = 642
 order      = 104
 
 # issue #363（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。scheduler の handle 経路の cancellation token が
