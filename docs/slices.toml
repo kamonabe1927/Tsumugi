@@ -725,12 +725,18 @@ depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
 design_pr  = 256
 order      = 55
 
+# 週次計画 #587 の P-4。設計 PR #652（判断の候補 Q1〜Q4 は判断役が A を選択）は審査の疑いで閉じ、
+# needs-design #654（判断 Q1=A: CLI の実行は監査を通さない shim で行う）を反映して設計し直した PR で ready にした。
+# 見積もり: src/ 約 90〜175 行（テストの機械的な書き換え約 200 か所は数えない）、触る仕組みは engine の構築の検証 1 つ（tree と VM に同じ変更）、受入基準 5。
 [[slice]]
 id         = "audit-sink-required"
 title      = "sink 必須化（§1.1）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-sink-required 実装スライス（sink 必須化。sink 未設定の build を `ConfigError::AuditSinkRequired` で拒否する）" }
+acceptance = ["ASR-AT-01..05"]
+design_pr  = 652
 depends_on = ["A-1"]
 order      = 56
 
