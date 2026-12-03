@@ -3401,7 +3401,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 ##### fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）
 
 > 状態: **未実装**（設計のみ。2026-12-03 の設計 PR で書いた。main 3a8d698 で確かめた）。進捗は [`slices.toml`](slices.toml) の
-> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q4 は設計 PR #641 に書き（Q4 はレビューの指摘から）、判断役が選択（PR #641、Q1〜Q4=A）した。
+> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q5 は設計 PR #641 に書き（Q4・Q5 はレビューの指摘から）、判断役が選択（PR #641、Q1〜Q5=A）した。
 > 判断の記録は小節の末尾にある。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
@@ -3415,12 +3415,17 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   `bytes == 0 ? 0 : 1 + (bytes - 1) / 64` で計算し、0 byte は 0。
   - **新しい String body の copy**: `BudgetLedger::charge_string`（`src/budget.rs`）が数える新しい String body 1 個ごとに、その
     byte 長の `ceil(bytes / 64)`。`charge_string` を呼ぶのは main 3a8d698 で `track_result`（builtin の結果・文字列の連結 `+`・
-    f-string の最終 body・`to_str` など、untracked の String を tracked に包み直すとき）と `Value::new_iter_str_list`（`for` の Str・Dict
+    f-string の最終 body・`to_str`・文字列 literal の評価（tree の `Expr::Str`、VM の `OpCode::LoadConst` の Str。List・Dict の
+    collection literal の定数の中の Str も `track_result` の再帰で同じ）など、untracked の String を tracked に包み直すとき）と `Value::new_iter_str_list`（`for` の Str・Dict
     の反復列の要素）の 2 経路で、tree と VM が同じ関数を通る。fuel は `StringAllocations`・`StringBytes` と同じ 1 個の atomic
     reservation に入れ（§7 の「複数 resource を使う操作は 1 個の atomic reservation」）、複数超過の primary は §7.2 の順（`Fuel` が
     `SingleStringBytes` より先）にする。今の `charge_string` は per-item の `SingleStringBytes` を reservation の前に別に検査しているので、
     fuel も超える場合は `Fuel` を primary にするよう順を合わせる。f-string の途中の断片のように新しい String body にしない値は数えない
     （`charge_string` を通らないものは課金しない。同じ byte を 2 回数えない）。
+    文字列 literal は評価のたびに定数から untracked の String を作り、`track_result` が `clone_data` → `charge_string` →
+    `Value::new_str` で新しい tracked body にする copy なので、その byte 長の `ceil(bytes / 64)` を評価のたびに払う（判断 Q5 = A）。
+    f-string の literal 部分は今のとおり `charge_string` を通らず（VM は `LoadConstRaw`、tree は断片の `push_str` の結合）、
+    最終 body の分だけを払う。
     結果を作る前に長さを検査する経路は、その検査が `charge_string` の reservation とは別の検査として先に走る。上限を超えればそこで
     `SingleStringBytes` で止まり（fuel も超える場合でも `SingleStringBytes` のまま。fuel-bulk-charge-a の「前提の読み」と同じく、
     別々の検査を順に行うもので §7.2 の対象ではない。判断 Q4 = A）、通った結果は `track_result` → `charge_string` で同じ
@@ -3469,7 +3474,6 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     script の fuel に入れるかは、本スライスでは決めない（判断 Q2 = A。未実装範囲の §4.1 の行に残す）。
   - 値どうしの比較・等価判定（`==` / `<`・`sort` の比較・`contains`（List）の等価判定）と Dict の key の検索・`has_key` の中の
     Str の走査。比較・等価判定は今の operation 1・per-element の課金のまま変えない（判断 Q1 = A。未実装範囲の §4.1 の行に残す）。
-  - 文字列 literal（source の一部として parse 済みで、新しい String body を実行中に作らない）。
   - chunk 境界（16 KiB）での slice yield。1 回の課金が slice の残量を超える場合は §4.2 の超過（`max_single_string_bytes`・I/O の
     上限で有界）として扱う。冒頭の未実装範囲の chunk 境界の行の (1)・(2) のうち、UTF-8 の copy を課金しない部分は本スライスの後で
     chunk 境界の仕組みが効くかを実装 PR で確かめ、行を直す（下の「文書」）。
@@ -3477,7 +3481,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     「作ってから検査する」の順のまま（結果の長さは入力の定数倍で有界）。
 - **受入基準**:
   - **FBCb-AT-01**: 新しい String body を作る操作（`upper`・Str の `slice`・`replace`・`join`・`to_str`・文字列の連結 `+`・f-string・
-    `split` の各要素・`for` の Str の反復列）で、結果の byte 長だけが違い `ceil(bytes / 64)` の和が k 違う 2 本の script の「成功する
+    `split` の各要素・`for` の Str の反復列・文字列 literal の評価（loop の中で評価する 64 byte と 65 byte の literal、List の
+    collection literal の中の Str を含む。f-string の literal 部分は最終 body の分だけ））で、結果の byte 長だけが違い `ceil(bytes / 64)` の和が k 違う 2 本の script の「成功する
     最小の上限 N」の差が k で、両 engine で一致する。0 byte の結果は 0、64 byte と 65 byte の境界で 1 と 2 になる
     （`tests/differential.rs`）。
   - **FBCb-AT-02**: scan だけの string builtin（`len`・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`）で、
@@ -3526,7 +3531,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 - 1 回の `ceil` の課金は byte 長ごとに 1 回で、要素ごと（`split` の各要素、反復列の各要素）は要素ごとに `ceil` を取る
   （64 byte 未満の要素も 1 ずつ払う）。合計の byte 長で 1 回の `ceil` を取らない。
 
-**判断の記録**（設計 PR #641 の判断の候補と、レビューの指摘から作った Q4。判断役が選択（PR #641）、Q1〜Q4=A）:
+**判断の記録**（設計 PR #641 の判断の候補と、レビューの指摘から作った Q4・Q5。判断役が選択（PR #641）、Q1〜Q5=A）:
 
 - **Q1 = A（scan だけの string builtin（`len`（Str）・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`）に、
   走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う。比較・等価判定と Dict の key の検索は今の課金のまま）**: 文字列の長さに
@@ -3571,6 +3576,25 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   「同じ 1 個の reservation」に入れる形が無い。得られるのは上限も fuel も超えるときの error の種類が揃うことだけで、どちらでも
   構造化された失敗で止まり、ホストの負荷も課金の総量も変わらない（原則 8、§14.1）。全経路で順を揃えるなら、逸脱一覧の
   「結果を作ってから長さを検査する builtin」の行と合わせて別のスライスで扱える。
+- **Q5 = A（文字列 literal の評価（tree の `Expr::Str`・VM の `OpCode::LoadConst` の Str、collection literal の中の Str を含む）は
+  評価のたびに新しい String body を作る copy として `charge_string` の `ceil(bytes / 64)` に含める。f-string の literal 部分は
+  今のとおり最終 body だけを払う）**: 判断役が選択（PR #641）、Q5=A。literal の評価は両 engine とも評価のたびに定数から untracked の
+  String を作り、`track_result` が `clone_data` → `charge_string` → `Value::new_str` で新しい tracked body にする（`src/eval.rs`
+  の `Expr::Str`・`src/vm.rs` の `LoadConst`・`src/budget.rs` の `track_result`。判断役が main で確かめた）。設計の当初は範囲外に
+  「source の一部として parse 済みで、新しい String body を実行中に作らない」と書いていたが、これは事実と違い、§4.1 の「UTF-8
+  payload を scan・copy `ceil(bytes / 64)`」の対象そのものである。払わなければ loop の中で評価する最大 `max_single_string_bytes` の
+  copy が expression・loop の fuel にしか現れず、時間と fuel の比が literal の長さで開く（[マニフェスト](manifesto.md) 原則 1・3、
+  優先順位の表「制御可能な最悪時負荷」）。`charge_string` 1 か所で払うので tree と VM が同じ関数・同じ値を通り、fuel が
+  `StringAllocations`・`StringBytes` と同じ 1 個の atomic reservation に入る（原則 5、§7・§7.2）。課金点を増やさず（原則 8、
+  loop-runbook §14.1）、FBCb-AT-01 に literal を足して両 engine で確かめられる（原則 9）。f-string の literal 部分は
+  `charge_string` を通らないので、最終 body の分だけを払う（同じ byte を 2 回数えない、という範囲の規則と揃う）。採らなかった案:
+  B（払わない。範囲外の行を残し、fuel を `charge_string` の外へ出して literal 以外の呼び出し側でそれぞれ払う、または literal 用に
+  fuel を払わない別の入口を作る）は、実際に起きる copy が fuel に現れないまま版 `4` を固定し（原則 1・3）、fuel を呼び出し側ごとに
+  払うと §7 の 1 個の atomic reservation と §7.2 の primary の順が経路ごとに分かれて tree と VM の食い違いの元になり（原則 5）、
+  課金点も増える（原則 8）。根拠も事実と違う記述に実装を合わせることだけだった。C（literal の body を定数表と共有して評価時に copy
+  しない tracked の共有 body にし、copy が無いので払わない）は、マニフェストには反しないが、String body の live heap と
+  `StringAllocations` の数え方（REV-015 の literal の課金）というデータ構造・別の仕組みを変え、本スライス（UTF-8 payload の fuel）の
+  範囲と §14.1「触る仕組みは 1 つまで」を超える（原則 8）。要るなら別スライスで設計する。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
