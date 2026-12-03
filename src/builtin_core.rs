@@ -1350,6 +1350,10 @@ pub(crate) struct HostCallBodies {
     pub(crate) request: Option<crate::audit::AuditValue>,
     /// response 側の自由文（read の読み込み内容）。
     pub(crate) response: Option<crate::audit::AuditValue>,
+    /// request body の `original_bytes`（借用のまま 1 回だけ測った値）。
+    pub(crate) request_original_bytes: u64,
+    /// response body の `original_bytes`（同上）。
+    pub(crate) response_original_bytes: u64,
 }
 
 /// 先頭の Str 引数（requested path）。無ければ（引数型エラー等）`None`。
@@ -1377,22 +1381,10 @@ fn request_original_bytes(name: &str, args: &[Value]) -> u64 {
 /// response body の `original_bytes`。`read_file` は文字列、`read_lines` は各行を `Revealed` の
 /// Body 要素とした `Sequence` の encode 長（借用のまま測る）。それ以外・失敗は 0。
 fn response_original_bytes(name: &str, result: &Result<Value, TsumugiError>) -> u64 {
-    use crate::audit::cbor::{SeqRef, measure, revealed_utf8, utf8_len};
+    use crate::audit::cbor::{StrLinesRef, measure, utf8_len};
     match (name, result) {
         ("read_file", Ok(Value::Str(s))) => utf8_len(s.as_str()),
-        ("read_lines", Ok(Value::List(items))) => {
-            let lines: Vec<_> = items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Str(s) => Some(revealed_utf8(
-                        crate::audit::AuditFieldClass::Body,
-                        s.as_str(),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            measure(&SeqRef(&lines))
-        }
+        ("read_lines", Ok(Value::List(items))) => measure(&StrLinesRef(items.as_slice())),
         _ => 0,
     }
 }
@@ -1416,18 +1408,20 @@ pub(crate) fn host_call_body_values(
         field: field.to_string(),
     };
     let utf8 = |s: &str| AuditValue::Scalar(AuditScalar::Utf8(s.to_string()));
+    let request_bytes = request_original_bytes(name, args);
+    let response_bytes = response_original_bytes(name, result);
     let mut bodies = HostCallBodies {
         request: None,
         response: None,
+        request_original_bytes: request_bytes,
+        response_original_bytes: response_bytes,
     };
-    let request_bytes = request_original_bytes(name, args);
     if matches!(name, "write_file" | "append_file")
         && (policy.allows_body_reveal(&key(AuditDirection::Request, "body"), request_bytes)
             || policy.allows_body_reveal(&key(AuditDirection::Request, "1"), request_bytes))
     {
         bodies.request = request_text(name, args).map(utf8);
     }
-    let response_bytes = response_original_bytes(name, result);
     if policy.allows_body_reveal(&key(AuditDirection::Response, "body"), response_bytes) {
         bodies.response = match (name, result) {
             ("read_file", Ok(Value::Str(s))) => Some(utf8(s.as_str())),
@@ -1456,7 +1450,7 @@ pub(crate) fn host_call_body_values(
 /// 設計正本は [`docs/determinism-and-audit.md`](../docs/determinism-and-audit.md) §7.2（event
 /// schema・`effect_status` 意味）/ §8（emission 順序）/ §9（redaction 既定）である。tree backend の
 /// host-call 境界（[`dispatch_fs`]）が返した `result` を受け取り、`HostCallStarted` →
-/// `CapabilityDecision` → `HostCallFinished` の順に 3 event を構築して返す。VM へは配線しない。
+/// `CapabilityDecision` → `HostCallFinished` の順に 3 event を構築して返す。tree と VM が同じ payload を組む（[`fs_host_call_triple`]）。
 ///
 /// `id` は 1 host call へ発番した単調 operation id で、`operation_id` と `call_id`（fs 操作は
 /// host call なので `Some`）に同値で使う（§7.2 の triple ID 再利用）。
@@ -1517,11 +1511,11 @@ pub(crate) fn host_call_triple_with_bodies(
     let requested_path = requested_path(args);
     let request_text = request_text(name, args);
     let path_original_bytes = requested_path.map_or(0, crate::audit::cbor::utf8_len);
-    let request_original_bytes = request_original_bytes(name, args);
-    let response_original_bytes = response_original_bytes(name, result);
     let HostCallBodies {
         request: request_body,
         response: response_body,
+        request_original_bytes,
+        response_original_bytes,
     } = bodies;
 
     // decision / outcome / effect_status / error_code / rule_id を result から分類する。
@@ -2776,6 +2770,8 @@ mod host_call_triple_tests {
             HostCallBodies {
                 request: None,
                 response: None,
+                request_original_bytes: super::request_original_bytes(name, args),
+                response_original_bytes: super::response_original_bytes(name, result),
             },
         )
     }
@@ -2884,6 +2880,55 @@ mod host_call_triple_tests {
             10,
             "借用の値の size pass"
         );
+    }
+
+    /// SC-AT-14: canary を入れた path・本文は、triple を §9.2 の encoder で encode した byte 列に平文で
+    /// 現れない（Allow・Deny、既定 policy と上限超え）。同じ入力では byte 列が 100 回一致する。
+    #[test]
+    fn canary_is_absent_from_encoded_bytes_and_encoding_is_deterministic() {
+        use crate::audit::RedactionMode;
+        use crate::audit::cbor::encode_to_vec;
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        let over_limit = RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            max_revealed_body_bytes: 4,
+            ..RedactionPolicy::default()
+        };
+        let args = strs(&["@data/CANARYPATH.txt", "CANARYBODY"]);
+        let write_ok: Result<Value, TsumugiError> = Ok(Value::Bool(true));
+        let denied: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
+        let read_ok: Result<Value, TsumugiError> =
+            Ok(Value::str_constant("CANARYBODY".to_string()));
+        let encode_all = |policy: &RedactionPolicy,
+                          name: &str,
+                          result: &Result<Value, TsumugiError>,
+                          label: Option<&str>| {
+            let bodies = host_call_body_values(name, &args, result, policy);
+            let events =
+                host_call_triple_with_bodies(1, name, &args, result, 10, 10, policy, label, bodies);
+            events
+                .iter()
+                .flat_map(|e| encode_to_vec(e).expect("encode できる"))
+                .collect::<Vec<u8>>()
+        };
+        for policy in [RedactionPolicy::default(), over_limit] {
+            let cases = [
+                ("write_file", &write_ok, Some("@data/CANARYPATH.txt")),
+                ("write_file", &denied, None),
+                ("read_file", &read_ok, Some("@data/CANARYPATH.txt")),
+            ];
+            for (name, result, label) in cases {
+                let first = encode_all(&policy, name, result, label);
+                assert!(
+                    !contains(&first, b"CANARY"),
+                    "{name}: canary が byte 列に現れる"
+                );
+                assert!(!contains(&first, b"CANARYPATH"));
+                for _ in 0..100 {
+                    assert_eq!(first, encode_all(&policy, name, result, label));
+                }
+            }
+        }
     }
 
     /// read_file / read_lines の response の `original_bytes` と Reveal の境界（SC-AT-11・SC-AT-13）。

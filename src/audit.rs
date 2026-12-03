@@ -494,8 +494,8 @@ impl RedactionPolicy {
 ///   `Omit`/`HmacSha256` 設定時は `Omitted`（Identifier を HMAC する経路は R-1 範囲外）。
 ///
 /// `value` は `Revealed` を組むときにだけ使う（`Public`/`Identifier` の Reveal）。`Path` の HMAC
-/// 入力は `label` であり `value` は使わない。`original_bytes` は redaction 前の byte 長（呼び出し側が
-/// 用途ごとに確定する。R-1 は値の UTF-8 byte 長で代用）。
+/// 入力は `label` であり `value` は使わない。`original_bytes` は redaction 前の値の §9.2 encoding の
+/// 長さ（呼び出し側が用途ごとに確定する。`AuditValue` へ写せない値は 0。audit-strict-cbor-c3）。
 pub(crate) fn fold_audit_field(
     policy: &RedactionPolicy,
     class: AuditFieldClass,
@@ -3015,6 +3015,25 @@ pub(crate) mod cbor {
             tagged(out, 1, 1)?; // AuditValue::Sequence
             array_header(out, self.0.len())?;
             self.0.iter().try_for_each(|v| v.encode(out))
+        }
+    }
+
+    /// 借りた値列のうち `Str` だけを、各行を `Revealed` の Body 要素とした `AuditValue::Sequence`
+    /// として encode する（`read_lines` の response。要素の `Vec` を作らない）。
+    pub(crate) struct StrLinesRef<'a>(pub(crate) &'a [crate::value::Value]);
+
+    impl Encode for StrLinesRef<'_> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            use crate::value::Value;
+            let lines = || {
+                self.0.iter().filter_map(|v| match v {
+                    Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+            };
+            tagged(out, 1, 1)?; // AuditValue::Sequence
+            array_header(out, lines().count())?;
+            lines().try_for_each(|s| revealed_utf8(AuditFieldClass::Body, s).encode(out))
         }
     }
 
