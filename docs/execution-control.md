@@ -3404,7 +3404,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 > `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q5 は設計 PR #641 に書き（Q4・Q5 はレビューの指摘から）、判断役が選択（PR #641、Q1〜Q5=A）した。
 > PR #641 は審査（manifesto-gate）の疑いで閉じ、needs-design issue #643 の判断（issue #643 の Q1=A。下の記録では「#643-Q1」と書く）を
 > 反映して設計 PR #644 で設計し直した（新しい String body を作る builtin も Str の引数の走査を払う）。PR #644 も審査の疑いで閉じ、
-> needs-design issue #645 の判断（issue #645 の Q1=A。下の記録では「#645-Q1」と書く）を反映してもう一度設計し直した（builtin でない
+> needs-design issue #645 の判断（issue #645 の Q1=A。下の記録では「#645-Q1」と書く）を反映して設計 PR #646 で設計し直した（builtin でない
 > Str の index 式も走査を払い、main 2301c50 で Str を走査する箇所の全数を範囲に書いた）。判断の記録は小節の末尾にある。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
