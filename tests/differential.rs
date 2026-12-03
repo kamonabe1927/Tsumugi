@@ -1034,7 +1034,10 @@ fn link_import_graph(
         .module_resolver(Arc::new(resolver))
         .expect("grant resolver")
         .build();
-    let engine = Engine::builder().build().expect("engine");
+    let engine = Engine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
     let script = engine
         .compile(
             Source::new(SourceId::new("main").expect("id"), root_source),
@@ -1068,7 +1071,8 @@ fn run_tree_import_graph(dir: &std::path::Path, root_source: &str) -> BudgetUsag
     let budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
     let request = ExecutionRequest::new(budget, Arc::clone(&clock))
         .expect("request")
-        .with_capabilities(print_capabilities());
+        .with_capabilities(print_capabilities())
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
     let mut context = ExecutionContext::new(&engine);
     match engine.run(&linked, &mut context, request) {
         ExecutionOutcome::Completed { usage } => usage,
@@ -1417,7 +1421,10 @@ fn ilg_at_05_graph_expansion_charge_parity() {
         .expect("grant resolver")
         .build();
 
-    let engine = Engine::builder().build().expect("engine");
+    let engine = Engine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
     let script = engine
         .compile(
             Source::new(SourceId::new("main").expect("id"), root),
@@ -1442,7 +1449,9 @@ fn ilg_at_05_graph_expansion_charge_parity() {
     // tree arm: Engine::run（graph から展開）。
     let mut context = ExecutionContext::new(&engine);
     let run_budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
-    let request = ExecutionRequest::new(run_budget, Arc::clone(&clock)).expect("request");
+    let request = ExecutionRequest::new(run_budget, Arc::clone(&clock))
+        .expect("request")
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
     let tree = match engine.run(&linked, &mut context, request) {
         ExecutionOutcome::Completed { usage } => usage,
         other => panic!("tree 実行は成功するはず: {other:?}"),
@@ -2108,7 +2117,10 @@ fn tree_poll_ok(source: &str, fuel: u64) -> bool {
     let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
     budget.total_fuel = fuel;
     let execution_id = || ExecutionId::new(7u128.try_into().expect("nonzero"));
-    let engine = EmbeddingEngine::builder().build().expect("build");
+    let engine = EmbeddingEngine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("build");
     let script = engine
         .compile(
             Source::new(SourceId::new("m").expect("source id"), source),

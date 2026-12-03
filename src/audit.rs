@@ -4663,6 +4663,7 @@ mod tests {
 
     fn test_engine_id() -> EngineId {
         crate::embedding::Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
             .build()
             .expect("build")
             .id()

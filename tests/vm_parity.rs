@@ -399,6 +399,7 @@ fn run_context(
             audit_slice_fuel: None,
         })
         .allow_experimental_backend(true)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("engine");
     let mut context = EmbeddingContext::new(&engine);
@@ -488,7 +489,8 @@ fn run_context(
             let granted = setup != ContextSetup::NoCapability { input: i };
             let mut request = EmbeddingRequest::new(budget, Arc::clone(&clock))
                 .expect("request")
-                .with_capabilities(capabilities(granted));
+                .with_capabilities(capabilities(granted))
+                .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
             if setup == (ContextSetup::Arguments { input: i }) {
                 request = request.with_arguments(vec!["alpha".into(), "beta".into()]);
             }
@@ -2092,7 +2094,10 @@ fn link_linked(
         CompileOptions, EmbeddingEngine, ExecutionId, LinkRequest, Source, SourceId,
         SystemMonotonicClock,
     };
-    let engine = EmbeddingEngine::builder().build().expect("engine");
+    let engine = EmbeddingEngine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
     let script = engine
         .compile(
             Source::new(SourceId::new("main").expect("id"), source),
@@ -2188,7 +2193,8 @@ fn run_tree_linked(setup: LinkedSetup, source: &str) -> Run {
     let clock: Arc<dyn MonotonicClock> = Arc::new(tsumugi::SystemMonotonicClock::new());
     let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(&clock))
         .expect("request")
-        .with_capabilities(capabilities);
+        .with_capabilities(capabilities)
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
     let mut context = EmbeddingContext::new(&engine);
     let (result, usage) = match engine.run(&linked, &mut context, request) {
         EmbeddingOutcome::Completed { usage } => (Ok(()), usage),
@@ -3267,6 +3273,7 @@ fn run_context_mid_stop(
             audit_slice_fuel: None,
         })
         .allow_experimental_backend(true)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("engine");
     let mut context = EmbeddingContext::new(&engine);
@@ -3309,7 +3316,8 @@ fn run_context_mid_stop(
             let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(&clock))
                 .expect("request")
                 .with_capabilities(capabilities)
-                .cancellation(token);
+                .cancellation(token)
+                .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
             let (result, usage) = context_outcome(engine.run(&linked, &mut context, request));
             Step {
                 result,
@@ -5424,4 +5432,31 @@ fn lmg_at_05_list_dir_cases_observe_intended_outputs() {
             }
         }
     }
+}
+
+/// audit-sink-required ASR-AT-04: sink を設定しない `EngineBuilder::build` は、tree（`TreeWalk`）と
+/// VM（`VmExperimental`、許可あり）で同じ `ConfigError::AuditSinkRequired` になる（差分テストの 1 件）。
+/// 差分の比較の engine の組み立ては sink あり（`SyncAuditSink`）にしてあり、既知の差分一覧
+/// （`KNOWN_DIFFS`）は空のまま増えない（`vpd_at_02_matrix_matches_known_diffs` ほか）。
+#[test]
+fn asr_at_04_build_without_sink_is_rejected_identically_on_both_backends() {
+    let build = |backend: tsumugi::Backend| {
+        tsumugi::EmbeddingEngine::builder()
+            .config(tsumugi::EngineConfig {
+                backend,
+                language_revision: tsumugi::LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .build()
+            .err()
+    };
+    let tree = build(tsumugi::Backend::TreeWalk);
+    let vm = build(tsumugi::Backend::VmExperimental);
+    assert_eq!(
+        tree, vm,
+        "sink 未設定の build の結果が tree と VM で分かれた"
+    );
+    assert_eq!(tree, Some(tsumugi::ConfigError::AuditSinkRequired));
 }

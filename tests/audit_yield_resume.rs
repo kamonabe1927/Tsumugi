@@ -4,7 +4,7 @@
 //! §8（emission 順序・完全性: 規則7 flush-before-Yielded / 規則8 Resumed-before-work / 規則9
 //! Terminal last）。監査付き run 経路に小さい slice fuel を与えて実 `Yielded(SliceFuelExhausted)`
 //! を起こし、Started↔Terminal の間に `Yielded`/`Resumed` が交互・poll_index 単調・
-//! previous_reason 一致で流れることを固定する。sink 無し経路の非破壊性（byte-for-byte 不変）も
+//! previous_reason 一致で流れることを固定する。単一 slice の経路との非破壊性（byte-for-byte 不変）も
 //! 検証する。crate root の公開型だけを使う。
 
 use std::sync::Arc;
@@ -227,13 +227,17 @@ fn budget_charged_precedes_its_yielded() {
 }
 
 // -----------------------------------------------------------------------------
-// (3) 非破壊性: sink 無し経路は sink 付き（小 slice fuel）と観測結果が完全一致
+// (3) 非破壊性: 単一 slice の経路は小 slice fuel の経路と観測結果が完全一致
 // -----------------------------------------------------------------------------
 
 #[test]
-fn sinkless_path_is_byte_identical_to_audited() {
-    // sink 無しの既定 engine（従来経路、監査 wiring なし・単一 slice）。
-    let plain_engine = EmbeddingEngine::builder().build().expect("build plain");
+fn single_slice_path_is_byte_identical_to_small_slice_fuel() {
+    // 記録を残さない sink の既定 engine（単一 slice）。audit-sink-required までは sink 無しの engine だった
+    // （公開の build は sink を必須にしたので、記録を残さない sink に置き換えた）。
+    let plain_engine = EmbeddingEngine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("build plain");
     let plain_script = compile(&plain_engine, "m", LOOP_SCRIPT);
     let plain_linked = plain_engine
         .link(&plain_script, link_request())
@@ -262,9 +266,9 @@ fn sinkless_path_is_byte_identical_to_audited() {
     // 観測結果（terminal outcome と usage）は slice 分割・監査の有無に依らず一致する（§3）。
     assert_eq!(
         plain_outcome, audited_outcome,
-        "sink 無しと sink 付き（小 slice fuel）で ExecutionOutcome / usage が一致（非破壊性）"
+        "単一 slice と小 slice fuel で ExecutionOutcome / usage が一致（非破壊性）"
     );
-    // sink 無し経路は event を一切 emission しない（opt-in、§1.1）。sink 付き経路は yield を出す。
+    // 小 slice fuel の経路は yield を出す。
     assert!(!sink.is_empty(), "sink 付き経路は監査 event を出す");
     let audited_envelopes = sink.snapshot();
     let yr = yield_resume_events(&audited_envelopes);

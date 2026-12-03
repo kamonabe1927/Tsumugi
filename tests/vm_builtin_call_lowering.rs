@@ -191,6 +191,7 @@ fn vbc_at_01_library_compile_does_not_panic() {
     let engine = EmbeddingEngine::builder()
         .config(config)
         .allow_experimental_backend(true)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("build engine");
     for call in [

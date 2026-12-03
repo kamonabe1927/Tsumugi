@@ -16,7 +16,7 @@
 
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
-| 監査は `EngineBuilder::audit_sink` 設定時だけ有効（opt-in）。sink 未設定時は event を emission せず既存挙動と bit-identical。§1.1 の sink 必須（`ConfigError::AuditSinkRequired`）は未適用 | §1.1 | A-1 |
+| CLI（tree の file/stdin・tree の REPL・VM の file/stdin・VM の REPL）は sink を設定して build するが、実行は監査を通さない（tree は CLI 専用の `#[doc(hidden)]` の shim `run_for_cli`・`run_for_repl` で `run_guarded` を通し、VM は `Compiler`・`Vm` を直接呼ぶ。§1.1・[組み込みAPI仕様](embedding-api.md) §3 の sinkなしfallbackを併存させない、に反する。VM については [組み込みAPI仕様](embedding-api.md) の逸脱一覧の「CLI の VM 経路」の行を参照） | §1.1 | audit-sink-required |
 | Terminal 配送失敗後に完了済み script の language-state を rollback しない（commit が Terminal 配送より前に確定するため）。host は `AuditFailed` を受けた context を再利用してはならない | §10.1 | A-1 |
 | envelope の `timestamp.unix_nanoseconds` に wall/unix `AuditClock` でなく request の monotonic tick を流用（順序の正本は `sequence` なので影響限定） | §7.1 | A-1 |
 | host-call triple の §8 規則5/6 の timing（allow ack 前に外部効果を止める／`HostCallFinished` ack 前に response を露出させない）を満たさない。外部効果は `dispatch_fs` 内で同期完結し、triple は評価器 buffer から後で drain する。満たすのは triple の論理順序（規則3/4） | §8/§11 | A-1 |
@@ -27,7 +27,7 @@
 | §10 の「次回 `ExecutionHandle::poll` が `try_take` して再開」を、facade 内の単一 execution poll driver（`run_audited_driver`）が sink round-trip を担う形で代用。scheduler engine（`engine.rs::poll`）は sink を持たず `YieldReason::AuditBackpressure` を返さない（E10 統合後） | §10/§10.2 | B-1 |
 | audit drain queue byte 上限の判定がトップレベル境界だけの soft limit。関数・callback 本体の中では効かず、queue は上限を超えて溜まり得る（超過量は host-call 回数 budget で有界） | §10.2 | B-2 |
 | host-call triple を emission するのは fs builtin のうち読み書きの payload byte が明確な 4 つ（`read_file` / `read_lines` / `write_file` / `append_file`、`src/builtin_core.rs::emits_host_call_triple`）だけ。`rename` / `mkdir` / `remove` 系 / `list_dir` / `file_size` / `is_file` / `is_dir` / `path_exists` など capability 判定を通る他の fs builtin は監査対象外（「fs builtin 監査範囲」スライスへ延期） | §7.2/§8 | R-1a |
-| **（セキュリティ）** 既定 `hmac_key` が crate 内の固定値（`src/audit.rs` の `DEFAULT_HMAC_KEY`）で秘匿性がない。raw path を直接載せないことだけを担保し、key が公開されているため digest から候補 path を総当たりで推測・復元できる（§9.1 の辞書攻撃耐性は得られない）。秘匿性のある key を host から渡す経路は sink 必須化スライスへ延期 | §9.1 | R-1a |
+| **（セキュリティ）** 既定 `hmac_key` が crate 内の固定値（`src/audit.rs` の `DEFAULT_HMAC_KEY`）で秘匿性がない。raw path を直接載せないことだけを担保し、key が公開されているため digest から候補 path を総当たりで推測・復元できる（§9.1 の辞書攻撃耐性は得られない）。秘匿性のある key を host から渡す経路は 監査設定の後続スライス（PR #652 の Q4=A）へ延期 | §9.1 | R-1a |
 | Terminal の実 encode 長が `terminal_reserve_bytes` を超えても append する。journal は Terminal の実長を `terminal_bytes` に数えるが上限と比べず、§11 の Terminal reserve（64 KiB）を超える Terminal を拒否・縮退しない（60 KiB 縮退と Terminal の `Emergency` への置き換えは audit-strict-cbor-c4、SC-AT-18）。Terminal が reserve を超えうる状態は c2 の前から同じで、c2 が上限を緩めたものではない | §11 | audit-strict-cbor-c4 |
 | `AuditFrame.module_id` / `AuditError.module_id` が §7.2 の `AuditField`（Identifier/Path policy 適用済み）ではなく plain `String`（`Option<String>`）。現在は常に空文字列 / `None` で埋めており（`src/embedding.rs` の Terminal error 構築）module 情報を記録しない。§9.2 の encoding も `AuditField` ではなく text / `Option` になる | §7.2/§9.1 | A-1 |
 | `AuditError.message_id` が §4.6 の `ErrorMessageId`（canonical message の template ごとの安定 ID）ではなく error code の文字列の流用（`src/embedding.rs` の `audit_error_payload_from` が `code` と同じ `error.code.as_str()` を入れる）。同じ関数は `AuditError.column` も常に `None` で埋め、source 位置の列を記録しない。§9.1 の「安定 `ErrorCode`、`message_id`、source 位置」のうち `message_id` と列が目標と異なる。loop:drift #429 D-126 | §7.2/§9.1 | A-1 |
@@ -48,8 +48,7 @@ host call 開始前に `BudgetCharged` を flush しない行（loop:drift #342 
 
 | 未実装範囲 | 対象の節(§) | 備考 |
 |---|---|---|
-| sink 必須化（§1.1、`ConfigError::AuditSinkRequired`。opt-in を既定から外す） | §1.1 | CLI 側の sink 構築が整う後続スライスへ延期 |
-| 監査設定の公開 setter（`EngineBuilder::audit_redaction_policy` / `EngineBuilder::audit_budget`）と `ConfigError` への `AuditConfigError` 接続。現状は `#[doc(hidden)]` のテスト用 shim（`audit_redaction_policy_for_test` / `audit_budget_for_test`、不正 budget は panic）だけ | §1.1/§9.1/§10.2 | sink 必須化スライスへ延期 |
+| 監査設定の公開 setter（`EngineBuilder::audit_redaction_policy` / `EngineBuilder::audit_budget`）と `ConfigError` への `AuditConfigError` 接続。現状は `#[doc(hidden)]` のテスト用 shim（`audit_redaction_policy_for_test` / `audit_budget_for_test`、不正 budget は panic）だけ。`max_events` を host が変えられないため、fuel を大きく取る長い実行は公開の入口で監査の予算に届いて `AuditFailed`（`Engine::run` では `Cancelled`）になりうる（tree・VM で同じ） | §1.1/§9.1/§10.2 | 監査設定の後続スライス（PR #652 の Q4=A）へ延期 |
 | 60 KiB 縮退規則（normal event の最大 60 KiB、超過時 Body → Path → Identifier の順で `Omitted` へ縮退、なお超過で `EventTooLarge`）。`AuditFailure::EventTooLarge` は型としてあるが、判定は単一 event が通常 byte 枠全体（`max_encoded_bytes` − Terminal 予約）を超える場合だけで、60 KiB 判定と縮退は無い | §7.2/§9 | 正確な byte 推定が前提のため strict CBOR スライスへ延期 |
 | record/replay | §6 | — |
 | record/replay での redaction 再適用（record 済み redacted payload を盲目コピーせず現行 policy を適用） | §12 | record/replay スライスへ延期 |
