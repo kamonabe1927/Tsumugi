@@ -3341,7 +3341,7 @@ mod host_call_triple_tests {
             other => panic!("arguments は Revealed{{Public, Sequence}} のはず: {other:?}"),
         };
         assert_eq!(elements.len(), 1, "read 系は path 引数 1 つ＝要素 1 つ");
-        // 第 1 要素は path 引数＝Omitted{class:Path}、original_bytes は引数の UTF-8 byte 長。
+        // 第 1 要素は path 引数＝Omitted{class:Path}、original_bytes は引数の §9.2 encoding の長さ。
         match &elements[0] {
             AuditField::Omitted {
                 class: AuditFieldClass::Path,
