@@ -649,7 +649,8 @@ order      = 47
 # 設計 PR #641 で小節を書き ready にした（前段 fuel-bulk-charge-a は done、PR #516）。§6.7 の VM parity フェーズの後なので、loop-runbook §14.1 の
 # 「tree と VM を同じスライスで」の規則で設計した（受入基準に tests/vm_parity.rs への追加を含める）。範囲は新しい String body の copy・
 # scan だけの string builtin・stdio と filesystem builtin の payload で、source の UTF-8 は fuel-bulk-charge-c へ（Q3）、登録 host function と
-# 監査の serialize・比較と key の検索の走査は範囲外（Q1・Q2）。Q1〜Q3=A は判断役が選択（PR #641）。
+# 監査の serialize・比較と key の検索の走査は範囲外（Q1・Q2）。事前の長さの検査がある経路の primary は SingleStringBytes のまま（Q4）。
+# Q1〜Q4=A は判断役が選択（PR #641）。
 # 見積もり（設計で見直し）: src/ 約 200〜350 行、触る仕組みは budget の byte の課金 1 つ（tree と VM に同じ変更）、受入基準 5。
 [[slice]]
 id         = "fuel-bulk-charge-b"
