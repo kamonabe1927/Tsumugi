@@ -1563,7 +1563,8 @@ order      = 103
 # 「今ある ready より前」を満たす）。
 # 足したとき（loop:drift #420）は、ready の最小が 35 で 0〜34 に空きが無かったので、先例（PR #368・PR #381・PR #388 の Q1=A、
 # PR #403・PR #408・PR #410・PR #412・PR #416・PR #419）と同じく仮にすべてのスライスより後（104）に置き、あとで 35 より前へ移す予定だった。
-# 設計 PR で小節と受入基準 LMG-AT-01..05 を書き、ready にした。entry 名の検査に落ちたときの host error の category は判断の候補 Q1（設計 PR の本文）。
+# 設計 PR で小節と受入基準 LMG-AT-01..05 を書き、ready にした。entry 名の検査に落ちたときの host error の category は
+# `invalid_entry_name`（判断役が選択（PR #640、Q1=A））。
 # order は 104 のまま（今 ready は無く、「今ある ready より前」を満たす）。
 # 見積もり: src/ 15〜35 行、触る仕組みは list_dir の認可と結果の検査 1 つ（tree と VM は dispatch_fs を共有）、受入基準 5。
 [[slice]]

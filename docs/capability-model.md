@@ -485,7 +485,7 @@ adapter契約:
 | `rename` replace |  |  | ✓(to) | ✓(from+to) |  |  |  |  |
 | Tsumugi import |  |  |  |  |  |  | ✓ |  |
 
-builtin mappingは固定する。`read_file`/`read_lines`は`ReadExisting`、`write_file`は`Upsert { Truncate }`、`append_file`は`Upsert { Append }`を使う。upsertはfileの存在を調べずWrite+Createを事前要求する。`rename`は上書き版（上の表の「`rename` replace」、§8.3 adapter契約6の`replace=true`）を使い、移動先の存在を調べずに移動元の`Delete`、移動先の`Create`と`Delete`を事前要求する（判断役が選択、loop:drift #318 D-39 Q1=A）。理由: 実装が実際に行う操作（`replace=true`）が要する権限を明示的に要求し（[マニフェスト](manifesto.md) 原則2）、upsertと同じく存在を調べない事前要求にして存在oracle（§8.5）を作らない。移動先が既にあれば失敗する非上書き版にする案は、既存の移動先があるとき今は成功する`rename`を`host` errorに変える言語挙動の変更で、specのどこにも要求されていないため採らない。現行言語に`WriteExisting`/`CreateNew`専用builtinはなく、これらは将来またはhost adapter用である。`remove`は`FileOrSymlink`、`remove_dir`は`EmptyDirectory`（空directoryのみ。非空は削除しない）を使う。再帰削除は`remove_tree`が`RemoveKind::Tree`＋専用`RecursiveDelete`権限で行い、`EmptyDirectory`から暗黙昇格しない（REV-021 §17.6）。final/中間symlinkはリンク先を辿らずリンク自体を削除する。`PublicMetadata`は時刻、owner、absolute pathを公開せず、`DirectoryEntry.name`が空、`.`、`..`、separator含有ならadapter contract violationとしてHostErrorにする。
+builtin mappingは固定する。`read_file`/`read_lines`は`ReadExisting`、`write_file`は`Upsert { Truncate }`、`append_file`は`Upsert { Append }`を使う。upsertはfileの存在を調べずWrite+Createを事前要求する。`rename`は上書き版（上の表の「`rename` replace」、§8.3 adapter契約6の`replace=true`）を使い、移動先の存在を調べずに移動元の`Delete`、移動先の`Create`と`Delete`を事前要求する（判断役が選択、loop:drift #318 D-39 Q1=A）。理由: 実装が実際に行う操作（`replace=true`）が要する権限を明示的に要求し（[マニフェスト](manifesto.md) 原則2）、upsertと同じく存在を調べない事前要求にして存在oracle（§8.5）を作らない。移動先が既にあれば失敗する非上書き版にする案は、既存の移動先があるとき今は成功する`rename`を`host` errorに変える言語挙動の変更で、specのどこにも要求されていないため採らない。現行言語に`WriteExisting`/`CreateNew`専用builtinはなく、これらは将来またはhost adapter用である。`remove`は`FileOrSymlink`、`remove_dir`は`EmptyDirectory`（空directoryのみ。非空は削除しない）を使う。再帰削除は`remove_tree`が`RemoveKind::Tree`＋専用`RecursiveDelete`権限で行い、`EmptyDirectory`から暗黙昇格しない（REV-021 §17.6）。final/中間symlinkはリンク先を辿らずリンク自体を削除する。`PublicMetadata`は時刻、owner、absolute pathを公開せず、`DirectoryEntry.name`が空、`.`、`..`、separator含有ならadapter contract violationとしてHostErrorにする。script filesystem operation（`list_dir`）ではcatch可能なcanonical `host` error（category `invalid_entry_name`）とし、部分結果を返さない（判断役が選択、PR #640 Q1=A。理由はfix-list-dir-metadata-grantの小節）。
 
 `Import`はruntime `Read`と独立する。filesystem resolverが内部でImport rootを使う。Readだけでimportできず、Importだけで`read_file`できない。
 
@@ -1580,8 +1580,16 @@ loop:drift #420 の D-105・D-106 と、loop:drift #590 の D-156（D-106 のす
 2 つを 1 つのスライスにするのは判断役が選択（PR #591、Q1=A）した。事前要求の検査と entry 名を Str にする箇所は `dispatch_fs` の `"list_dir"` の同じ分岐にあり、
 tree（`src/builtin.rs`）と VM（`src/vm.rs`）はどちらもこの分岐を通る。
 
-**判断の候補（PR 本文の Q1）**: entry 名の検査に落ちたときの `host` error の category は spec に書かれておらず、script から見える error の message
-（`host function の実行に失敗しました: list_dir (<category>)`）を決めるので、判断の候補として出す。判断役が選ぶまで、下の実装範囲と受入基準では `<Q1 の category>` と書く。
+**判断役が選択（PR #640）の Q1=A**: entry 名の検査に落ちたときの `host` error の category は spec に書かれておらず、script から見える error の message
+（`host function の実行に失敗しました: list_dir (<category>)`）を決めるので、判断の候補として出し、判断役が選んだ。選んだ内容は §8.4 にも書いた。
+
+- **Q1=A（category）**: 新しい category `invalid_entry_name` にする。理由: adapter の契約違反（§8.4）は OS の I/O 失敗とも非 UTF-8 名とも原因が違い、
+  host が message から見分けられるほうがよい（[マニフェスト](manifesto.md) 原則 6・7）。[次期意味論・実装決定](semantic-decisions.md) §17.4（REV-009）は `list_dir` の失敗を原因ごとに
+  `directory_read`・`invalid_encoding` に分け、§17.6（REV-021）も `directory_not_empty` を足しており、実装の `fs_list_error`（`src/builtin_core.rs`）も原因ごとに category を写すので、同じ持ち方になる。
+  足すのは `host_adapter_failed` に渡す文字列 1 つで、error kind・message id・型・`AdapterError` の variant は増えない（原則 8）。LMG-AT-03 が固有の category を見るので、
+  名前の検査で落ちたことを OS の失敗と取り違えずに確かめられる（原則 9）。採らなかった案: B（`filesystem`）は、契約違反の adapter と OS の読み込み失敗が同じ message になり
+  原因を見分けられない（原則 7 が A より弱く、REV-009 が原因別に分けた向きとも逆）。C（`invalid_encoding`）は、`..` や `a/b` は encoding の問題ではなく、REV-009 が定めた
+  category の意味（非 UTF-8 名）をずらす（原則 7）。
 
 - **実装範囲**:
   1. **事前要求**: `"list_dir"` で、`fs_route` で `List` を route した後、同じ root の operations に `Metadata` が無ければ、adapter call 0 のまま
@@ -1589,7 +1597,7 @@ tree（`src/builtin.rs`）と VM（`src/vm.rs`）はどちらもこの分岐を�
      `fs_route` が確定した canonical resource label を戻す（`*label = None`）。path の存在は調べない（§8.5 の存在 oracle を作らない）。
      `List` と `Metadata` のどちらが欠けても同じ `sandbox` error なので、検査の順（`List` → `Metadata`）は script から区別できない。
   2. **entry 名の検査**: adapter の返した entry を、返った順に 1 件ずつ、名前の検査 → 件数の検査（今の `check_collection_size`）→ Str にする、の順で処理する。
-     名前が空、`.`、`..`、または `/` を含むなら、catch 可能な `host` error（category は `<Q1 の category>`）を返す。部分結果を成功の List にしない
+     名前が空、`.`、`..`、または `/` を含むなら、catch 可能な `host` error（category は `invalid_entry_name`）を返す。部分結果を成功の List にしない
      （REV-009 §17.4 の `directory_read`・`invalid_encoding` と同じ扱い）。整列は今のとおり、検査を通った名前の集合に対して行う。
      separator は §8.2 の定義のとおり `/` だけとし、`\`・`:`・NUL など §8.4 に挙がっていない文字は検査しない（Unix ではファイル名に `\` や `:` を使えるので、
      ここで拒否すると、そのようなファイルがあるディレクトリの `list_dir` が成功しなくなる。§8.4 が求めていない挙動の変更である）。
@@ -1613,7 +1621,7 @@ tree（`src/builtin.rs`）と VM（`src/vm.rs`）はどちらもこの分岐を�
     `--fs-op d=list` だけなら `list_dir` が `sandbox` error、`--fs-op d=metadata,list` なら成功する。既存の `list_dir` のテスト（4 の `Metadata` の追加を除き）が期待値を変えずに通る。
     tree と `--vm` の両方。確かめ方: LMG-AT-01 と同じ adapter の埋め込み API の test と、CLI の subprocess test。
   - **LMG-AT-03**（不正な entry 名）: `Metadata` と `List` を grant し、`list` が正しい名前と一緒に `""`・`"."`・`".."`・`"a/b"`・`"../../etc/passwd"` のどれか 1 つを返す
-    adapter で、`list_dir` が catch 可能な `host` error（message に `<Q1 の category>` が載る）になり、成功の List を返さない。`try`/`catch` で捕まえて実行を続けられる。
+    adapter で、`list_dir` が catch 可能な `host` error（message に `invalid_entry_name` が載る）になり、成功の List を返さない。`try`/`catch` で捕まえて実行を続けられる。
     そのときの `host_response_bytes` は 0。tree と VM の両方。確かめ方: 名前を返す fake の `DirectoryHandle` の埋め込み API の test（D-156 の再現を逆にしたもの）。
   - **LMG-AT-04**（拒否しすぎない）: `list` が `"a\\b"`・`"a:b"`・`"..."`・`".hidden"`・`"a..b"`・`"日本語"` を返す adapter で、`list_dir` がそれらをすべて含む整列した List を返す
     （§8.4 が挙げる 4 つ以外を拒否しない）。tree と VM の両方。確かめ方: LMG-AT-03 と同じ fake の adapter の test。
