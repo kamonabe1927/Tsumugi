@@ -3416,7 +3416,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   - **新しい String body の copy**: `BudgetLedger::charge_string`（`src/budget.rs`）が数える新しい String body 1 個ごとに、その
     byte 長の `ceil(bytes / 64)`。`charge_string` を呼ぶのは main 3a8d698 で `track_result`（builtin の結果・文字列の連結 `+`・
     f-string の最終 body・`to_str`・文字列 literal の評価（tree の `Expr::Str`、VM の `OpCode::LoadConst` の Str。List・Dict の
-    collection literal の定数の中の Str も `track_result` の再帰で同じ）など、untracked の String を tracked に包み直すとき）と `Value::new_iter_str_list`（`for` の Str・Dict
+    collection literal の要素・key の Str も、要素ごとに `Expr::Str`・`LoadConst` で評価されて同じく払う（collection literal の定数は空））など、untracked の String を tracked に包み直すとき）と `Value::new_iter_str_list`（`for` の Str・Dict
     の反復列の要素）の 2 経路で、tree と VM が同じ関数を通る。fuel は `StringAllocations`・`StringBytes` と同じ 1 個の atomic
     reservation に入れ（§7 の「複数 resource を使う操作は 1 個の atomic reservation」）、複数超過の primary は §7.2 の順（`Fuel` が
     `SingleStringBytes` より先）にする。今の `charge_string` は per-item の `SingleStringBytes` を reservation の前に別に検査しているので、
