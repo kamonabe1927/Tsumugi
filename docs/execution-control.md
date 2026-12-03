@@ -3512,8 +3512,10 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     `to_float` と、新しい String body を作る `upper` / `lower` / `trim` / `replace` / `split` / Str の `slice` / Str の `reverse` /
     `path_join` / `format_time` / `join`）で、走査する Str 引数の byte 長だけが違い走査の `ceil(bytes / 64)` が k 違う 2 本の N の差が
     k で、両 engine で一致する。結果が 0 byte の `slice(s, 0, 0)`・空白だけの `s` への `trim(s)`・`replace(s, s, "")`・`split(s, s)`
-    でも、`s` の byte 長を 64・65・`64 × j` と変えると N が走査の `ceil` の分（1・2・j）だけ増える（入力に比例する走査が fuel に
-    現れる。判断 #643-Q1 = A）。新しい String body を作る builtin は走査と copy を別に払う（ASCII の入力への `upper` で、入力（=
+    でも、`s` の byte 長を 64・65・`64 × j` と変えると N が走査の `ceil` の分だけ増える（入力に比例する走査が fuel に現れる。判断
+    #643-Q1 = A）。増分は走査する Str 引数の byte 長の合計に 1 回の `ceil` を取る規則（下の注記）に従い、builtin ごとに次のとおり:
+    `slice(s, 0, 0)`・`trim(s)` は走査の byte が `s` の byte 長（第 1 引数だけ）なので 1・2・j、`replace(s, s, "")`・`split(s, s)` は
+    走査の byte が `s` の byte 長の 2 倍（第 1・第 2 引数の合計。`replace` の第 3 引数は 0 byte）の 128・130・`128 × j` なので 2・3・2j。新しい String body を作る builtin は走査と copy を別に払う（ASCII の入力への `upper` で、入力（=
     結果）の byte 長だけが違い `ceil(bytes / 64)` が k 違う 2 本は、N の差が走査と copy の 2 回分の 2k）（`tests/differential.rs`）。
   - **FBCb-AT-03**: `print`・`input`・`write_file`（Str と非 Str の第 2 引数）・`read_file` で、payload の byte 長だけが違い
     `ceil(bytes / 64)` が k 違う 2 本の N の差が k で、両 engine で一致する。capability を拒否した `write_file` も request の分を払い、
@@ -3537,10 +3539,10 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   未課金の走査は比較と key の検索だけになる。判断 #643-Q1 = A）。chunk 境界の行は、UTF-8 の copy を課金するようになった操作を
   事実に合わせて直す。[脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、
   残りの範囲に合わせて直す。
-- **想定の変更規模**: `src/` 約 200〜350 行（`ChargeKind`・`FuelSchedule`・`ceil` の helper・版と既定値 約 40、`charge_string` の
+- **想定の変更規模**: `src/` 約 240〜330 行（`ChargeKind`・`FuelSchedule`・`ceil` の helper・版と既定値 約 40、`charge_string` の
   reservation と §7.2 の順 約 30、I/O の 4 関数の reservation 約 40、Str 引数の走査の共有 helper（scan だけの builtin と新しい String body を作る
   builtin の対象と byte 長の表）と tree・VM の境界（同期の intercept・`dispatch` の前・bulk の開始の段） 約 100〜160、doc 約 30〜60）。
-  合計は約 220〜390 行。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の byte の課金 1 つ（`charge_string` と I/O の
+  合計は約 240〜330 行。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の byte の課金 1 つ（`charge_string` と I/O の
   課金は両 engine が同じ関数を通り、走査の helper も両 engine の境界で同じものを呼ぶ。判断 #643-Q1 = A で対象の builtin が増えても
   helper は 1 つのまま）、受入基準 5。§14.1 の tree と VM の両方に
   当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
