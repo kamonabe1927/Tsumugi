@@ -3403,7 +3403,9 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 > 状態: **未実装**（設計のみ。2026-12-03 の設計 PR で書いた。main 3a8d698 で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q5 は設計 PR #641 に書き（Q4・Q5 はレビューの指摘から）、判断役が選択（PR #641、Q1〜Q5=A）した。
 > PR #641 は審査（manifesto-gate）の疑いで閉じ、needs-design issue #643 の判断（issue #643 の Q1=A。下の記録では「#643-Q1」と書く）を
-> 反映して設計 PR #644 で設計し直した（新しい String body を作る builtin も Str の引数の走査を払う）。判断の記録は小節の末尾にある。
+> 反映して設計 PR #644 で設計し直した（新しい String body を作る builtin も Str の引数の走査を払う）。PR #644 も審査の疑いで閉じ、
+> needs-design issue #645 の判断（issue #645 の Q1=A。下の記録では「#645-Q1」と書く）を反映してもう一度設計し直した（builtin でない
+> Str の index 式も走査を払い、main 2301c50 で Str を走査する箇所の全数を範囲に書いた）。判断の記録は小節の末尾にある。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
@@ -3448,7 +3450,11 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     文字列の検索）・`to_int` / `to_float`（Str の parse）が第 1 引数の byte 長、`starts_with` / `ends_with` が第 1 引数と第 2 引数の
     byte 長の小さい方。課金は arity・型の検査の後、走査の前で、tree（`src/builtin.rs` の `apply_pure_core_builtin` と `contains` の
     intercept）と VM（`src/vm.rs` の `exec_builtin`）の境界で同じ共有 helper が引数から数えて払う（`dispatch` は budget を受け取らない。
-    fuel-bulk-charge-a の要素数の課金と同じ置き方）。
+    fuel-bulk-charge-a の要素数の課金と同じ置き方）。`len(識別子)` は両 engine ともこの境界を通らない fast path（tree の
+    `src/builtin.rs` の `eval_builtin` の `"len"` の枝（191〜205 行）、VM の `OpCode::LenLocal`（`src/vm.rs:3341-3347`。
+    `src/compiler.rs:1450-1457` が出す））で `builtin_len` を直接呼ぶので、そこでも同じ helper で、今の expression 1 の後・
+    `builtin_len` の前に第 1 引数（Str のとき）の byte 長を払う。`for` の条件の `LenLocal`（`src/compiler.rs:888`）は `ToIterList` の
+    結果の List に当たるので、Str の走査の課金は起きない。
   - **新しい String body を作る string builtin の Str 引数の走査**（判断 #643-Q1 = A）: Str の引数を走査する builtin は、新しい
     String body を作るものも、上の scan と同じ共有 helper・同じ境界・同じ位置（arity・型の検査の後、走査の前）で、走査しうる Str
     引数の byte 長の合計の `ceil(bytes / 64)` を払い、作った body は別に上の `charge_string` で払う（§4.1 の「scan・copy」を
@@ -3467,7 +3473,28 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
       冒頭の未実装範囲の chunk 境界の行の (2)・§4.1 の行の serialize に残す（下の「範囲外」）。
     結果が 0 byte でも（`slice(s, 0, 0)`・空白だけの `trim`・`replace(s, s, "")`・`split(s, s)`）、走査した Str 引数の byte 長に
     比例する fuel を払う。
-  - **I/O と host payload**: stdio と filesystem builtin が host 境界で受け渡す payload の byte 長の `ceil(bytes / 64)` を、それぞれの
+  - **Str の index 式 `s[i]`**（判断 #645-Q1 = A）: builtin でない Str の index も、上の Str 引数の走査と同じ規則（Str を走査する
+    操作は、走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う）で、同じ共有 helper の関数で払う。位置は両 engine の
+    `eval_index` の `Value::Str` の枝（tree `src/eval.rs:4119-4131`、VM `src/vm.rs:3747-3761`）で、今の operation 1（tree
+    `src/eval.rs:4106`、VM は `src/compiler.rs:1383-1389` が `Index` / `IndexLocal` の直前に出す `Charge(Operation)`）と index の型の
+    検査（`str_index_type`）の後、走査（文字数の数え上げと範囲の検査）の前。数える byte 長は `s` の byte 長全体（今の実装は index の
+    値に関係なく全体を走査する。tree は `s.chars().count()`、VM は `s.chars().collect::<Vec<char>>()`）。範囲外の index で error に
+    なる場合も走査は済んでいるので、払ってから `str_index_out_of_range` を返す。index の結果と error は変えない。List・Dict の index は
+    対象でない（List は走査しない。Dict の key の検索は下の「範囲外」）。
+  - **Str を走査する箇所の全数**（判断 #645-Q1 = A。main 2301c50 の `src/eval.rs`・`src/vm.rs`・`src/builtin.rs`・
+    `src/builtin_core.rs`・`src/budget.rs`・`src/value.rs` で、script の操作が Str の body を走査する箇所を `chars()`・`char_indices`・
+    `matches`・`split`・`trim`・`to_uppercase`・`contains`・`parse` などで探して突き合わせた）。どの箇所も次のどれか 1 つで払うか、
+    範囲外として未実装範囲の §4.1 の行に残す。
+    | 箇所（main 2301c50） | 払い方 |
+    |---|---|
+    | scan だけの builtin: `len`（`src/builtin_core.rs:169`、fast path は上記）・Str の `contains`（`:410`、bulk の `bulk_start_contains` `:640` から）・`starts_with`（`:872`）・`ends_with`（`:879`）・`to_int`（`:1015`）・`to_float`（`:1040`） | 上の「scan だけの string builtin」 |
+    | 新しい String body を作る builtin: Str の `slice`（`:386`）・Str の `reverse`（`:478`）・`split`（`:534`、要素数の数え上げ `result_element_count` の `:2565`）・`join` の区切り（`builtin_join_budgeted` `:544`・`bulk_start_join` `:616`）・`trim`（`:853`）・`upper`（`:859`）・`lower`（`:865`）・`replace`（`:910`・`:915`）・`format_time` の書式（`:1214`、`format_unix_timestamp` の `:2681-2690`）・`path_join`（`:2508`） | 上の「Str 引数の走査」と、結果の body の copy |
+    | Str の index 式（tree `src/eval.rs:4123`・`:4129`、VM `src/vm.rs:3751`） | 上の「Str の index 式」 |
+    | `for` の Str の反復列（tree `src/eval.rs:2535-2537`、VM `src/vm.rs:3482-3484`） | `new_iter_str_list` の要素ごとの `charge_string`（1 文字ごとに 1 以上なので走査に比例する。fuel-bulk-charge-a の要素ごとの課金も別にある） |
+    | 文字列の連結 `+`（tree `src/eval.rs:4255-4262`、VM `src/vm.rs:4322-4329`）・予算付きの描画 `render_display` / `render_into`（`src/budget.rs:2141`・`:2192`。`to_str`・f-string・`print`・`write_file` / `append_file` の第 2 引数・`join` の要素） | 結果の body の copy（`charge_string`）か I/O の payload。結果が入力の Str をすべて含むので copy の課金が走査に比例する。`join` の要素の描画は下の「範囲外」 |
+    | `print`・`input`・filesystem builtin の path と内容（capability の path の検査・`list_dir` の entry 名の検査 `is_valid_entry_name` を含む） | 上の「I/O と host payload」（request は capability 判定の前、response は受け取った後） |
+    | 値どうしの比較・等価判定（`==` / `<`、`src/value.rs:863` など・`sort`・List の `contains`）、Dict の key の検索（Dict の index・`has_key`・Dict の `contains`・Dict literal の key の挿入）と `env` の key の lookup（`resolve_env`、`src/builtin_core.rs:1819-1835`。snapshot の key の検索） | 範囲外（判断 Q1 = A。下の「範囲外」と、実装 PR 後の未実装範囲の §4.1 の行） |
+    error の文言は値の型名だけを書き（`src/error.rs` の `str_index_type` など）、Str の body を走査しない。  - **I/O と host payload**: stdio と filesystem builtin が host 境界で受け渡す payload の byte 長の `ceil(bytes / 64)` を、それぞれの
     byte counter と同じ 1 個の atomic reservation で課金する。`charge_output`（`print` の payload）・`charge_input`（`input` で
     受け取った payload）・`charge_host_call_request`（filesystem builtin の request。`write_file` / `append_file` の内容、path）・
     `charge_host_response_bytes`（`read_file` / `read_lines` / `list_dir` などの response）。request 側は §6.1 のとおり capability
@@ -3490,8 +3517,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   - 監査の値の serialize（audit event の CBOR・JSON の encode）。sink の有無と redaction の設定で量が変わるので、script の fuel に
     入れると同じ script・入力・budget で fuel が変わる（[マニフェスト](manifesto.md) 原則 5）。§4.1 の serialize のうち監査の分を
     script の fuel に入れるかは、本スライスでは決めない（判断 Q2 = A。未実装範囲の §4.1 の行に残す）。
-  - 値どうしの比較・等価判定（`==` / `<`・`sort` の比較・`contains`（List）の等価判定）と Dict の key の検索・`has_key` の中の
-    Str の走査。比較・等価判定は今の operation 1・per-element の課金のまま変えない（判断 Q1 = A。未実装範囲の §4.1 の行に残す）。
+  - 値どうしの比較・等価判定（`==` / `<`・`sort` の比較・`contains`（List）の等価判定）と Dict の key の検索（Dict の index・
+    `has_key`・Dict の `contains`・Dict literal の key の挿入）・`env` の key の lookup の中の Str の走査（上の全数の表の最後の行）。比較・等価判定は今の operation 1・per-element の課金のまま変えない（判断 Q1 = A。未実装範囲の §4.1 の行に残す）。
   - `join` の要素の描画（要素を区切りの間に書き出す serialize）の per-element の fuel。区切りの走査は上の範囲で払い、書き出した
     byte は結果の body の copy として払うが、要素の描画そのものは今の課金（描画の複合ノードごとの fuel）のまま変えない（判断
     #643-Q1 = A。冒頭の未実装範囲の chunk 境界の行の (2) と §4.1 の行の serialize に残す）。
@@ -3513,7 +3540,9 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     `path_join` / `format_time` / `join`）で、走査する Str 引数の byte 長だけが違い走査の `ceil(bytes / 64)` が k 違う 2 本の N の差が
     k で、両 engine で一致する。結果が 0 byte の `slice(s, 0, 0)`・空白だけの `s` への `trim(s)`・`replace(s, s, "")`・`split(s, s)`
     でも、`s` の byte 長を 64・65・`64 × j` と変えると N が走査の `ceil` の分だけ増える（入力に比例する走査が fuel に現れる。判断
-    #643-Q1 = A）。増分は走査する Str 引数の byte 長の合計に 1 回の `ceil` を取る規則（下の注記）に従い、builtin ごとに次のとおり:
+    #643-Q1 = A）。builtin でない Str の index 式 `s[0]` も、`s` の byte 長を 64・65・`64 × j` と変えると N が 1・2・j 増え、範囲外の
+    `s[len(s)]` も同じ分を払ってから `str_index_out_of_range` になる（判断 #645-Q1 = A）。`len` は引数が識別子の fast path
+    （`len(s)`）と式の引数（例: `xs = [s]` の `len(xs[0])`）の両方で同じ増分になる。増分は走査する Str 引数の byte 長の合計に 1 回の `ceil` を取る規則（下の注記）に従い、builtin ごとに次のとおり:
     `slice(s, 0, 0)`・`trim(s)` は走査の byte が `s` の byte 長（第 1 引数だけ）なので 1・2・j、`replace(s, s, "")`・`split(s, s)` は
     走査の byte が `s` の byte 長の 2 倍（第 1・第 2 引数の合計。`replace` の第 3 引数は 0 byte）の 128・130・`128 × j` なので 2・3・2j。新しい String body を作る builtin は走査と copy を別に払う（ASCII の入力への `upper` で、入力（=
     結果）の byte 長だけが違い `ceil(bytes / 64)` が k 違う 2 本は、N の差が走査と copy の 2 回分の 2k）（`tests/differential.rs`）。
@@ -3525,8 +3554,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     で初めて長さを見る経路（連結 `+`・`upper`・f-string の連結後の最終 body・描画し終えた結果で初めて上限を超える `to_str` など）では
     §7.2 の順で fuel の error になり、結果を作る前に長さを検査する経路（例: `replace`）と描画の途中のノードの入口で上限を超える描画では
     両 engine とも `SingleStringBytes` の error のまま（判断 Q4 = A。Str 引数の走査の fuel は長さの検査より前の別の検査なので、
-    この確認は走査の fuel が足りる上限で行い、走査の fuel も足りなければ両 engine とも走査の位置の fuel の error になる）。§6.7 の差分テスト `tests/vm_parity.rs` に、新しい String body の copy・scan・I/O の課金を通るケースを
-    足し、`KNOWN_DIFFS` は 0 件のままである。
+    この確認は走査の fuel が足りる上限で行い、走査の fuel も足りなければ両 engine とも走査の位置の fuel の error になる）。§6.7 の差分テスト `tests/vm_parity.rs` に、新しい String body の copy・scan（Str の index 式 `s[i]` と `len(識別子)` の fast path を含む）・
+    I/O の課金を通るケースを足し、`KNOWN_DIFFS` は 0 件のままである。
   - **FBCb-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `4` で、`3` は execution 作成前に
     `UnsupportedFuelAccountingRevision(3)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費
     fuel を実装 PR 本文に記録する。fuel の期待値を持つ既存テストを新しい課金へ更新して両 engine で緑で、watchdog の停止性ケースは
@@ -3535,16 +3564,18 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   §17.7.3 の fuel の論理課金点、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `ChargeKind`・
   `FuelSchedule`・`charge_string`・I/O の課金の doc を合わせる。冒頭の未実装範囲の §4.1 の行を、本スライスで入れた部分を消して
   source（fuel-bulk-charge-c）・AST node（同）・登録 host function と監査の serialize・`join` の要素の描画（serialize）・比較と key の
-  検索の走査に絞る（Str 引数の走査は scan だけの builtin も新しい String body を作る builtin も本スライスで払うので、一覧に残す
-  未課金の走査は比較と key の検索だけになる。判断 #643-Q1 = A）。chunk 境界の行は、UTF-8 の copy を課金するようになった操作を
+  検索の走査に絞る（Str 引数の走査は scan だけの builtin も新しい String body を作る builtin も、builtin でない Str の index 式も
+  本スライスで払うので、範囲の「Str を走査する箇所の全数」の表に照らして、一覧に残す未課金の走査はその表の最後の行（比較・等価判定と、
+  Dict の key の検索・`env` の key の lookup）だけになる。行にはその表の分類を書く。判断 #643-Q1 = A、#645-Q1 = A）。chunk 境界の行は、UTF-8 の copy を課金するようになった操作を
   事実に合わせて直す。[脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、
   残りの範囲に合わせて直す。
-- **想定の変更規模**: `src/` 約 240〜330 行（`ChargeKind`・`FuelSchedule`・`ceil` の helper・版と既定値 約 40、`charge_string` の
+- **想定の変更規模**: `src/` 約 270〜380 行（`ChargeKind`・`FuelSchedule`・`ceil` の helper・版と既定値 約 40、`charge_string` の
   reservation と §7.2 の順 約 30、I/O の 4 関数の reservation 約 40、Str 引数の走査の共有 helper（scan だけの builtin と新しい String body を作る
-  builtin の対象と byte 長の表）と tree・VM の境界（同期の intercept・`dispatch` の前・bulk の開始の段） 約 100〜160、doc 約 30〜60）。
-  合計は約 240〜330 行。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の byte の課金 1 つ（`charge_string` と I/O の
-  課金は両 engine が同じ関数を通り、走査の helper も両 engine の境界で同じものを呼ぶ。判断 #643-Q1 = A で対象の builtin が増えても
-  helper は 1 つのまま）、受入基準 5。§14.1 の tree と VM の両方に
+  builtin の対象と byte 長の表）と tree・VM の境界（同期の intercept・`dispatch` の前・bulk の開始の段） 約 100〜160、`len(識別子)` の
+  fast path と Str の index 式（両 engine の `eval_index` の `Value::Str` の枝、VM の `IndexLocal` の借用の分け方を含む） 約 30〜50、
+  doc 約 30〜60）。合計は約 270〜380 行（判断 #645-Q1 = A の候補の見積もり 20〜40 行に、`len(識別子)` の fast path の分を足した）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の byte の課金 1 つ（`charge_string` と I/O の
+  課金は両 engine が同じ関数を通り、走査の helper も両 engine の境界で同じものを呼ぶ。判断 #643-Q1 = A で対象の builtin が増えても、
+  判断 #645-Q1 = A で Str の index 式を足しても helper は 1 つのまま。index の評価そのもの（走査の仕方・結果・error）は変えない）、受入基準 5。§14.1 の tree と VM の両方に
   当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
 - **触る trust boundary と脅威**: B2（capability dispatcher。stdio・filesystem builtin の request / response の payload の課金を
   capability 判定の前後の今の位置で足す）と B4（host adapter と OS の間。payload の byte 長の課金）。脅威は TM-005（loop・host call の
@@ -3573,9 +3604,16 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   走査の fuel をその前に払うので、走査の fuel も `max_collection_elements` も超える `split` は、これまでの
   `CollectionElements` でなく走査の位置の fuel の error になる（別々の検査を順に行うもので §7.2 の対象ではない。判断 Q4 = A と同じ
   読み）。fuel-bulk-charge-a の要素数の上限の既存テストが既定より小さい fuel で組まれていれば、実装 PR で事実を確かめて更新する。
+- VM の `eval_index`（`src/vm.rs:3727`）は `&self` で、`OpCode::IndexLocal` は `with_local_ref` の closure の中でそれを呼ぶ
+  （`src/vm.rs:3355-3360`）。budget を払うには `&mut self` が要るので、型の検査と byte 長の読み取り → 走査の課金 → 走査（範囲の検査と
+  文字の取り出し）の順を保つように分ける（例: 先に closure で型と byte 長だけを読んで払い、もう一度 closure で取り出す）。走査の後に
+  払うと、fuel が足りず index も範囲外のとき VM だけが `str_index_out_of_range` になり tree と食い違う（FBCb-AT-04 で確かめる）。
+- tree の `len(識別子)` の fast path（`src/builtin.rs:191-205`）は `cell.borrow()` で借りたまま `builtin_len` を呼ぶ。払うときは
+  借用の中で byte 長を読み、払ってから `builtin_len` を呼ぶ（VM の `LenLocal` も `with_local_ref` の中で同じ順にする）。
 
 **判断の記録**（設計 PR #641 の判断の候補と、レビューの指摘から作った Q4・Q5。判断役が選択（PR #641）、Q1〜Q5=A。続けて、PR #641 の
-審査の疑いから立てた needs-design issue #643 の判断。判断役が選択（issue #643）、Q1=A。この記録では「#643-Q1」と書く）:
+審査の疑いから立てた needs-design issue #643 の判断。判断役が選択（issue #643）、Q1=A。この記録では「#643-Q1」と書く。さらに、設計 PR
+#644 の審査の疑いから立てた needs-design issue #645 の判断。判断役が選択（issue #645）、Q1=A。この記録では「#645-Q1」と書く）:
 
 - **Q1 = A（scan だけの string builtin（`len`（Str）・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`）に、
   走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う。比較・等価判定と Dict の key の検索は今の課金のまま）**: 文字列の長さに
@@ -3659,6 +3697,33 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   ない。C（走査は本スライスで払わず、範囲外と未実装範囲の一覧に明記して別スライスへ送る）は、記録は残るが入力に比例する走査を fuel に
   現さないまま版 `4` を固定し（原則 3）、`len` と `slice` で同じ走査の扱いが分かれて Q1 の決定と食い違う。D（小節を今のまま進める）は
   審査の疑い 2 つをそのまま残す。
+- **#645-Q1 = A（builtin でない Str の index 式 `s[i]` も本スライスの範囲に入れ、#643-Q1 の規則を「Str を走査する操作は、走査の前に
+  走査しうる byte 長の `ceil(bytes / 64)` を払う」に広げる。課金は同じ共有 helper の関数で、両 engine の `eval_index` の `Value::Str` の
+  枝で operation 1 と index の型の検査の後・走査の前に Str の byte 長全体を払う。小節に Str を走査する箇所の全数を書く）**:
+  判断役が選択（issue #645）、Q1=A。経緯（失敗事例として残す）: 設計 PR #644 の小節は走査の課金を「Str の引数を走査する builtin」に
+  限り、#643-Q1 の記録に「未課金の走査が残らない」と書いたが、builtin でない Str の index 式は範囲にも範囲外にも無かった。審査
+  （manifesto-gate、PR #644 の 45ac289）が、`s[0]` を loop で回すと入力の byte 長に比例する走査が fuel に現れない（原則 3、優先順位の表
+  「制御可能な最悪時負荷」）ことと、その未課金が実装 PR で絞る §4.1 の行の一覧から消え、「残らない」が main のコードで裏付けられて
+  いない（原則 9）ことを疑いとした。#643-Q1 の記録は書き換えず、この記録で「builtin の外の Str の index が漏れていた」と補う。
+  main 2301c50 で確かめた事実: tree の `eval_index` は `src/eval.rs:4106` で operation を 1 回払い、`Value::Str` の枝で
+  `s.chars().count()`（`:4123`）と `s.chars().nth(..)`（`:4129`）を呼ぶ。VM は `src/compiler.rs:1383-1389` で `Charge(Operation)` を 1 つ
+  出し、`src/vm.rs:3751` で `s.chars().collect::<Vec<char>>()` を呼ぶ。どちらも index の値に関係なく Str 全体を走査し、byte の課金は
+  無い（判断役が確かめた）。理由: index が走査の前に Str の byte 長の `ceil` を払えば、`max_single_string_bytes` までの Str への `s[0]` を
+  loop で回しても入力に比例する走査が fuel に現れる（[マニフェスト](manifesto.md) 原則 3、優先順位の表「制御可能な最悪時負荷」）。
+  §4.1 の表は「UTF-8 payload を scan・copy・encode/decode `ceil(bytes / 64)`」で builtin に限っていないので、目標仕様の中にある。
+  #643-Q1 と同じ helper・同じ数え方で規則が 1 つにまとまり、両 engine の値が揃う（原則 5）。触る仕組みは budget の byte の課金 1 つ
+  のまま（原則 8、loop-runbook §14.1）。全数を表にして「一覧に残す未課金の走査」をその表に照らした文にするので、記録から消えるものが
+  無くなり、あとで検証できる（原則 9）。今の実装は全体を走査するので、全体の byte 長を払う数え方は実際の仕事と合う。受入基準は 5 項目の
+  上限のまま、FBCb-AT-02 と FBCb-AT-04 に含めた。設計し直す際に全数を main 2301c50 のコードと突き合わせ、`len(識別子)` の fast path
+  （tree の `eval_builtin` の `"len"` の枝、VM の `LenLocal`）が Q1 の境界（`apply_pure_core_builtin`・`exec_builtin`）を通らないことも
+  見つけたので、Q1 の `len`（Str）の課金をその経路にも当てると範囲に書いた（Q1 の規則の当て先で、新しい判断ではない）。`env` の key の
+  lookup は snapshot の key の検索なので、Q1 が範囲外にした Dict の key の検索と同じ分類にした。採らなかった案: B（非負の index では先頭
+  から `i` 文字目までだけ走査する実装に変え、実際に走査した byte 長を払う）は、マニフェストに反するとまでは言えないが、fuel が index の
+  値と文字の幅で変わって規則が A より複雑になり（原則 8）、両 engine の index の評価そのものを書き換えるので budget の課金とは別の
+  仕組み（評価器）に触れて §14.1 の「触る仕組みは 1 つまで」を超えうる。走査を減らす最適化は課金の規則と分けて、あとから計測つきで
+  入れられる（原則 9）。C（index の走査は本スライスで払わず、範囲外と未実装範囲の一覧に明記して別スライスへ送る）は、記録は残るが
+  入力に比例する走査を fuel に現さないまま版 `4` を固定し（原則 3）、`len(s)` は払い `s[i]` は払わない形になって #643-Q1 と食い違う。
+  D（小節を今のまま進める）は審査の疑い 2 つをそのまま残す。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
