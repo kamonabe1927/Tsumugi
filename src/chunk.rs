@@ -110,6 +110,73 @@ pub struct Chunk {
     /// 増えず、今も課金していない prototype の `params` より小さいので、chunk の heap の課金には含めない
     /// （§5.1 の表・`HEAP_ACCOUNTING_REVISION` は変えない）。verifier は prototype ごとに `arity` で検査する。
     pub(crate) same_name_params: Vec<(usize, usize)>,
+
+    /// 関数の本体の chunk で、tree が関数の値を作るときに定義の時点の捕捉の候補にする名前
+    /// （`ast::referenced_names(body)`）の列（vm-parity-binding-journal-heap。置き場所は判断役が選択（PR #631）
+    /// Q1=A・Q3=A、要素の形と課金は needs-design issue #633 の Q1=A）。要素は名前表
+    /// （[`Self::capture_name_table`]）の名前の番号の昇順で重複が無く、関数の本体でない chunk（トップレベル）
+    /// では空。要素ごとに、compiler がその定義の点で外側の関数（トップレベルの block を含む）の local に
+    /// 解決できるかの印と、外側の関数の本体の chunk の同じ列の中の同じ名前の添字（外側がトップレベルなら
+    /// 無し）を持つ固定長の値で、文字列を持たない。VM の `MakeClosure` は、journal を張っている間だけ、
+    /// 要素ごとにこの印・今の call frame の集合（親の添字の二分探索）・`globals` の登録を順に見て closure
+    /// ごとの捕捉の集合（[`crate::value::VmFnHeader`]）を作り、呼び出しの入口はその集合の名前の rollback
+    /// journal entry を課金する。要素の数は「名前の数 × 入れ子の深さ」になりうるので、1 要素 16 byte で
+    /// chunk の heap の課金（§5.1 の bytecode chunk の行）に入れ、上限つきの compile では side table と同じ
+    /// 単位で数えて止める。verifier は (V13) で名前の番号・昇順・親の添字を検査する。
+    pub(crate) capture_names: Vec<CaptureName>,
+
+    /// [`Self::capture_names`] の名前の番号が指す名前表（vm-parity-binding-journal-heap、issue #633 の Q1=A）。
+    /// 1 回の compile（子の compiler と共有）に 1 つで、列を持つ chunk だけが `Rc` で共有して持つ。名前表は
+    /// heap の課金に含めない（判断役が選択（PR #634）Q2=A。文字列は 1 回の compile の source に現れる名前
+    /// ごとに 1 つで合計は source の byte 長以下、寿命はその compile の chunk が 1 つでも残っている間）。
+    pub(crate) capture_name_table: Option<Rc<CaptureNameTable>>,
+}
+
+/// [`Chunk::capture_names`] の要素（vm-parity-binding-journal-heap、issue #633 の Q1=A）。固定長。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureName {
+    /// 名前表（[`Chunk::capture_name_table`]）の中の名前の番号。
+    pub(crate) name: u32,
+    /// 定義の点で、compiler が外側の関数（トップレベルの block を含む）の local に解決できる名前か。
+    pub(crate) outer_local: bool,
+    /// 外側の関数の本体の chunk の [`Chunk::capture_names`] の中の同じ名前の添字（外側がトップレベルなら
+    /// `None`）。
+    pub(crate) parent: Option<u32>,
+}
+
+/// 1 回の compile の名前表（vm-parity-binding-journal-heap、issue #633 の Q1=A）。compile の間は compiler が
+/// 名前を積み、compile が終わるときに 1 回だけ確定する（確定の前に chunk が実行されることは無い）。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CaptureNameTable {
+    names: std::cell::OnceCell<Box<[String]>>,
+}
+
+impl CaptureNameTable {
+    /// 名前の列で確定する。2 回目以降は何もしない。
+    pub(crate) fn freeze(&self, names: Vec<String>) {
+        let _ = self.names.set(names.into_boxed_slice());
+    }
+
+    /// 確定した表の長さ（確定の前は 0）。
+    pub(crate) fn len(&self) -> usize {
+        self.names.get().map_or(0, |names| names.len())
+    }
+
+    /// 番号の名前（確定の前と範囲の外は `None`）。
+    pub(crate) fn get(&self, id: u32) -> Option<&str> {
+        self.names
+            .get()
+            .and_then(|names| names.get(id as usize))
+            .map(String::as_str)
+    }
+}
+
+impl Chunk {
+    /// 定義の時点の捕捉の名前の列の `index` 番目の名前（名前表で引く。範囲の外は `None`）。
+    pub(crate) fn capture_name(&self, index: usize) -> Option<&str> {
+        let entry = self.capture_names.get(index)?;
+        self.capture_name_table.as_deref()?.get(entry.name)
+    }
 }
 
 /// 経路の条件の表の要素（audit-vm-slice-fuel-b2b）。固定長で、builtin 名は `jump_ip` の
@@ -348,6 +415,8 @@ impl Chunk {
             bulk_yield_calls: Vec::new(),
             route_conds: Vec::new(),
             same_name_params: Vec::new(),
+            capture_names: Vec::new(),
+            capture_name_table: None,
         }
     }
 

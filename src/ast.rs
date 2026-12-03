@@ -436,6 +436,21 @@ pub(crate) fn expr_child(expr: &Expr, index: usize) -> Option<&Expr> {
 /// ネストした関数・ラムダの本体も辿るので、内側のクロージャが必要とする名前は
 /// 外側の関数値が保持する。
 pub(crate) fn referenced_names(body: &[Stmt]) -> std::collections::HashSet<String> {
+    collect_referenced_names(body, true)
+}
+
+/// [`referenced_names`] のうち、入れ子の関数（`FnDef`・`Lambda`）の本体の中を辿らずに集めた名前
+/// （入れ子の定義の名前と引数は含む。vm-parity-binding-journal-heap、issue #633 の Q1=A）。ある本体の
+/// [`referenced_names`] は、これと直接の入れ子の本体の [`referenced_names`] の和である。compiler は
+/// 定義の時点の捕捉の名前の列を入れ子の内側から組み立てるのに使い、定義ごとに入れ子の本体を辿り直さない。
+pub(crate) fn direct_referenced_names(body: &[Stmt]) -> std::collections::HashSet<String> {
+    collect_referenced_names(body, false)
+}
+
+fn collect_referenced_names(
+    body: &[Stmt],
+    nested_bodies: bool,
+) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     let mut worklist: Vec<AstNode<'_>> = body.iter().map(AstNode::Stmt).collect();
 
@@ -484,7 +499,9 @@ pub(crate) fn referenced_names(body: &[Stmt]) -> std::collections::HashSet<Strin
                 } => {
                     names.insert(name.clone());
                     names.extend(params.iter().cloned());
-                    worklist.extend(body.iter().map(AstNode::Stmt));
+                    if nested_bodies {
+                        worklist.extend(body.iter().map(AstNode::Stmt));
+                    }
                 }
                 Stmt::TryCatch {
                     try_body,
@@ -520,7 +537,9 @@ pub(crate) fn referenced_names(body: &[Stmt]) -> std::collections::HashSet<Strin
                 }
                 Expr::Lambda { params, body } => {
                     names.extend(params.iter().cloned());
-                    worklist.extend(body.iter().map(AstNode::Stmt));
+                    if nested_bodies {
+                        worklist.extend(body.iter().map(AstNode::Stmt));
+                    }
                 }
                 Expr::Index { object, index } => {
                     worklist.push(AstNode::Expr(object));

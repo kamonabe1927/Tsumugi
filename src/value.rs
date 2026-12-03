@@ -25,6 +25,16 @@ pub type TrackedCell = Tracked<RefCell<Value>>;
 /// header だけをこのトークンで持つ（二重計上を避ける）。
 pub type FnHeader = Tracked<()>;
 
+/// VM の関数 instance header（vm-parity-binding-journal-heap、判断役が選択（PR #631）Q1=A）。
+///
+/// [`FnHeader`] と同じく生成時に課金して最後の参照 drop で release する課金の token で、data に closure ごとの
+/// 定義の時点の捕捉の名前の集合を持つ。集合は関数の本体の chunk の `capture_names` のうち捕捉した要素の
+/// 添字の昇順の列（重複なし。長さは捕捉した名前の数 k。issue #633 の Q2=A）で、`MakeClosure` が
+/// REPL・`ExecutionContext` の journal を張っている間だけ作る（張っていないときは空）。課金は §5.1 の VM
+/// function instance header（48 + 16×upvalue）に集合の 16×k を足した値。呼び出しの入口は集合の名前の
+/// rollback journal entry を課金し、call frame は `Rc` を共有して持つ（header の token の寿命は延ばさない）。
+pub type VmFnHeader = Tracked<Rc<[u32]>>;
+
 /// heap object 汎用の課金トークン（REV-015 PR-d）。
 ///
 /// [`FnHeader`] と同じ data を持たない（`()`）tracked allocation で、`Value` ツリーに
@@ -811,8 +821,9 @@ pub enum Value {
         upvalues: Vec<SharedValue>,
         /// VM function instance header（§5.1 vm_function = 48 + 16×upvalue）の heap 課金
         /// トークン（REV-015 PR-c）。生成時に課金し、最後の参照 drop で release する。
-        /// upvalue cell 実体は cell 側で別途課金するため header ぶんだけを持つ。
-        header: Rc<FnHeader>,
+        /// upvalue cell 実体は cell 側で別途課金するため header ぶんだけを持つ。data は定義の時点の
+        /// 捕捉の名前の集合（[`VmFnHeader`]。vm-parity-binding-journal-heap）。
+        header: Rc<VmFnHeader>,
         /// この closure が retain する code object subtree（自分の prototype `chunk` と、
         /// そこから transitive に辿れる子孫 prototype chunk）の §5.1 論理サイズ
         /// （`bytecode_chunk` 単位）を課金する共有トークン集合（A-1、REV-015 Slice 6）。
@@ -1059,12 +1070,22 @@ impl Value {
 
     /// VM function instance header（§5.1 vm_function = 48 + 16×upvalue）の heap 課金
     /// トークンを作る（REV-015 PR-c）。生成時に live heap へ課金し drop で release する。
+    /// `captured` は定義の時点の捕捉の名前の集合（[`VmFnHeader`]。vm-parity-binding-journal-heap）で、
+    /// 1 要素 16 byte を同じ token に足して課金する（issue #633 の Q2=A）。
     pub fn new_vm_fn_header(
         upvalue_count: u64,
+        captured: Rc<[u32]>,
         ledger: &crate::budget::HeapLedgerWeak,
         phase: ExecutionPhase,
-    ) -> Result<Rc<FnHeader>, ControlStop> {
-        Tracked::new_via_handle((), heap_size::vm_function(upvalue_count), ledger, phase)
+    ) -> Result<Rc<VmFnHeader>, ControlStop> {
+        let bytes = heap_size::vm_function(upvalue_count)
+            .saturating_add((captured.len() as u64).saturating_mul(heap_size::CAPTURE_NAME_ENTRY));
+        Tracked::new_via_handle(captured, bytes, ledger, phase)
+    }
+
+    /// heap 課金しない untracked な VM の関数 header を作る（台帳を持たない文脈用。捕捉の集合は空）。
+    pub fn vm_fn_header_untracked() -> Rc<VmFnHeader> {
+        Tracked::constant(Rc::from(Vec::new()))
     }
 
     /// heap 課金しない untracked な関数 header トークンを作る（台帳を持たない文脈用）。
@@ -2008,8 +2029,13 @@ mod tests {
     fn vm_fn_header_charges_and_releases_on_drop() {
         let budget = heap_ledger(1_000_000);
         // upvalue 3 個 → vm_function(3) = 48 + 16*3 = 96。
-        let header =
-            Value::new_vm_fn_header(3, &budget.heap_handle(), ExecutionPhase::Run).unwrap();
+        let header = Value::new_vm_fn_header(
+            3,
+            Rc::from(Vec::new()),
+            &budget.heap_handle(),
+            ExecutionPhase::Run,
+        )
+        .unwrap();
         assert_eq!(budget.live_heap_bytes(), heap_size::vm_function(3));
         drop(header);
         assert_eq!(budget.live_heap_bytes(), 0);
@@ -2098,7 +2124,7 @@ mod tests {
             params: vec![],
             chunk: Rc::new(crate::chunk::Chunk::new()),
             upvalues: Vec::new(),
-            header: Value::fn_header_untracked(),
+            header: Value::vm_fn_header_untracked(),
             retain_tokens: Vec::new(),
         }
     }

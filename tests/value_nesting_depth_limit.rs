@@ -454,4 +454,9 @@ const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
 // `while` の反復の continuation frame の時点（終わった時点の live より 8 多い）だったのが、cell の 256 が終わった
 // 時点の live に入って peak = live になった（+248 = 256 − 8。tree も peak = live）。map の callback の引数の 32 は
 // 呼び出しの間だけで、peak を超えない。tree との差（live・peak とも 624）は code artifact（§15.5）。
-const VM_EXPECTED: (u64, u64, u64) = (3996, 25828, 25828);
+// vm-parity-binding-journal-heap（`HEAP_ACCOUNTING_REVISION` 3、needs-design issue #633 の Q1=A）で、bytecode_chunk の
+// 課金に定義の時点の捕捉の名前の列の要素（1 つ 16）が入り、(3996, 25828, 25828) から (3996, 25844, 25844) に
+// 変わった。増分は `map(xs, fn(x) [x] end)` の lambda の本体の列の 1 要素（`x`）の 16 だけ（live・peak とも）。
+// journal を張らない実行なので closure ごとの捕捉の集合は空で、header の課金は変わらない。fuel と tree の値は
+// 変わらない。tree との差（live・peak とも 640）は code artifact（§15.5）。
+const VM_EXPECTED: (u64, u64, u64) = (3996, 25844, 25844);

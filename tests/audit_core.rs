@@ -142,8 +142,9 @@ fn with_sink_emits_started_then_terminal_in_order() {
             budget,
             ..
         } => {
-            // audit-vm-slice-fuel-a: heap の会計版は 2（決定記録 Q3=A（PR #576））。
-            assert_eq!(*heap_accounting_revision, 2);
+            // heap の会計版は 3（audit-vm-slice-fuel-a の決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap
+            // の issue #633 の Q1=A・Q2=A で 3）。
+            assert_eq!(*heap_accounting_revision, 3);
             assert_eq!(*fuel_accounting_revision, 3);
             assert_eq!(budget.fuel_accounting_revision, 3);
         }

@@ -108,6 +108,45 @@ pub struct Compiler {
     /// [`Self::compile_limited`]・[`Self::compile_repl_line_limited`] だけが張り、子の compiler
     /// （関数本体・lambda）と共有して 1 回の compile の全 chunk の合計で数える。
     side_table_budget: Option<std::rc::Rc<SideTableBudget>>,
+    /// 1 回の compile の名前表の組み立て（[`crate::chunk::Chunk::capture_name_table`]。
+    /// vm-parity-binding-journal-heap、issue #633 の Q1=A）。子の compiler と共有する。
+    capture_table: Rc<CaptureTableBuilder>,
+    /// `locals` の名前ごとの数（定義の時点の捕捉の名前の列の (a) の印を、要素ごとに 1 回の問い合わせで
+    /// 決める。local を積む・外すときに更新する。vm-parity-binding-journal-heap、issue #633 の Q1=A）。
+    local_name_counts: std::collections::HashMap<String, u32>,
+    /// この compiler が組み立てている関数の本体で、直接の子の関数の定義の時点の捕捉の名前の列の名前の番号を
+    /// 集めたもの（重複あり。この関数の列の組み立てに使う。トップレベルでは集めない）。
+    child_capture_ids: Vec<u32>,
+}
+
+/// 1 回の compile の名前表の組み立て（vm-parity-binding-journal-heap、issue #633 の Q1=A）。同じ名前は同じ
+/// 番号にし、compile が終わるときに [`crate::chunk::CaptureNameTable`] を確定する。
+#[derive(Debug, Default)]
+struct CaptureTableBuilder {
+    table: Rc<crate::chunk::CaptureNameTable>,
+    names: std::cell::RefCell<Vec<String>>,
+    ids: std::cell::RefCell<std::collections::HashMap<String, u32>>,
+}
+
+impl CaptureTableBuilder {
+    /// 名前の番号（無ければ表に足す）。
+    fn intern(&self, name: &str) -> u32 {
+        if let Some(&id) = self.ids.borrow().get(name) {
+            return id;
+        }
+        let mut names = self.names.borrow_mut();
+        let id = names.len() as u32;
+        names.push(name.to_string());
+        self.ids.borrow_mut().insert(name.to_string(), id);
+        id
+    }
+
+    /// 名前表を確定する（compile の成功の終わりに 1 回）。
+    fn freeze(&self) {
+        self.table
+            .freeze(std::mem::take(&mut *self.names.borrow_mut()));
+        self.ids.borrow_mut().clear();
+    }
 }
 
 /// compile の途中の side table の上限と、積んだ数（要素と飛び元の合計。audit-vm-slice-fuel-a）。
@@ -153,6 +192,9 @@ impl Compiler {
             frame_next_user: false,
             route_cond: None,
             side_table_budget: None,
+            capture_table: Rc::new(CaptureTableBuilder::default()),
+            local_name_counts: std::collections::HashMap::new(),
+            child_capture_ids: Vec::new(),
         }
     }
 
@@ -174,6 +216,9 @@ impl Compiler {
             frame_next_user: false,
             route_cond: None,
             side_table_budget: None,
+            capture_table: Rc::new(CaptureTableBuilder::default()),
+            local_name_counts: std::collections::HashMap::new(),
+            child_capture_ids: Vec::new(),
         }
     }
 
@@ -189,6 +234,71 @@ impl Compiler {
             };
             TsumugiError::internal(0, detail)
         })
+    }
+
+    /// 子の関数（`FnDef`・`Lambda`）の本体の [`crate::chunk::Chunk::capture_names`] を作る
+    /// （vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A、組み立て方は issue #633 の Q1=A）。
+    /// 名前は tree が関数の値を作るときに捕捉の候補にする `ast::referenced_names(body)` と同じ集合で、本体の
+    /// 直下の名前（入れ子の本体の中は含まない）と直接の子の列（`child_ids`。子の compile で組み立て済み）の
+    /// 和として内側から組み立て、入れ子の本体を辿り直さない。要素は名前表の番号の昇順で、要素ごとに、この
+    /// 定義の点（子の関数の名前を宣言する前）でこの compiler の local に解決できるかの印（`local_name_counts`
+    /// への 1 回の問い合わせ）を持たせる。直接の子（`fn_chunk` の prototype）の要素の親の添字は、この列が
+    /// 決まったここで埋める。要素は 1 つ積むたびに side table と同じ単位で数え、上限つきの compile では
+    /// 超えるなら積まずに止める。
+    fn finish_capture_names(
+        &mut self,
+        body: &[Stmt],
+        mut ids: Vec<u32>,
+        fn_chunk: &mut Chunk,
+    ) -> Result<(), TsumugiError> {
+        let table = Rc::clone(&self.capture_table);
+        for name in crate::ast::direct_referenced_names(body) {
+            ids.push(table.intern(&name));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut entries = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            self.charge_side_table_units(1)?;
+            let outer_local = table
+                .names
+                .borrow()
+                .get(id as usize)
+                .and_then(|name| self.local_name_counts.get(name))
+                .is_some_and(|count| *count > 0);
+            entries.push(crate::chunk::CaptureName {
+                name: id,
+                outer_local,
+                parent: None,
+            });
+        }
+        if !entries.is_empty() {
+            let index_of: std::collections::HashMap<u32, u32> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| (id, index as u32))
+                .collect();
+            for proto in &mut fn_chunk.prototypes {
+                if proto.chunk.capture_names.is_empty() {
+                    continue;
+                }
+                let Some(child) = Rc::get_mut(&mut proto.chunk) else {
+                    return Err(TsumugiError::internal(
+                        0,
+                        "子の関数の chunk を共有したまま捕捉の名前の列を組み立てました",
+                    ));
+                };
+                for entry in &mut child.capture_names {
+                    entry.parent = index_of.get(&entry.name).copied();
+                }
+            }
+            fn_chunk.capture_name_table = Some(Rc::clone(&table.table));
+        }
+        if self.enclosing_locals.is_some() {
+            self.child_capture_ids.extend_from_slice(&ids);
+        }
+        fn_chunk.capture_names = entries;
+        Ok(())
     }
 
     /// compiler の `Upvalue` 列を明示 capture 記述子へ変換し、プロトタイプ表へ登録する（REV-005）。
@@ -232,8 +342,16 @@ impl Compiler {
         if point.cond.is_none() {
             point.cond = self.route_cond;
         }
+        self.charge_side_table_units(point.units())?;
+        self.chunk.yield_points.push(point);
+        Ok(())
+    }
+
+    /// 上限つきの compile で、side table の単位を `units` 数える（yield 可能点・飛び元・定義の時点の捕捉の
+    /// 名前の列の要素）。合計が上限を超えるなら数えずに止める。上限の無い compile では何もしない。
+    fn charge_side_table_units(&self, units: u64) -> Result<(), TsumugiError> {
         if let Some(budget) = &self.side_table_budget {
-            let next = budget.used.get().saturating_add(point.units());
+            let next = budget.used.get().saturating_add(units);
             if next > budget.limit {
                 budget.exceeded.set(Some(next));
                 return Err(TsumugiError::internal_control(
@@ -243,7 +361,6 @@ impl Compiler {
             }
             budget.used.set(next);
         }
-        self.chunk.yield_points.push(point);
         Ok(())
     }
 
@@ -352,12 +469,14 @@ impl Compiler {
     /// `VerifiedChunk::from_trusted` で直接昇格する。VM へ渡る型は常に `VerifiedChunk`。
     pub fn compile(mut self, program: &Program) -> Result<VerifiedChunk, TsumugiError> {
         validate_program_depth(program)?;
+        self.capture_table = Rc::new(CaptureTableBuilder::default());
         for stmt in program {
             self.compile_stmt(stmt)?;
         }
         self.mark_yield_point(YieldPointKind::BlockEnd)?;
         self.chunk.emit(OpCode::Return, 0);
         self.chunk.max_locals = self.max_locals;
+        self.capture_table.freeze();
         Ok(VerifiedChunk::from_trusted(self.chunk))
     }
 
@@ -375,6 +494,7 @@ impl Compiler {
             let prev_chunk = std::mem::replace(&mut self.chunk, Chunk::new());
             // チャンク名を引き継ぐ
             self.chunk.name = prev_chunk.name;
+            self.capture_table = Rc::new(CaptureTableBuilder::default());
 
             for stmt in program {
                 self.compile_stmt(stmt)?;
@@ -382,6 +502,7 @@ impl Compiler {
             self.mark_yield_point(YieldPointKind::BlockEnd)?;
             self.chunk.emit(OpCode::Return, 0);
             self.chunk.max_locals = self.max_locals;
+            self.capture_table.freeze();
 
             // 今回のチャンクを取り出して返す（次回用に空チャンクをセット）。
             // compiler 出力は不変条件を満たすため verify を再走せず昇格する。
@@ -403,7 +524,9 @@ impl Compiler {
     /// 同じ数へ compiler の top-level locals を揃える。`exit` の後の `let` は次の入力で未定義の
     /// 名前になる（tree と同じ）。
     pub(crate) fn truncate_repl_top_level_locals(&mut self, count: usize) {
-        self.locals.truncate(count);
+        while self.locals.len() > count {
+            self.pop_local();
+        }
     }
 
     /// 文をコンパイル
@@ -1610,7 +1733,7 @@ impl Compiler {
             if local.depth <= self.scope_depth {
                 break;
             }
-            self.locals.pop();
+            self.pop_local();
             pop_count += 1;
         }
         if pop_count > 0 {
@@ -1635,6 +1758,7 @@ impl Compiler {
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
         fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = name.to_string();
+        fn_compiler.capture_table = Rc::clone(&self.capture_table);
 
         // 再帰呼び出し用に関数自身の名前を slot 0 として登録
         fn_compiler.add_local(name.to_string());
@@ -1657,6 +1781,7 @@ impl Compiler {
 
         let mut fn_chunk = fn_compiler.chunk;
         fn_chunk.max_locals = fn_compiler.max_locals;
+        self.finish_capture_names(body, fn_compiler.child_capture_ids, &mut fn_chunk)?;
         let mut upvalues = fn_compiler.upvalues;
 
         // 子の is_local=false upvalue を解決（親が中間キャプチャを行う）
@@ -1694,6 +1819,7 @@ impl Compiler {
         let mut fn_compiler = Compiler::new_enclosed(self.locals.clone(), ancestor_vars);
         fn_compiler.side_table_budget = self.side_table_budget.clone();
         fn_compiler.chunk.name = "<lambda>".to_string();
+        fn_compiler.capture_table = Rc::clone(&self.capture_table);
 
         // ラムダ自身は物理slot 0を使うが、sourceから参照できない内部名にする。
         fn_compiler.add_local("<lambda>".to_string());
@@ -1713,6 +1839,7 @@ impl Compiler {
 
         let mut fn_chunk = fn_compiler.chunk;
         fn_chunk.max_locals = fn_compiler.max_locals;
+        self.finish_capture_names(body, fn_compiler.child_capture_ids, &mut fn_chunk)?;
         let mut upvalues = fn_compiler.upvalues;
 
         // 子の is_local=false upvalue を解決（親が中間キャプチャを行う）
@@ -1783,8 +1910,21 @@ impl Compiler {
         self.heap_frame_starts.pop();
     }
 
+    /// 最も内側の local を外し、`local_name_counts` を更新する。
+    fn pop_local(&mut self) {
+        if let Some(local) = self.locals.pop()
+            && let Some(count) = self.local_name_counts.get_mut(&local.name)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.local_name_counts.remove(&local.name);
+            }
+        }
+    }
+
     fn add_local(&mut self, name: String) {
         self.max_locals = self.max_locals.max(self.locals.len() + 1);
+        *self.local_name_counts.entry(name.clone()).or_insert(0) += 1;
         self.locals.push(Local {
             name,
             depth: self.scope_depth,
@@ -2297,5 +2437,172 @@ mod same_name_params_tests {
             pairs("let h = fn(a, a, a)\n  return a\nend\n"),
             vec![("<lambda>".to_string(), vec![(2, 1), (3, 2)])]
         );
+    }
+}
+
+#[cfg(test)]
+mod capture_names_tests {
+    //! BJH-AT-05（vm-parity-binding-journal-heap）: compiler が関数の本体の `Chunk` に作る定義の時点の捕捉の名前の
+    //! 列（`capture_names`。判断役が選択（PR #631）Q1=A・Q3=A、issue #633 の Q1=A）が、名前表で引いた名前の集合
+    //! として `ast::referenced_names` と同じで、名前の番号の昇順に重複なく並び、外側の local の印は定義の点で
+    //! 外側の関数（トップレベルの block を含む）の local に解決できる名前にだけ立ち、入れ子の関数の要素の親の
+    //! 添字は親の列の同じ名前の番号の要素を指し、トップレベルで定義した関数では添字を持たない。
+
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn compile(source: &str) -> (Chunk, crate::ast::Program) {
+        let program = Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("parse に失敗");
+        let chunk = Compiler::new()
+            .compile(&program)
+            .expect("compile に失敗")
+            .into_inner();
+        (chunk, program)
+    }
+
+    /// 列を (名前, 外側の local の印, 親の添字) にして返し、名前の番号の昇順で重複が無いことを確かめる。
+    fn entries(chunk: &Chunk) -> Vec<(String, bool, Option<usize>)> {
+        let ids: Vec<u32> = chunk.capture_names.iter().map(|e| e.name).collect();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "昇順で重複なし: {ids:?}"
+        );
+        (0..chunk.capture_names.len())
+            .map(|i| {
+                let e = chunk.capture_names[i];
+                (
+                    chunk.capture_name(i).expect("名前表").to_string(),
+                    e.outer_local,
+                    e.parent.map(|p| p as usize),
+                )
+            })
+            .collect()
+    }
+
+    fn names(chunk: &Chunk) -> std::collections::BTreeSet<String> {
+        entries(chunk).into_iter().map(|(n, _, _)| n).collect()
+    }
+
+    fn entry(
+        name: &str,
+        outer_local: bool,
+        parent: Option<usize>,
+    ) -> (String, bool, Option<usize>) {
+        (name.to_string(), outer_local, parent)
+    }
+
+    fn by_name(mut list: Vec<(String, bool, Option<usize>)>) -> Vec<(String, bool, Option<usize>)> {
+        list.sort();
+        list
+    }
+
+    #[test]
+    fn bjh_at_05_capture_names_from_compiler() {
+        // トップレベルで定義した関数: 定義の前に宣言した `x` だけが外側の local、後の `y` と自分の名前（定義の
+        // 時点ではまだ無い）と自分の引数・本体の中の名前は印なし。親の添字は無い。トップレベルの chunk の列は空。
+        let (chunk, program) =
+            compile("let x = 1\nfn f(p)\n  let q = p\n  return q + x + y + f(0)\nend\nlet y = 2\n");
+        assert!(chunk.capture_names.is_empty());
+        let f = &chunk.prototypes[0].chunk;
+        let crate::ast::Stmt::FnDef { body, .. } = &program[1] else {
+            panic!("fn の定義");
+        };
+        let expected: std::collections::BTreeSet<String> =
+            crate::ast::referenced_names(body).into_iter().collect();
+        assert_eq!(names(f), expected);
+        assert_eq!(
+            by_name(entries(f)),
+            vec![
+                entry("f", false, None),
+                entry("p", false, None),
+                entry("q", false, None),
+                entry("x", true, None),
+                entry("y", false, None),
+            ]
+        );
+        // 再定義: 前の `g` が外側の local にある。
+        let (chunk, _) = compile("fn g()\n  return g\nend\nfn g()\n  return g\nend\n");
+        assert_eq!(
+            entries(&chunk.prototypes[0].chunk),
+            vec![entry("g", false, None)]
+        );
+        assert_eq!(
+            entries(&chunk.prototypes[1].chunk),
+            vec![entry("g", true, None)]
+        );
+        // 入れ子: 子の要素は外側の関数の self-binding・引数・本体の直下・block の中の `let` に印が立ち（block を
+        // 閉じた後の名前と、子の定義の後に宣言する名前は立たない）、親の列の同じ名前の番号の要素を指す添字を
+        // 持つ。外側の列は `ast::referenced_names` と同じ集合（入れ子の本体の名前を含む）。
+        let (chunk, program) = compile(
+            "let k = 1\nfn outer(a)\n  let b = a\n  if true\n    let c = b\n  end\n  let g = fn(z)\n    return a + b + c + k + z + outer + later\n  end\n  let later = 1\n  return g\nend\n",
+        );
+        let outer = &chunk.prototypes[0].chunk;
+        let crate::ast::Stmt::FnDef { body, .. } = &program[1] else {
+            panic!("fn の定義");
+        };
+        let expected: std::collections::BTreeSet<String> =
+            crate::ast::referenced_names(body).into_iter().collect();
+        assert_eq!(names(outer), expected);
+        let outer_entries = entries(outer);
+        let outer_names: Vec<&str> = outer_entries.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(
+            by_name(outer_entries.clone())
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "g", "k", "later", "outer", "z"]
+        );
+        assert!(outer_entries.iter().all(|(_, _, parent)| parent.is_none()));
+        assert!(outer_entries.iter().any(|(n, local, _)| n == "k" && *local));
+        let lambda = &outer.prototypes[0].chunk;
+        let index_in_outer = |name: &str| outer_names.iter().position(|n| *n == name);
+        let expected: Vec<(String, bool, Option<usize>)> =
+            ["a", "b", "c", "k", "later", "outer", "z"]
+                .iter()
+                .map(|name| {
+                    let outer_local = matches!(*name, "a" | "b" | "outer");
+                    entry(name, outer_local, index_in_outer(name))
+                })
+                .collect();
+        assert_eq!(by_name(entries(lambda)), expected);
+        // 親の添字は親の列の同じ名前の番号の要素を指し、列の順に増える。
+        let parents: Vec<usize> = lambda
+            .capture_names
+            .iter()
+            .map(|e| e.parent.expect("親の添字") as usize)
+            .collect();
+        assert!(parents.windows(2).all(|w| w[0] < w[1]));
+        for e in &lambda.capture_names {
+            assert_eq!(outer.capture_names[e.parent.unwrap() as usize].name, e.name);
+        }
+        // 3 段の入れ子: 各段の列は `ast::referenced_names` と同じ集合で、外側ほど内側の名前を含む。
+        let (chunk, program) = compile(
+            "fn f0(a)\n  fn f1(b)\n    fn f2(c)\n      return a + b + c + d\n    end\n    return f2\n  end\n  return f1\nend\n",
+        );
+        let f0 = &chunk.prototypes[0].chunk;
+        let f1 = &f0.prototypes[0].chunk;
+        let f2 = &f1.prototypes[0].chunk;
+        let crate::ast::Stmt::FnDef { body, .. } = &program[0] else {
+            panic!("fn の定義");
+        };
+        let expected: std::collections::BTreeSet<String> =
+            crate::ast::referenced_names(body).into_iter().collect();
+        assert_eq!(names(f0), expected);
+        assert!(names(f2).is_subset(&names(f1)) && names(f1).is_subset(&names(f0)));
+        for (parent, child) in [(f0, f1), (f1, f2)] {
+            for e in &child.capture_names {
+                assert_eq!(
+                    parent.capture_names[e.parent.unwrap() as usize].name,
+                    e.name
+                );
+            }
+        }
+        // 本体が名前を参照しない関数の列は空で、名前表を持たない。
+        let (chunk, _) = compile("fn e()\n  return 1\nend\n");
+        assert!(chunk.prototypes[0].chunk.capture_names.is_empty());
+        assert!(chunk.prototypes[0].chunk.capture_name_table.is_none());
     }
 }

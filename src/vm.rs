@@ -37,6 +37,11 @@ struct CallFrame {
     /// ローカル変数のうちキャプチャされたもののセル
     /// locals_cells[slot] が Some のとき、その変数はヒープ上のセルで管理される
     locals_cells: Vec<Option<SharedValue>>,
+    /// 呼ばれた関数の値の定義の時点の捕捉の名前の集合（[`crate::value::VmFnHeader`] の data を `Rc` で共有。
+    /// vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A）。本体の chunk の列の添字の昇順の列で、
+    /// この frame の中の `MakeClosure` が子の列の要素の親の添字を二分探索する（tree では呼び出しの scope に
+    /// `set_shared` されて見える名前）。トップレベルの root frame と journal を張っていない実行では空。
+    captured: Rc<[u32]>,
 }
 
 /// 例外ハンドラ: try/catch のスタック状態を保持
@@ -452,6 +457,7 @@ impl Vm {
             base: 0,
             upvalues: Vec::new(),
             locals_cells: Vec::new(),
+            captured: Rc::from(Vec::new()),
         };
         Vm {
             frames: vec![frame],
@@ -754,11 +760,12 @@ impl Vm {
         chunk: &Rc<Chunk>,
         tokens: &mut Vec<Rc<crate::value::HeapToken>>,
     ) -> Result<(), TsumugiError> {
-        let bytes = crate::budget::heap_size::bytecode_chunk(
+        let bytes = crate::budget::heap_size::bytecode_chunk_with_capture_names(
             chunk.code.len() as u64,
             chunk.constants.len() as u64,
             chunk.yield_points.len() as u64,
             chunk.yield_jump_source_count() as u64,
+            chunk.capture_names.len() as u64,
         );
         let token =
             Value::new_heap_token(bytes, &self.budget.heap_handle(), ExecutionPhase::Compile)
@@ -1187,6 +1194,7 @@ impl Vm {
             base: 0,
             upvalues: Vec::new(),
             locals_cells,
+            captured: Rc::from(Vec::new()),
         };
         if self.frames.is_empty() {
             self.frames.push(frame);
@@ -1995,12 +2003,12 @@ impl Vm {
         &mut self,
         frame: CallFrame,
         name: &str,
-        arity: usize,
+        params: &[String],
         line: usize,
     ) -> Result<(), TsumugiError> {
         self.watchdog_tick(line)?;
         self.frames.push(frame);
-        self.charge_call_bindings(name, arity, line)
+        self.charge_call_bindings(name, params, line)
     }
 
     /// これまでの instruction watchdog の tick 数（テスト・診断用。fuel とは別の内部カウンタ）。
@@ -2150,20 +2158,27 @@ impl Vm {
     }
 
     /// 関数の呼び出しの入口で、積んだ call frame の呼び出しの単位の frame を開き、tree の
-    /// `bind_user_call` と同じ順に self-binding（名前付きの関数だけ）と引数の cell の 32 を課金する
-    /// （vm-parity-binding-slot-heap）。同じ名前の前の binding（self-binding と同じ名前の引数、重複した
-    /// 引数の名前）は、tree の `Env::set` と同じく新しい 32 の後に戻す。前の binding は compiler が決めた
-    /// 積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の昇順。置き場所は
-    /// 判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
+    /// `bind_user_call` と同じ順に、(1) 定義の時点の捕捉の名前の rollback journal entry だけ、(2) self-binding
+    /// （名前付きの関数だけ）、(3) 引数の、それぞれ cell の 32 を先に、REPL・`ExecutionContext` の journal を
+    /// 張っている間は鍵 `(呼び出しの scope の番号, 名前)` が未記録なら entry（48）を後に課金する
+    /// （vm-parity-binding-slot-heap・vm-parity-binding-journal-heap）。同じ名前の前の binding（self-binding と
+    /// 同じ名前の引数、重複した引数の名前）は、tree の `Env::set` と同じく新しい課金の後に戻す。前の binding は
+    /// compiler が決めた積んだ call frame の本体の chunk の [`crate::chunk::Chunk::same_name_params`]（slot の
+    /// 昇順。置き場所は判断役が選択（issue #628）Q1=A）を先頭から 1 つずつ進めて引き、
     /// 実行時に名前の文字列を比べず探索もしない（引数 1 つあたりの処理は定数。issue #618 の疑い 2、
-    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。超過のときは、それまでに課金した
-    /// 分を戻し、積んだ call frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。
+    /// 判断役が選択（PR #620）の Q1=A、kamonabe の回答（要確認 6: A））。(1) の名前は、積んだ call frame の
+    /// 捕捉の集合（[`CallFrame::captured`]）の印の立った添字で本体の chunk の
+    /// [`crate::chunk::Chunk::capture_names`] を引く（名前を比べない。鍵の問い合わせは名前 1 つあたり hash の
+    /// 集合への 1 回。判断役が選択（PR #631）Q2=A）。超過のときは、それまでに課金した 32 を戻し、積んだ call
+    /// frame を外して呼び出しの line で失敗する（tree は呼び出しを始めずに失敗する）。それまでに課金した entry
+    /// と記録した鍵は submission の終わりまで残す（tree の journal と同じ）。
     fn charge_call_bindings(
         &mut self,
         name: &str,
-        arity: usize,
+        params: &[String],
         line: usize,
     ) -> Result<(), TsumugiError> {
+        let arity = params.len();
         self.heap_scopes.push(HeapScope {
             call_depth: self.frames.len(),
             frame_bytes: 0,
@@ -2172,10 +2187,29 @@ impl Vm {
         });
         self.heap_call_units += 1;
         let base = self.frames.last().map_or(0, |frame| frame.base);
-        // 本体の chunk の参照を 1 つ増やすだけ（O(1)）。列の要素は写さない。
+        // 本体の chunk と捕捉の集合の参照を 1 つずつ増やすだけ（O(1)）。列の要素は写さない。
         let body = self.frames.last().map(|frame| Rc::clone(&frame.chunk));
+        let captured = self.frames.last().map(|frame| Rc::clone(&frame.captured));
         let same_name_params: &[(usize, usize)] =
             body.as_deref().map_or(&[], |chunk| &chunk.same_name_params);
+        // tree の呼び出しの scope の番号（積んだ call frame と呼び出しの単位の frame を開いた後）。
+        let scope_index =
+            self.frames.len().saturating_sub(1) + self.heap_scopes.len() - self.heap_call_units;
+        let journaling = self.repl_stack_checkpoint.is_some();
+        // (1) 定義の時点の捕捉の名前（tree の `set_shared`）。cell は作らず entry だけ。
+        if journaling && let (Some(body), Some(captured)) = (body.as_deref(), captured.as_deref()) {
+            for &index in captured {
+                let Some(captured_name) = body.capture_name(index as usize) else {
+                    let error =
+                        internal_error(line, "捕捉の名前の集合が本体の名前の列と揃いません");
+                    self.abort_call_bindings();
+                    return Err(error);
+                };
+                if let Err(stop) = self.charge_scope_entry(scope_index, captured_name) {
+                    return Err(self.fail_call_bindings(stop, line));
+                }
+            }
+        }
         // binding の並び: 名前付きの関数は self-binding（slot 0）と引数（slot 1 から）、lambda は引数だけ
         // （lambda の slot 0 は値の slot で、tree は binding を作らない）。
         let first = usize::from(name == "<lambda>");
@@ -2185,16 +2219,24 @@ impl Vm {
                 .budget
                 .charge_heap(crate::budget::heap_size::CAPTURED_CELL, ExecutionPhase::Run)
             {
-                let error = Self::control_stop_to_error(
-                    &self.budget,
-                    &self.last_budget_resource,
-                    stop,
-                    line,
-                );
-                let keep = self.heap_scopes.len() - 1;
-                self.release_heap_scopes_to(keep);
-                self.frames.pop();
-                return Err(error);
+                return Err(self.fail_call_bindings(stop, line));
+            }
+            if journaling {
+                let binding_name = if slot == 0 {
+                    Some(name)
+                } else {
+                    params.get(slot - 1).map(String::as_str)
+                };
+                let charged = match binding_name {
+                    Some(binding_name) => self.charge_scope_entry(scope_index, binding_name),
+                    None => Ok(()),
+                };
+                if let Err(stop) = charged {
+                    // tree の `Env::set` は作った cell を捨てる（32 が戻る）。
+                    self.budget
+                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+                    return Err(self.fail_call_bindings(stop, line));
+                }
             }
             let at = base.saturating_add(slot);
             self.mark_binding_charged(at);
@@ -2209,6 +2251,46 @@ impl Vm {
                 self.budget
                     .release_heap(crate::budget::heap_size::CAPTURED_CELL);
             }
+        }
+        Ok(())
+    }
+
+    /// 呼び出しの入口の課金を途中でやめる: 呼び出しの単位の frame の 32 を戻し、積んだ call frame を外す。
+    fn abort_call_bindings(&mut self) {
+        let keep = self.heap_scopes.len().saturating_sub(1);
+        self.release_heap_scopes_to(keep);
+        self.frames.pop();
+    }
+
+    /// 呼び出しの入口の課金の超過: [`Self::abort_call_bindings`] の後に、呼び出しの line の error を返す。
+    fn fail_call_bindings(&mut self, stop: ControlStop, line: usize) -> TsumugiError {
+        let error =
+            Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line);
+        self.abort_call_bindings();
+        error
+    }
+
+    /// REPL・`ExecutionContext` の journal を張っている間、鍵 `(tree の scope の番号, 名前)` がその submission で
+    /// まだ記録されていなければ rollback journal entry（§5.1 の 48）を課金して鍵を記録する（tree の
+    /// `Env::journal_scope_entry` と同じ。issue #599 の Q1=A、vm-parity-binding-journal-heap）。課金した entry は
+    /// [`ReplStackCheckpoint::entry_tokens`] に積み、commit・rollback でほかの entry と一緒に戻す。超過のときは
+    /// 鍵を記録せずに返す。journal を張っていなければ何もしない（鍵の問い合わせもしない）。
+    fn charge_scope_entry(&mut self, scope_index: usize, name: &str) -> Result<(), ControlStop> {
+        let Some(checkpoint) = self.repl_stack_checkpoint.as_ref() else {
+            return Ok(());
+        };
+        let key = (scope_index, name.to_string());
+        if checkpoint.scope_entry_keys.contains(&key) {
+            return Ok(());
+        }
+        let token = Value::new_heap_token(
+            crate::budget::heap_size::rollback_journal_entry(0),
+            &self.budget.heap_handle(),
+            ExecutionPhase::Run,
+        )?;
+        if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
+            checkpoint.scope_entry_keys.insert(key);
+            checkpoint.entry_tokens.push(token);
         }
         Ok(())
     }
@@ -2241,43 +2323,17 @@ impl Vm {
         // （呼び出しの単位の frame は call frame で数えているので除く）。
         let scope_index =
             self.frames.len().saturating_sub(1) + self.heap_scopes.len() - self.heap_call_units;
-        // 関数の本体の直下の binding の rollback journal entry は vm-parity-binding-journal-heap の範囲
-        // （vm-parity-binding-slot-heap の決定記録 Q1=A）で、ここでは課金しない。
-        let body_direct = self.heap_scopes.last().is_some_and(|scope| scope.call_unit);
-        let key_unseen = !body_direct
-            && self
-                .repl_stack_checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| {
-                    !checkpoint
-                        .scope_entry_keys
-                        .contains(&(scope_index, name.to_string()))
-                });
-        if key_unseen {
-            match Value::new_heap_token(
-                crate::budget::heap_size::rollback_journal_entry(0),
-                &self.budget.heap_handle(),
-                ExecutionPhase::Run,
-            ) {
-                Ok(token) => {
-                    if let Some(checkpoint) = self.repl_stack_checkpoint.as_mut() {
-                        checkpoint
-                            .scope_entry_keys
-                            .insert((scope_index, name.to_string()));
-                        checkpoint.entry_tokens.push(token);
-                    }
-                }
-                Err(stop) => {
-                    self.budget
-                        .release_heap(crate::budget::heap_size::CAPTURED_CELL);
-                    return Err(Self::control_stop_to_error(
-                        &self.budget,
-                        &self.last_budget_resource,
-                        stop,
-                        line,
-                    ));
-                }
-            }
+        // 関数の本体の直下の binding も同じ鍵の式で entry を課金する（本体の直下の除外は
+        // vm-parity-binding-journal-heap で外した。tree は呼び出しの scope の番号の鍵で課金する）。
+        if let Err(stop) = self.charge_scope_entry(scope_index, name) {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            return Err(Self::control_stop_to_error(
+                &self.budget,
+                &self.last_budget_resource,
+                stop,
+                line,
+            ));
         }
         // 同じ frame の中の同じ名前の再宣言（`let`・block の中の `fn`）: tree の `Env::set` は新しい cell を
         // 課金した後に、同じ scope の古い cell を `insert` で置き換え、捕捉されていなければ古い 32 をその場で
@@ -2298,6 +2354,40 @@ impl Vm {
                 .release_heap(crate::budget::heap_size::CAPTURED_CELL);
         }
         Ok(())
+    }
+
+    /// `MakeClosure` で、作る closure の定義の時点の捕捉の名前の集合を選ぶ（vm-parity-binding-journal-heap、
+    /// 判断役が選択（PR #631）Q1=A・Q3=A、issue #633 の Q2=A、PR #634 の Q1=A）。tree の
+    /// `capture_referenced(referenced_names(body))` が、定義の時点で `visible_scopes` に cell のある名前を捕捉
+    /// するのと同じ集合を、本体の chunk の [`crate::chunk::Chunk::capture_names`] の要素ごとに (a) compiler の
+    /// 印（外側の関数の local に解決できる）、(b) 今の call frame の集合（[`CallFrame::captured`]。添字の昇順で
+    /// 重複が無い）に親の添字があるかの二分探索、(c) `globals` の登録の順に見て、捕捉した要素の添字の昇順の
+    /// 列として作る。名前どうしを比べない: (b) は整数の比較で要素 1 つあたり高々 ⌈log2(k+1)⌉ 回（k は今の
+    /// 集合の長さで、header に 16 × k で課金されるので `max_live_heap_bytes` ÷ 16 以下）、(c) は `globals` の
+    /// hash の表への問い合わせ 1 回。journal を張っていないときは空の集合を返す（呼び出しの入口でも課金
+    /// しない）。名前表の範囲の外は内部エラーにする（panic しない）。
+    fn select_captured_names(&self, chunk: &Chunk, line: usize) -> Result<Rc<[u32]>, TsumugiError> {
+        if self.repl_stack_checkpoint.is_none() || chunk.capture_names.is_empty() {
+            return Ok(Rc::from(Vec::new()));
+        }
+        let outer = &self.frame(line)?.captured;
+        let mut taken = Vec::new();
+        for (index, entry) in chunk.capture_names.iter().enumerate() {
+            let by_outer = entry
+                .parent
+                .is_some_and(|parent| outer.binary_search(&parent).is_ok());
+            let captured = entry.outer_local
+                || by_outer
+                || self.globals.contains_key(
+                    chunk.capture_name(index).ok_or_else(|| {
+                        internal_error(line, "捕捉の名前の番号が名前表の範囲外です")
+                    })?,
+                );
+            if captured {
+                taken.push(index as u32);
+            }
+        }
+        Ok(Rc::from(taken))
     }
 
     /// 今の call frame の `slot` の binding の課金を取り除いて戻す（cell へ昇格するとき。cell が同じ
@@ -2725,6 +2815,19 @@ impl Vm {
             .map_err(|stop| {
                 Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
             })?;
+        // journal を張っている間は、鍵 `(0, 名前)` が未記録なら rollback journal entry（48）を後に課金する
+        // （vm-parity-binding-journal-heap）。超過なら先に課金した 32 を戻し、鍵を記録せずに失敗する（tree の
+        // `Env::set` は作った cell を捨てる）。
+        if let Err(stop) = self.charge_scope_entry(0, &name) {
+            self.budget
+                .release_heap(crate::budget::heap_size::CAPTURED_CELL);
+            return Err(Self::control_stop_to_error(
+                &self.budget,
+                &self.last_budget_resource,
+                stop,
+                line,
+            ));
+        }
         self.mark_binding_charged(stack_index);
         if let Some(previous) = self.globals.insert(name, slot)
             && previous != slot
@@ -3052,6 +3155,8 @@ impl Vm {
                     upvalue_cells.push(cell);
                 }
 
+                // 定義の時点の捕捉の名前の集合（vm-parity-binding-journal-heap）。
+                let captured = self.select_captured_names(&prototype.chunk, line)?;
                 // 関数式の評価ごとに一意な FunctionId を発番する（AUD-048）。
                 let id = self.allocate_function_id(line)?;
                 // VM function instance header（§5.1 vm_function = 48 + 16×upvalue）を
@@ -3059,6 +3164,7 @@ impl Vm {
                 // ensure_local_cell / upvalue_cell 側で課金済みなので header ぶんだけ。
                 let header = crate::value::Value::new_vm_fn_header(
                     upvalue_cells.len() as u64,
+                    captured,
                     &self.budget.heap_handle(),
                     ExecutionPhase::Run,
                 )
@@ -3125,8 +3231,10 @@ impl Vm {
                 if let Value::VmFn {
                     name,
                     arity,
+                    params,
                     chunk,
                     upvalues,
+                    header,
                     ..
                 } = fn_value
                 {
@@ -3143,9 +3251,10 @@ impl Vm {
                             base,
                             upvalues,
                             locals_cells: Vec::new(),
+                            captured: Rc::clone(&**header),
                         },
                         &name,
-                        arity,
+                        &params,
                         line,
                     )?;
                 } else {
@@ -4155,8 +4264,10 @@ impl Vm {
         if let Value::VmFn {
             name,
             arity,
+            params,
             chunk,
             upvalues,
+            header,
             ..
         } = func
         {
@@ -4176,9 +4287,10 @@ impl Vm {
                     base,
                     upvalues,
                     locals_cells: Vec::new(),
+                    captured: Rc::clone(&**header),
                 },
                 &name,
-                arity,
+                &params,
                 line,
             )
         } else {
@@ -4403,7 +4515,7 @@ mod tests {
             params: Vec::new(),
             chunk: Rc::new(recursive),
             upvalues: Vec::new(),
-            header: Value::fn_header_untracked(),
+            header: Value::vm_fn_header_untracked(),
             retain_tokens: Vec::new(),
         };
         let mut main = Chunk::new();
@@ -5761,11 +5873,12 @@ mod avsf_side_table_tests {
 
     /// chunk 木の課金値を Q1 の式で数える（root と全 prototype）。
     fn expected_chunk_bytes(chunk: &Chunk) -> u64 {
-        let own = crate::budget::heap_size::bytecode_chunk(
+        let own = crate::budget::heap_size::bytecode_chunk_with_capture_names(
             chunk.code.len() as u64,
             chunk.constants.len() as u64,
             chunk.yield_points.len() as u64,
             chunk.yield_jump_source_count() as u64,
+            chunk.capture_names.len() as u64,
         );
         own + chunk
             .prototypes
@@ -6118,11 +6231,12 @@ mod vsb2b_route_cond_tests {
         chunks(chunk)
             .into_iter()
             .map(|c| {
-                crate::budget::heap_size::bytecode_chunk(
+                crate::budget::heap_size::bytecode_chunk_with_capture_names(
                     c.code.len() as u64,
                     c.constants.len() as u64,
                     c.yield_points.len() as u64,
                     c.yield_jump_source_count() as u64,
+                    c.capture_names.len() as u64,
                 )
             })
             .sum()
@@ -6276,7 +6390,17 @@ mod vsb2b_route_cond_tests {
                 assert_eq!(removed.join(" "), before, "{source}");
                 assert_eq!(removed.len() + 1, target.yield_points.len(), "{source}");
             }
-            assert_eq!(charged_bytes(chunk), after_bytes, "{source}");
+            // 導入前・導入後の課金値は版 2 の式で測ったもの。版 3（vm-parity-binding-journal-heap）で足した定義の
+            // 時点の捕捉の名前の列の要素の項（1 つ 16）は、この比べ方の対象の外なので差し引く。
+            let capture_bytes: u64 = chunks(chunk.chunk())
+                .iter()
+                .map(|c| 16 * c.capture_names.len() as u64)
+                .sum();
+            assert_eq!(
+                charged_bytes(chunk) - capture_bytes,
+                after_bytes,
+                "{source}"
+            );
             assert_eq!(
                 after_bytes - before_bytes,
                 if changed { 16 } else { 0 },
@@ -6596,6 +6720,11 @@ mod heap_scope_charge_cost_tests {
     /// `f`・`r`・`s` の +96、peak は `f`・`r` と `f(2)` の self-binding `f`・引数 `n` の +128、
     /// 2 回の呼び出しの self-binding と引数の戻しで charge_count +4・released_delta +128。
     /// 和は fuel の上限ごとの途中の実行の同じ課金の和（更新前は 和 `[100560, 116584, 338, 26112]` など）。
+    ///
+    /// vm-parity-binding-journal-heap（`HEAP_ACCOUNTING_REVISION` 3）で、bytecode chunk の課金に定義の時点の
+    /// 捕捉の名前の列の要素（1 つ 16）が入ったので、`return` の `f` の本体の列（`a`・`b`・`n` の 3 要素）の
+    /// 48 だけ live・peak が増えた（和は 55 回の途中の実行それぞれの +48 で +2640。更新前は 和
+    /// `[99864, 111344, 320, 16640]`、最後まで流した値 `[1920, 2208, 12, 640, 55]`）。
     const EXPECTED: &[(&str, [u64; 4], [u64; 5])] = &[
         (
             "enter_exit",
@@ -6619,8 +6748,8 @@ mod heap_scope_charge_cost_tests {
         ),
         (
             "return",
-            [99864, 111344, 320, 16640],
-            [1920, 2208, 12, 640, 55],
+            [102504, 113984, 320, 16640],
+            [1968, 2256, 12, 640, 55],
         ),
         (
             "empty_while",
@@ -6836,5 +6965,182 @@ mod binding_slot_heap_repl_stop_tests {
                 }
             }
         }
+    }
+}
+
+/// vm-parity-binding-journal-heap: 定義の時点の捕捉の名前の列と closure ごとの集合（BJH-AT-05 の `MakeClosure`
+/// の集合の形、BJH-AT-06 (1)・(2) の量の上限。needs-design issue #633 の Q1=A・Q2=A・Q3=A）。
+#[cfg(test)]
+mod binding_journal_capture_tests {
+    use super::*;
+    use crate::compiler::{Compiler, LimitedCompileError};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn parse(source: &str) -> crate::ast::Program {
+        Parser::new(Lexer::new(source).tokenize())
+            .parse()
+            .expect("パースに失敗")
+    }
+
+    fn chunks(chunk: &Chunk) -> Vec<&Chunk> {
+        let mut out = vec![chunk];
+        let mut i = 0;
+        while i < out.len() {
+            let c = out[i];
+            out.extend(c.prototypes.iter().map(|p| p.chunk.as_ref()));
+            i += 1;
+        }
+        out
+    }
+
+    /// REPL の 1 session の VM で入力を順に流す（どの入力も journal を張る）。
+    fn run_repl(inputs: &[&str]) -> Vm {
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 64 << 20));
+        for source in inputs {
+            vm.begin_repl_submission(BudgetConfig::for_legacy(1_000_000, 64 << 20));
+            let chunk = compiler.compile_repl_line(&parse(source)).expect("compile");
+            vm.run_repl_chunk(chunk).expect("run");
+        }
+        vm
+    }
+
+    /// トップレベルの名前 `name` の VM の関数の値の、本体の chunk と closure ごとの捕捉の集合。
+    fn captured_of(vm: &Vm, name: &str) -> (Rc<Chunk>, Rc<[u32]>) {
+        let slot = *vm.globals.get(name).expect("global");
+        match &vm.stack[slot] {
+            Value::VmFn { chunk, header, .. } => (Rc::clone(chunk), Rc::clone(&**header)),
+            other => panic!("関数の値: {other:?}"),
+        }
+    }
+
+    fn captured_names(chunk: &Chunk, set: &[u32]) -> Vec<String> {
+        let mut names: Vec<String> = set
+            .iter()
+            .map(|&i| chunk.capture_name(i as usize).expect("名前").to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// BJH-AT-05: `MakeClosure` が journal を張っている間に作る closure ごとの集合は、本体の列の添字の昇順で
+    /// 重複が無い（二分探索の前提）。(a) 外側の local・(b) 今の call frame の集合・(c) `globals` のどれで
+    /// 捕捉しても同じ形で、header の課金に 16 × k が入る。journal を張らない実行では空。
+    #[test]
+    fn bjh_at_05_make_closure_set_is_sorted_and_unique() {
+        let vm = run_repl(&[
+            "let k = 1\nfn outer(a)\n  let b = a\n  let g = fn(z)\n    return a + b + k + z + outer + later + never\n  end\n  return g\nend\nlet later = 2\n",
+            "let made = outer(1)\n",
+        ]);
+        let (chunk, set) = captured_of(&vm, "made");
+        assert!(
+            set.windows(2).all(|w| w[0] < w[1]),
+            "昇順で重複なし: {set:?}"
+        );
+        assert!(
+            set.iter()
+                .all(|&i| (i as usize) < chunk.capture_names.len())
+        );
+        assert_eq!(
+            captured_names(&chunk, &set),
+            ["a", "b", "k", "later", "outer"]
+        );
+        // 外側の関数の集合（トップレベルで定義。`k` は定義の前の global。`later` と自分の名前 `outer` は定義の
+        // 時点でまだ無いので入らない）。
+        let (outer_chunk, outer_set) = captured_of(&vm, "outer");
+        assert!(outer_set.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(captured_names(&outer_chunk, &outer_set), ["k"]);
+
+        // 名前の多い本体: 集合の長さが 300 でも昇順で重複が無い（header の課金の量は BJH-AT-06 (3)）。
+        let mut defs = String::new();
+        let mut items = Vec::new();
+        for i in 0..300 {
+            defs.push_str(&format!("let v{i} = {i}\n"));
+            items.push(format!("v{i}"));
+        }
+        let mk = format!(
+            "fn mk()\n  return fn()\n    return [{}]\n  end\nend\n",
+            items.join(", ")
+        );
+        let vm = run_repl(&[&defs, &mk, "let c = mk()\n"]);
+        let (body, set) = captured_of(&vm, "c");
+        assert_eq!(set.len(), 300);
+        assert!(set.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(body.capture_names.len(), 300);
+
+        // journal を張らない実行（`Vm::run`）では集合は空。
+        let source = format!("{defs}{mk}let c = mk()\n");
+        let chunk = Compiler::new().compile(&parse(&source)).expect("compile");
+        let mut single = Vm::with_budget(chunk, BudgetConfig::for_legacy(1_000_000, 64 << 20));
+        single.run().expect("run");
+        let (_, set) = captured_of(&single, "c");
+        assert!(set.is_empty());
+    }
+
+    /// 入れ子の深さ `depth`、最も内側の本体が `names` 個の名前を参照する source（設計時点の事実の形）。
+    fn nested_source(depth: usize, names: usize) -> String {
+        let mut source = String::new();
+        for i in 0..depth {
+            source.push_str(&format!("fn f{i}()\n"));
+        }
+        let list: Vec<String> = (0..names).map(|i| format!("v{i}")).collect();
+        source.push_str(&format!("return [{}]\n", list.join(", ")));
+        for _ in 0..depth {
+            source.push_str("end\n");
+        }
+        source
+    }
+
+    /// BJH-AT-06 (1): D = 64・N = 500 の source の全 chunk の列の要素の合計は 34,016 で、adopt の直後の
+    /// `live_heap_bytes` のうち列の項（16 × 要素）がその合計と一致する（列の項 0 で計算した値との差）。
+    #[test]
+    fn bjh_at_06_capture_name_entries_are_charged() {
+        let chunk = Compiler::new()
+            .compile(&parse(&nested_source(64, 500)))
+            .expect("compile");
+        let all = chunks(chunk.chunk());
+        let entries: u64 = all.iter().map(|c| c.capture_names.len() as u64).sum();
+        assert_eq!(entries, 34_016);
+        let without: u64 = all
+            .iter()
+            .map(|c| {
+                crate::budget::heap_size::bytecode_chunk(
+                    c.code.len() as u64,
+                    c.constants.len() as u64,
+                    c.yield_points.len() as u64,
+                    c.yield_jump_source_count() as u64,
+                )
+            })
+            .sum();
+        let mut vm = Vm::new_repl_with_budget(BudgetConfig::for_legacy(1_000_000, 64 << 20));
+        let before = vm.budget_usage().live_heap_bytes;
+        let root = Rc::new(chunk.into_inner());
+        let tokens = vm.charge_chunk_tree(&root).expect("課金");
+        let charged = vm.budget_usage().live_heap_bytes - before;
+        assert_eq!(charged - without, 16 * entries);
+        drop(tokens);
+    }
+
+    /// BJH-AT-06 (2): 上限つきの compile で、上限を列の要素の合計より小さくすると
+    /// `LimitedCompileError::SideTableExceeded` で止まり、積んだ単位の数は上限以下。
+    #[test]
+    fn bjh_at_06_compile_stops_on_capture_name_entries() {
+        let program = parse(&nested_source(64, 500));
+        for limit_units in [1_000u64, 34_015] {
+            let mut compiler = Compiler::new();
+            let (result, used) = compiler.compile_repl_line_limited_for_test(&program, limit_units);
+            let units = match result {
+                Err(LimitedCompileError::SideTableExceeded { units }) => units,
+                other => panic!("上限で止まる: {other:?}"),
+            };
+            assert!(units > limit_units);
+            assert!(used <= limit_units, "積んだ数 {used} ≤ {limit_units}");
+        }
+        // 上限が合計（列の要素と yield 可能点・飛び元）以上なら通る。
+        let mut compiler = Compiler::new();
+        let (result, used) = compiler.compile_repl_line_limited_for_test(&program, 1_000_000);
+        assert!(result.is_ok());
+        assert!(used >= 34_016);
     }
 }

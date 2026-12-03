@@ -136,6 +136,9 @@ enum ContextSetup {
     Arguments { input: usize },
     /// fixtures ディレクトリを `default` mount にした resolver を grant する（`linked/` と同じ組み立て）。
     Import,
+    /// どの入力も実行の heap の上限（`max_live_heap_bytes`）を `heap` にする（vm-parity-binding-journal-heap の
+    /// BJH-AT-04）。
+    Heap { heap: u64 },
 }
 
 /// 1 入力の観測。
@@ -380,6 +383,9 @@ fn run_context(
                 && input == i
             {
                 budget.total_fuel = fuel;
+            }
+            if let ContextSetup::Heap { heap } = setup {
+                budget.max_live_heap_bytes = heap;
             }
             let link_request = LinkRequest::new(
                 ExecutionId::new(policy(1)),
@@ -1243,6 +1249,146 @@ fn binding_cases() -> Vec<Case> {
         // callback）・lambda を `if on` の中で呼ぶ（VM は compile 時に決めた同じ名前の対の列で前の binding を戻す）。
         single("duplicate_params", "fn d(a, b, a, a, b)\n  let l = [a, b, a, b]\n  return len(l) + a + b\nend\nfn s(s, t, s)\n  let l = [s, t]\n  return len(l) + s\nend\nlet h = fn(x, x, x)\n  let l = [x, x]\n  return len(l) + x\nend\nfn cb(cb)\n  let w = [cb, cb]\n  return len(w) + cb\nend\nif on\n  print(d(1, 2, 3, 4, 5))\n  print(s(1, 2, 3))\n  print(h(1, 2, 3))\n  print(map([1, 2], cb))\nend\n".to_string()),
     ]
+}
+
+/// REPL・`ExecutionContext` の journal を張っている間の、トップレベル・self-binding・引数・関数の本体の直下の
+/// binding と、呼び出しの入口の捕捉した名前の rollback journal entry（§5.1 の 48）の課金の差を出す case 群
+/// （vm-parity-binding-journal-heap の BJH-AT-01・02。名前の接頭辞 `binding_journal/`）。
+///
+/// どの case も `Mode::Repl` と `Mode::Context(Plain)` の両方で流し（名前の末尾 `/repl`・`/context`）、基準との
+/// heap の差（live・peak）を含む全軸で tree と一致することを見る。基準の作り方は `binding/` と同じで、entry は
+/// `if on` の中の呼び出しで作るか、基準を「同じ長さの別の名前の宣言」にした組で数を変える。関数の値は基準の
+/// 側でも同じだけ作る（function instance の大きさは engine ごとに違うので、差に入れない）。
+fn binding_journal_cases() -> Vec<Case> {
+    const BIG: &str = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]";
+    let both = |name: &str, inputs: &[&str]| {
+        [
+            (Mode::Repl, "repl"),
+            (Mode::Context(ContextSetup::Plain), "context"),
+        ]
+        .into_iter()
+        .map(|(mode, tag)| {
+            switched_case("binding_journal/", &format!("{name}/{tag}"), mode, inputs)
+        })
+        .collect::<Vec<_>>()
+    };
+    let pair = |name: &str, inputs: &[&str], baseline: &[&str]| {
+        [
+            (Mode::Repl, "repl"),
+            (Mode::Context(ContextSetup::Plain), "context"),
+        ]
+        .into_iter()
+        .map(|(mode, tag)| Case {
+            name: format!("binding_journal/{name}/{tag}"),
+            mode,
+            inputs: inputs.iter().map(|s| s.to_string()).collect(),
+            baseline: Some(baseline.iter().map(|s| s.to_string()).collect()),
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut cases = Vec::new();
+    // BJH-AT-01: `binding/` の (1)〜(11) と同じ形の入力を REPL・context で流す（1 入力）。
+    for case in binding_cases() {
+        let suffix = case.name.trim_start_matches("binding/").to_string();
+        for (mode, tag) in [
+            (Mode::Repl, "repl"),
+            (Mode::Context(ContextSetup::Plain), "context"),
+        ] {
+            cases.push(Case {
+                name: format!("binding_journal/{suffix}/{tag}"),
+                mode,
+                ..case.clone()
+            });
+        }
+    }
+    // BJH-AT-01: 観測の表の REPL・context の行（`let a = 1` / `let b = 2`、前の入力の `fn g(p)` を呼ぶ）。基準は
+    // 同じ入力の中で同じ名前を宣言し直す列（entry の鍵が 1 つ少ない）。前の入力の関数の呼び出しは両方で同じにする
+    // （呼び出しの entry は `same_depth_calls` などが `if on` で見る）。
+    cases.extend(pair(
+        "observed_rows",
+        &[
+            "let a = 1\n",
+            "let b = 2\nlet c = 3\n",
+            "fn g(p)\n  let q = p\n  return q\nend\n",
+            "print(g(1))\nprint(g(2))\n",
+            "let d = [1, 2]\n",
+        ],
+        &[
+            "let a = 1\n",
+            "let b = 2\nlet b = 3\n",
+            "fn g(p)\n  let q = p\n  return q\nend\n",
+            "print(g(1))\nprint(g(2))\n",
+            "let d = [1, 2]\n",
+        ],
+    ));
+    // BJH-AT-01: 同じ入力の中で同じトップレベルの名前を 2 回以上宣言する（前の入力にある名前と無い名前）。
+    cases.extend(pair(
+        "top_redeclare_many",
+        &["let a = 1\n", &format!("let a = 2\nlet a = 3\nlet a = 4\nlet n = 1\nlet n = 2\nlet n = 3\nlet big = {BIG}\nprint(a + n)\n"), "print(a)\n"],
+        &["let a = 1\n", &format!("let b = 2\nlet c = 3\nlet d = 4\nlet n = 1\nlet m = 2\nlet o = 3\nlet big = {BIG}\nprint(a + n)\n"), "print(a)\n"],
+    ));
+    // BJH-AT-01: 同じ深さで別の関数を 2 回ずつ呼ぶ（同じ鍵を 2 回課金しない）、`if` の中から呼ぶ（scope の番号が
+    // ずれる）、再帰、callback、self-binding と同じ名前の引数、error で終わる入力とその次の入力。
+    cases.extend(both(
+        "same_depth_calls",
+        &["fn f(p)\n  let q = p\n  return q\nend\nfn g(p)\n  let r = p\n  return r\nend\n", &format!("if on\n  print(f(1))\n  print(g(2))\n  print(f(3))\n  print(g(4))\n  let big = {BIG}\n  print(len(big))\nend\n")],
+    ));
+    cases.extend(both(
+        "call_in_nested_if",
+        &[&format!("fn f(p)\n  let q = [p, p]\n  return len(q)\nend\nif on\n  if true\n    print(f(1))\n    if true\n      print(f(2))\n    end\n  end\n  print(f(3))\n  let big = {BIG}\nend\n")],
+    ));
+    cases.extend(both(
+        "recursion_and_callbacks",
+        &["fn r(n)\n  let m = n - 1\n  if n == 0\n    return 0\n  end\n  return r(m) + 1\nend\nfn cb(cb)\n  let w = [cb, cb]\n  return len(w) + cb\nend\n", "if on\n  print(r(4))\n  print(map([1, 2, 3], cb))\n  print(filter([1, 2], cb))\n  each([1], cb)\nend\n"],
+    ));
+    cases.extend(both(
+        "error_then_next",
+        &["fn f(p)\n  let q = p\n  return q / 0\nend\nfn g(x)\n  let y = x\n  let z = y / 0\nend\nlet a = 1\n", "if on\n  let b = 2\n  let a = 3\n  print(f(a))\nend\n", "if on\n  print(a)\nend\nlet c = [a, a]\n", "let e = 1\nif on\n  g(1)\nend\n", "print(a)\n"],
+    ));
+    // BJH-AT-02: 定義の時点の捕捉の名前の集合。
+    // (1) 定義の前・後に宣言したトップレベルの名前を参照する（後者は捕捉されない）。
+    cases.extend(both(
+        "capture_before_after",
+        &["let x = 1\nfn f(p)\n  return p + x + y\nend\nlet y = 2\nif on\n  print(f(1))\nend\n"],
+    ));
+    // (2) 前の入力で定義した関数を次の入力で呼ぶ・前の入力の binding を参照する関数を定義する。
+    cases.extend(both(
+        "capture_across_inputs",
+        &[
+            "let x = 1\nfn f(p)\n  return p + x\nend\n",
+            "fn h(p)\n  return x + f(p)\nend\nif on\n  print(f(1))\n  print(h(2))\nend\n",
+            "if on\n  print(h(3))\nend\n",
+        ],
+    ));
+    // (3)・(8) 関数の中で定義した関数（名前付き・lambda）が外側の引数・本体の直下の `let`・block の中の `let`・
+    // 外側の関数が捕捉した名前・定義の後に宣言したトップレベルの名前を参照する。名前付きの関数の本体で自分の
+    // 名前に代入した後に作る closure が、外側の関数が捕捉した名前を参照する。closure は基準の側でも作り、
+    // 呼ぶのは `if on` の中だけにする。
+    cases.extend(both(
+        "capture_nested",
+        &["fn mk(k)\n  fn outer(a)\n    let b = a + k\n    if true\n      let c = b\n      let g = fn(z)\n        return a + b + c + z + k + x\n      end\n      fn named(w)\n        return a + b + w + k + len([outer])\n      end\n      if on and a > 0\n        return g(1) + named(2)\n      end\n    end\n    return 0\n  end\n  fn s2(p)\n    s2 = 1\n    let h = fn()\n      return p + k + s2\n    end\n    if on\n      return h()\n    end\n    return 0\n  end\n  return [outer, s2]\nend\nlet x = 5\nlet fs = mk(3)\n", "print(fs[0](1))\nprint(fs[1](2))\n"],
+    ));
+    // (4) 捕捉した名前と同じ名前の引数・本体の直下の `let`（鍵が同じ）。
+    cases.extend(both(
+        "capture_same_key",
+        &["let q = 1\nlet r = 2\nfn f(q)\n  let r = q\n  return q + r\nend\nif on\n  print(f(5))\nend\n"],
+    ));
+    // (5) 定義の時点の自分の名前を参照する再帰（最初の定義と再定義）。
+    cases.extend(both(
+        "capture_self_recursion",
+        &["fn rec(n)\n  if n == 0\n    return 0\n  end\n  return rec(n - 1) + 1\nend\nif on\n  print(rec(3))\nend\n", "fn rec(n)\n  if n == 0\n    return 0\n  end\n  return rec(n - 1) + 2\nend\nif on\n  print(rec(3))\nend\n"],
+    ));
+    // (6) 本体の中で宣言するだけの名前が外側にもある（tree は捕捉する）。
+    cases.extend(both(
+        "capture_declared_only",
+        &["let t = 1\nlet u = [1]\nfn f()\n  let t = 2\n  for u in [1, 2]\n    print(u)\n  end\n  return t\nend\nif on\n  print(f())\nend\n"],
+    ));
+    // (7) 代入と添字の代入だけで参照する名前、f-string の中の名前。
+    cases.extend(both(
+        "capture_assign_fstring",
+        &["let u = 0\nlet l = [1, 2]\nlet nm = \"a\"\nfn f()\n  u = 1\n  l[0] = 3\n  return f\"{nm}-x\"\nend\nif on\n  print(f())\nend\nprint(u)\n"],
+    ));
+    cases
 }
 
 /// `return` と捕まらない例外が block の中から関数を抜ける経路（FIH-AT-03）と、ループ変数・block の中の
@@ -2462,14 +2608,244 @@ fn bsh_at_01_02_binding_cells_match() {
     assert_gate("binding/", binding_cases);
 }
 
+/// BJH-AT-01・02（vm-parity-binding-journal-heap）: REPL・context の journal を張っている間の、トップレベル・
+/// self-binding・引数・本体の直下の binding と、呼び出しの入口の捕捉した名前の rollback journal entry の課金が、
+/// 基準との heap の差（live・peak）を含む全軸で tree と一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn bjh_at_01_02_binding_journal_entries_match() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = binding_journal_cases();
+    for name in [
+        "binding_journal/top_let_after_alloc/repl",
+        "binding_journal/return_paths/context",
+        "binding_journal/observed_rows/repl",
+        "binding_journal/same_depth_calls/context",
+        "binding_journal/error_then_next/repl",
+        "binding_journal/capture_before_after/repl",
+        "binding_journal/capture_across_inputs/context",
+        "binding_journal/capture_nested/repl",
+        "binding_journal/capture_same_key/context",
+        "binding_journal/capture_self_recursion/repl",
+        "binding_journal/capture_declared_only/context",
+        "binding_journal/capture_assign_fstring/repl",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    assert_gate("binding_journal/", binding_journal_cases);
+}
+
+/// REPL の 1 session を heap の上限 `heap` で流す（BJH-AT-04）。`vm` が真なら VM、偽なら tree。組み立ては
+/// `run_tree`・`run_vm` の `Mode::Repl` と同じで、違うのは budget の `max_live_heap_bytes` だけ。
+fn run_repl_heap_limited(vm: bool, inputs: &[String], heap: u64) -> Vec<Step> {
+    let limited = || {
+        let mut config = config();
+        config.max_live_heap_bytes = heap;
+        config
+    };
+    let (capabilities, sink) = capture_capabilities();
+    if vm {
+        let mut compiler = Compiler::new();
+        let mut machine = Vm::new_repl_with_budget(limited());
+        machine.set_capabilities(capabilities);
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                machine.begin_repl_submission(limited());
+                let result = machine
+                    .charge_link_graph(source.len() as u64, &[])
+                    .map(|_| ())
+                    .and_then(|()| {
+                        let checkpoint = compiler.clone();
+                        let result = compiler
+                            .compile_repl_line(&program)
+                            .and_then(|chunk| machine.run_repl_chunk(chunk));
+                        if result.is_err() {
+                            compiler = checkpoint;
+                        }
+                        result
+                    });
+                Step {
+                    result,
+                    output: take_output(&sink),
+                    usage: machine.budget_usage(),
+                }
+            })
+            .collect()
+    } else {
+        let mut evaluator = Evaluator::with_budget(limited());
+        evaluator.set_capabilities(capabilities);
+        inputs
+            .iter()
+            .map(|source| {
+                let program = parse(source).expect("parse");
+                evaluator.rearm_budget_for_repl(
+                    limited(),
+                    Arc::new(tsumugi::SystemMonotonicClock::new()),
+                    tsumugi::CancellationToken::new(),
+                );
+                let result = evaluator.run_repl_submission(&program, source.len() as u64);
+                Step {
+                    result,
+                    output: take_output(&sink),
+                    usage: evaluator.budget_usage(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// BJH-AT-04（vm-parity-binding-journal-heap）: `Mode::Repl`・`Mode::Context(Plain)` で、heap の上限を (1) トップ
+/// レベルの `let` の entry、(2) 呼び出しの入口の捕捉した名前の entry、(3) 引数の entry、(4) 本体の直下の `let` の
+/// entry のちょうどで超える値にした入力で、error の種類・resource・line、その入力の後の `live_heap_bytes`・
+/// committed、次の入力の結果が tree と一致する。
+///
+/// 入力の列は「準備（関数の値を作る）」「対象（その entry が peak を決める）」「次の入力（対象より軽い）」。code artifact（tree の
+/// AST・VM の chunk）と function instance の大きさは engine ごとに違うので、上限の絶対値は揃えず、engine ごとに
+/// 準備と対象の入力が完了する最小の上限 `L*` を tree・VM それぞれの観測から求め、`L* - d`（d = 1..=48）の上限で流した
+/// 結果を d ごとに比べる。どの d も、対象の entry の課金だけが上限を超える（その前の cell の 32 は収まる）値で、
+/// 失敗の時点の `peak_heap_bytes - 上限` が、どの課金で止まったか（entry の 48 の手前で止まれば `d - 48`）を
+/// engine に依らず表す。live は上限の無い実行の同じ入力の後の live との差で比べる。
+#[test]
+fn bjh_at_04_journal_entry_heap_limit() {
+    const WINDOW: u64 = 48;
+    let targets: [(&str, [&str; 3]); 4] = [
+        ("top_let", ["let s = 1\n", "let t = 1\nlet a = 1\n", "s\n"]),
+        (
+            "captured",
+            [
+                "let x = 1\nlet f = fn()\n  return x\nend\n",
+                "let t = 1\nf()\n",
+                "x\n",
+            ],
+        ),
+        (
+            "param",
+            [
+                "let f = fn(p)\n  return p\nend\n",
+                "let t = 1\nf(1)\n",
+                "f\n",
+            ],
+        ),
+        (
+            "body_let",
+            [
+                "let f = fn()\n  let q = 1\n  return q\nend\n",
+                "let t = 1\nf()\n",
+                "f\n",
+            ],
+        ),
+    ];
+    type Runner = Box<dyn Fn(bool, &[String], u64) -> Vec<Step> + Send>;
+    let runners: Vec<(&str, Runner)> = vec![
+        (
+            "repl",
+            Box::new(|vm, inputs: &[String], heap| run_repl_heap_limited(vm, inputs, heap)),
+        ),
+        (
+            "context",
+            Box::new(|vm, inputs: &[String], heap| {
+                let mode = Mode::Context(ContextSetup::Heap { heap });
+                match if vm {
+                    run_vm(mode, inputs)
+                } else {
+                    run_tree(mode, inputs)
+                } {
+                    Run::Steps(steps) => steps,
+                    Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+                }
+            }),
+        ),
+    ];
+    for (mode, run) in runners {
+        for (target, inputs) in targets {
+            let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
+            // engine ごとの観測: d ごとの（error の種類・line、各入力の後の live の上限なしとの差、失敗の時点の
+            // peak - 上限、committed、次の入力の出力）。
+            let observe = |vm: bool| {
+                // 準備と対象の入力が完了する最小の上限（次の入力は対象より軽い）。
+                let all_ok = |heap| {
+                    run(vm, &inputs, heap)
+                        .iter()
+                        .take(2)
+                        .all(|s| s.result.is_ok())
+                };
+                let (mut lo, mut hi) = (0u64, 1_000_000u64);
+                assert!(all_ok(hi), "{mode}/{target}: 上限なしで完了しない");
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2;
+                    if all_ok(mid) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let limit_ok = hi;
+                let free = run(vm, &inputs, 1_000_000);
+                (1..=WINDOW)
+                    .map(|d| {
+                        let heap = limit_ok - d;
+                        let steps = run(vm, &inputs, heap);
+                        steps
+                            .iter()
+                            .zip(&free)
+                            .map(|(s, f)| {
+                                let error = s.result.as_ref().err().map(|e| (e.kind(), e.line()));
+                                (
+                                    error,
+                                    i128::from(s.usage.live_heap_bytes)
+                                        - i128::from(f.usage.live_heap_bytes),
+                                    s.result.is_err().then(|| {
+                                        i128::from(s.usage.peak_heap_bytes) - i128::from(heap)
+                                    }),
+                                    s.usage.committed,
+                                    String::from_utf8_lossy(&s.output).to_string(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (tree, vm) = (observe(false), observe(true));
+            // d = 1 は対象の入力（2 つ目）だけが heap の上限で失敗し、準備と次の入力は完了する。
+            let first = &tree[0];
+            assert_eq!(
+                first[1].0.map(|(kind, _)| kind),
+                Some(Some(tsumugi::error::ErrorKind::HeapLimit)),
+                "{mode}/{target}: d = 1 で対象の入力が heap の上限で失敗しない: {first:?}"
+            );
+            assert!(
+                first[0].0.is_none() && first[2].0.is_none(),
+                "{mode}/{target}: {first:?}"
+            );
+            // 対象の entry の 48 の手前で止まっている（cell の 32 などは収まっている）。
+            assert_eq!(first[1].2, Some(-47), "{mode}/{target}: {first:?}");
+            for (d, (t, v)) in tree.iter().zip(&vm).enumerate() {
+                // 準備の入力はどの d でも完了し、対象の入力は entry の 48 の手前（peak - 上限 = d - 48）で止まる。
+                assert!(t[0].0.is_none(), "{mode}/{target}: d = {}: {t:?}", d + 1);
+                assert_eq!(
+                    t[1].2,
+                    Some(d as i128 + 1 - 48),
+                    "{mode}/{target}: d = {}",
+                    d + 1
+                );
+                assert_eq!(t, v, "{mode}/{target}: d = {}", d + 1);
+            }
+        }
+    }
+}
+
 /// BSH-AT-03（vm-parity-binding-slot-heap）: REPL と `ExecutionContext` で、トップレベルの `let`・`fn` の定義、
 /// 前の入力の binding の再宣言、同じ入力の中での 2 回以上の再宣言（前の入力にその binding がある場合と無い場合）、
 /// 前の入力の関数の呼び出し、error で終わる入力（新しい binding と再宣言を含む。前の入力のトップレベルの binding を
 /// closure で捕捉して cell へ昇格させてから error で終わる入力を含む）、次の入力での読み出しを流し、
 /// 入力ごとの値・出力・error・fuel・budget の各カウンタと、`live_heap_bytes` の基準との差が tree と一致する。
 ///
-/// 基準は、再宣言を同じ長さの別の名前の宣言に替えた列（AST と chunk の大きさを打ち消す）。peak（と per-input の
-/// peaks）は `vm-parity-binding-journal-heap` の範囲の rollback journal entry の差が残るので比べない。
+/// 基準は、再宣言を同じ長さの別の名前の宣言に替えた列（AST と chunk の大きさを打ち消す）。
+///
+/// BJH-AT-05（vm-parity-binding-journal-heap）: rollback journal entry の課金を tree に揃えたので、入力ごとの
+/// `peak_heap_bytes` の基準との差も tree と一致することを確かめる（live と同じく、code artifact の大きさが残る
+/// index 8 は除く）。
 #[test]
 fn bsh_at_03_repl_and_context_binding_lifetime() {
     let inputs = [
@@ -2500,7 +2876,7 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
     let baseline: Vec<String> = baseline.iter().map(|s| s.to_string()).collect();
     for mode in [Mode::Repl, Mode::Context(ContextSetup::Plain)] {
         let (inputs, baseline) = (inputs.clone(), baseline.clone());
-        let (problems, live) = with_stack(move || {
+        let (problems, live, peak) = with_stack(move || {
             let (tree, vm) = (run_tree(mode, &inputs), run_vm(mode, &inputs));
             let (bt, bv) = (run_tree(mode, &baseline), run_vm(mode, &baseline));
             let problems: Vec<String> = compare("binding/lifetime", &tree, &vm, None)
@@ -2512,6 +2888,10 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
                 Run::Steps(steps) => steps.iter().map(|s| s.usage.live_heap_bytes).collect(),
                 Run::NoRoute(_) => Vec::new(),
             };
+            let peak = |run: &Run| match run {
+                Run::Steps(steps) => steps.iter().map(|s| s.usage.peak_heap_bytes).collect(),
+                Run::NoRoute(_) => Vec::new(),
+            };
             let delta = |c: Vec<u64>, b: Vec<u64>| {
                 c.iter()
                     .zip(&b)
@@ -2521,10 +2901,12 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
             (
                 problems,
                 (delta(live(&tree), live(&bt)), delta(live(&vm), live(&bv))),
+                (delta(peak(&tree), peak(&bt)), delta(peak(&vm), peak(&bv))),
             )
         });
         assert!(problems.is_empty(), "{mode:?}: {problems:#?}");
         let (tree_live, vm_live) = live;
+        let (tree_peak, vm_peak) = peak;
         assert_eq!(tree_live.len(), 10, "{mode:?}");
         // 9 番目（index 8）の error の入力は、終わった時点でその入力の code artifact（tree の AST・VM の chunk）が
         // まだ live に残り、`return a` と `return 1` の大きさの差が engine ごとに違う（§15.5 の engine 固有の値。
@@ -2541,6 +2923,12 @@ fn bsh_at_03_repl_and_context_binding_lifetime() {
             skip_artifact(&tree_live),
             skip_artifact(&vm_live),
             "{mode:?}: 入力ごとの live の基準との差"
+        );
+        assert_eq!(tree_peak.len(), 10, "{mode:?}");
+        assert_eq!(
+            skip_artifact(&tree_peak),
+            skip_artifact(&vm_peak),
+            "{mode:?}: 入力ごとの peak の基準との差（BJH-AT-05）"
         );
         assert_eq!(tree_live[9], tree_live[7], "{mode:?}");
         // 再宣言で置き換えた前の入力の binding は commit で戻る（基準は binding が 1 つ多い）。
@@ -4541,6 +4929,12 @@ fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
 /// binding の 32 が戻るので released_delta +32、usage_after は変わらない（更新前は `let_while` が
 /// `[12, 500, 32000, 816, 944]`、`for` が `[11, 1496, 100576, 1544, 1832]`）。トップレベルの binding を
 /// 持たない `empty_while`・`try_while` は変わらない。
+///
+/// vm-parity-binding-journal-heap で、VM も context の journal を張っている間、トップレベルの binding の
+/// rollback journal entry（§5.1 の 48）を `RegisterGlobal` で課金するようになったので（tree の `Env::set` と同じ）、
+/// その分だけ更新した。`let_while` の `i` と `for` の `xs` の entry は submission の終わりまで持つので、
+/// usage_after と peak_after が +48（更新前は `let_while` が `[12, 501, 32032, 816, 976]`、`for` が
+/// `[11, 1497, 100608, 1544, 1864]`）。tree との比較（`comparable_audit`）はこの更新の前後とも一致する。
 const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_empty_while",
@@ -4550,9 +4944,9 @@ const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_let_while",
         16,
-        &[[12, 501, 32032, 816, 976]],
+        &[[12, 501, 32032, 864, 1024]],
     ),
-    ("audit/heap_cost_for", 15, &[[11, 1497, 100608, 1544, 1864]]),
+    ("audit/heap_cost_for", 15, &[[11, 1497, 100608, 1592, 1912]]),
     (
         "audit/heap_cost_try_while",
         13,
@@ -4594,4 +4988,127 @@ fn hsc_at_01_heap_scope_cost_cases_match() {
         .map(|(name, len, heap)| (name.to_string(), *len, heap.to_vec()))
         .collect();
     assert_eq!(observed, expected);
+}
+
+/// 入れ子の深さ `depth`、最も内側の本体が `names` 個の名前を参照する source（BJH-AT-06。設計時点の事実の形）。
+fn bjh_nested_source(depth: usize, names: usize) -> String {
+    let mut source = String::new();
+    for i in 0..depth {
+        source.push_str(&format!("fn f{i}()\n"));
+    }
+    let list: Vec<String> = (0..names).map(|i| format!("v{i}")).collect();
+    source.push_str(&format!("return [{}]\n", list.join(", ")));
+    for _ in 0..depth {
+        source.push_str("end\n");
+    }
+    source
+}
+
+/// BJH-AT-06 (2) の `ExecutionContext` の経路（vm-parity-binding-journal-heap、needs-design issue #633 の Q1=A）:
+/// `Mode::Context(Plain)` に当たる `Engine::run` で、`max_live_heap_bytes` を D = 64・N = 500 の source の chunk の
+/// 課金（列の要素 34,016 × 16 を含む）より小さくすると、実行の前（compile の途中の上限か adopt。どちらも
+/// `ExecutionPhase::Compile`）に `BudgetExceeded(HeapBytes)` で終わる（文を 1 つも実行せず fuel を使わない）。
+#[test]
+fn bjh_at_06_context_compile_stops_on_capture_name_entries() {
+    let source = bjh_nested_source(64, 500);
+    for heap in [200_000u64, 500_000] {
+        let steps = match run_vm(
+            Mode::Context(ContextSetup::Heap { heap }),
+            std::slice::from_ref(&source),
+        ) {
+            Run::Steps(steps) => steps,
+            Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+        };
+        let step = &steps[0];
+        let error = step.result.as_ref().expect_err("上限で止まる");
+        assert_eq!(
+            error.kind(),
+            Some(tsumugi::error::ErrorKind::HeapLimit),
+            "heap = {heap}: {error:?}"
+        );
+        assert_eq!(
+            step.usage.committed.fuel, 0,
+            "heap = {heap}: 実行の前に止まる"
+        );
+    }
+    // 上限が十分なら通る。
+    match run_vm(
+        Mode::Context(ContextSetup::Heap { heap: 4_000_000 }),
+        std::slice::from_ref(&source),
+    ) {
+        Run::Steps(steps) => assert!(steps[0].result.is_ok(), "{:?}", steps[0].result),
+        Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+    }
+}
+
+/// BJH-AT-06 (3)（vm-parity-binding-journal-heap、needs-design issue #633 の Q2=A・Q3=A）: 列の長い関数（本体が
+/// 200 個の名前を参照する closure を返す `mk`）を前の入力で定義し、次の入力でその関数の中で作る closure を List に
+/// 溜め続ける入力が、`Mode::Repl`・`Mode::Context(Plain)` で `max_live_heap_bytes` の `BudgetExceeded(HeapBytes)` で
+/// 止まる。closure 1 つあたりの live の増分は、journal を張る `Mode::Repl`・`Mode::Context(Plain)` では
+/// `vm_function(0) + 16 × 200`（捕捉した名前 k = 200）を含み、journal を張らない `Mode::Single` の増分との差は
+/// ちょうど `16 × 200` である（`Mode::Single` では集合を作らず `16 × k` が入らない）。
+#[test]
+fn bjh_at_06_closure_capture_sets_are_charged_and_bounded() {
+    const K: u64 = 200;
+    let mut defs = String::new();
+    let mut items = Vec::new();
+    for i in 0..K {
+        defs.push_str(&format!("let v{i} = {i}\n"));
+        items.push(format!("v{i}"));
+    }
+    defs.push_str(&format!(
+        "fn mk()\n  return fn()\n    return [{}]\n  end\nend\n",
+        items.join(", ")
+    ));
+    let fill = |n: &str| {
+        format!("let acc = []\nlet i = 0\nwhile i < {n}\n  push(acc, mk())\n  i = i + 1\nend\n")
+    };
+    let live_after = |mode: Mode, n: u64| -> u64 {
+        let inputs: Vec<String> = match mode {
+            Mode::Single => vec![format!("{defs}{}", fill(&n.to_string()))],
+            _ => vec![defs.clone(), fill(&n.to_string())],
+        };
+        let steps = match run_vm(mode, &inputs) {
+            Run::Steps(steps) => steps,
+            Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+        };
+        let last = steps.last().expect("step");
+        assert!(last.result.is_ok(), "{:?}", last.result);
+        last.usage.live_heap_bytes
+    };
+    let per_closure = |mode: Mode| live_after(mode, 4) - live_after(mode, 3);
+    let single = per_closure(Mode::Single);
+    let repl = per_closure(Mode::Repl);
+    let context = per_closure(Mode::Context(ContextSetup::Plain));
+    let header = 48 + 16 * K; // vm_function(0) + 16 × k
+    assert!(
+        single >= 48,
+        "Mode::Single の増分 {single} は header の 48 を含む"
+    );
+    assert_eq!(
+        repl - single,
+        16 * K,
+        "Mode::Repl の増分 {repl}・Mode::Single {single}"
+    );
+    assert_eq!(context - single, 16 * K, "Mode::Context の増分 {context}");
+    assert!(repl >= header && context >= header);
+    // 溜め続けると max_live_heap_bytes で止まる。
+    let forever = fill("1000000000");
+    let inputs = vec![defs.clone(), forever];
+    let heap = 400_000;
+    let repl_steps = run_repl_heap_limited(true, &inputs, heap);
+    let context_steps = match run_vm(Mode::Context(ContextSetup::Heap { heap }), &inputs) {
+        Run::Steps(steps) => steps,
+        Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+    };
+    for (label, steps) in [("repl", repl_steps), ("context", context_steps)] {
+        assert!(steps[0].result.is_ok(), "{label}: 定義は通る");
+        let error = steps[1].result.as_ref().expect_err("上限で止まる");
+        assert_eq!(
+            error.kind(),
+            Some(tsumugi::error::ErrorKind::HeapLimit),
+            "{label}: {error:?}"
+        );
+        assert!(steps[1].usage.peak_heap_bytes <= heap, "{label}");
+    }
 }
