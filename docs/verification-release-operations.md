@@ -31,6 +31,7 @@ D-99・D-100 で capability-model に合わせた）。
 
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
+| `heap_accounting_revision` は実装では `2` だけを受理する（目標は `3`。[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1 の版 `3` は `vm-parity-binding-journal-heap` で入る） | §6.2 | vm-parity-binding-journal-heap の設計し直し（needs-design issue #633） |
 | CI の coverage は gate になっていない。`ci.yml` の `coverage` job は `cargo llvm-cov --all-features --lcov --output-path lcov.info` で `lcov.info` を作って artifact にするだけで、line coverage 80% 未満でも失敗しない（`--fail-under-lines` が無い）。目標の command（§4.1・§15.2）の `--workspace` も無い。VRO-AT-02 の coverage 80% の分 | §4.1・§15.2・§17 VRO-AT-02 | — |
 | `fmt` と `clippy` が別の job になっていない。`ci.yml` は 1 つの `lint` job（「Lint (fmt + clippy)」）で `cargo fmt --check` と `cargo clippy` を続けて走らせる | §4.1 | — |
 | docs link・drift を検査する `docs` job と、manifest を検査する `manifest` job（`cargo metadata`・`cargo package`・`actionlint`）が `ci.yml` に無い。VRO-AT-02 の docs drift・manifest validation の分 | §4.2・§4.3・§17 VRO-AT-02 | — |
@@ -411,7 +412,7 @@ issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target と�
 
 | `BudgetConfig` field | 単位・対象 | N+1で必要な結果 |
 |---|---|---|
-| `heap_accounting_revision` | revision | `2`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1） |
+| `heap_accounting_revision` | revision | `3`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1） |
 | `total_fuel` | logical fuel | `BudgetExceeded(Fuel)`、script catch不可 |
 | `max_live_heap_bytes` | live logical bytes | allocation前`HeapBytes`、reservation refund |
 | `max_string_allocations` | 累積count | `StringAllocations` |

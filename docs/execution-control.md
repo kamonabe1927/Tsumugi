@@ -54,6 +54,7 @@ handle 経路を §3 の `ExecutionRequest` と組み込みAPI仕様 §8 の `Ex
 
 | 未実装範囲 | 対象の節(§) | 備考 |
 |---|---|---|
+| §5.1 の bytecode chunk の行の「定義の時点の捕捉の名前の列」の項と VM function instance の行の「定義の時点の捕捉の名前」の項、`HEAP_ACCOUNTING_REVISION = 3`（§3.1 の既定値・受理する版を含む）。実装は版 `2`（どちらの項も無い表）を受理し、VM の chunk はその列を持たない | §3.1/§5.1 | [決定性・実行時監査仕様](determinism-and-audit.md)の `vm-parity-binding-journal-heap` で列・closure ごとの集合と一緒に入れる |
 | closure の capture の連鎖（`f = fn() g() end` で前の関数値を capture し続ける）の破棄による host stack 枯渇の防止。関数値の深度は 0 と数える（[次期意味論・実装決定](semantic-decisions.md) §21.3）ため、値のネスト深度上限では防げず、20 万段の連鎖の破棄で tree-walk 版・VM 版とも abort する（exit 134） | [次期意味論・実装決定](semantic-decisions.md) §21 | fix-closure-capture-chain-stack |
 | 関数本体・callback 本体の中での cooperative host-call の Pending yield と audit drain queue 上限の yield。どちらもトップレベル（driver 上の呼び出しの外）の文/反復境界だけで判定し、関数本体の中で Pending を返す adapter は `may_yield = false` の規約違反（catch 不能 `InternalControl`）になる | §4.2/§6.2 | §14「tree-expr-continuation 実装スライス」の逸脱（audit drain queue は [決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧にも B-2 として記載） |
 | callback なし bulk builtin の chunk 境界での slice yield の残り（fuel-bulk-chunk-yield で `join` / `contains`（List）/ `sort` の走査・描画キーは tree の poll 経路で 256 要素・16 KiB の chunk 境界を yield 可能点にした）。(1) 結果の要素数 n を 1 回で払う bulk builtin（`range` / `keys` / `values` / List の `reverse` / List の `slice` / `split`・COW の複製、fuel-bulk-charge-a の版 `3`）は slice fuel の 1 回分が n になり、区切りが生じない。UTF-8 の copy を課金しない操作（Str の `slice` / `reverse`・文字列の繰り返し・連結等）も同じ。(2) スカラー要素（`Str` / `Int` / `Float` / `Bool` / `Null`）の List への `join` / `contains` と revision 0.20 以下の `sort` の描画キーは、要素の描画・等価判定が fuel を課金しないので chunk 境界があっても slice fuel では yield せず、1 回分を §4.2 の超過（collection / string 上限で有界）として扱う（Q4 = A）。(3) 1 つの値の描画（`to_str`、`join` の 1 要素）と `replace` / `path_join` は段階実行にしていない。chunk 前の確認は従来どおり各 charge の前の deadline / cancel だけ | §4.1/§4.2 | (1) の UTF-8 の copy を課金しない部分と (2) は §4.1 の UTF-8 の課金が入る `fuel-bulk-charge-b` の後（その課金が入れば (2) は chunk 境界が追加の仕組みなしで効く）。(1) の結果の要素数 n を 1 回で払う部分は、chunk 境界の yield が要り、fuel-bulk-chunk-yield の延期のまま（未設計）。(3) は未設計 |
@@ -273,7 +274,7 @@ per-item超過時の`BudgetExceeded`は`used = 0`、`reserved = 0`、`requested 
 
 | field | 既定値 |
 |---|---:|
-| `heap_accounting_revision` | 2 |
+| `heap_accounting_revision` | 3 |
 | `fuel_accounting_revision` | 3 |
 | `total_fuel` | 20,000,000 fuel |
 | `max_live_heap_bytes` | 64 MiB |
@@ -295,7 +296,7 @@ per-item超過時の`BudgetExceeded`は`used = 0`、`reserved = 0`、`requested 
 | `max_host_response_bytes` | 16 MiB |
 | `max_host_call_bytes` | 24 MiB |
 
-`MiB`は1,048,576 byteである。`heap_accounting_revision != 2`は`ConfigError::UnsupportedHeapAccountingRevision(u32)`でexecution作成前に拒否する（版`1`は§5.1の bytecode chunk の行に side table の項が無い表。版`2`で足した。[決定性・実行時監査仕様](determinism-and-audit.md)「audit-vm-slice-fuel-a 実装スライス」の「chunk の heap の課金の再設計」の決定記録 Q3=A。判断役が選択（PR #576））。すべての上限は0を許し、該当操作を最初から禁止できる。deadlineだけは作成時点より後でなければならない。
+`MiB`は1,048,576 byteである。`heap_accounting_revision != 3`は`ConfigError::UnsupportedHeapAccountingRevision(u32)`でexecution作成前に拒否する（版`1`は§5.1の bytecode chunk の行に side table の項が無い表。版`2`で足した。[決定性・実行時監査仕様](determinism-and-audit.md)「audit-vm-slice-fuel-a 実装スライス」の「chunk の heap の課金の再設計」の決定記録 Q3=A。判断役が選択（PR #576）。版`3`で bytecode chunk の行に定義の時点の捕捉の名前の列の項を、VM function instance の行に定義の時点の捕捉の名前の項を足した。同「vm-parity-binding-journal-heap 実装スライス」の「名前の列と closure ごとの集合の課金の再設計」、needs-design issue #633 の判断 Q1=A・Q2=A）。すべての上限は0を許し、該当操作を最初から禁止できる。deadlineだけは作成時点より後でなければならない。
 
 `fuel_accounting_revision`は§4.1の課金表（charge pointと課金値）の版である。`heap_accounting_revision`が§5.1の論理サイズ表の版であるのと対称で、`BudgetConfig`が`u32`で保持し、`BudgetConfig::standard`は既定を現行版にする。課金表を変える変更（charge pointの追加・課金値の変更）はこの値を1つ上げ、同時に受理する版を新版だけへ更新する（`heap_accounting_revision`と同じく、受理しない版はexecution作成前に`ConfigError`で拒否する）。会計版の不正は、どのfield（heapかfuelか）が不正かを呼び出し側が区別できる形のconfig errorで返す。heapは`ConfigError::UnsupportedHeapAccountingRevision(u32)`、fuelは`ConfigError::UnsupportedFuelAccountingRevision(u32)`で、値は指定された版である（§14「F-2 の sub-slice 分割」の判断Q3=A。判断役が選択（PR #470））。現在の差は冒頭の未実装範囲を見る。旧版の課金を再現する互換経路は持たない（alphaにつき後方互換無保証、旧版指定は拒否されるのであって旧課金で動くのではない）。fuelの会計版をこの専用fieldに分離するのは、`language_revision`（§17.8の全順序化などscriptから観測できる言語挙動の版）と会計の版を混ぜないためである。したがってfuel課金の変更で`language_revision`はbumpしない。初期版は`1`（F-1までの課金）。現在版は`3`で、§4.1の主要charge point（statement・expression・operation・invocation・loop iteration・host call attempt、版`2`）に、collection elementの走査・copy・生成（`map` / `filter` / `each`、`range` / `keys` / `values` / Listの`slice` / Listの`reverse` / `split`、COWの複製、`for`のDict・Strの反復列）の課金を足したものである（§14「F-2c 実装スライス」「fuel-bulk-charge-a 実装スライス」）。既定`total_fuel`は版`3`の課金で代表script集合を測り、それが通る最小の切りの良い値にした（20,000,000のまま通る）。§4.1の「List / Dictの深度の読み直し」は版`1`に含める（そう決めた理由は§14「fix-value-depth-settle-quadratic 実装スライス」の決定記録を見る）。
 
@@ -363,7 +364,7 @@ slice 残量を使い切った場合は、区間の途中では yield せず、*
 
 ### 5.1 論理サイズ
 
-heap quotaはallocator、platform、Rust compilerに依存しない論理サイズを使う。以下の定数を`HEAP_ACCOUNTING_REVISION = 2`として固定する（版`1`からの違いは bytecode chunk の行の side table の項だけ）。
+heap quotaはallocator、platform、Rust compilerに依存しない論理サイズを使う。以下の定数を`HEAP_ACCOUNTING_REVISION = 3`として固定する（版`1`からの違いは bytecode chunk の行の side table の項（版`2`）と、bytecode chunk の行の定義の時点の捕捉の名前の列の項・VM function instance の行の定義の時点の捕捉の名前の項（版`3`）だけ）。
 
 | allocation | logical bytes |
 |---|---:|
@@ -372,16 +373,18 @@ heap quotaはallocator、platform、Rust compilerに依存しない論理サイ�
 | `List` body | 24 + 32 × element count |
 | `Dict` body | 24 + 64 × entry count + 各keyのUTF-8 byte length |
 | tree function instance | 64 + 16 × captured cell reference count |
-| VM function instance | 48 + 16 × upvalue reference count |
+| VM function instance | 48 + 16 × upvalue reference count + 16 × 定義の時点の捕捉の名前の数（REPL・`ExecutionContext` の rollback journal を張っている間に作った closure だけ。それ以外は 0） |
 | AST program root | 64 |
 | AST node | 64 + nodeが所有するidentifier/string literalのbyte length |
-| bytecode chunk | 64 + 16 × opcode count + 32 × constant slot count + 16 × yield 可能点の side table の判定点の要素数 + 16 × side table に記録した飛び元の数 |
+| bytecode chunk | 64 + 16 × opcode count + 32 × constant slot count + 16 × yield 可能点の side table の判定点の要素数 + 16 × side table に記録した飛び元の数 + 16 × 定義の時点の捕捉の名前の列の要素数 |
 | imported module record | 96 + normalized module IDのUTF-8 byte length |
 | continuation frame | 96 + frameが所有するlocal slot 32 × count |
 | exception handler / loop handler | 32 |
 | rollback journal entry | 48 + 保持する旧valueの到達payload |
 
 bytecode chunkの side table は、VM の compiler が chunk ごとに作る slice fuel の yield 可能点の表（ip ごとの判定点の列と、block の末尾の要素が持つ飛び元の ip の列）で、chunk と同じ token で課金し同じ寿命で release する。監査の設定にかかわらずすべての chunk に作る。compiler は積むたびに 1 回の compile の全 chunk の合計の数を数え、呼び出し側が渡した上限（`HeapBytes`の残り ÷ 16）を超えたら積まずに止め、`BudgetExceeded(HeapBytes)`（Compile フェーズ）とする（[決定性・実行時監査仕様](determinism-and-audit.md)「audit-vm-slice-fuel-a 実装スライス」の決定記録 Q1=A・Q2=A。判断役が選択（PR #576））。
+
+定義の時点の捕捉の名前の列は、VM の compiler が関数の本体の chunk ごとに作る表で、tree が関数の値を作るときに捕捉の候補にする名前（本体が参照する名前。入れ子の本体を含む）を、1 回の compile で共有する名前表の番号と固定長の印・添字で持つ。列の要素の総数は名前の数 × 入れ子の深さになりうる。side table と同じく、journal の有無にかかわらずすべての関数の本体の chunk に作り、chunk と同じ token で課金し同じ寿命で release する。compiler は要素を積むたびに side table と同じ合計に数え、同じ上限で止める。名前表の文字列は課金しない（[決定性・実行時監査仕様](determinism-and-audit.md)「vm-parity-binding-journal-heap 実装スライス」の決定記録 Q2=A。判断役が選択（PR #634））。表の文字列は 1 回の compile の source に現れる名前ごとに 1 つ（合計は source の byte 長以下）で、その compile の chunk が 1 つでも残っている間持つ。長い名前 1 つは、列の要素 1 つ（16）につき名前の byte 長を課金の外に持つ（文字列の定数の byte 長を数えないのと同じ性質）。VM function instance の定義の時点の捕捉の名前は、REPL・`ExecutionContext` の journal を張っている間に `MakeClosure` が closure ごとに選ぶ名前の集合（列の添字の列）で、header と同じ token で課金する。tree function instance の captured cell reference と同じ名前の集合である（needs-design issue #633 の判断 Q1=A・Q2=A）。
 
 continuation frameの課金対象は、スコープを作るframe（96 + local slot 32 × count）だけである。Call frame・ループ制御frame・式frameは、同期経路のRust再帰が持つ状態をheapへ移したものなので課金しない（0）。
 
