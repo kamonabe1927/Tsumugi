@@ -1,6 +1,6 @@
 # Tsumugi 決定性・実行時監査仕様
 
-最終更新: 2026-11-30
+最終更新: 2026-12-03
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -2228,6 +2228,42 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **HCN-AT-05（非破壊）**: 既存の `tests/audit_*.rs` は、`BudgetCharged` の件数・中身を固定している主張が HeapBytes の行の追加・変化に当たる場合と、`tests/audit_queue_bytes.rs` の `AuditBackpressure` の yield の回数・位置の主張が heap の確定済み event の追加に当たる場合だけ直し（どちらも PR 本文に挙げる）、それ以外は無改変で緑。sink 無しの経路の出力 byte・exit code・fuel・heap の課金（live・peak・BudgetExceeded の値）は変わらない。`src/budget.rs` の `AllocationLedger` の単体テストは無改変で緑。
 - **done PR で行う逸脱一覧の更新**: 逸脱一覧の「heap の増減の一部が `BudgetCharged` の accumulator へ通知されない」の行を削除する。B-2 の「audit drain queue byte 上限の判定がトップレベル境界だけの soft limit」の行の「超過量は host-call 回数 budget で有界」を、heap の通知分を含む書き方（host-call 回数 budget と、heap の確保・解放の回数（256 回ごとに確定 1 件）で有界）に直す。
 - **想定の変更規模**: `src/budget.rs`（accumulator の共有、`AllocationLedger` の通知、`release_heap` の整理）と `src/audit.rs`（heap の確保を live・peak 付きで受ける入口）に約 60〜100 行。`src/value.rs` は `Drop`・`new_via_handle` が `AllocationLedger` の口を通るため変えないか数行。テストは約 120〜200 行。触る仕組みは budget の accumulator への通知 1 つ、受入基準は 5 項目。
+
+#### audit-sink-required 実装スライス（sink 必須化。sink 未設定の build を `ConfigError::AuditSinkRequired` で拒否する）
+
+> 状態: **未実装**（設計のみ）。週次計画 #587 の P-4。§1.1 の「sink未指定はin-memory fallbackへ暗黙変更せず`ConfigError::AuditSinkRequired`とする」と、[組み込みAPI仕様](embedding-api.md) §3 の「sink未指定を`ConfigError::AuditSinkRequired`で拒否し…同じbuildにsinkなしfallback…を併存させない」を、embedding の `Engine` の build と CLI で満たす。判断の候補 Q1〜Q4 は設計 PR に出しており、以下は推奨案（各 Q の A）で書いている。判断役が別の案を選んだら、この小節を直す。
+
+設計時点（main `dc550f8`）の事実:
+
+- `EngineBuilder::build`（`src/embedding.rs`）は `audit_sink` を見ない。sink が無ければ `Engine::run` と `Engine::run_audited` は監査の配線の無い `run_guarded` を通り（逸脱一覧の「監査は `EngineBuilder::audit_sink` 設定時だけ有効（opt-in）」の行）、sink があれば監査付きの経路（`run_audited_inner`）を通る。`audit_slice_fuel` の既定は sink の有無にかかわらず `u64::MAX`（1 slice）である。
+- `Engine::run_for_repl`（`#[doc(hidden)] pub`、CLI の REPL 専用の shim）は sink の有無にかかわらず常に `run_guarded` を通る。
+- 監査 sink と `VmExperimental` の同時設定は build できる（audit-vm-triple、`avt_at_14_public_build_accepts_audit_sink_with_vm`）。
+- CLI（`src/main.rs`）は `run_source`・`run_repl`・`run_repl_vm`・`execute_vm_with_path` の 4 か所で sink 無しの `EmbeddingEngine::builder().build()` を使う。`src/engine.rs` の scheduler の import の link（`EmbeddingEngine::builder().build()` で link だけを行い、run はしない）と `examples/embed_host.rs` も sink を設定しない。テストでは `src/embedding.rs` の単体テストと `tests/*.rs` に sink 無しの build が約 200 か所ある。
+- 記録を残さず常に `Ack` を返す公開 sink `SyncAuditSink`（`src/audit.rs`、crate root から export）がすでにある。
+- 監査の予算（§11）の既定は `max_events` 100,000。`BudgetCharged` は同じ resource・reason を 256 charge ごとに flush する（§7.3）ので、CLI の既定 `total_fuel`（2,000 万）を使い切る script では fuel だけで約 78,000 件の `BudgetCharged` になる。ほかの resource の group が加わると 100,000 件に届きうる（届くかは測っていない）。届くと §10.1 の fail-closed で `AuditFailed` になり、`Engine::run` では `Cancelled` へ写る。
+
+- **実装範囲**:
+  - `EngineBuilder::build` は `audit_sink` が無いとき `ConfigError::AuditSinkRequired` を返す（新しい variant）。検査の順は既存の検査（`ExperimentalBackendNotEnabled`・`HostFunctionsWithExperimentalBackend`）の後にし、既存の error の返り方を変えない。backend（`TreeWalk`・`VmExperimental`）によらない。
+  - `Engine::run`・`Engine::run_audited` から sink 無しの分岐（`run_guarded` を直接呼ぶ分岐）を外し、公開の入口は常に監査付きの経路を通る。`run_audited` の doc の「sink が未設定の engine で呼ぶと監査は起きず」を消す。
+  - CLI の 4 か所は、`SyncAuditSink` を明示に設定して build する（Q1=A）。CLI の stdout・stderr・exit code は変えない。監査の予算は §11 の既定のまま（Q3=A）。
+  - `Engine::run_for_repl` は今のまま sink 無しの経路を通す（Q2=A）。doc に「CLI の REPL 専用で、監査を通さない」ことを書き、逸脱一覧に行を足す（下の「done PR で行う逸脱一覧の更新」）。
+  - `src/engine.rs` の import の link 用の Engine は、crate 内からだけ呼べる（`pub(crate)`）link 専用の構築で作る。公開の build に sink 無しの抜け道を足さない。この Engine では run を呼ばない。
+  - `examples/embed_host.rs` と、sink 無しで build しているテストに sink を設定する（テスト側で共通の helper を使ってよい）。sink 無しの挙動そのものを固定していたテスト（opt-in の bit-identical など）は、sink 必須を確かめるテストへ置き換えるか消し、PR 本文に挙げる。
+- **範囲外**:
+  - 公開 setter（`EngineBuilder::audit_redaction_policy` / `EngineBuilder::audit_budget`）と `ConfigError` への `AuditConfigError` の接続、秘匿性のある `hmac_key` の host 注入経路（Q4=A。未実装範囲と逸脱一覧の各行が「sink 必須化スライスへ延期」としているもの。後続のスライスへ送る）。
+  - scheduler の `crate::engine::Engine`（`Engine::new` / `with_limits`）。sink を持たない（逸脱一覧の §10/§10.2 の B-1 の行と、未実装範囲の scheduler の再入検出の行）ので、sink 必須も E10 統合のスライスで扱う。
+  - CLI に監査の出力先（ファイル・stderr）を足すこと（Q1 の B・C）。
+  - REPL の各 submission を監査付きの経路に通すこと（Q2 の B）。
+  - 監査の挙動（event の種類・順序・redaction・byte 会計・`audit_slice_fuel` の既定）。sink がある経路の挙動は変えない。
+- **受入基準**:
+  - **ASR-AT-01（sink 未設定の拒否）**: `audit_sink` を設定しない `EngineBuilder::build` が、`TreeWalk` と `VmExperimental`（`allow_experimental_backend(true)`）の両方で `Err(ConfigError::AuditSinkRequired)` になる。`VmExperimental` を許可していない・空でない host function registry と `VmExperimental` を同時に設定した場合は、従来どおりそれぞれの error になる。sink を設定すれば両 backend で build できる。確かめ方: `tests/engine_api.rs` に足すテスト。
+  - **ASR-AT-02（公開の入口は常に監査付き）**: sink を設定した engine で `Engine::run` と `Engine::run_audited` を呼ぶと、tree と VM の両方で `InMemoryAuditSink` に `ExecutionStarted` で始まり Terminal で終わる envelope 列が届く（`Completed`・`RuntimeError`・`BudgetExceeded` の 3 つの script）。sink 無しで実行する公開の経路が無いことは、ASR-AT-01 と合わせて確かめる。確かめ方: `tests/audit_core.rs` に足すテスト。
+  - **ASR-AT-03（CLI の非破壊）**: CLI の既存の統合テストと `tests/vm_parity.rs` の CLI の stdout・stderr・exit code の byte 比較が無改変で緑。既定の `total_fuel` を使い切る無限ループの script を CLI で流すと、tree と VM の両方で従来どおり fuel の `BudgetExceeded` の終了（stderr と exit code が変わらない）になり、`AuditFailed`（`Cancelled`）にならない。確かめ方: CLI の統合テストに足すテスト。これが成り立たないときは推測で監査の予算を変えずに止まる（`needs-design`）。
+  - **ASR-AT-04（tree と VM の差分テスト）**: `tests/vm_parity.rs` の engine の組み立てを sink ありにして、既知の差分一覧（`KNOWN_DIFFS`）が増えない（値・error・出力・fuel・budget の各カウンタ・REPL 継続の比較が sink 必須化の前と同じく一致する）。sink 未設定の build が両 backend で同じ `ConfigError::AuditSinkRequired` になることを、差分テストの 1 件として足す。確かめ方: `tests/vm_parity.rs`。
+  - **ASR-AT-05（REPL と link 専用の構築）**: CLI の REPL（tree・VM）の既存の統合テストが無改変で緑。`src/engine.rs` の import を含む script の scheduler の実行が従来どおり通る（既存のテストが無改変で緑）。確かめ方: 既存のテストの緑と、`run_for_repl` の doc。
+- **触る trust boundary と脅威**: B5（audit sink）。TM-011（event の drop で host call を監査から隠す。start/terminal 必須・sink failure policy）は、監査付きの経路を既定にして sink 無しの実行を公開の入口から無くす変更で、受入は ASR-AT-01・ASR-AT-02 と既存の TM-AT-11（§11 の Phase 6）。TM-010（redaction）は redaction を変えないので既存の TM-AT-10 のまま。Q2=A で残る `run_for_repl` は CLI の REPL 専用の `#[doc(hidden)]` の shim で、呼ぶのは信頼済みの host（CLI）だけであり、script から監査を外す経路にはならない。
+- **done PR で行う逸脱一覧の更新**: 逸脱一覧の「監査は `EngineBuilder::audit_sink` 設定時だけ有効（opt-in）」の行と、未実装範囲の「sink 必須化」の行を削除する。「CLI の REPL の shim（`Engine::run_for_repl`）は sink を設定した engine でも監査を通さない（§1.1 の sinkなしfallbackを併存させない、に反する）」の行を逸脱一覧に足す。未実装範囲の「監査設定の公開 setter」の行と、逸脱一覧の既定 `hmac_key` の行の延期先「sink 必須化スライス」を、Q4 で決めた後続のスライスへ書き換える。
+- **想定の変更規模**: `src/embedding.rs`（build の検査・`ConfigError` の variant・run の分岐の削除・link 専用の構築・doc）に約 60〜120 行、`src/main.rs` に約 10〜20 行、`src/engine.rs` に数行。テストは sink 無しの build 約 200 か所の機械的な書き換えと新しいテストで約 300〜600 行（§14.1 の行数には数えない）。触る仕組みは engine の構築の検証（監査付きの経路を既定にする）1 つで、tree と VM に同じ変更を当てる（§14.1 の「同じ変更を tree と VM に当てるものは 1 つと数える」）。受入基準は 5 項目。
 
 ### Slice 6: VM conformance
 
