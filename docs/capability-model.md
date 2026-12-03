@@ -1567,6 +1567,69 @@ spec の追記と platform 差のテストを持たせた別の fix スライス
   触る仕組みは legacy profile の path の lexical 検査 1 つ、受入基準は 4 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
   done にする実装 PR で、逸脱一覧の「legacy profile の lexical 検査は、Windows では component 内の `:` を一部取りこぼす」の行を削除する。
 
+### fix-list-dir-metadata-grant 実装スライス（`list_dir` で `Metadata` も事前に要求し、adapter の返す不正な entry 名を `host` error にする）
+
+loop:drift #420 の D-105・D-106 と、loop:drift #590 の D-156（D-106 のすり抜け）を直す。目標は 2 つで、どちらも §8.4 の同じ表の行（`list_dir`）と同じ段落にある。
+
+- **事前要求（D-105）**: §8.4 の表と §12 の matrix は、`list_dir` に `Metadata`＋`List` を要求する。実装（`src/builtin_core.rs` の `dispatch_fs` の `"list_dir"`）は
+  `fs_route(..., FsOperation::List, ...)` だけを見るので、`List` だけの grant で `list_dir` が通る（逸脱一覧の該当行）。
+- **entry 名の検査（D-106・D-156）**: §8.4 は、`DirectoryEntry.name` が空・`.`・`..`・separator を含むなら adapter の契約違反として `HostError` にすると定める。
+  実装は adapter の返した `entry.name` をそのまま Str にする（逸脱一覧の該当行）。`DirectoryEntry` の field は pub なので、host が実装した adapter は任意の名前を返せる。
+  D-156 の再現: fake の `DirectoryHandle` の `list` が `DirectoryEntry { name: "..", kind: File }` を返すと、`list_dir("@default")` は `[".."]` を返す（`"."`・`""`・`"a/b"`・`"../../etc/passwd"` も同じ）。
+
+2 つを 1 つのスライスにするのは判断役が選択（PR #591、Q1=A）した。事前要求の検査と entry 名を Str にする箇所は `dispatch_fs` の `"list_dir"` の同じ分岐にあり、
+tree（`src/builtin.rs`）と VM（`src/vm.rs`）はどちらもこの分岐を通る。
+
+**判断の候補（PR 本文の Q1）**: entry 名の検査に落ちたときの `host` error の category は spec に書かれておらず、script から見える error の message
+（`host function の実行に失敗しました: list_dir (<category>)`）を決めるので、判断の候補として出す。判断役が選ぶまで、下の実装範囲と受入基準では `<Q1 の category>` と書く。
+
+- **実装範囲**:
+  1. **事前要求**: `"list_dir"` で、`fs_route` で `List` を route した後、同じ root の operations に `Metadata` が無ければ、adapter call 0 のまま
+     catch 可能な `sandbox` error（`filesystem_denied`）を返す。fix-rename-destination-delete の移動先の `Delete` と同じ形で、deny のときは
+     `fs_route` が確定した canonical resource label を戻す（`*label = None`）。path の存在は調べない（§8.5 の存在 oracle を作らない）。
+     `List` と `Metadata` のどちらが欠けても同じ `sandbox` error なので、検査の順（`List` → `Metadata`）は script から区別できない。
+  2. **entry 名の検査**: adapter の返した entry を、返った順に 1 件ずつ、名前の検査 → 件数の検査（今の `check_collection_size`）→ Str にする、の順で処理する。
+     名前が空、`.`、`..`、または `/` を含むなら、catch 可能な `host` error（category は `<Q1 の category>`）を返す。部分結果を成功の List にしない
+     （REV-009 §17.4 の `directory_read`・`invalid_encoding` と同じ扱い）。整列は今のとおり、検査を通った名前の集合に対して行う。
+     separator は §8.2 の定義のとおり `/` だけとし、`\`・`:`・NUL など §8.4 に挙がっていない文字は検査しない（Unix ではファイル名に `\` や `:` を使えるので、
+     ここで拒否すると、そのようなファイルがあるディレクトリの `list_dir` が成功しなくなる。§8.4 が求めていない挙動の変更である）。
+  3. tree と VM は `dispatch_fs` を共有しているので両方に効く。`DirectoryHandle` の trait・`DirectoryEntry` の型・OS adapter（`OsDirectoryHandle`）は変えない。
+     OS adapter は `read_dir` の結果を返し、`std::fs::read_dir` は `.`・`..` を返さず、名前は `/` を含まず空でもないので、OS adapter の経路で検査に落ちることは無い。
+  4. 既存のテストのうち `List` だけを grant して `list_dir` を呼ぶもの（`src/vm.rs` の `list_error_set`。`invalid_encoding`・`directory_read` の確認）に `Metadata` を足す。期待値は変えない。
+  5. host call の課金は変えない。`list_dir` は今のとおり capability 判定の前に host call として 1 回数え、entry 名の検査に落ちたときの response bytes は 0
+     （[実行予算・協調実行仕様](execution-control.md) の fix-fs-builtin-host-call-charge 小節の FHC-AT-03「拒否・error では 0」のとおり）。
+- **範囲外**: `DirectoryHandle::list` の `max_entries` の利用と、名前を溜める前に件数・byte の上限で止めること（逸脱一覧の有限の byte 上限 N の行と同じ種類）。
+  `list_dir` の結果の名前を別の path 操作へ渡したときの検査（§8.2 の lexical 検査がすでに行う）。`DirectoryEntry.kind` の検査。legacy profile の名前の扱い
+  （legacy の root は `Metadata`・`List` をともに grant し OS adapter を使うので、観測される変化は無い）。`list_dir` の監査の triple（determinism-and-audit の逸脱一覧の fs builtin 監査範囲の行）。
+- **観測される変化**（tree と VM で同じ）:
+  - `List` を grant し `Metadata` を grant しない root で、`list_dir` が adapter を呼ばずに catch 可能な `sandbox` error になる（今は成功する）。
+    CLI では `--fs-op d=list` だけのとき `list_dir` が `sandbox` error になり、`--fs-op d=metadata,list` なら今のとおり成功する。legacy profile は変わらない。
+  - adapter が空・`.`・`..`・`/` を含む名前を返すと、`list_dir` が catch 可能な `host` error になる（今はその名前を含む List を返す）。CLI の OS adapter では起きない。
+- **受入基準（fix-list-dir-metadata-grant）**:
+  - **LMG-AT-01**（`Metadata` の事前要求）: `List` だけを grant した root で `list_dir` が catch 可能な `sandbox` error（`ファイルシステム操作が許可されていません`）になり、
+    adapter の `list` は呼ばれない（呼び出しを数える adapter で 0 回）。対象のディレクトリが有るときと無いときで同じ error になる。`Metadata` だけを grant した root でも
+    同じく `sandbox` error で `list` は 0 回。tree と VM の両方。確かめ方: 埋め込み API（`CapabilitySet` に呼び出しを数える `DirectoryHandle` を grant する）の test。
+  - **LMG-AT-02**（両方あれば通る）: `Metadata` と `List` を grant した root で、adapter の `list` が 1 回呼ばれ、返した名前が整列した List になる。CLI の safe profile で
+    `--fs-op d=list` だけなら `list_dir` が `sandbox` error、`--fs-op d=metadata,list` なら成功する。既存の `list_dir` のテスト（4 の `Metadata` の追加を除き）が期待値を変えずに通る。
+    tree と `--vm` の両方。確かめ方: LMG-AT-01 と同じ adapter の埋め込み API の test と、CLI の subprocess test。
+  - **LMG-AT-03**（不正な entry 名）: `Metadata` と `List` を grant し、`list` が正しい名前と一緒に `""`・`"."`・`".."`・`"a/b"`・`"../../etc/passwd"` のどれか 1 つを返す
+    adapter で、`list_dir` が catch 可能な `host` error（message に `<Q1 の category>` が載る）になり、成功の List を返さない。`try`/`catch` で捕まえて実行を続けられる。
+    そのときの `host_response_bytes` は 0。tree と VM の両方。確かめ方: 名前を返す fake の `DirectoryHandle` の埋め込み API の test（D-156 の再現を逆にしたもの）。
+  - **LMG-AT-04**（拒否しすぎない）: `list` が `"a\\b"`・`"a:b"`・`"..."`・`".hidden"`・`"a..b"`・`"日本語"` を返す adapter で、`list_dir` がそれらをすべて含む整列した List を返す
+    （§8.4 が挙げる 4 つ以外を拒否しない）。tree と VM の両方。確かめ方: LMG-AT-03 と同じ fake の adapter の test。
+  - **LMG-AT-05**（tree と VM の差分テスト、[開発ループ手順書](loop-runbook.md) §6.7・§14.1）: `tests/vm_parity.rs` の capability の流し方に、`List` だけの grant と、
+    LMG-AT-03・LMG-AT-04 の名前を返す fake の adapter の組を足し、`list_dir` を呼ぶケースが値・error・出力・budget の各軸で tree と VM で一致する（既知の差分一覧を増やさない）。
+    確かめ方: `cargo test --test vm_parity`。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B2（capability dispatcher）と、B4 の host adapter から core へ戻る値。
+  TM-004（存在 oracle）: `Metadata` の不足は path を調べず adapter call 0 で同じ `sandbox` error にし、有る・無いで同じ error になることを LMG-AT-01 と既存の CAP-AT-12・CAP-AT-13
+  （FS operation matrix の 1 authority 欠落ごとの I/O 前の deny）で確かめる。TM-002（`..`・separator で root を脱出する）・TM-003（契約違反の adapter）: 不正な entry 名を script に
+  渡さないことを LMG-AT-03 で確かめる。名前を別の path 操作に渡したときは §8.2 の lexical 検査が `..` と区切りを拒否するので（既存の TM-AT-02・CAP-AT-10）、この検査はその手前の
+  defense-in-depth である。TM-017（backend 差）は LMG-AT-05 で gate する。B1・B3・B5・B6 は変えない。
+- **想定の変更規模**: 本体（`#[cfg(test)]` を除く `src/`）は `src/builtin_core.rs` の `"list_dir"` の分岐と名前の検査の小さな関数で +15〜35 行程度。テストは +150〜300 行程度
+  （呼び出しを数える・名前を返す fake の adapter、tree と VM の埋め込み API の test、CLI の subprocess test、`tests/vm_parity.rs` のケース）。触る仕組みは filesystem builtin の
+  `list_dir` の認可と結果の検査 1 つ（tree と VM は `dispatch_fs` を共有するので 1 つと数える）、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+  done にする実装 PR で、逸脱一覧の「`list_dir` の事前要求が `List` だけである」と「`list_dir` が adapter の返す `DirectoryEntry.name` を検査しない」の 2 行を削除する。
+
 ## 19. 受入基準
 
 | ID | Phase | 基準 |
