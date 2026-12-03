@@ -1962,7 +1962,114 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **SC-AT-13**: R-1b の上限判定が新しい `original_bytes` で行われる。上限と等しい body は Reveal され、1 byte 超えると全体 `Omitted` になる（境界が CBOR header 分ずれることを固定する）。
   - **SC-AT-14**: canary を入れた path・body が encode 後の byte 列に平文で現れない（§15.4）。同じ入力では 100 回一致する。
   - **SC-AT-15**: 外側の `arguments`（`Sequence`）の `original_bytes` が、子をすべて `Revealed` とした redaction 前 subtree の encode 長と一致する。型エラーの引数（`AuditValue` へ写せない引数）を含む `arguments` では、その子を `Omitted { class, original_bytes: 0 }` として測った長さと一致する。
-- **想定の変更規模**: `src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行。既存の R-1a/R-1b のテストの `original_bytes` と digest の期待値を更新する。仕組みは redaction 1 つ。
+- **想定の変更規模**: `src/audit.rs`・`src/builtin_core.rs` で約 100〜180 行（判断 #650 Q1 で約 60〜120 行から見直した。下の「判断 #650 Q1 の記録」）。既存の R-1a/R-1b のテストの `original_bytes` と digest の期待値を更新する。仕組みは redaction 1 つ。
+
+**`ready` にする設計 PR の確かめ**（2026-12-03。c1 が done（実装 PR #261）、c2 が done（実装 PR #522）になった後の main 0849acc で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない（想定の変更規模は、その後の判断 #650 Q1 で約 100〜180 行に見直した）。
+判断の候補 Q7〜Q9 を設計 PR #649 に出した。選ばれた内容はこの下に追記する）:
+
+- c3 が使う c1 の入口は `src/audit.rs` の `cbor::encoded_len`（size pass、checked）と `cbor::Encode` の write pass（HMAC の入力の byte 列）である。`cbor::Encode` は
+  `AuditValue`・`AuditScalar`・`AuditField` に実装済みで、`original_bytes` はこの trait の size pass で測る（§9.2 末尾の「別実装の size 推定を持たない」）。
+  測るときと HMAC の入力を作るときに値を複製しないこと（借用した値で測る）は、下の「判断 #650 Q1 の記録」による。
+  `encode_to_vec` には c1 の間だけの `#[cfg_attr(not(test), expect(dead_code))]` が残っているので、c3 で本番経路から使った時点で外す（使わなければ残す）。
+- 置き換える計算点は次のとおり（main 0849acc）。どれも `src/builtin_core.rs` にある。
+  - `fs_host_call_triple` の `requested_path_bytes`（先頭の Str 引数の UTF-8 byte 長、無ければ 0）。Deny の resource の Path と `arguments` の第 1 要素の
+    `original_bytes` に使われる。
+  - `host_call_triple_with_bodies` の `path_field`（Allow の Path は label の UTF-8 byte 長）、`body_field` に渡す `request_bytes` / `response_bytes`、
+    `arguments` の外側の `arguments_original_bytes`（子の byte 長の和）。
+  - `host_call_body_values` の `allows_body_reveal(.., request_bytes / response_bytes)` の比較と、`read_lines` の各行の `Revealed { original_bytes: s.len() }`。
+  - `identifier_field` の `value.len()`（判断の候補 Q7）。
+  - HMAC は `src/audit.rs` の `RedactionPolicy::hmac_path`（`label.as_bytes()` を入力にしている）。
+- `HostCallStarted.request_bytes` / `HostCallFinished.response_bytes`（§7.2 の event の field）は I/O の原本の byte 長のままで、c3 は変えない。
+  変わるのは `AuditField` の `original_bytes` と Path の digest だけである。そのため `tests/audit_redaction.rs` の R-AT-03 の `original_bytes == request_bytes` の
+  検査は、上の想定の変更規模の「既存の R-1a/R-1b のテストの `original_bytes` の期待値を更新する」に当たる。
+- 「文字列でない引数（型エラー）の `original_bytes = 0`」（Q2 = A）と「空文字列の path（`Scalar(Utf8(""))` の encode 長で 0 でない）」を区別するため、
+  requested path は byte 長でなく `Option<&str>` 相当で受け渡す必要がある（実装範囲から従うもので、判断ではない。公開関数の引数に当たる部分は Q8）。
+- c2 で journal と audit drain queue の byte 計測が実長になったので、`original_bytes` が増える（CBOR の header の分と、整数の encode 幅が変わる分）と
+  host-call event の encode 長も変わり、`committed_bytes` と queue 上限による yield の位置が動きうる。main 0849acc の `tests/audit_*.rs` には `committed_bytes` の
+  値や yield の位置を固定する期待値は無い（yield の回数は `>=` で見ている）ので、無改変で緑の見込みである。値を固定する検査が見つかったら、c2 の SC-AT-09 と
+  同じく byte 値に依存する期待値だけを更新する（判断ではない）。
+- 本文（`read_file` の response、`write_file`・`append_file` の内容、`read_lines` の各行）・path・`arguments` の `original_bytes` を測るために値を
+  `AuditValue` へ複製しない。借用した値のまま同じ encoder の size pass を通す（下の「判断 #650 Q1 の記録」。設計 PR #649 の初めの記述「複製するかどうかは
+  実装者に任せる」は、この規則に置き換わった）。
+- `cbor::encoded_len` の `CborError::LengthOverflow` は、メモリ上の値の encode 長が `u64` を超えないので本番経路では起きない。起きた場合の扱いは、
+  `original_bytes` は c2 の queue の計上と同じく `u64::MAX` に飽和させ、HMAC は入力を作れないので raw を出さない `Omitted { class: Path, .. }` に畳む
+  （R-1a の fail-safe の畳みと同じ向き。実装範囲から従うもので、判断ではない）。
+- **VM**: 上の範囲外の「VM は対象外」は、VM の監査が配線される前（初版の設計 PR #256）の記述である。今は tree（`src/builtin.rs` の `fs_host_call_triple` の
+  呼び出し）と VM（`src/vm.rs` の `exec_builtin` の同じ呼び出し）が同じ `crate::builtin_core::fs_host_call_triple` で payload を組むので（audit-vm-triple-a。
+  VM 専用の写しは無い）、c3 の変更はそのまま両方の backend に当たる。VM 専用の変更は要らない。tree と VM の差分テストへの追加をどの受入基準で行うかは
+  判断の候補 Q9 にした（手順書 §14.1 の「tree と VM の両方に当てる変更」）。
+- **触る trust boundary と脅威**（ドキュメント運用ガイド「ready の条件」の 5）: [脅威モデル](threat-model.md) §6 の B5（audit sink。redaction 済み event だけを
+  出す情報流出の境界）。TM-010（audit event への path・body の漏えい）: 変わるのは `original_bytes` の値（長さ）と Path の digest の入力だけで、raw の path・body を
+  出さない規則（Path は HMAC か `Omitted`、Body は allow-list の Reveal だけ、Deny は label を使わない）は変えない。SC-AT-14（canary が encode 後の byte 列に
+  平文で現れない）と既存の TM-AT-10・R-AT-01〜03 で確かめる。`original_bytes` が表すのは、従来どおり redaction 前の値の長さ（Deny では requested path の長さで、
+  label の長さではない）である。HMAC の鍵が固定値であること（冒頭の逸脱一覧の「既定 `hmac_key`」の行）は c3 で変わらず、辞書攻撃への耐性も変わらない。
+  TM-017（backend 差）: tree と VM が同じ関数で payload を組むことを、Q9 の差分テストで gate する。TM-011（event の drop・reorder）: event の数・順序・sequence は
+  変えず、既存の TM-AT-11 で確かめる。B2（capability dispatcher）・B3（host function）は変えない。
+- 規模は手順書 §14.1 の目安（`src/` 1000 行以内・仕組み 1 つ・受入基準 5 項目以内）に収まる。Q7 を A にしても `identifier_field` の数行が増えるだけで、
+  上の見積もり（`src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行）の範囲に入る（見積もりはその後の判断 #650 Q1 で約 100〜180 行に見直した）。Q9 を A にした場合の差分テストの追加は `tests/vm_parity.rs` の
+  テストで、`src/` の行数に数えない。
+
+**判断 Q7〜Q9 の記録**（判断役が選択（PR #649、Q7=A、Q8=A、Q9=A）。2026-12-03 の設計 PR #649 の追加の commit で反映）:
+
+- **Q7（Identifier の field の `original_bytes`）= A**: c3 に含める。`identifier_field`（host-call payload の `function`・`capability`・`rule_id`・`action`）も
+  `Scalar(Utf8(value))` の §9.2 encode 長を `original_bytes` にする。上の実装範囲の「対象は … Path・Body・`arguments` の各要素と外側の `Sequence`」は、
+  この決定で Identifier の field を加えた範囲に置き換わる。受入基準の ID は増やさず、SC-AT-11 の確かめに Identifier の field を加える
+  （SC-AT-11 は「Path（Allow / Deny）・Body・`arguments` の各要素・Identifier の field（`function`・`capability`・`rule_id`・`action`）の `original_bytes` が、
+  redaction 前の値の §9.2 encoding の長さと一致する」と読む）。理由: §9.1 は class を問わず `original_bytes` を redaction 前の canonical subtree 長と定めており、
+  c3 の done PR が逸脱一覧の「`original_bytes` を UTF-8 byte 長で代用」の行を偽りなく削除できるのは A だけである。同じ payload の中で `original_bytes` の意味が
+  1 つになり（manifesto 原則 5）、スライスを 1 本増やさず同じ encoder の size pass で測る（原則 8）。採らなかったもの: B（同じ event の中で field ごとに長さの
+  意味が違う状態を逸脱として残し、上の「行を削除する」とも食い違う）。
+- **Q8（公開関数 `tsumugi::builtin_core::host_call_triple`）= A**: 公開面から外す（`pub(crate)` にするか削除する）。crate 内の unit test は
+  `host_call_triple_with_bodies` か `fs_host_call_triple` を使い、requested path は crate 内で `Option<&str>` 相当で受け渡す。外から呼べる関数を消す
+  破壊的変更なので、**c3 の実装 PR で [組み込みAPI仕様](embedding-api.md) §13.1 の表に 1 行記録する**（c2 の Q5 = A と同じ扱い。記録はこの決定の条件である）。
+  関数を削除する場合は、[設計](design.md) の `src/builtin_core.rs` の構成図（`is_host_call_builtin, emits_host_call_triple, host_call_triple, ...` の行）の
+  名前も同じ実装 PR で実在する関数（`fs_host_call_triple` など）に直す（`pub(crate)` で残す場合は直さなくてよい。構成図は crate 内の関数を並べたもので、
+  公開を表さない）。理由: 本番経路は tree・VM とも `pub(crate)` の `fs_host_call_triple` で、payload の組み立てという内部の形を公開面に固定し続ける理由が無い
+  （優先順位の表「小さく監査可能な中核」、原則 8）。c1 小節の範囲外「encoder の公開は行わない」と c2 の Q5 = A の前例に揃う。採らなかったもの: B（同じく
+  壊れるうえに内部の payload 組み立てを公開面に残す）、C（同じ名前・型の引数の意味が黙って変わり、外の呼び出し側は正しい値を渡せず誤りも検出されない。
+  原則 5・原則 9 に反しうる）。
+- **Q9（tree と VM の差分テスト）= A**: 受入基準の ID は増やさず、SC-AT-14 に次の確かめを加える。SC-AT-14 は「canary を入れた path・body が encode 後の
+  byte 列に平文で現れない（§15.4）。同じ入力では 100 回一致する。**加えて、`tests/vm_parity.rs` の監査の軸に redaction policy を注入するケース（Path の
+  Allow・Deny、型エラーの引数を含む `arguments`、`max_revealed_body_bytes` とちょうど等しい `original_bytes` の body の Reveal）を足し、tree と VM の
+  envelope 列が一致することを既知の差分一覧の gate（`KNOWN_DIFFS`）に載せる**」と読む。監査の軸の `AuditCase` には policy の項目を足す（`None` は既定の
+  policy で、既存のケースは変えない）。理由: 手順書 §14.1 の 2 つの条件（受入基準に §6.7 の差分テストへの追加を含める・受入基準は 5 項目以内）を両方満たすのは
+  A だけで、追加はテストだけなので `src/` の規模に効かない（原則 5・原則 9）。採らなかったもの: B（§14.1 の 5 項目の上限を超え、c4 の SC-AT-16..20 との番号の
+  並びも崩す）、C（§14.1 の条件を外し、tree と VM の差を検査にかけない。原則 5 に反しうる）。
+
+**判断 #650 Q1 の記録**（判断役が選択（issue #650、Q1=A）。設計 PR #649 の審査（manifesto-gate、head `3ee885b`）の疑い（原則 3）を受けた needs-design issue #650 で選ばれ、
+2026-12-03 の設計し直す PR で反映した。上の実装範囲・範囲外・受入基準の ID と目標は変えない）:
+
+- **Q1（`original_bytes` と Path の HMAC 入力を測るときの本文の複製）= A**: 測るためだけの本文の複製を禁じる。
+  - 長さは借用した値のまま、同じ `cbor::Encode` の size pass で測る。例: `&str` を持つ借用の scalar（と、それを子に持つ借用の `Revealed` の field・`Sequence`）に
+    `cbor::Encode` を実装し、`cbor::encoded_len` に通す。owned の `AuditValue`・`AuditScalar`・`AuditField` の encode と借用の型の encode は同じ関数
+    （`cbor::text`・`tagged` など）を通し、長さの式を別に書かない（§9.2 末尾）。借用の型と owned の型で encode の byte 列が一致することを unit test で確かめる。
+  - この規則は、Body（`write_file`・`append_file` の内容、`read_file` の response、`read_lines` の各行と行の `Sequence`）、Path（Allow の label・Deny の
+    requested path）、`arguments` の各要素と外側の `Sequence`（子をすべて `Revealed` とした redaction 前 subtree。Q3b = A）、Identifier の field（Q7 = A）の
+    すべての `original_bytes` と、R-1b の `allows_body_reveal` の比較に渡す長さに当てる。どれも redaction 前の subtree を owned の値として組まずに測る。
+  - 本文を `AuditValue` へ複製するのは、今と同じく `host_call_body_values` で `allows_body_reveal` を満たして Reveal する本文だけで、大きさはホストが設定する
+    `max_revealed_body_bytes` 以下に限られる（R-1b の「条件をすべて満たすときだけ `Revealed`」）。既定の policy（`max_revealed_body_bytes = 0`）と、上限を
+    超える本文では、本文の複製を作らない。
+  - Path の HMAC の入力（`Scalar(Utf8(label))` の §9.2 encoding。Q3a = A）も、借用の label の write pass で作る。今の `hmac_sha256` は inner の入力
+    （`ipad ‖ message`）を 1 つの `Vec` に組んでおり、c3 はこの 1 つの確保に encoding を直接書き込む（`CborOut` は `Vec<u8>` に実装済み）。label を owned の
+    `AuditValue` に複製したり、`encode_to_vec` で別の `Vec` を作ってから inner の入力へ写したりしない。path の長さに比例する確保は今と同じ 1 つで、
+    CBOR の header の分（最大 9 byte と `AuditValue`・`AuditScalar` の tag の分）だけ増える。
+  - **SC-AT-13 の確かめに加えるもの**（受入基準の ID は増やさない）: Reveal しない本文（既定の policy、`max_revealed_body_bytes` を 1 byte 超える本文）では
+    本文の複製が作られない。例: Reveal しない経路で `host_call_body_values` が `request`・`response` とも `None` を返し、同じ本文の `original_bytes` が借用の値の
+    size pass で返る（上限とちょうど等しい本文の Reveal と並べる）ことを `src/builtin_core.rs` の unit test で確かめる。SC-AT-13 は「R-1b の上限判定が新しい
+    `original_bytes` で行われる。上限と等しい body は Reveal され、1 byte 超えると全体 `Omitted` になる（境界が CBOR header 分ずれることを固定する）。
+    **加えて、Reveal しない本文（既定の policy、上限を超える本文）では本文の複製が作られず、`original_bytes` は借用した値の size pass で測られる**」と読む。
+  - 理由: [マニフェスト](manifesto.md) 原則 3（script が消費できる資源をホストが制御できる）に対して、script が大きさを決める本文（1 つあたり最大
+    `max_single_string_bytes`、既定 8 MiB）の分だけ、heap に課金されずホストが上限を選べない確保を host call ごとに c3 で増やさない。今のコード（main 0849acc）は
+    `host_call_body_values`（`src/builtin_core.rs:1419-1474`）で Reveal する本文だけを `to_string()` で複製し、`cbor::text`（`src/audit.rs:2537`）は `&str` を
+    受け取るので、A は今の確保の範囲を保ったまま実現できる。優先順位の表の「制御可能な最悪時負荷」「小さく監査可能な中核」、原則 8（同じ encoder の size pass 1 つ）、
+    §9.2 末尾、R-1b の「条件をすべて満たすときだけ `Revealed`」。SC-AT-13 に足すのは検査を足す向きである（原則 9）。
+  - 採らなかったもの: B（測るための複製を許し、heap の課金（`max_live_heap_bytes`）に通す。監査 sink の有無で同じ script・同じ budget の結果（heap 上限による
+    失敗の有無）が変わりうり、冒頭の逸脱一覧 A-1 の「sink 未設定時は既存挙動と bit-identical」と原則 5 に反しうる。観測できる挙動を変え、課金の点を tree と VM で
+    揃える新しい設計も要る）、C（測るための複製を許し課金もしない。ホストが上限を選べない確保を host call ごとに許し、原則 3 に反しうる。「一時的に解放される」は
+    最悪時の負荷の上限にならない（原則 1））。
+  - 想定の変更規模: 借用の型（scalar・`Revealed` の field・`Sequence`）とその `cbor::Encode` の実装、`hmac_sha256` の入力の受け取り方の変更、unit test の分が増える。
+    小節の見積もり（`src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行）を約 100〜180 行に見直す。仕組みは redaction 1 つ、受入基準は 5 項目のままで、
+    手順書 §14.1 の目安に収まる。
 
 #### audit-strict-cbor-c4 実装スライス（60 KiB 縮退規則と Terminal `Emergency`）
 
