@@ -3905,6 +3905,8 @@ struct AuditCase {
     slice_fuel: Option<u64>,
     /// run の request の fuel の上限（fix-vm-heap-scope-charge-cost の HSC-AT-01）。`None` は既定。
     fuel: Option<u64>,
+    /// 注入する redaction policy（audit-strict-cbor-c3 の SC-AT-14）。`None` は既定の policy。
+    redaction: Option<tsumugi::RedactionPolicy>,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -4027,6 +4029,9 @@ fn run_audited_case(
     }
     if let Some(slice_fuel) = case.slice_fuel {
         builder = builder.audit_slice_fuel(slice_fuel);
+    }
+    if let Some(redaction) = &case.redaction {
+        builder = builder.audit_redaction_policy_for_test(redaction.clone());
     }
     // AVT-AT-14: 公開の build が監査 sink と VmExperimental の同時設定を通す（VSB2B-AT-03 で
     // `audit_slice_fuel` との同時設定も通す）。
@@ -4264,6 +4269,7 @@ fn audit_case(
         limit,
         slice_fuel: None,
         fuel: None,
+        redaction: None,
     }
 }
 
@@ -4447,6 +4453,7 @@ fn audit_cases() -> Vec<AuditCase> {
             }
         }
     }
+    cases.extend(redaction_audit_cases());
     cases.push(AuditCase {
         import: true,
         ..audit_case(
@@ -4457,6 +4464,66 @@ fn audit_cases() -> Vec<AuditCase> {
             None,
         )
     });
+    cases
+}
+
+/// audit-strict-cbor-c3（SC-AT-14）: redaction policy を注入するケース。Path の Allow・Deny、型エラーの
+/// 引数を含む `arguments`、`max_revealed_body_bytes` とちょうど等しい `original_bytes`（CBOR header 込み）の
+/// body の Reveal と、1 byte 超えたときの Omitted。tree と VM の envelope 列が一致することを `KNOWN_DIFFS` の
+/// gate にかける（`original_bytes` と Path の digest は同じ `fs_host_call_triple` が組む）。
+fn redaction_audit_cases() -> Vec<AuditCase> {
+    use tsumugi::{AuditDirection, AuditFieldKey, RedactionMode, RedactionPolicy};
+    let key = |op: &str, direction, field: &str| AuditFieldKey {
+        operation: op.to_string(),
+        direction,
+        field: field.to_string(),
+    };
+    let policy = |limit: u64| RedactionPolicy {
+        body_mode: RedactionMode::Reveal,
+        reveal_body_fields: [
+            key("write_file", AuditDirection::Request, "body"),
+            key("write_file", AuditDirection::Request, "1"),
+            key("read_file", AuditDirection::Response, "body"),
+            key("read_lines", AuditDirection::Response, "body"),
+        ]
+        .into_iter()
+        .collect(),
+        max_revealed_body_bytes: limit,
+        ..RedactionPolicy::default()
+    };
+    // "hello" の redaction 前の値 `[0,[4,"hello"]]` は 10 byte（CBOR header 込み）。
+    const SOURCE: &str = "write_file(\"@data/a.txt\", \"hello\")\n\
+let c = read_file(\"@data/a.txt\")\n\
+let ls = read_lines(\"@data/a.txt\")\n";
+    // Deny（未登録の mount・path の文法エラー）と、型エラーの引数（文字列でない path）。
+    const DENY_SOURCE: &str = "let n = 0\n\
+try\n    read_file(\"@other/x.txt\")\ncatch e\n    n = n + 1\nend\n\
+try\n    write_file(\"/etc/passwd\", \"hello\")\ncatch e\n    n = n + 1\nend\n\
+try\n    read_file(5)\ncatch e\n    n = n + 1\nend\n\
+try\n    write_file(5, \"hello\")\ncatch e\n    n = n + 1\nend\n";
+    let mut cases = Vec::new();
+    for (name, source, grant, limit) in [
+        ("redaction_default", SOURCE, AuditGrant::ReadWrite, 0),
+        ("redaction_limit_equal", SOURCE, AuditGrant::ReadWrite, 10),
+        ("redaction_limit_below", SOURCE, AuditGrant::ReadWrite, 9),
+        (
+            "redaction_deny_default",
+            DENY_SOURCE,
+            AuditGrant::ReadWrite,
+            0,
+        ),
+        (
+            "redaction_deny_reveal",
+            DENY_SOURCE,
+            AuditGrant::ReadWrite,
+            10,
+        ),
+    ] {
+        cases.push(AuditCase {
+            redaction: Some(policy(limit)),
+            ..audit_case(name, source, grant, Vec::new(), None)
+        });
+    }
     cases
 }
 
@@ -4471,6 +4538,49 @@ fn audit_diffs(cases: Vec<AuditCase>) -> Vec<Diff> {
             compare_audit(&case.name, &tree, &vm)
         })
         .collect()
+}
+
+/// SC-AT-14: redaction policy のケースが空振りでないこと。上限とちょうど等しい body は tree・VM とも
+/// Reveal され、1 byte 超えると Omitted（`original_bytes` は header 込みの 10）、既定 policy では Reveal しない。
+/// Deny のケースでも raw の path・label は出ない。
+#[test]
+fn sc_at_14_redaction_cases_reveal_at_the_boundary() {
+    with_stack(|| {
+        let cases = redaction_audit_cases();
+        let run = |name: &str, backend| {
+            let case = cases
+                .iter()
+                .find(|c| c.name == format!("audit/{name}"))
+                .expect("case");
+            run_audited_case(case, backend, "sc14", &fake_clock())
+                .envelopes
+                .join("\n")
+        };
+        for backend in [tsumugi::Backend::TreeWalk, tsumugi::Backend::VmExperimental] {
+            let equal = run("redaction_limit_equal", backend);
+            assert!(
+                equal.contains(
+                    "Revealed { class: Body, value: Scalar(Utf8(\"hello\")), original_bytes: 10 }"
+                ),
+                "{backend:?}: 上限と等しい body は Reveal される"
+            );
+            let below = run("redaction_limit_below", backend);
+            assert!(
+                !below.contains("hello"),
+                "{backend:?}: 1 byte 超えは Omitted"
+            );
+            assert!(below.contains("Omitted { class: Body, original_bytes: 10 }"));
+            let default = run("redaction_default", backend);
+            assert!(
+                !default.contains("hello"),
+                "{backend:?}: 既定 policy は Reveal しない"
+            );
+            let deny = run("redaction_deny_reveal", backend);
+            assert!(!deny.contains("etc/passwd") && !deny.contains("@other"));
+            // 型エラーの引数は Omitted { class: Path, original_bytes: 0 }。
+            assert!(deny.contains("Omitted { class: Path, original_bytes: 0 }"));
+        }
+    });
 }
 
 /// AVT-AT-15: 監査の軸のケースを tree と VM で流し、差が既知の差分一覧と完全一致する。

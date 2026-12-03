@@ -1338,10 +1338,117 @@ fn identifier_field(
     fold_audit_field(
         policy,
         AuditFieldClass::Identifier,
-        value.len() as u64,
+        crate::audit::cbor::utf8_len(value),
         None,
         Some(AuditValue::Scalar(AuditScalar::Utf8(value.to_string()))),
     )
+}
+
+/// host call の body 値（R-1b）。Reveal 条件を満たすときだけ組む（[`host_call_body_values`]）。
+pub(crate) struct HostCallBodies {
+    /// request 側の自由文（write/append の書き込み内容）。
+    pub(crate) request: Option<crate::audit::AuditValue>,
+    /// response 側の自由文（read の読み込み内容）。
+    pub(crate) response: Option<crate::audit::AuditValue>,
+}
+
+/// 先頭の Str 引数（requested path）。無ければ（引数型エラー等）`None`。
+fn requested_path(args: &[Value]) -> Option<&str> {
+    match args.first() {
+        Some(Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// write/append の第 2 引数（書き込み内容。境界で描画済みの `Str`）。
+fn request_text<'a>(name: &str, args: &'a [Value]) -> Option<&'a str> {
+    match (name, args.get(1)) {
+        ("write_file" | "append_file", Some(Value::Str(s))) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// request body の `original_bytes`（redaction 前の値の §9.2 encoding の長さ。借用のまま測る）。
+/// `AuditValue` へ写せない（内容が無い・`Str` でない）ときは 0（判断 Q2 = A）。
+fn request_original_bytes(name: &str, args: &[Value]) -> u64 {
+    request_text(name, args).map_or(0, crate::audit::cbor::utf8_len)
+}
+
+/// response body の `original_bytes`。`read_file` は文字列、`read_lines` は各行を `Revealed` の
+/// Body 要素とした `Sequence` の encode 長（借用のまま測る）。それ以外・失敗は 0。
+fn response_original_bytes(name: &str, result: &Result<Value, TsumugiError>) -> u64 {
+    use crate::audit::cbor::{SeqRef, measure, revealed_utf8, utf8_len};
+    match (name, result) {
+        ("read_file", Ok(Value::Str(s))) => utf8_len(s.as_str()),
+        ("read_lines", Ok(Value::List(items))) => {
+            let lines: Vec<_> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(revealed_utf8(
+                        crate::audit::AuditFieldClass::Body,
+                        s.as_str(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            measure(&SeqRef(&lines))
+        }
+        _ => 0,
+    }
+}
+
+/// body allow-list Reveal（§9.1、R-1b）に渡す本文値を組む。各 body の `AuditFieldKey`
+/// （operation=host function 名・direction・field=`"body"`／arguments は index 文字列）が
+/// [`crate::audit::RedactionPolicy::allows_body_reveal`] を、借用の値で測った新しい
+/// `original_bytes`（CBOR header を含む長さ）で満たすものだけ値を複製する。既定 policy と上限を
+/// 超える本文では何も複製しない（audit-strict-cbor-c3、判断 Q3c = A・#650 Q1 = A）。
+pub(crate) fn host_call_body_values(
+    name: &str,
+    args: &[Value],
+    result: &Result<Value, TsumugiError>,
+    policy: &crate::audit::RedactionPolicy,
+) -> HostCallBodies {
+    use crate::audit::{AuditDirection, AuditField, AuditFieldClass, AuditFieldKey};
+    use crate::audit::{AuditScalar, AuditValue};
+    let key = |direction, field: &str| AuditFieldKey {
+        operation: name.to_string(),
+        direction,
+        field: field.to_string(),
+    };
+    let utf8 = |s: &str| AuditValue::Scalar(AuditScalar::Utf8(s.to_string()));
+    let mut bodies = HostCallBodies {
+        request: None,
+        response: None,
+    };
+    let request_bytes = request_original_bytes(name, args);
+    if matches!(name, "write_file" | "append_file")
+        && (policy.allows_body_reveal(&key(AuditDirection::Request, "body"), request_bytes)
+            || policy.allows_body_reveal(&key(AuditDirection::Request, "1"), request_bytes))
+    {
+        bodies.request = request_text(name, args).map(utf8);
+    }
+    let response_bytes = response_original_bytes(name, result);
+    if policy.allows_body_reveal(&key(AuditDirection::Response, "body"), response_bytes) {
+        bodies.response = match (name, result) {
+            ("read_file", Ok(Value::Str(s))) => Some(utf8(s.as_str())),
+            // read_lines は各行を独立の Body 要素として並びを保つ（行の結合で内容を変えない）。
+            ("read_lines", Ok(Value::List(items))) => Some(AuditValue::Sequence(
+                items
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Str(s) => Some(AuditField::Revealed {
+                            class: AuditFieldClass::Body,
+                            value: utf8(s.as_str()),
+                            original_bytes: crate::audit::cbor::utf8_len(s.as_str()),
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        };
+    }
+    bodies
 }
 
 /// filesystem host call 1 件を監査 lifecycle triple（§7.2/§8）へ分類する純関数。
@@ -1379,114 +1486,22 @@ fn identifier_field(
 /// `function` / `capability` / `action` / `rule_id` は Identifier class（既定 Reveal）で載せる
 /// （ユーザー判断 A＝(イ)）。`error_code` は安定 `ErrorCode` 文字列（`ErrorKind::as_str`）で
 /// script 可視 message は載せない（§9 意図）。
-// R-1 で redaction 用の 3 引数（policy / label / requested_path_bytes）が加わり 8 引数になる。
-// これらは §9.1 の payload 構築に不可欠で、まとめる自然な struct も無い（id/name/bytes/result は
-// 呼び出し側の別経路で確定する）ため許容する。
+///
+/// `args` は評価済みの引数で、requested path（先頭の `Str`）・write の内容（第 2 引数）・`result` の
+/// 本文の `original_bytes` を借用のまま測るのに使う。`request_bytes` / `response_bytes` は event の
+/// field（I/O の原本の byte 長）で `original_bytes` とは別の量。`bodies` は Reveal 候補の本文値
+/// （[`host_call_body_values`]）で、`None` の body は `Omitted` になる。
 #[allow(clippy::too_many_arguments)]
-pub fn host_call_triple(
+pub(crate) fn host_call_triple_with_bodies(
     id: u64,
-    name: &str,
-    request_bytes: u64,
-    result: &Result<Value, TsumugiError>,
-    response_bytes: u64,
-    policy: &crate::audit::RedactionPolicy,
-    label: Option<&str>,
-    requested_path_bytes: u64,
-) -> [crate::audit::AuditEvent; 3] {
-    // 本文値を渡さない公開入口。body は Reveal する値が無いので常に `Omitted`（R-1a 互換）。
-    host_call_triple_with_bodies(
-        id,
-        name,
-        request_bytes,
-        result,
-        response_bytes,
-        policy,
-        label,
-        requested_path_bytes,
-        None,
-        None,
-    )
-}
-
-/// host call の body 値（R-1b）。Reveal 条件を満たすときだけ組む（[`host_call_body_values`]）。
-pub(crate) struct HostCallBodies {
-    /// request 側の自由文（write/append の書き込み内容）。
-    pub(crate) request: Option<crate::audit::AuditValue>,
-    /// response 側の自由文（read の読み込み内容）。
-    pub(crate) response: Option<crate::audit::AuditValue>,
-}
-
-/// body allow-list Reveal（§9.1、R-1b）に渡す本文値を組む。各 body の `AuditFieldKey`
-/// （operation=host function 名・direction・field=`"body"`／arguments は index 文字列）が
-/// [`crate::audit::RedactionPolicy::allows_body_reveal`] を満たすものだけ値を clone する
-/// （既定 policy では何も clone しない）。
-pub(crate) fn host_call_body_values(
     name: &str,
     args: &[Value],
     result: &Result<Value, TsumugiError>,
     request_bytes: u64,
     response_bytes: u64,
     policy: &crate::audit::RedactionPolicy,
-) -> HostCallBodies {
-    use crate::audit::{AuditDirection, AuditField, AuditFieldClass, AuditFieldKey};
-    use crate::audit::{AuditScalar, AuditValue};
-    let key = |direction, field: &str| AuditFieldKey {
-        operation: name.to_string(),
-        direction,
-        field: field.to_string(),
-    };
-    let utf8 = |s: &str| AuditValue::Scalar(AuditScalar::Utf8(s.to_string()));
-    let mut bodies = HostCallBodies {
-        request: None,
-        response: None,
-    };
-    if matches!(name, "write_file" | "append_file")
-        && (policy.allows_body_reveal(&key(AuditDirection::Request, "body"), request_bytes)
-            || policy.allows_body_reveal(&key(AuditDirection::Request, "1"), request_bytes))
-    {
-        bodies.request = match args.get(1) {
-            Some(Value::Str(s)) => Some(utf8(s.as_str())),
-            // 非 Str は境界で描画済みの Str になっている（[`render_fs_content_budgeted`]）。
-            _ => None,
-        };
-    }
-    if policy.allows_body_reveal(&key(AuditDirection::Response, "body"), response_bytes) {
-        bodies.response = match (name, result) {
-            ("read_file", Ok(Value::Str(s))) => Some(utf8(s.as_str())),
-            // read_lines は各行を独立の Body 要素として並びを保つ（行の結合で内容を変えない）。
-            ("read_lines", Ok(Value::List(items))) => Some(AuditValue::Sequence(
-                items
-                    .iter()
-                    .filter_map(|v| match v {
-                        Value::Str(s) => Some(AuditField::Revealed {
-                            class: AuditFieldClass::Body,
-                            value: utf8(s.as_str()),
-                            original_bytes: s.len() as u64,
-                        }),
-                        _ => None,
-                    })
-                    .collect(),
-            )),
-            _ => None,
-        };
-    }
-    bodies
-}
-
-/// [`host_call_triple`] の本体。`request_body` / `response_body` は Reveal 候補の本文値
-/// （[`host_call_body_values`]）で、`None` なら該当 body は `Omitted` になる。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn host_call_triple_with_bodies(
-    id: u64,
-    name: &str,
-    request_bytes: u64,
-    result: &Result<Value, TsumugiError>,
-    response_bytes: u64,
-    policy: &crate::audit::RedactionPolicy,
     label: Option<&str>,
-    requested_path_bytes: u64,
-    request_body: Option<crate::audit::AuditValue>,
-    response_body: Option<crate::audit::AuditValue>,
+    bodies: HostCallBodies,
 ) -> [crate::audit::AuditEvent; 3] {
     use crate::audit::{
         AuditDirection, AuditEvent, AuditField, AuditFieldClass, AuditFieldKey, AuditPayload,
@@ -1497,6 +1512,17 @@ pub(crate) fn host_call_triple_with_bodies(
     use std::collections::BTreeMap;
 
     let is_write = matches!(name, "write_file" | "append_file");
+    // `original_bytes` は redaction 前の値の §9.2 encoding の長さ（audit-strict-cbor-c3）。
+    // 借用した値のまま size pass で測り、本文・path を複製しない。
+    let requested_path = requested_path(args);
+    let request_text = request_text(name, args);
+    let path_original_bytes = requested_path.map_or(0, crate::audit::cbor::utf8_len);
+    let request_original_bytes = request_original_bytes(name, args);
+    let response_original_bytes = response_original_bytes(name, result);
+    let HostCallBodies {
+        request: request_body,
+        response: response_body,
+    } = bodies;
 
     // decision / outcome / effect_status / error_code / rule_id を result から分類する。
     let (decision, outcome, effect_status, error_code, rule_id) = match result {
@@ -1571,22 +1597,23 @@ pub(crate) fn host_call_triple_with_bodies(
     // decision が Allow のとき Path を HMAC、Deny のとき Omitted に畳む helper。label の有無・
     // original_bytes を渡し、HMAC 入力・raw 非露出は `fold_audit_field` が一元管理する
     // （§9.1 / R-AT-01・R-AT-02）。
-    let path_field = |label: Option<&str>, requested_path_bytes: u64| -> AuditField {
+    let path_field = |label: Option<&str>| -> AuditField {
         match decision {
-            // Allow は label 確定済み（Success/HostError 両方）。label 文字列の UTF-8 byte 長を
-            // original_bytes にする。label 不在の異常時は requested path 長で代用し Omitted へ畳む。
+            // Allow は label 確定済み（Success/HostError 両方）。label を値とする `Scalar(Utf8)` の
+            // §9.2 encoding の長さを original_bytes にする。label 不在の異常時は requested path
+            // の長さで代用し Omitted へ畳む。
             CapabilityDecisionKind::Allow => {
                 let original_bytes = label
-                    .map(|l| l.len() as u64)
-                    .unwrap_or(requested_path_bytes);
+                    .map(crate::audit::cbor::utf8_len)
+                    .unwrap_or(path_original_bytes);
                 fold_audit_field(policy, AuditFieldClass::Path, original_bytes, label, None)
             }
             // Deny は label を渡さない（手元にあっても漏らさない）。original_bytes は requested
-            // path 長（label 長を漏らさない）。引数型エラーで path が無いときは 0。
+            // path の encode 長（label 長を漏らさない）。引数型エラーで path が無いときは 0。
             CapabilityDecisionKind::Deny => fold_audit_field(
                 policy,
                 AuditFieldClass::Path,
-                requested_path_bytes,
+                path_original_bytes,
                 None,
                 None,
             ),
@@ -1600,7 +1627,7 @@ pub(crate) fn host_call_triple_with_bodies(
         body_field(
             AuditDirection::Request,
             "body",
-            request_bytes,
+            request_original_bytes,
             request_body.clone(),
         ),
     );
@@ -1608,14 +1635,14 @@ pub(crate) fn host_call_triple_with_bodies(
     // 引数の個数と並びだけにする。各要素は引数の種類に応じて Path（path 引数）/ Body（書き込み
     // 内容などの自由文）へ畳むため raw path も自由文も露出しない。path の HMAC は resource 側だけが
     // 持ち arguments 側では HMAC しない（各要素 Path は label を渡さず Omitted）。各要素の
-    // original_bytes はその引数の UTF-8 byte 長（R-1 の代用規則、§9.1 / R-1 スライス）。
+    // original_bytes はその引数の redaction 前の値の §9.2 encoding の長さ（§9.1）。
     let mut argument_elements: Vec<AuditField> = Vec::new();
     // 第 1 引数は常に path（read/write/append/read_lines すべて arg[0] が path）。要素側は
     // label を渡さず Omitted{class:Path} に畳む（HMAC は resource 側だけ）。
     argument_elements.push(fold_audit_field(
         policy,
         AuditFieldClass::Path,
-        requested_path_bytes,
+        path_original_bytes,
         None,
         None,
     ));
@@ -1625,12 +1652,26 @@ pub(crate) fn host_call_triple_with_bodies(
         argument_elements.push(body_field(
             AuditDirection::Request,
             "1",
-            request_bytes,
+            request_original_bytes,
             request_body,
         ));
     }
-    let arguments_original_bytes =
-        requested_path_bytes.saturating_add(if is_write { request_bytes } else { 0 });
+    // 外側の Sequence は、子をすべて Revealed とした redaction 前 subtree の encode 長。
+    // `AuditValue` へ写せない子は Omitted{class, 0}（§9.1、Q2・Q3b）。
+    let arguments_original_bytes = {
+        use crate::audit::cbor::{ChildRef, SeqRef, measure};
+        let mut children = vec![match requested_path {
+            Some(path) => ChildRef::Text(AuditFieldClass::Path, path),
+            None => ChildRef::Unmapped(AuditFieldClass::Path),
+        }];
+        if is_write {
+            children.push(match request_text {
+                Some(text) => ChildRef::Text(AuditFieldClass::Body, text),
+                None => ChildRef::Unmapped(AuditFieldClass::Body),
+            });
+        }
+        measure(&SeqRef(&children))
+    };
     request_fields.insert(
         "arguments".to_string(),
         AuditField::Revealed {
@@ -1647,7 +1688,7 @@ pub(crate) fn host_call_triple_with_bodies(
     // resource payload: path field。decision が Allow なら canonical label を HMAC、Deny なら
     // label が手元にあっても Omitted{class:Path}（§9.1 / R-AT-01・R-AT-02）。
     let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
-    resource_fields.insert("path".to_string(), path_field(label, requested_path_bytes));
+    resource_fields.insert("path".to_string(), path_field(label));
     // capability 名・rule ID は Identifier class（既定 Reveal）で payload にも載せる（§9.1 /
     // ユーザー判断 A＝(イ)）。これにより slice 文面の「既定 Reveal」と実装が一致する。
     resource_fields.insert(
@@ -1667,7 +1708,7 @@ pub(crate) fn host_call_triple_with_bodies(
         body_field(
             AuditDirection::Response,
             "body",
-            response_bytes,
+            response_original_bytes,
             response_body,
         ),
     );
@@ -1736,8 +1777,8 @@ pub(crate) fn audit_event_marks_host_effect(event: &crate::audit::AuditEvent) ->
 /// [`dispatch_fs`] の結果から組む（Phase 6 §7.2/§8・R-1 §9.1）。tree の `apply_pure_core_builtin`
 /// と VM の `exec_builtin` が同じ位置で呼ぶ共有関数（audit-vm-triple-a、VM 専用の写しを作らない）。
 ///
-/// response bytes は成功時の [`host_call_response_bytes`]、失敗時 0。Deny の `original_bytes` 用の
-/// requested path bytes は先頭の Str 引数の UTF-8 byte 長（無ければ 0）。
+/// response bytes は成功時の [`host_call_response_bytes`]、失敗時 0（event の field。
+/// `AuditField` の `original_bytes` は別に、借用した値の §9.2 encoding の長さで測る）。
 pub(crate) fn fs_host_call_triple(
     operation_id: u64,
     name: &str,
@@ -1751,27 +1792,17 @@ pub(crate) fn fs_host_call_triple(
         Ok(value) => host_call_response_bytes(name, value),
         Err(_) => 0,
     };
-    // Deny の original_bytes 用: 先頭の Str 引数（requested path）の UTF-8 byte
-    // 長。path 文字列が無い（引数型エラー等）なら 0（§9.1 / R-1 スライス）。
-    let requested_path_bytes = args
-        .first()
-        .and_then(|v| match v {
-            Value::Str(s) => Some(s.as_str().len() as u64),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let bodies = host_call_body_values(name, args, result, request_bytes, response_bytes, policy);
+    let bodies = host_call_body_values(name, args, result, policy);
     host_call_triple_with_bodies(
         operation_id,
         name,
-        request_bytes,
+        args,
         result,
+        request_bytes,
         response_bytes,
         policy,
         label,
-        requested_path_bytes,
-        bodies.request,
-        bodies.response,
+        bodies,
     )
 }
 
@@ -2696,18 +2727,34 @@ fn is_leap_year(year: i64) -> bool {
 
 #[cfg(test)]
 mod host_call_triple_tests {
-    //! `host_call_triple` の分類ユニットテスト（§7.2/§8）。full run を回さずに、deny/allow/
+    //! `host_call_triple_with_bodies` の分類ユニットテスト（§7.2/§8）。full run を回さずに、deny/allow/
     //! host-error × read/write の分類と triple の ID 再利用・emission 順序を固定する。
-    use super::host_call_triple;
+    use super::{HostCallBodies, host_call_body_values, host_call_triple_with_bodies};
     use crate::audit::{
-        AuditEvent, AuditField, AuditFieldClass, AuditPayload, AuditValue, CapabilityDecisionKind,
-        EffectStatus, HostCallOutcome, RedactionPolicy,
+        AuditEvent, AuditField, AuditFieldClass, AuditPayload, AuditScalar, AuditValue,
+        CapabilityDecisionKind, EffectStatus, HostCallOutcome, RedactionPolicy,
     };
     use crate::error::{ErrorKind, TsumugiError};
+    use crate::value::Tracked;
     use crate::value::Value;
 
+    /// SC-AT-11: 文字列 1 つの redaction 前の値（`Scalar(Utf8)`）の §9.2 encoding の長さ。借用の型を使わず
+    /// owned の `AuditValue` で測る（borrowed と owned の一致の確かめを兼ねる）。
+    fn owned_len(s: &str) -> u64 {
+        crate::audit::cbor::encoded_len(&AuditValue::Scalar(AuditScalar::Utf8(s.to_string())))
+            .expect("encode できる")
+    }
+
+    /// 文字列の引数列。
+    fn strs(items: &[&str]) -> Vec<Value> {
+        items
+            .iter()
+            .map(|s| Value::str_constant((*s).to_string()))
+            .collect()
+    }
+
     /// 既定 policy・sample label でのテスト用 triple 構築（Allow は label あり、Deny は None を
-    /// 呼び出し側で与える）。
+    /// 呼び出し側で与える）。`args` は評価済みの引数（先頭が requested path。空なら引数型エラー）。
     fn triple(
         id: u64,
         name: &str,
@@ -2715,31 +2762,36 @@ mod host_call_triple_tests {
         result: &Result<Value, TsumugiError>,
         response_bytes: u64,
         label: Option<&str>,
-        requested_path_bytes: u64,
+        args: &[Value],
     ) -> [AuditEvent; 3] {
-        host_call_triple(
+        host_call_triple_with_bodies(
             id,
             name,
-            request_bytes,
+            args,
             result,
+            request_bytes,
             response_bytes,
             &RedactionPolicy::default(),
             label,
-            requested_path_bytes,
+            HostCallBodies {
+                request: None,
+                response: None,
+            },
         )
     }
 
     /// R-1b: allow-list 入り policy で write 系の body が Reveal され、read 系 request は body 無し。
     #[test]
     fn body_reveal_follows_allow_list_for_write_and_read() {
-        use crate::audit::{AuditDirection, AuditFieldKey, AuditScalar, RedactionMode};
-        use crate::builtin_core::host_call_triple_with_bodies;
+        use crate::audit::{AuditDirection, AuditFieldKey, RedactionMode};
         let key = |op: &str, direction, field: &str| AuditFieldKey {
             operation: op.to_string(),
             direction,
             field: field.to_string(),
         };
-        let policy = RedactionPolicy {
+        // "hello" の redaction 前の値は [0,[4,"hello"]] = 10 byte（CBOR header 込み）。
+        assert_eq!(owned_len("hello"), 10);
+        let policy_with_limit = |limit: u64| RedactionPolicy {
             body_mode: RedactionMode::Reveal,
             reveal_body_fields: [
                 key("write_file", AuditDirection::Request, "body"),
@@ -2747,27 +2799,33 @@ mod host_call_triple_tests {
             ]
             .into_iter()
             .collect(),
-            max_revealed_body_bytes: 8,
+            max_revealed_body_bytes: limit,
             ..RedactionPolicy::default()
         };
+        let args = strs(&["0123456", "hello"]);
         let text = AuditValue::Scalar(AuditScalar::Utf8("hello".to_string()));
         let ok: Result<Value, TsumugiError> = Ok(Value::Bool(true));
-        let t = host_call_triple_with_bodies(
-            1,
-            "write_file",
-            5,
-            &ok,
-            0,
-            &policy,
-            Some("@data/a"),
-            7,
-            Some(text.clone()),
-            None,
-        );
+        let build = |policy: &RedactionPolicy| {
+            let bodies = host_call_body_values("write_file", &args, &ok, policy);
+            host_call_triple_with_bodies(
+                1,
+                "write_file",
+                &args,
+                &ok,
+                5,
+                0,
+                policy,
+                Some("@data/a"),
+                bodies,
+            )
+        };
+
+        // 上限（CBOR header 込み）とちょうど等しい本文は Reveal される（SC-AT-13）。
+        let t = build(&policy_with_limit(10));
         let revealed = AuditField::Revealed {
             class: AuditFieldClass::Body,
             value: text,
-            original_bytes: 5,
+            original_bytes: 10,
         };
         match &t[0] {
             AuditEvent::HostCallStarted { request, .. } => {
@@ -2802,6 +2860,85 @@ mod host_call_triple_tests {
             )),
             other => panic!("{other:?}"),
         }
+
+        // 1 byte 超えると全体 Omitted。本文の複製も作られない（SC-AT-13）。
+        let over = policy_with_limit(9);
+        let bodies = host_call_body_values("write_file", &args, &ok, &over);
+        assert!(bodies.request.is_none() && bodies.response.is_none());
+        match &build(&over)[0] {
+            AuditEvent::HostCallStarted { request, .. } => assert_eq!(
+                request.fields["body"],
+                AuditField::Omitted {
+                    class: AuditFieldClass::Body,
+                    original_bytes: 10
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
+        // 既定 policy（max_revealed_body_bytes = 0）でも複製しない。original_bytes は同じ。
+        let default = RedactionPolicy::default();
+        let bodies = host_call_body_values("write_file", &args, &ok, &default);
+        assert!(bodies.request.is_none() && bodies.response.is_none());
+        assert_eq!(
+            super::request_original_bytes("write_file", &args),
+            10,
+            "借用の値の size pass"
+        );
+    }
+
+    /// read_file / read_lines の response の `original_bytes` と Reveal の境界（SC-AT-11・SC-AT-13）。
+    #[test]
+    fn response_original_bytes_measures_read_results_by_encoding() {
+        use crate::audit::{AuditDirection, AuditFieldKey, RedactionMode};
+        let read_file: Result<Value, TsumugiError> = Ok(Value::str_constant("hello".to_string()));
+        assert_eq!(super::response_original_bytes("read_file", &read_file), 10);
+        // 失敗・write は 0。
+        let failed: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
+        assert_eq!(super::response_original_bytes("read_file", &failed), 0);
+        // read_lines: 各行を Revealed の Body 要素にした Sequence の encode 長（owned の型で測る）。
+        let lines = ["ab", "cde"];
+        let list = Value::List(Tracked::constant(
+            lines
+                .iter()
+                .map(|l| Value::str_constant((*l).to_string()))
+                .collect(),
+        ));
+        let expected = crate::audit::cbor::encoded_len(&AuditValue::Sequence(
+            lines
+                .iter()
+                .map(|l| AuditField::Revealed {
+                    class: AuditFieldClass::Body,
+                    value: AuditValue::Scalar(AuditScalar::Utf8((*l).to_string())),
+                    original_bytes: owned_len(l),
+                })
+                .collect(),
+        ))
+        .expect("encode できる");
+        let read_lines: Result<Value, TsumugiError> = Ok(list);
+        let measured = super::response_original_bytes("read_lines", &read_lines);
+        assert_eq!(measured, expected);
+        // 上限とちょうど等しければ Reveal、1 byte 少なければ複製しない。
+        let policy = |limit: u64| RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: [AuditFieldKey {
+                operation: "read_lines".to_string(),
+                direction: AuditDirection::Response,
+                field: "body".to_string(),
+            }]
+            .into_iter()
+            .collect(),
+            max_revealed_body_bytes: limit,
+            ..RedactionPolicy::default()
+        };
+        let args = strs(&["p"]);
+        let at = super::host_call_body_values("read_lines", &args, &read_lines, &policy(measured));
+        let Some(AuditValue::Sequence(items)) = at.response else {
+            panic!("上限と等しい本文は Reveal される");
+        };
+        assert_eq!(items.len(), 2);
+        let below =
+            super::host_call_body_values("read_lines", &args, &read_lines, &policy(measured - 1));
+        assert!(below.response.is_none(), "1 byte 超えると複製を作らない");
     }
 
     /// triple[1]（CapabilityDecision）の resource.path field を取り出す。
@@ -2882,7 +3019,7 @@ mod host_call_triple_tests {
     #[test]
     fn read_success_is_allow_success_none() {
         let result = Ok(Value::str_constant("hello".to_string()));
-        let triple = triple(0, "read_file", 0, &result, 5, Some("@default/a.txt"), 0);
+        let triple = triple(0, "read_file", 0, &result, 5, Some("@default/a.txt"), &[]);
         let (_, _, _, decision, outcome, effect, code) = parts(&triple);
         assert_eq!(decision, CapabilityDecisionKind::Allow);
         assert_eq!(outcome, HostCallOutcome::Success);
@@ -2901,7 +3038,15 @@ mod host_call_triple_tests {
     #[test]
     fn write_success_is_allow_success_committed() {
         let result = Ok(Value::Bool(true));
-        let triple = triple(3, "write_file", 11, &result, 0, Some("@default/out.txt"), 0);
+        let triple = triple(
+            3,
+            "write_file",
+            11,
+            &result,
+            0,
+            Some("@default/out.txt"),
+            &[],
+        );
         let (op, call, _, decision, outcome, effect, code) = parts(&triple);
         assert_eq!(op, 3);
         assert_eq!(call, Some(3));
@@ -2915,7 +3060,7 @@ mod host_call_triple_tests {
     fn denied_is_deny_denied_none_with_pair_and_triple() {
         // filesystem_denied（ErrorKind::Sandbox）。Deny/Denied/None の 3 event が揃う（§8 規則4）。
         let result: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
-        let triple = triple(0, "read_file", 0, &result, 0, None, 10);
+        let triple = triple(0, "read_file", 0, &result, 0, None, &strs(&["0123456789"]));
         // 順序は Started → Decision → Finished。
         assert!(matches!(triple[0], AuditEvent::HostCallStarted { .. }));
         assert!(matches!(triple[1], AuditEvent::CapabilityDecision { .. }));
@@ -2930,9 +3075,11 @@ mod host_call_triple_tests {
             resource_path(&triple),
             AuditField::Omitted {
                 class: AuditFieldClass::Path,
-                original_bytes: 10,
+                original_bytes: 15,
             }
         ));
+        // 15 = [0,[4,"0123456789"]] の encode 長（SC-AT-11 の Deny の Path）。
+        assert_eq!(owned_len("0123456789"), 15);
     }
 
     #[test]
@@ -2943,7 +3090,15 @@ mod host_call_triple_tests {
             "filesystem",
         ));
         // Allow/HostError: route 成功後に adapter 失敗。label は確定済み。
-        let triple = triple(1, "write_file", 4, &result, 0, Some("@default/out.txt"), 0);
+        let triple = triple(
+            1,
+            "write_file",
+            4,
+            &result,
+            0,
+            Some("@default/out.txt"),
+            &[],
+        );
         let (_, _, _, decision, outcome, effect, code) = parts(&triple);
         assert_eq!(decision, CapabilityDecisionKind::Allow);
         assert_eq!(outcome, HostCallOutcome::HostError);
@@ -2966,7 +3121,7 @@ mod host_call_triple_tests {
             "read_file",
             "filesystem",
         ));
-        let triple = triple(2, "read_file", 0, &result, 0, Some("@default/a.txt"), 0);
+        let triple = triple(2, "read_file", 0, &result, 0, Some("@default/a.txt"), &[]);
         let (_, _, _, decision, outcome, effect, _) = parts(&triple);
         assert_eq!(decision, CapabilityDecisionKind::Allow);
         assert_eq!(outcome, HostCallOutcome::HostError);
@@ -3014,8 +3169,8 @@ mod host_call_triple_tests {
                 assert_eq!(text, expected, "{key} は Identifier として値を開示する");
                 assert_eq!(
                     *original_bytes,
-                    expected.len() as u64,
-                    "{key} の original_bytes は値の UTF-8 byte 長"
+                    owned_len(expected),
+                    "{key} の original_bytes は値の §9.2 encoding の長さ"
                 );
             }
             other => panic!("{key} は Revealed{{class:Identifier}} のはず: {other:?}"),
@@ -3032,8 +3187,65 @@ mod host_call_triple_tests {
         );
     }
 
+    /// `arguments` の外側 Sequence の redaction 前 subtree の encode 長。`Some` は `Revealed`、`None`
+    /// （`AuditValue` へ写せない子）は `Omitted { class, 0 }`。owned の型で測る。
+    fn owned_arguments_len(children: &[(AuditFieldClass, Option<&str>)]) -> u64 {
+        let elements = children
+            .iter()
+            .map(|(class, text)| match text {
+                Some(t) => AuditField::Revealed {
+                    class: *class,
+                    value: AuditValue::Scalar(AuditScalar::Utf8((*t).to_string())),
+                    original_bytes: owned_len(t),
+                },
+                None => AuditField::Omitted {
+                    class: *class,
+                    original_bytes: 0,
+                },
+            })
+            .collect();
+        crate::audit::cbor::encoded_len(&AuditValue::Sequence(elements)).expect("encode できる")
+    }
+
+    /// 型エラーの引数（`AuditValue` へ写せない）は 0 の Omitted とみなして測る（SC-AT-15）。
+    #[test]
+    fn type_error_argument_is_measured_as_omitted_zero() {
+        let result: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
+        let args = vec![Value::Bool(true), Value::str_constant("body".to_string())];
+        let triple = triple(1, "write_file", 4, &result, 0, None, &args);
+        let request = request_payload(&triple);
+        match request.fields.get("arguments") {
+            Some(AuditField::Revealed {
+                value: AuditValue::Sequence(elements),
+                original_bytes,
+                ..
+            }) => {
+                assert!(matches!(
+                    elements[0],
+                    AuditField::Omitted {
+                        class: AuditFieldClass::Path,
+                        original_bytes: 0
+                    }
+                ));
+                assert_eq!(
+                    *original_bytes,
+                    owned_arguments_len(&[
+                        (AuditFieldClass::Path, None),
+                        (AuditFieldClass::Body, Some("body")),
+                    ])
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match resource_path(&triple) {
+            AuditField::Omitted { original_bytes, .. } => assert_eq!(*original_bytes, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn read_arguments_is_public_sequence_with_single_omitted_path() {
+        // SC-AT-15: 外側の arguments の original_bytes は redaction 前 subtree の encode 長。
         // read 系は path 引数 1 つ＝要素 1 つ（Omitted{class:Path}）。raw path は arguments にも
         // payload 全体にも現れない。
         let raw_path = "@default/secret-read.txt";
@@ -3045,7 +3257,7 @@ mod host_call_triple_tests {
             &result,
             5,
             Some(raw_path),
-            raw_path.len() as u64,
+            &strs(&[raw_path]),
         );
         let request = request_payload(&triple);
 
@@ -3064,11 +3276,14 @@ mod host_call_triple_tests {
             AuditField::Omitted {
                 class: AuditFieldClass::Path,
                 original_bytes,
-            } => assert_eq!(*original_bytes, raw_path.len() as u64),
+            } => assert_eq!(*original_bytes, owned_len(raw_path)),
             other => panic!("read の arg[0] は Omitted{{class:Path}} のはず: {other:?}"),
         }
-        // read 系の arguments 外側 original_bytes は path 引数長のみ。
-        assert_eq!(outer_bytes, raw_path.len() as u64);
+        // read 系の arguments 外側 original_bytes は、子を Revealed とした Sequence の encode 長。
+        assert_eq!(
+            outer_bytes,
+            owned_arguments_len(&[(AuditFieldClass::Path, Some(raw_path))])
+        );
 
         // Identifier field: request.function は Revealed{class:Identifier}。
         assert_identifier_field(request, "function", "read_file");
@@ -3097,7 +3312,7 @@ mod host_call_triple_tests {
             &result,
             0,
             Some(raw_path),
-            raw_path.len() as u64,
+            &strs(&[raw_path, raw_body]),
         );
         let request = request_payload(&triple);
 
@@ -3115,7 +3330,7 @@ mod host_call_triple_tests {
             AuditField::Omitted {
                 class: AuditFieldClass::Path,
                 original_bytes,
-            } => assert_eq!(*original_bytes, raw_path.len() as u64),
+            } => assert_eq!(*original_bytes, owned_len(raw_path)),
             other => panic!("write の arg[0] は Omitted{{class:Path}} のはず: {other:?}"),
         }
         // 第 2 要素: 書き込み内容＝Omitted{class:Body}、original_bytes は内容 byte 長。
@@ -3123,11 +3338,17 @@ mod host_call_triple_tests {
             AuditField::Omitted {
                 class: AuditFieldClass::Body,
                 original_bytes,
-            } => assert_eq!(*original_bytes, request_bytes),
+            } => assert_eq!(*original_bytes, owned_len(raw_body)),
             other => panic!("write の arg[1] は Omitted{{class:Body}} のはず: {other:?}"),
         }
-        // write 系の arguments 外側 original_bytes は path 長 + body 長。
-        assert_eq!(outer_bytes, raw_path.len() as u64 + request_bytes);
+        // write 系の arguments 外側 original_bytes は、path と body を Revealed とした Sequence の encode 長。
+        assert_eq!(
+            outer_bytes,
+            owned_arguments_len(&[
+                (AuditFieldClass::Path, Some(raw_path)),
+                (AuditFieldClass::Body, Some(raw_body)),
+            ])
+        );
 
         // Identifier field も載る（action は builtin 名）。
         assert_identifier_field(request, "function", "write_file");

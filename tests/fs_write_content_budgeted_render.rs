@@ -460,7 +460,9 @@ fn fwr_at_04_audit_body_and_render_fuel_position() {
         Some(&AuditField::Revealed {
             class: AuditFieldClass::Body,
             value: AuditValue::Scalar(AuditScalar::Utf8(written.clone())),
-            original_bytes: written.len() as u64,
+            // 値 `[0,[4,text]]` の §9.2 encoding の長さ（array header と tag の 4 byte + text の
+            // header 1 byte（24 byte 未満）+ 本文。audit-strict-cbor-c3）。
+            original_bytes: 4 + 1 + written.len() as u64,
         })
     );
 
