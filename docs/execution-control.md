@@ -3560,14 +3560,16 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   見る経路に限る）**: §7.2 が決めるのは「同一 atomic reservation で複数上限を超える場合」の primary だけで、reservation の外で先に行う
   検査との順は対象にしていない。fuel-bulk-charge-a の「前提の読み」（`max_collection_elements` の検査 → fuel n は別々の検査を順に行う
   もので §7.2 の対象ではない、FBCa-AT-04）と同じ読みになる（既存の決定との一貫性）。`check_single_string_len` は reservation を作らず、
-  cancel の確認のあと `used = reserved = 0` の `SingleStringBytes` を返すだけで、`replace`・`join`・`path_join`・予算付きの描画は上限を
-  超える body を作らずに止まる（[マニフェスト](manifesto.md) 原則 1、§5.3「確保する前に確かめる」）。両 engine が同じ関数を通るので、
+  cancel の確認のあと `used = reserved = 0` の `SingleStringBytes` を返すだけで、`replace`・`join`・`path_join` は上限を超える body を
+  作る前に止まる（[マニフェスト](manifesto.md) 原則 1、§5.3「確保する前に確かめる」）。予算付きの描画（`render_display`）は途中の
+  ノードの入口で上限を超えればそこで止まり、描画し終えた結果で初めて超える場合は `charge_string`（`to_str`・f-string）か I/O の課金
+  （`print`・`write_file` / `append_file`）の側で扱う（範囲の「新しい String body の copy」の項）。両 engine が同じ関数を通るので、
   どちらの error になるかは経路ごとに決まり tree と VM で揃う（原則 5）。事前検査を通った結果は `charge_string` で同じ `ceil(bytes / 64)`
   を払うので課金は減らず（原則 3）、小節の範囲・想定の変更規模・触る仕組み 1 つを変えずに FBCb-AT-04 が検証できる文になる（原則 8・9、
   loop-runbook §14.1）。採らなかった案: B（事前検査の位置にも fuel の課金点を足し、全経路で fuel を primary にする）は、同じ body を
   `charge_string` でもう一度数えないための付け替えという新しい設計が要り、`join`・描画は結果の長さが作りながらでないと決まらないので
-  「同じ 1 個の reservation」に入れる形が無い。得られるのは上限も fuel も超えるときの error の種類が揃うことだけで、どちらでも body を
-  作る前に構造化された失敗で止まり、ホストの負荷も課金の総量も変わらない（原則 8、§14.1）。全経路で順を揃えるなら、逸脱一覧の
+  「同じ 1 個の reservation」に入れる形が無い。得られるのは上限も fuel も超えるときの error の種類が揃うことだけで、どちらでも
+  構造化された失敗で止まり、ホストの負荷も課金の総量も変わらない（原則 8、§14.1）。全経路で順を揃えるなら、逸脱一覧の
   「結果を作ってから長さを検査する builtin」の行と合わせて別のスライスで扱える。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
