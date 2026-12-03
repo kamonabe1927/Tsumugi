@@ -1614,7 +1614,7 @@ pub(crate) fn host_call_triple_with_bodies(
         }
     };
 
-    // request payload: body（原本 byte 長）＋ arguments。
+    // request payload: body（その値の §9.2 encoding の長さ）＋ arguments。
     let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
     request_fields.insert(
         "body".to_string(),
@@ -1640,8 +1640,8 @@ pub(crate) fn host_call_triple_with_bodies(
         None,
         None,
     ));
-    // write/append は第 2 引数が書き込み内容（自由文）＝ Body。original_bytes は内容 byte 長
-    // （= request_bytes）。read 系は第 2 引数を持たない。
+    // write/append は第 2 引数が書き込み内容（自由文）＝ Body。original_bytes は内容の §9.2 encoding の長さ
+    // （event の request_bytes とは別の量）。read 系は第 2 引数を持たない。
     if is_write {
         argument_elements.push(body_field(
             AuditDirection::Request,
@@ -1695,7 +1695,7 @@ pub(crate) fn host_call_triple_with_bodies(
         fields: resource_fields,
     };
 
-    // response payload: body（原本 byte 長）。
+    // response payload: body（その値の §9.2 encoding の長さ。event の response_bytes とは別の量）。
     let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
     response_fields.insert(
         "body".to_string(),
@@ -3403,7 +3403,7 @@ mod host_call_triple_tests {
             } => assert_eq!(*original_bytes, owned_len(raw_path)),
             other => panic!("write の arg[0] は Omitted{{class:Path}} のはず: {other:?}"),
         }
-        // 第 2 要素: 書き込み内容＝Omitted{class:Body}、original_bytes は内容 byte 長。
+        // 第 2 要素: 書き込み内容＝Omitted{class:Body}、original_bytes は内容の §9.2 encoding の長さ。
         match &elements[1] {
             AuditField::Omitted {
                 class: AuditFieldClass::Body,
