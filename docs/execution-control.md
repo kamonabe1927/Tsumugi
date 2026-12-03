@@ -3403,7 +3403,7 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 > 状態: **未実装**（設計のみ。2026-12-03 の設計 PR で書いた。main 3a8d698 で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q5 は設計 PR #641 に書き（Q4・Q5 はレビューの指摘から）、判断役が選択（PR #641、Q1〜Q5=A）した。
 > PR #641 は審査（manifesto-gate）の疑いで閉じ、needs-design issue #643 の判断（issue #643 の Q1=A。下の記録では「#643-Q1」と書く）を
-> 反映して設計し直した（新しい String body を作る builtin も Str の引数の走査を払う）。判断の記録は小節の末尾にある。
+> 反映して設計 PR #644 で設計し直した（新しい String body を作る builtin も Str の引数の走査を払う）。判断の記録は小節の末尾にある。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
