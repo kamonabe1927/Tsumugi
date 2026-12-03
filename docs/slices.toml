@@ -704,13 +704,14 @@ order      = 48
 [[slice]]
 id         = "audit-strict-cbor-c3"
 title      = "strict deterministic CBOR c3：original_bytes と Path HMAC 入力を canonical encoding へ（§9.1）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cbor-c3 実装スライス（`original_bytes` と Path HMAC 入力を canonical encoding へ）" }
 acceptance = ["SC-AT-11..15"]
 depends_on = ["audit-strict-cbor-c1"]
 design_pr  = 651
+impl_pr    = 653
 order      = 54
 
 [[slice]]

@@ -23,6 +23,20 @@ use tsumugi::{
     RedactionPolicy, SecretBytes, Source, SourceId, SymlinkPolicy,
 };
 
+/// SC-AT-11: 文字列 1 つ（n byte）の redaction 前の値 `Scalar(Utf8)` の §9.2 encoding の長さ
+/// （audit-strict-cbor-c3）。`[0, [4, text]]` なので、array header と tag の 4 byte に text の
+/// header（n < 24 は 1 byte、n < 256 は 2 byte）と n を足した値になる。
+fn scalar_len(n: usize) -> u64 {
+    let header = if n < 24 {
+        1
+    } else if n < 256 {
+        2
+    } else {
+        3
+    };
+    (4 + header + n) as u64
+}
+
 // -----------------------------------------------------------------------------
 // ヘルパ（audit_hostcall.rs と同形。test 間で private helper は共有できないため複製）
 // -----------------------------------------------------------------------------
@@ -211,8 +225,8 @@ fn r_at_01_allow_path_is_hmac_same_label_same_digest_different_differs() {
                 digest,
                 original_bytes,
             } => {
-                // original_bytes は canonical label "@data/a.txt" 等の UTF-8 byte 長（11）。
-                assert_eq!(*original_bytes, "@data/a.txt".len() as u64);
+                // original_bytes は canonical label "@data/a.txt" を値とする Scalar(Utf8) の encoding の長さ（15）。
+                assert_eq!(*original_bytes, scalar_len("@data/a.txt".len()));
                 *digest
             }
             other => panic!("Allow の Path は HmacSha256 のはず: {other:?}"),
@@ -349,7 +363,7 @@ fn r_at_02a_deny_not_granted() {
         CapabilitySet::empty(),
         "let ok = false\ntry\n    read_file(\"@data/secret.txt\")\ncatch e\n    ok = true\nend\n",
         &["secret.txt", "@data/secret.txt"],
-        "@data/secret.txt".len() as u64,
+        scalar_len("@data/secret.txt".len()),
     );
 }
 
@@ -363,7 +377,7 @@ fn r_at_02b_deny_argument_path_error() {
         fs_capabilities(rw_fs(&base)),
         "let ok = false\ntry\n    read_file(\"/etc/passwd\")\ncatch e\n    ok = true\nend\n",
         &["/etc/passwd", "passwd"],
-        "/etc/passwd".len() as u64,
+        scalar_len("/etc/passwd".len()),
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -391,7 +405,7 @@ fn r_at_02c_deny_mount_unregistered() {
         fs_capabilities(rw_fs(&base)),
         "let ok = false\ntry\n    read_file(\"@other/x.txt\")\ncatch e\n    ok = true\nend\n",
         &["@other/x.txt", "x.txt"],
-        "@other/x.txt".len() as u64,
+        scalar_len("@other/x.txt".len()),
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -405,7 +419,7 @@ fn r_at_02c_deny_operation_not_granted() {
         fs_capabilities(fs_with_ops(&base, &[FsOperation::Read])),
         "let ok = false\ntry\n    write_file(\"@data/w.txt\", \"x\")\ncatch e\n    ok = true\nend\n",
         &["w.txt", "@data/w.txt"],
-        "@data/w.txt".len() as u64,
+        scalar_len("@data/w.txt".len()),
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -422,7 +436,7 @@ fn r_at_02d_deny_upsert_create_missing_label_exists_but_omitted() {
         fs_capabilities(fs_with_ops(&base, &[FsOperation::Read, FsOperation::Write])),
         "let ok = false\ntry\n    write_file(\"@data/c.txt\", \"x\")\ncatch e\n    ok = true\nend\n",
         &["c.txt", "@data/c.txt"],
-        "@data/c.txt".len() as u64,
+        scalar_len("@data/c.txt".len()),
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -458,20 +472,28 @@ fn r_at_03_body_is_omitted_with_original_bytes() {
     let envelopes = sink.snapshot();
     let hc = host_call_events(&envelopes);
 
-    // request.body は Omitted{class:Body}、original_bytes は request_bytes（§9.1）。
+    // request.body は Omitted{class:Body}、original_bytes は Scalar(Utf8) の encoding の長さ（§9.1）。
     match hc[0] {
         AuditEvent::HostCallStarted {
             request,
             request_bytes,
             ..
         } => {
+            assert_eq!(
+                *request_bytes, 16,
+                "event の request_bytes は原本の byte 長のまま"
+            );
             let body = request.fields.get("body").expect("request に body field");
             match body {
                 AuditField::Omitted {
                     class: AuditFieldClass::Body,
                     original_bytes,
                 } => {
-                    assert_eq!(*original_bytes, *request_bytes, "body は原本 byte 長を保持");
+                    assert_eq!(
+                        *original_bytes,
+                        scalar_len(16),
+                        "body は redaction 前の値の encoding の長さを保持"
+                    );
                 }
                 other => panic!("request.body は Omitted{{class:Body}} のはず: {other:?}"),
             }
@@ -797,7 +819,7 @@ fn r1b_at_01_allow_listed_body_within_limit_is_revealed() {
     let revealed = AuditField::Revealed {
         class: AuditFieldClass::Body,
         value: utf8("HELLO-BODY"),
-        original_bytes: 10,
+        original_bytes: scalar_len(10),
     };
     let (req_body, arg1) = write_bodies(&envelopes);
     assert_eq!(req_body, revealed);
@@ -828,7 +850,9 @@ fn r1b_at_02_over_limit_body_is_omitted_without_prefix() {
             body_key("write_file", AuditDirection::Request, "body"),
             body_key("write_file", AuditDirection::Request, "1"),
         ],
-        9, // "CANARYBODY" は 10 byte
+        // "CANARYBODY" は 10 byte で、redaction 前の値の encoding は 15 byte（CBOR header 込み）。
+        // 上限は header 込みの original_bytes と比べる（SC-AT-13）ので 14 は超過。
+        scalar_len(10) - 1,
     );
     let envelopes = run_with_policy(
         policy,
@@ -838,12 +862,43 @@ fn r1b_at_02_over_limit_body_is_omitted_without_prefix() {
     );
     let omitted = AuditField::Omitted {
         class: AuditFieldClass::Body,
-        original_bytes: 10,
+        original_bytes: scalar_len(10),
     };
     let (req_body, arg1) = write_bodies(&envelopes);
     assert_eq!(req_body, omitted);
     assert_eq!(arg1, omitted);
     assert_no_substring(&envelopes, "CAN");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// SC-AT-13: 上限と等しい（CBOR header 込みの）body は Reveal され、1 byte 超えると全体 Omitted。
+#[test]
+fn r1b_at_02b_limit_boundary_is_shifted_by_cbor_header() {
+    // SC-AT-13（統合）。canary は 100 回一致の確かめ（SC-AT-14）が r1b_at_07 と r_at_06 にある。
+    let base = temp_dir("r1b02b");
+    let keys = || {
+        vec![
+            body_key("write_file", AuditDirection::Request, "body"),
+            body_key("write_file", AuditDirection::Request, "1"),
+        ]
+    };
+    // "BOUNDARY10" は 10 byte。value の encoding は 15 byte。
+    let script = "write_file(\"@data/e.txt\", \"BOUNDARY10\")\n";
+    let at = run_with_policy(reveal_policy(keys(), scalar_len(10)), 1120, script, &base);
+    let (req_body, _) = write_bodies(&at);
+    assert!(
+        matches!(req_body, AuditField::Revealed { original_bytes, .. } if original_bytes == scalar_len(10)),
+        "上限と等しければ Reveal: {req_body:?}"
+    );
+    let over = run_with_policy(
+        reveal_policy(keys(), scalar_len(10) - 1),
+        1121,
+        script,
+        &base,
+    );
+    let (req_body, _) = write_bodies(&over);
+    assert!(matches!(req_body, AuditField::Omitted { .. }));
+    assert_no_substring(&over, "BOUNDARY");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -872,7 +927,7 @@ fn r1b_at_03_key_mismatch_is_omitted() {
             f,
             AuditField::Omitted {
                 class: AuditFieldClass::Body,
-                original_bytes: 8
+                original_bytes: 13 // scalar_len("MISMATCH".len())
             }
         ));
     }
@@ -962,7 +1017,8 @@ fn r1b_read_lines_response_reveals_each_line_in_order() {
         AuditField::Revealed {
             class: AuditFieldClass::Body,
             value: AuditValue::Sequence(items),
-            original_bytes: 3,
+            // 各行を Revealed とした Sequence の encoding の長さ（"a" は 6、"bc" は 7 byte の値）。
+            original_bytes: 26,
         } => {
             let texts: Vec<_> = items
                 .iter()

@@ -264,7 +264,7 @@ pub struct AuditPayload {
 
 /// redaction 適用後の 1 field（§9.1）。canonical CBOR tag は 0=Revealed / 1=HmacSha256 /
 /// 2=Omitted（§9.2 で予約済み）。`original_bytes` は redaction 前の subtree payload 長で、
-/// omit/hash 後も保持する（R-1 では値の UTF-8 byte 長で代用、§9.1 / R-1 スライス）。
+/// omit/hash 後も保持する（redaction 前の値の §9.2 encoding の byte 長、§9.1）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum AuditField {
     /// 値をそのまま記録する（tag 0）。
@@ -462,8 +462,20 @@ impl RedactionPolicy {
     ///
     /// spec（§9）に無い HMAC 計算の口を公開面へ出さないため `pub(crate)`（R-1 スライス・公開面整理）。
     /// 外部は [`fold_audit_field`] 経由でだけ Path digest を得る。
-    pub(crate) fn hmac_path(&self, label: &str) -> [u8; 32] {
-        hmac_sha256(self.hmac_key.expose(), label.as_bytes())
+    ///
+    /// 入力は label の生 byte ではなく、label を値とする `AuditValue::Scalar(AuditScalar::Utf8(label))`
+    /// の §9.2 encoding（audit-strict-cbor-c3、判断 Q3a = A）。借用した label を HMAC の inner の
+    /// 入力へ直接 write pass で書き、label の複製も別の `Vec` も作らない。encode に失敗したときは
+    /// `Err`（呼び出し側 [`fold_audit_field`] は raw を出さず `Omitted` へ畳む）。
+    pub(crate) fn hmac_path(&self, label: &str) -> Result<[u8; 32], cbor::CborError> {
+        use cbor::Encode;
+        let value = cbor::Utf8Ref(label);
+        let len = cbor::encoded_len(&value)?;
+        hmac_sha256_with(
+            self.hmac_key.expose(),
+            usize::try_from(len).unwrap_or(0),
+            |buf| value.encode(buf),
+        )
     }
 }
 
@@ -482,8 +494,8 @@ impl RedactionPolicy {
 ///   `Omit`/`HmacSha256` 設定時は `Omitted`（Identifier を HMAC する経路は R-1 範囲外）。
 ///
 /// `value` は `Revealed` を組むときにだけ使う（`Public`/`Identifier` の Reveal）。`Path` の HMAC
-/// 入力は `label` であり `value` は使わない。`original_bytes` は redaction 前の byte 長（呼び出し側が
-/// 用途ごとに確定する。R-1 は値の UTF-8 byte 長で代用）。
+/// 入力は `label` であり `value` は使わない。`original_bytes` は redaction 前の値の §9.2 encoding の
+/// 長さ（呼び出し側が用途ごとに確定する。`AuditValue` へ写せない値は 0。audit-strict-cbor-c3）。
 pub(crate) fn fold_audit_field(
     policy: &RedactionPolicy,
     class: AuditFieldClass,
@@ -499,10 +511,17 @@ pub(crate) fn fold_audit_field(
         },
         // Path は HmacSha256 mode かつ label がある場合だけ HMAC、それ以外は raw を出さず Omitted。
         AuditFieldClass::Path => match (policy.path_mode, label) {
-            (RedactionMode::HmacSha256, Some(label)) => AuditField::HmacSha256 {
-                class,
-                digest: policy.hmac_path(label),
-                original_bytes,
+            (RedactionMode::HmacSha256, Some(label)) => match policy.hmac_path(label) {
+                Ok(digest) => AuditField::HmacSha256 {
+                    class,
+                    digest,
+                    original_bytes,
+                },
+                // HMAC の入力を作れないときも raw を出さず Omitted へ畳む（fail-safe）。
+                Err(_) => AuditField::Omitted {
+                    class,
+                    original_bytes,
+                },
             },
             _ => AuditField::Omitted {
                 class,
@@ -608,7 +627,14 @@ fn class_mode(policy: &RedactionPolicy, class: AuditFieldClass) -> RedactionMode
 }
 
 /// HMAC-SHA-256（RFC 2104）。`crate::embedding::hash::sha256` を内部 hash に使う。
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+///
+/// message は `write` が inner の入力（`ipad ‖ message`）の `Vec` の末尾へ直接書く。message の
+/// 長さの見込み `message_len` は確保の容量にだけ使う（audit-strict-cbor-c3）。
+fn hmac_sha256_with(
+    key: &[u8],
+    message_len: usize,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), cbor::CborError>,
+) -> Result<[u8; 32], cbor::CborError> {
     use crate::embedding::hash::sha256;
 
     // key を block size へ正規化する: 長い key は hash、短い key は 0 padding。
@@ -628,16 +654,26 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     }
 
     // inner = SHA-256(ipad || message)
-    let mut inner_input = Vec::with_capacity(HMAC_BLOCK_SIZE + message.len());
+    let mut inner_input = Vec::with_capacity(HMAC_BLOCK_SIZE.saturating_add(message_len));
     inner_input.extend_from_slice(&ipad);
-    inner_input.extend_from_slice(message);
+    write(&mut inner_input)?;
     let inner = sha256(&inner_input);
 
     // outer = SHA-256(opad || inner)
     let mut outer_input = Vec::with_capacity(HMAC_BLOCK_SIZE + inner.len());
     outer_input.extend_from_slice(&opad);
     outer_input.extend_from_slice(&inner);
-    sha256(&outer_input)
+    Ok(sha256(&outer_input))
+}
+
+/// 生 byte を message とする HMAC-SHA-256（RFC 4231 の test vector 用）。
+#[cfg(test)]
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    hmac_sha256_with(key, message.len(), |buf| {
+        buf.extend_from_slice(message);
+        Ok(())
+    })
+    .unwrap_or_default()
 }
 
 /// 監査 trace の 1 フレーム（§7.2 `AuditFrame`）。型のみ。
@@ -2953,6 +2989,111 @@ pub(crate) mod cbor {
         }
     }
 
+    // ---- 借用の型（audit-strict-cbor-c3、判断 #650 Q1 = A） ----
+    //
+    // `original_bytes` と Path の HMAC 入力を測る・作るときに、本文や path を owned の
+    // `AuditValue` へ複製しないための型。encode は owned の型と同じ関数（`tagged`・`text`）を
+    // 通し、長さの式を別に書かない。
+
+    /// `&str` を借りた `AuditValue::Scalar(AuditScalar::Utf8(s))`。
+    #[derive(Clone, Copy)]
+    pub(crate) struct Utf8Ref<'a>(pub(crate) &'a str);
+
+    impl Encode for Utf8Ref<'_> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            tagged(out, 0, 1)?; // AuditValue::Scalar
+            tagged(out, 4, 1)?; // AuditScalar::Utf8
+            text(out, self.0)
+        }
+    }
+
+    /// 借りた要素列の `AuditValue::Sequence`。
+    pub(crate) struct SeqRef<'a, T>(pub(crate) &'a [T]);
+
+    impl<T: Encode> Encode for SeqRef<'_, T> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            tagged(out, 1, 1)?; // AuditValue::Sequence
+            array_header(out, self.0.len())?;
+            self.0.iter().try_for_each(|v| v.encode(out))
+        }
+    }
+
+    /// 借りた値列のうち `Str` だけを、各行を `Revealed` の Body 要素とした `AuditValue::Sequence`
+    /// として encode する（`read_lines` の response。要素の `Vec` を作らない）。
+    pub(crate) struct StrLinesRef<'a>(pub(crate) &'a [crate::value::Value]);
+
+    impl Encode for StrLinesRef<'_> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            use crate::value::Value;
+            let lines = || {
+                self.0.iter().filter_map(|v| match v {
+                    Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+            };
+            tagged(out, 1, 1)?; // AuditValue::Sequence
+            array_header(out, lines().count())?;
+            lines().try_for_each(|s| revealed_utf8(AuditFieldClass::Body, s).encode(out))
+        }
+    }
+
+    /// `AuditField::Revealed { class, value, original_bytes }` の借用版。
+    pub(crate) struct RevealedRef<V> {
+        pub(crate) class: AuditFieldClass,
+        pub(crate) value: V,
+        pub(crate) original_bytes: u64,
+    }
+
+    impl<V: Encode> Encode for RevealedRef<V> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            tagged(out, 0, 3)?; // AuditField::Revealed
+            self.class.encode(out)?;
+            self.value.encode(out)?;
+            self.original_bytes.encode(out)
+        }
+    }
+
+    /// 長さを測る。encode できない（`LengthOverflow`）ときは `u64::MAX` に飽和させる。
+    pub(crate) fn measure<T: Encode>(value: &T) -> u64 {
+        encoded_len(value).unwrap_or(u64::MAX)
+    }
+
+    /// 文字列 1 つを redaction 前の `Scalar(Utf8)` として測った `original_bytes`。
+    pub(crate) fn utf8_len(s: &str) -> u64 {
+        measure(&Utf8Ref(s))
+    }
+
+    /// 子 field を `Revealed` とした redaction 前の借用 field（子の `original_bytes` も下から求める）。
+    pub(crate) fn revealed_utf8(class: AuditFieldClass, s: &str) -> RevealedRef<Utf8Ref<'_>> {
+        RevealedRef {
+            class,
+            value: Utf8Ref(s),
+            original_bytes: utf8_len(s),
+        }
+    }
+
+    /// redaction 前 subtree の子 1 つ。文字列なら `Revealed`、`AuditValue` へ写せない値なら
+    /// `Omitted { class, original_bytes: 0 }`（§9.1、Q2 = A）。
+    pub(crate) enum ChildRef<'a> {
+        /// `AuditValue` へ写せる文字列。
+        Text(AuditFieldClass, &'a str),
+        /// `AuditValue` へ写せない値。
+        Unmapped(AuditFieldClass),
+    }
+
+    impl Encode for ChildRef<'_> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            match self {
+                Self::Text(class, s) => revealed_utf8(*class, s).encode(out),
+                Self::Unmapped(class) => AuditField::Omitted {
+                    class: *class,
+                    original_bytes: 0,
+                }
+                .encode(out),
+            }
+        }
+    }
+
     // ---- 入口（crate 内部） ----
 
     /// size pass: `value` の encode 長を checked arithmetic で返す。
@@ -4174,11 +4315,65 @@ mod tests {
     #[test]
     fn hmac_path_same_label_same_digest_different_label_differs() {
         let policy = RedactionPolicy::default();
-        let a1 = policy.hmac_path("@default/a.txt");
-        let a2 = policy.hmac_path("@default/a.txt");
-        let b = policy.hmac_path("@default/b.txt");
+        let a1 = policy.hmac_path("@default/a.txt").unwrap();
+        let a2 = policy.hmac_path("@default/a.txt").unwrap();
+        let b = policy.hmac_path("@default/b.txt").unwrap();
         assert_eq!(a1, a2, "同じ label は同じ digest");
         assert_ne!(a1, b, "別 label は別 digest");
+    }
+
+    /// SC-AT-12: Path の digest は `HMAC-SHA-256(hmac_key, deterministic_cbor(Scalar(Utf8(label))))`。
+    /// 別経路（owned の `AuditValue` を `encode_to_vec` した byte 列を生 byte の HMAC に通す）と一致し、
+    /// 入力が label の生 byte だった従来の digest とは異なる。
+    #[test]
+    fn hmac_path_input_is_canonical_encoding_of_utf8_scalar() {
+        let policy = RedactionPolicy::default();
+        let label = "@default/a.txt";
+        let owned = AuditValue::Scalar(AuditScalar::Utf8(label.to_string()));
+        let encoded = cbor::encode_to_vec(&owned).unwrap();
+        // [0, [4, text]]: 0x82 0x00 0x82 0x04 0x6e "@default/a.txt"（14 byte の text）。
+        assert_eq!(&encoded[..5], &[0x82, 0x00, 0x82, 0x04, 0x6e]);
+        assert_eq!(&encoded[5..], label.as_bytes());
+        let expected = hmac_sha256(policy.hmac_key.expose(), &encoded);
+        assert_eq!(policy.hmac_path(label).unwrap(), expected);
+        assert_ne!(
+            policy.hmac_path(label).unwrap(),
+            hmac_sha256(policy.hmac_key.expose(), label.as_bytes()),
+            "入力は label の生 byte ではない"
+        );
+    }
+
+    /// 借用の型と owned の型で encode の byte 列が一致する（判断 #650 Q1 = A）。
+    #[test]
+    fn borrowed_encoding_matches_owned_encoding() {
+        let text = "héllo";
+        let owned_value = AuditValue::Scalar(AuditScalar::Utf8(text.to_string()));
+        assert_eq!(
+            cbor::encode_to_vec(&cbor::Utf8Ref(text)).unwrap(),
+            cbor::encode_to_vec(&owned_value).unwrap()
+        );
+        let owned_field = AuditField::Revealed {
+            class: AuditFieldClass::Body,
+            value: owned_value.clone(),
+            original_bytes: cbor::utf8_len(text),
+        };
+        assert_eq!(
+            cbor::encode_to_vec(&cbor::revealed_utf8(AuditFieldClass::Body, text)).unwrap(),
+            cbor::encode_to_vec(&owned_field).unwrap()
+        );
+        let omitted = AuditField::Omitted {
+            class: AuditFieldClass::Path,
+            original_bytes: 0,
+        };
+        let owned_seq = AuditValue::Sequence(vec![owned_field, omitted]);
+        let children = [
+            cbor::ChildRef::Text(AuditFieldClass::Body, text),
+            cbor::ChildRef::Unmapped(AuditFieldClass::Path),
+        ];
+        assert_eq!(
+            cbor::encode_to_vec(&cbor::SeqRef(&children)).unwrap(),
+            cbor::encode_to_vec(&owned_seq).unwrap()
+        );
     }
 
     /// 既定 key が固定であることを確認（§7.1 乱数禁止・R-AT-06 の前提）。別インスタンス間で一致する。
@@ -4186,7 +4381,10 @@ mod tests {
     fn default_policy_hmac_key_is_fixed() {
         let p1 = RedactionPolicy::default();
         let p2 = RedactionPolicy::default();
-        assert_eq!(p1.hmac_path("@default/x"), p2.hmac_path("@default/x"));
+        assert_eq!(
+            p1.hmac_path("@default/x").unwrap(),
+            p2.hmac_path("@default/x").unwrap()
+        );
         assert_eq!(p1.policy_id, "default-r1");
     }
 
@@ -4229,7 +4427,7 @@ mod tests {
                 digest,
                 original_bytes,
             } => {
-                assert_eq!(digest, policy.hmac_path(label));
+                assert_eq!(digest, policy.hmac_path(label).unwrap());
                 assert_eq!(original_bytes, 11);
             }
             other => panic!("HMAC mode は HmacSha256 のはず: {other:?}"),
