@@ -3401,8 +3401,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 ##### fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）
 
 > 状態: **未実装**（設計のみ。2026-12-03 の設計 PR で書いた。main 3a8d698 で確かめた）。進捗は [`slices.toml`](slices.toml) の
-> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q3 は設計 PR #641 に書き、本小節は推奨案（各 Q の A）で書いた。判断役の選択は
-> 小節の末尾の「判断の記録」に足す。
+> `fuel-bulk-charge-b` を正とする。判断の候補 Q1〜Q3 は設計 PR #641 に書き、判断役が選択（PR #641、Q1〜Q3=A）した。
+> 判断の記録は小節の末尾にある。
 
 §6.7 の VM parity フェーズの後の最初の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
@@ -3508,6 +3508,36 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
   fuel が同時に超える場合は、期待する resource が変わりうるので、実装 PR で事実を確かめて更新する。
 - 1 回の `ceil` の課金は byte 長ごとに 1 回で、要素ごと（`split` の各要素、反復列の各要素）は要素ごとに `ceil` を取る
   （64 byte 未満の要素も 1 ずつ払う）。合計の byte 長で 1 回の `ceil` を取らない。
+
+**判断の記録**（設計 PR #641 の判断の候補。判断役が選択（PR #641）、Q1〜Q3=A）:
+
+- **Q1 = A（scan だけの string builtin（`len`（Str）・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`）に、
+  走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う。比較・等価判定と Dict の key の検索は今の課金のまま）**: 文字列の長さに
+  比例する builtin の仕事が fuel に現れ（[マニフェスト](manifesto.md) 原則 3、優先順位の表「制御可能な最悪時負荷」）、tree と VM が
+  境界で同じ helper を呼ぶので値が揃う（原則 5、§4.1 の「同じ共有 `FuelSchedule` API」）。比較・等価判定と Dict の key の検索は今の
+  課金（operation 1・per-element、`max_single_string_bytes` で有界）のまま冒頭の未実装範囲の §4.1 の行に残るので、未課金の範囲は
+  記録として消えない（原則 9）。採らなかった案: B（比較・等価判定と key の検索にも払う）は、`src/value.rs` の比較（`TotalOrder`）・
+  `sort`・List の `contains` の課金点という別の仕組みを同じスライスで触り、loop-runbook §14.1「触る仕組みは 1 つまで」を超える
+  （原則 8・9）。C（scan には払わない）は、入力の長さに比例する走査が fuel に現れないまま版 `4` を固定し、原則 3 に反しうる。
+- **Q2 = A（本スライスの serialize は stdio・filesystem builtin の payload への描画だけにし、描画結果の payload を I/O の課金で払う。
+  登録 host function の引数・結果の変換は fix-host-function-call-charge の側、監査の値の serialize は未実装範囲に残す）**: 描画結果の
+  payload は §6.1 の「request bytes はその描画結果の長さ」と同じものを数える。登録 host function は今 host call の回数・byte の課金点
+  そのものが無い（冒頭の逸脱一覧の §6.1 の行。`src/eval.rs` の同期・cooperative の経路は `charge_host_call_request` を呼ばない）ので、
+  その課金が入るスライスで同じ payload に一緒に入れるのが §7 の「1 個の atomic reservation」と揃う。監査の値の serialize は決めずに
+  未実装範囲に残す（原則 5・8・9）。採らなかった案: B（登録 host function も本スライスで課金し、fix-host-function-call-charge を
+  吸収する）は、host function registry（B3）と cooperative 経路という別の仕組みを足し、§14.1 の「触る仕組みは 1 つまで」を超える。
+  C（監査の serialize も execution の fuel に入れる）は、audit sink の有無・redaction の設定で同じ script・入力・budget の fuel と
+  budget 超過の有無が変わり、原則 5 に反しうる。判断役は、A が残す未課金（登録 host function と監査の serialize）は今ある逸脱・
+  未実装範囲の行を広げず範囲外として行に残ること、A が新しく入れる課金は両 engine が同じ関数を通り監査の設定に依存しないことを
+  確かめ、原則 3 は残りを記録して後続のスライスで入れる形で満たせるとした。
+- **Q3 = A（source の `ceil(bytes / 64)` は本スライスから外し、compile・link の fuel の払い手を決める fuel-bulk-charge-c で AST node と
+  一緒に扱う）**: `charge_source` は facade の `Engine::link`（`src/embedding.rs`）では `LinkRequest` の budget から作る link 専用の
+  台帳（run に渡さない）、engine の link（`src/eval.rs`・`src/vm.rs` の `charge_link_graph`）では execution の台帳で呼ばれる
+  （判断役が main で確かめた）。払い手を決めずに課金点を足すと入口で観測が食い違うので、払い手の判断と同じスライスで決める
+  （原則 5、§5.3、`slices.toml` の fuel-bulk-charge-c のコメント）。採らなかった案: B（本スライスでそれぞれの台帳で払う）は、
+  同じ script・入力・budget で入口（facade / engine）によって execution の fuel が変わり、原則 5 に反しうる。C（本スライスで払い手を
+  execution の台帳に決める）は、c の設計 PR で決めると `slices.toml` に書いてある払い手の判断を先取りし、AST node と source で
+  決め方が分かれうる（既存の決定との一貫性）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
