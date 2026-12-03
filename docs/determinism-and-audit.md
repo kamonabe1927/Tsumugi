@@ -1962,9 +1962,9 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **SC-AT-13**: R-1b の上限判定が新しい `original_bytes` で行われる。上限と等しい body は Reveal され、1 byte 超えると全体 `Omitted` になる（境界が CBOR header 分ずれることを固定する）。
   - **SC-AT-14**: canary を入れた path・body が encode 後の byte 列に平文で現れない（§15.4）。同じ入力では 100 回一致する。
   - **SC-AT-15**: 外側の `arguments`（`Sequence`）の `original_bytes` が、子をすべて `Revealed` とした redaction 前 subtree の encode 長と一致する。型エラーの引数（`AuditValue` へ写せない引数）を含む `arguments` では、その子を `Omitted { class, original_bytes: 0 }` として測った長さと一致する。
-- **想定の変更規模**: `src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行。既存の R-1a/R-1b のテストの `original_bytes` と digest の期待値を更新する。仕組みは redaction 1 つ。
+- **想定の変更規模**: `src/audit.rs`・`src/builtin_core.rs` で約 100〜180 行（判断 #650 Q1 で約 60〜120 行から見直した。下の「判断 #650 Q1 の記録」）。既存の R-1a/R-1b のテストの `original_bytes` と digest の期待値を更新する。仕組みは redaction 1 つ。
 
-**`ready` にする設計 PR の確かめ**（2026-12-03。c1 が done（実装 PR #261）、c2 が done（実装 PR #522）になった後の main 0849acc で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない。
+**`ready` にする設計 PR の確かめ**（2026-12-03。c1 が done（実装 PR #261）、c2 が done（実装 PR #522）になった後の main 0849acc で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない（想定の変更規模は、その後の判断 #650 Q1 で約 100〜180 行に見直した）。
 判断の候補 Q7〜Q9 を設計 PR #649 に出した。選ばれた内容はこの下に追記する）:
 
 - c3 が使う c1 の入口は `src/audit.rs` の `cbor::encoded_len`（size pass、checked）と `cbor::Encode` の write pass（HMAC の入力の byte 列）である。`cbor::Encode` は
@@ -2006,7 +2006,7 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   TM-017（backend 差）: tree と VM が同じ関数で payload を組むことを、Q9 の差分テストで gate する。TM-011（event の drop・reorder）: event の数・順序・sequence は
   変えず、既存の TM-AT-11 で確かめる。B2（capability dispatcher）・B3（host function）は変えない。
 - 規模は手順書 §14.1 の目安（`src/` 1000 行以内・仕組み 1 つ・受入基準 5 項目以内）に収まる。Q7 を A にしても `identifier_field` の数行が増えるだけで、
-  上の見積もり（`src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行）の範囲に入る。Q9 を A にした場合の差分テストの追加は `tests/vm_parity.rs` の
+  上の見積もり（`src/audit.rs`・`src/builtin_core.rs` で約 60〜120 行）の範囲に入る（見積もりはその後の判断 #650 Q1 で約 100〜180 行に見直した）。Q9 を A にした場合の差分テストの追加は `tests/vm_parity.rs` の
   テストで、`src/` の行数に数えない。
 
 **判断 Q7〜Q9 の記録**（判断役が選択（PR #649、Q7=A、Q8=A、Q9=A）。2026-12-03 の設計 PR #649 の追加の commit で反映）:
