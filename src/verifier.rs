@@ -277,6 +277,9 @@ fn verify_chunk(
     // (V11) block の scope の heap 課金の frame の釣り合い（vm-parity-for-iter-peak-heap）。
     verify_heap_frames(chunk, function_body)?;
 
+    // (V13) 定義の時点の捕捉の名前の列（vm-parity-binding-journal-heap、issue #633 の Q1=A）。
+    verify_capture_names(chunk, function_body)?;
+
     // (V5) 各プロトタイプの capture 記述子が親（この chunk）の範囲内であること。
     // Local(slot) は親の宣言 local 数、Upvalue(index) は親の upvalue 数で検査する。
     for proto in &chunk.prototypes {
@@ -305,10 +308,46 @@ fn verify_chunk(
             }
             last_slot = slot;
         }
+        // (V13) 定義の時点の捕捉の名前の列（vm-parity-binding-journal-heap、判断役が選択（PR #631）Q3=A、
+        // issue #633 の Q1=A）。子の要素の親の添字は、この chunk（外側の関数の本体）の同じ列の範囲にあり、指す
+        // 要素の名前の番号が子の要素と同じである。トップレベルの chunk は列を持たないので、トップレベルで定義
+        // した関数の要素は添字を持たない（範囲の外になる）。列そのものの検査は下の `verify_capture_names`。
+        for entry in &proto.chunk.capture_names {
+            if let Some(parent) = entry.parent {
+                match chunk.capture_names.get(parent as usize) {
+                    Some(outer) if outer.name == entry.name => {}
+                    _ => return Err(ChunkVerifyError::BadCapture),
+                }
+            }
+        }
         // プロトタイプ木を再帰検査する。子の upvalue 数はこのプロトタイプの capture 数。
         verify_chunk(&proto.chunk, proto.captures.len(), true)?;
     }
 
+    Ok(())
+}
+
+/// (V13) 定義の時点の捕捉の名前の列（[`Chunk::capture_names`]）を検査する（vm-parity-binding-journal-heap、
+/// issue #633 の Q1=A）。列は関数の本体の chunk だけが持ち、名前の番号は名前表の長さ未満で、昇順に並んで
+/// 重複しない（VM の `MakeClosure` の二分探索と呼び出しの入口の名前表の引き方の前提）。
+fn verify_capture_names(chunk: &Chunk, function_body: bool) -> Result<(), ChunkVerifyError> {
+    if chunk.capture_names.is_empty() {
+        return Ok(());
+    }
+    if !function_body {
+        return Err(ChunkVerifyError::BadCapture);
+    }
+    let table_len = chunk
+        .capture_name_table
+        .as_deref()
+        .map_or(0, |table| table.len());
+    let mut last: Option<u32> = None;
+    for entry in &chunk.capture_names {
+        if entry.name as usize >= table_len || last.is_some_and(|last| entry.name <= last) {
+            return Err(ChunkVerifyError::BadCapture);
+        }
+        last = Some(entry.name);
+    }
     Ok(())
 }
 
@@ -623,6 +662,115 @@ mod tests {
         chunk.emit(OpCode::MakeClosure(0), 1);
         chunk.emit(OpCode::Return, 1);
         chunk
+    }
+
+    /// BJH-AT-05（vm-parity-binding-journal-heap）: 名前表 `table_len` 個を持ち、外側の関数の本体の chunk（列の
+    /// 名前の番号 `outer`）の中の関数の prototype の本体の chunk に、名前の番号の列 `inner`（親の添字つき）を置く。
+    /// `outer` が `None` ならトップレベルで定義した関数にする。
+    fn chunk_with_capture_names(
+        table_len: u32,
+        outer: Option<&[u32]>,
+        inner: &[(u32, Option<u32>)],
+    ) -> Chunk {
+        let table = Rc::new(crate::chunk::CaptureNameTable::default());
+        table.freeze((0..table_len).map(|i| format!("n{i}")).collect());
+        let mut body = Chunk::new();
+        body.max_locals = 1;
+        body.capture_names = inner
+            .iter()
+            .map(|&(name, parent)| crate::chunk::CaptureName {
+                name,
+                outer_local: false,
+                parent,
+            })
+            .collect();
+        body.capture_name_table = Some(Rc::clone(&table));
+        body.emit(OpCode::Return, 1);
+        let inner_proto = FunctionPrototype {
+            name: "inner".to_string(),
+            arity: 0,
+            params: Vec::new(),
+            chunk: Rc::new(body),
+            captures: Vec::new(),
+        };
+        let top_proto = match outer {
+            Some(outer_names) => {
+                let mut outer_chunk = Chunk::new();
+                outer_chunk.max_locals = 1;
+                outer_chunk.capture_names = outer_names
+                    .iter()
+                    .map(|&name| crate::chunk::CaptureName {
+                        name,
+                        outer_local: false,
+                        parent: None,
+                    })
+                    .collect();
+                outer_chunk.capture_name_table = Some(Rc::clone(&table));
+                outer_chunk.add_prototype(inner_proto);
+                outer_chunk.emit(OpCode::MakeClosure(0), 1);
+                outer_chunk.emit(OpCode::Return, 1);
+                FunctionPrototype {
+                    name: "outer".to_string(),
+                    arity: 0,
+                    params: Vec::new(),
+                    chunk: Rc::new(outer_chunk),
+                    captures: Vec::new(),
+                }
+            }
+            None => inner_proto,
+        };
+        let mut chunk = Chunk::new();
+        chunk.add_prototype(top_proto);
+        chunk.emit(OpCode::MakeClosure(0), 1);
+        chunk.emit(OpCode::Return, 1);
+        chunk
+    }
+
+    #[test]
+    fn bjh_at_05_verifier_checks_capture_names() {
+        let outer: &[u32] = &[0, 2, 3];
+        // compiler が作る形（昇順・範囲の中・親の添字が同じ名前の番号の要素を指す）と、添字を持たない要素は受ける。
+        assert!(
+            verify(chunk_with_capture_names(
+                4,
+                Some(outer),
+                &[(2, Some(1)), (3, Some(2))]
+            ))
+            .is_ok()
+        );
+        assert!(verify(chunk_with_capture_names(4, Some(outer), &[(1, None)])).is_ok());
+        assert!(verify(chunk_with_capture_names(4, None, &[(0, None), (3, None)])).is_ok());
+        for (label, outer, inner) in [
+            // 親の列の範囲の外の添字・列を持たないトップレベルを親にする添字。
+            ("親の添字が範囲外", Some(outer), vec![(3, Some(3))]),
+            ("空の親の列", Some(&[][..]), vec![(0, Some(0))]),
+            ("トップレベルの親", None, vec![(0, Some(0))]),
+            // 名前の番号の合わない親の添字。
+            ("名前の番号が合わない", Some(outer), vec![(2, Some(0))]),
+            // 名前表の範囲の外の名前の番号。
+            ("名前の番号が範囲外", Some(outer), vec![(4, None)]),
+            // 昇順でない列・重複。
+            ("昇順でない", Some(outer), vec![(3, Some(2)), (2, Some(1))]),
+            ("重複", Some(outer), vec![(2, Some(1)), (2, Some(1))]),
+        ] {
+            assert_eq!(
+                verify(chunk_with_capture_names(4, outer, &inner)).unwrap_err(),
+                ChunkVerifyError::BadCapture,
+                "{label}"
+            );
+        }
+        // トップレベルの chunk は列を持たない。
+        let mut top = chunk_with_capture_names(4, None, &[]);
+        top.capture_names = vec![crate::chunk::CaptureName {
+            name: 0,
+            outer_local: false,
+            parent: None,
+        }];
+        top.capture_name_table = chunk_with_capture_names(4, None, &[(0, None)]).prototypes[0]
+            .chunk
+            .capture_name_table
+            .clone();
+        assert_eq!(verify(top).unwrap_err(), ChunkVerifyError::BadCapture);
     }
 
     #[test]

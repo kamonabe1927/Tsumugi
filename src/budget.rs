@@ -33,9 +33,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// heap 論理サイズ表の revision（§3.1 / §5.1）。audit-vm-slice-fuel-a で bytecode chunk の行に slice fuel の
-/// yield 可能点の side table（判定点の要素と飛び元）を足して 2 にした（決定記録 Q3=A（PR #576））。受理するのは
-/// 2 だけである。
-pub const HEAP_ACCOUNTING_REVISION: u32 = 2;
+/// yield 可能点の side table（判定点の要素と飛び元）を足して 2 にした（決定記録 Q3=A（PR #576））。
+/// vm-parity-binding-journal-heap で bytecode chunk の行に定義の時点の捕捉の名前の列の要素を、VM function
+/// instance の行に closure ごとの捕捉の集合を足して 3 にした（needs-design issue #633 の Q1=A・Q2=A）。
+/// 受理するのは 3 だけである。
+pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 
 /// fuel 課金表（§4.1）の版。F-2c で §4.1 の主要 charge point へ移行して 2 にし、fuel-bulk-charge-a で
 /// collection element の走査・copy・生成の課金を足して 3 にした。
@@ -875,12 +877,35 @@ pub mod heap_size {
         yield_point_count: u64,
         jump_source_count: u64,
     ) -> u64 {
+        bytecode_chunk_with_capture_names(
+            opcode_count,
+            constant_count,
+            yield_point_count,
+            jump_source_count,
+            0,
+        )
+    }
+
+    /// [`bytecode_chunk`] に、定義の時点の捕捉の名前の列の要素の項（16 × 要素の数）を足した値
+    /// （vm-parity-binding-journal-heap、needs-design issue #633 の Q1=A。`HEAP_ACCOUNTING_REVISION` 3）。
+    pub fn bytecode_chunk_with_capture_names(
+        opcode_count: u64,
+        constant_count: u64,
+        yield_point_count: u64,
+        jump_source_count: u64,
+        capture_name_count: u64,
+    ) -> u64 {
         64u64
             .saturating_add(opcode_count.saturating_mul(16))
             .saturating_add(constant_count.saturating_mul(32))
             .saturating_add(yield_point_count.saturating_mul(16))
             .saturating_add(jump_source_count.saturating_mul(16))
+            .saturating_add(capture_name_count.saturating_mul(CAPTURE_NAME_ENTRY))
     }
+
+    /// 定義の時点の捕捉の名前の列の要素 1 つ（bytecode chunk の行）と、closure ごとの捕捉の集合の要素 1 つ
+    /// （VM function instance の行）の単価（vm-parity-binding-journal-heap、issue #633 の Q1=A・Q2=A）。
+    pub const CAPTURE_NAME_ENTRY: u64 = 16;
 
     /// side table の要素 1 つ・飛び元 1 つの単価（[`bytecode_chunk`] の後ろの 2 項。compile の途中の
     /// 上限の計算に使う）。
@@ -2744,8 +2769,9 @@ mod tests {
     fn standard_config_sets_documented_defaults() {
         let clock = FakeClock::new();
         let config = BudgetConfig::standard(&clock).unwrap();
-        // AVSF-AT-05: heap の会計版の既定は 2（決定記録 Q3=A（PR #576））。
-        assert_eq!(config.heap_accounting_revision, 2);
+        // AVSF-AT-05: heap の会計版の既定は 3（決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap の
+        // issue #633 の Q1=A・Q2=A で 3）。
+        assert_eq!(config.heap_accounting_revision, 3);
         // FBCa-AT-05: fuel の会計版の既定は 3、既定 total_fuel は版 3 で測った値。
         assert_eq!(config.fuel_accounting_revision, 3);
         assert_eq!(config.total_fuel, 20_000_000);
@@ -2764,11 +2790,16 @@ mod tests {
     fn f2a_at_02_validate_rejects_unsupported_accounting_revisions() {
         let clock = FakeClock::new();
         let mut config = BudgetConfig::standard(&clock).unwrap();
-        // AVSF-AT-05: heap の版は 2 だけを受理し、旧版 1 は拒否する。
+        // AVSF-AT-05: heap の版は 3 だけを受理し、旧版 1・2 は拒否する（vm-parity-binding-journal-heap）。
         config.heap_accounting_revision = 1;
         assert_eq!(
             config.validate(&clock),
             Err(ConfigError::UnsupportedHeapAccountingRevision(1))
+        );
+        config.heap_accounting_revision = 2;
+        assert_eq!(
+            config.validate(&clock),
+            Err(ConfigError::UnsupportedHeapAccountingRevision(2))
         );
         // F2c-AT-04 / FBCa-AT-05: 旧版 1・2 は旧課金で動くのではなく拒否される。未来の版 4 も拒否される。
         let mut config = BudgetConfig::standard(&clock).unwrap();
@@ -2787,10 +2818,10 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(4))
         );
-        config.heap_accounting_revision = 3;
+        config.heap_accounting_revision = 4;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedHeapAccountingRevision(3))
+            Err(ConfigError::UnsupportedHeapAccountingRevision(4))
         );
     }
 
