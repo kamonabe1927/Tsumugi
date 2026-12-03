@@ -649,11 +649,13 @@ order      = 47
 [[slice]]
 id         = "fuel-bulk-charge-b"
 title      = "UTF-8 payload（ceil(bytes/64)、string・source・I/O・host payload）と serialize の fuel 課金（§4.1）・fuel_accounting_revision 3 → 4・既定 total_fuel 再測定"
-status     = "todo"
+status     = "blocked"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-a"]
 order      = 52
+blocked_reason = "manifesto: 原則3（すべての実行に予算）— 共有 Dict の最初の書き込みの複製 Value::detach_dict（src/value.rs）と index 代入 d[k] = v が key の String を byte 長に比例して copy するのに、払うのは entry 数だけで、設計し直しの小節の Str を走査・copy する箇所の全数にも無い（原則9 も。設計 PR #646 の審査、issue #647）。疑い 3 件目"
+issues     = [643, 645, 647]
 
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # compile・link の fuel の払い手（execution の台帳か LinkRequest の budget か）は、ready にする設計 PR で決める。
