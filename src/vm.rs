@@ -5178,6 +5178,7 @@ mod tests {
             let pid = NonZeroU128::new(0x9009).unwrap();
             let mut ops = BTreeSet::new();
             ops.insert(FsOperation::List);
+            ops.insert(FsOperation::Metadata);
             let root = FilesystemRoot::new(
                 MountName::new("default").unwrap(),
                 pid,

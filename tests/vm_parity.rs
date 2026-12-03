@@ -139,6 +139,74 @@ enum ContextSetup {
     /// どの入力も実行の heap の上限（`max_live_heap_bytes`）を `heap` にする（vm-parity-binding-journal-heap の
     /// BJH-AT-04）。
     Heap { heap: u64 },
+    /// 名前 `names` を返す fake の adapter を `d` mount に grant する（fix-list-dir-metadata-grant の
+    /// LMG-AT-05）。`both` が true なら `Metadata` と `List`、false なら `List` だけ。
+    ListDir {
+        both: bool,
+        names: &'static [&'static str],
+    },
+}
+
+/// `list` が決まった名前を返す `DirectoryHandle`（LMG-AT-05）。他の操作は使わない。
+struct NamesDir {
+    policy: NonZeroU128,
+    names: &'static [&'static str],
+}
+
+impl tsumugi::DirectoryHandle for NamesDir {
+    fn policy_id(&self) -> NonZeroU128 {
+        self.policy
+    }
+    fn symlink_policy(&self) -> tsumugi::SymlinkPolicy {
+        tsumugi::SymlinkPolicy::DenyAll
+    }
+    fn open_file(
+        &self,
+        _path: &tsumugi::capability::RelativePath,
+        _request: tsumugi::capability::OpenFileRequest,
+    ) -> Result<Box<dyn tsumugi::capability::FileHandle>, AdapterError> {
+        Err(AdapterError::SecureResolutionUnsupported)
+    }
+    fn create_dir(&self, _path: &tsumugi::capability::RelativePath) -> Result<(), AdapterError> {
+        Err(AdapterError::SecureResolutionUnsupported)
+    }
+    fn metadata(
+        &self,
+        _path: &tsumugi::capability::RelativePath,
+        _follow_final: bool,
+    ) -> Result<tsumugi::capability::PublicMetadata, AdapterError> {
+        Err(AdapterError::SecureResolutionUnsupported)
+    }
+    fn list(
+        &self,
+        _path: &tsumugi::capability::RelativePath,
+        _max_entries: Option<std::num::NonZeroU64>,
+    ) -> Result<Vec<tsumugi::capability::DirectoryEntry>, AdapterError> {
+        Ok(self
+            .names
+            .iter()
+            .map(|name| tsumugi::capability::DirectoryEntry {
+                name: (*name).to_string(),
+                kind: tsumugi::capability::EntryKind::File,
+            })
+            .collect())
+    }
+    fn remove(
+        &self,
+        _path: &tsumugi::capability::RelativePath,
+        _kind: tsumugi::capability::RemoveKind,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::SecureResolutionUnsupported)
+    }
+    fn rename(
+        &self,
+        _from: &tsumugi::capability::RelativePath,
+        _to_directory: &dyn tsumugi::DirectoryHandle,
+        _to: &tsumugi::capability::RelativePath,
+        _replace: bool,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::SecureResolutionUnsupported)
+    }
 }
 
 /// 1 入力の観測。
@@ -355,6 +423,25 @@ fn run_context(
             builder = builder
                 .module_resolver(Arc::new(resolver))
                 .expect("resolver grant");
+        }
+        if let ContextSetup::ListDir { both, names } = setup {
+            use tsumugi::{FilesystemCapability, FilesystemRoot, FsOperation, MountName};
+            let pid = policy(30);
+            let mut operations = std::collections::BTreeSet::from([FsOperation::List]);
+            if both {
+                operations.insert(FsOperation::Metadata);
+            }
+            let root = FilesystemRoot::new(
+                MountName::new("d").expect("mount"),
+                pid,
+                operations,
+                tsumugi::SymlinkPolicy::DenyAll,
+                Arc::new(NamesDir { policy: pid, names }),
+            )
+            .expect("root");
+            builder = builder
+                .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
+                .expect("fs grant");
         }
         builder.build()
     };
@@ -1464,6 +1551,10 @@ fn scope_cases() -> Vec<Case> {
 // 埋め込み API の context の継続（vm-engine-run-route、VRR-AT-03・04）
 // -----------------------------------------------------------------------------
 
+/// `list_dir("@d")` の結果か、捕まえた error の type を出力する script（LMG-AT-05）。
+const LIST_DIR_CAUGHT: &str =
+    "try\n  for x in list_dir(\"@d\")\n    print(x)\n  end\ncatch e\n  print(e[\"type\"])\nend\n";
+
 fn context_cases() -> Vec<Case> {
     let case = |name: &str, setup: ContextSetup, inputs: &[&str]| Case {
         name: format!("context/{name}"),
@@ -1575,6 +1666,74 @@ fn context_cases() -> Vec<Case> {
                 "import \"import_lib.tsg\"\nprint(add(1, 2))\n",
                 "import \"import_lib.tsg\"\nprint(greet(\"x\"))\nprint(LIB_VERSION)\n",
             ],
+        ),
+        // LMG-AT-05（fix-list-dir-metadata-grant）: `List` だけの grant は adapter 0 回で sandbox error。
+        case(
+            "list_dir_list_only",
+            ContextSetup::ListDir {
+                both: false,
+                names: &["a", "b"],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        // LMG-AT-05: 両方 grant した root で整列した List。
+        case(
+            "list_dir_both",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["b", "c", "a"],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        // LMG-AT-05（LMG-AT-03 の名前）: 不正な名前は host error（`invalid_entry_name`）で、成功の List を返さない。
+        case(
+            "list_dir_invalid_empty",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["a", ""],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        case(
+            "list_dir_invalid_dot",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["a", "."],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        case(
+            "list_dir_invalid_dotdot",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["a", ".."],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        case(
+            "list_dir_invalid_slash",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["a/b"],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        case(
+            "list_dir_invalid_traversal",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["../../etc/passwd"],
+            },
+            &[LIST_DIR_CAUGHT],
+        ),
+        // LMG-AT-05（LMG-AT-04 の名前）: 4 つ以外は拒否しない。
+        case(
+            "list_dir_odd_names",
+            ContextSetup::ListDir {
+                both: true,
+                names: &["a\\b", "a:b", "...", ".hidden", "a..b", "日本語"],
+            },
+            &[LIST_DIR_CAUGHT],
         ),
     ]
 }
@@ -5110,5 +5269,49 @@ fn bjh_at_06_closure_capture_sets_are_charged_and_bounded() {
             "{label}: {error:?}"
         );
         assert!(steps[1].usage.peak_heap_bytes <= heap, "{label}");
+    }
+}
+
+/// LMG-AT-05: `list_dir_*` のケースが狙いの出力を出している（両 engine で一致するだけでなく、
+/// 全部が同じ error で一致している、という空振りを防ぐ）。
+#[test]
+fn lmg_at_05_list_dir_cases_observe_intended_outputs() {
+    let expected = [
+        ("list_dir_list_only", "sandbox\n"),
+        ("list_dir_both", "a\nb\nc\n"),
+        ("list_dir_invalid_empty", "host\n"),
+        ("list_dir_invalid_dot", "host\n"),
+        ("list_dir_invalid_dotdot", "host\n"),
+        ("list_dir_invalid_slash", "host\n"),
+        ("list_dir_invalid_traversal", "host\n"),
+        (
+            "list_dir_odd_names",
+            "...\n.hidden\na..b\na:b\na\\b\n日本語\n",
+        ),
+    ];
+    let cases = context_cases();
+    for (name, output) in expected {
+        let case = cases
+            .iter()
+            .find(|c| c.name == format!("context/{name}"))
+            .unwrap_or_else(|| panic!("{name} が無い"));
+        for run in [
+            with_stack({
+                let (mode, inputs) = (case.mode, case.inputs.clone());
+                move || run_tree(mode, &inputs)
+            }),
+            with_stack({
+                let (mode, inputs) = (case.mode, case.inputs.clone());
+                move || run_vm(mode, &inputs)
+            }),
+        ] {
+            match run {
+                Run::Steps(steps) => {
+                    assert!(steps[0].result.is_ok(), "{name}: {:?}", steps[0].result);
+                    assert_eq!(String::from_utf8_lossy(&steps[0].output), output, "{name}");
+                }
+                Run::NoRoute(reason) => panic!("{name}: 経路なし {reason}"),
+            }
+        }
     }
 }
