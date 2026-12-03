@@ -3421,14 +3421,21 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     `SingleStringBytes` より先）にする。今の `charge_string` は per-item の `SingleStringBytes` を reservation の前に別に検査しているので、
     fuel も超える場合は `Fuel` を primary にするよう順を合わせる。f-string の途中の断片のように新しい String body にしない値は数えない
     （`charge_string` を通らないものは課金しない。同じ byte を 2 回数えない）。
-    結果を作る前に長さを検査する経路（`BudgetLedger::check_single_string_len`（`src/budget.rs`）を呼ぶもの。main 3a8d698 では
-    `replace`（結果の長さを計算して置換の前）・`join`（書き足すたび）・`path_join`（`src/builtin_core.rs`）と、予算付きの描画
-    `render_display` / `render_display_append`（`to_str`・`print`・f-string の各断片・`write_file` / `append_file` の第 2 引数・`join` の
-    要素の描画）は、その検査が `charge_string` の reservation とは別の検査として先に走る。上限を超えればそこで `SingleStringBytes`
-    で止まり（fuel も超える場合でも `SingleStringBytes` のまま。fuel-bulk-charge-a の「前提の読み」と同じく、別々の検査を順に行う
-    もので §7.2 の対象ではない。判断 Q4 = A）、通った結果は `track_result` → `charge_string` で同じ `ceil(bytes / 64)` を払う。
+    結果を作る前に長さを検査する経路は、その検査が `charge_string` の reservation とは別の検査として先に走る。上限を超えればそこで
+    `SingleStringBytes` で止まり（fuel も超える場合でも `SingleStringBytes` のまま。fuel-bulk-charge-a の「前提の読み」と同じく、
+    別々の検査を順に行うもので §7.2 の対象ではない。判断 Q4 = A）、通った結果は `track_result` → `charge_string` で同じ
+    `ceil(bytes / 64)` を払う。main 3a8d698 で確かめた経路は次のとおり。
+    - `BudgetLedger::check_single_string_len`（`src/budget.rs`）を呼ぶ `replace`（結果の長さを計算して置換の前）・`join`（要素を書き
+      足すたび。要素の描画は `render_display_append` で、書き足した後の長さを `check_single_string_len` で見る）・`path_join`
+      （`src/builtin_core.rs`）。
+    - 予算付きの描画 `render_display`（`to_str`・`print`・f-string の各断片・`write_file` / `append_file` の第 2 引数）は
+      `check_single_string_len` を呼ばず、`render_into` の各ノードの入口でだけ、それまでに書いた長さを見る。描画の途中（あるノードの
+      入口）で上限を超えていればそこで `SingleStringBytes` で止まるが、最後の葉や閉じ括弧を書いた後の長さは見ないので、描画し終えた
+      結果で初めて上限を超える場合は描画の中では止まらない。そのとき `to_str` の結果と f-string の最終 body は `track_result` →
+      `charge_string` で初めて長さを見る（fuel も超えれば §7.2 の順で `Fuel`）。`print` と `write_file` / `append_file` の第 2 引数の
+      描画結果は新しい String body として `charge_string` を通らず、payload として I/O の課金（上の I/O の項）で払う。
     §7.2 の順で `Fuel` が primary になるのは、`charge_string` で初めて長さを見る経路（連結 `+`・`upper` / `lower` / `trim`・f-string の
-    連結後の最終 body など、事前の長さの検査が無い経路）だけである。
+    連結後の最終 body・描画し終えた結果で初めて上限を超える `to_str` など、事前の長さの検査が無いか、そこで止まらなかった経路）だけである。
   - **scan だけの string builtin**（判断 Q1 = A）: 新しい String body を作らずに文字列を走査する builtin は、走査の前に、走査しうる
     byte 長の `ceil(bytes / 64)` を払う。対象と数える byte 長は、`len`（Str。文字数を数える）・`contains`（第 1 引数が Str の部分
     文字列の検索）・`to_int` / `to_float`（Str の parse）が第 1 引数の byte 長、`starts_with` / `ends_with` が第 1 引数と第 2 引数の
@@ -3481,8 +3488,9 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
     response の分は 0 になる（`tests/differential.rs` と `tests/vm_parity.rs`）。
   - **FBCb-AT-04**: FBCb-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
     （line・trace を含む）・exit code が一致する。`max_single_string_bytes` と fuel の両方を超える新しい String body は、`charge_string`
-    で初めて長さを見る経路（連結 `+`・`upper`・f-string の連結後の最終 body など、事前の長さの検査が無い経路）では §7.2 の順で fuel の
-    error になり、結果を作る前に長さを検査する経路（例: `replace`）では両 engine とも `SingleStringBytes` の error のまま（判断 Q4 = A）。§6.7 の差分テスト `tests/vm_parity.rs` に、新しい String body の copy・scan・I/O の課金を通るケースを
+    で初めて長さを見る経路（連結 `+`・`upper`・f-string の連結後の最終 body・描画し終えた結果で初めて上限を超える `to_str` など）では
+    §7.2 の順で fuel の error になり、結果を作る前に長さを検査する経路（例: `replace`）と描画の途中のノードの入口で上限を超える描画では
+    両 engine とも `SingleStringBytes` の error のまま（判断 Q4 = A）。§6.7 の差分テスト `tests/vm_parity.rs` に、新しい String body の copy・scan・I/O の課金を通るケースを
     足し、`KNOWN_DIFFS` は 0 件のままである。
   - **FBCb-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `4` で、`3` は execution 作成前に
     `UnsupportedFuelAccountingRevision(3)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費
