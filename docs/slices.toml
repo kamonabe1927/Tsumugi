@@ -1575,7 +1575,7 @@ parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-list-dir-metadata-grant 実装スライス（`list_dir` で `Metadata` も事前に要求し、adapter の返す不正な entry 名を `host` error にする）" }
 acceptance = ["LMG-AT-01..05"]
 design_pr  = 640
-impl_pr    = 641
+impl_pr    = 642
 order      = 104
 
 # issue #363（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。scheduler の handle 経路の cancellation token が
