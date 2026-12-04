@@ -417,7 +417,9 @@ fn vnd_at_05_usage_unchanged_within_limit() {
 
 // fuel-bulk-charge-a（版 3）: `map(xs, …)` が 20 要素を走査するので fuel が 20（1 / element）増えた。
 // heap・bytecode は変わらない。tree と VM で同じ増分（FBCa-AT-01）。
-const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
+// fuel-bulk-charge-b（版 4）: Dict literal の key の文字列 literal（`"k"` × 20 回・`"a"` × 1 回）の評価ごとの copy の
+// `ceil(bytes / 64)` で fuel が 21 増えた。heap は変わらない。tree と VM で同じ増分（FBCb-AT-01）。
+const TREE_EXPECTED: (u64, u64, u64) = (4017, 25204, 25204);
 // fix-vm-builtin-call-lowering で、builtin 名の呼び出しの引数の bytecode を 2 経路で共有したため、
 // VM の bytecode_chunk の課金（64 + 16 × 命令数 + 32 × 定数数）が 640 byte 減った。fuel と tree の値、
 // bytecode 以外の heap は変わらない。
@@ -459,4 +461,5 @@ const TREE_EXPECTED: (u64, u64, u64) = (3996, 25204, 25204);
 // 変わった。増分は `map(xs, fn(x) [x] end)` の lambda の本体の列の 1 要素（`x`）の 16 だけ（live・peak とも）。
 // journal を張らない実行なので closure ごとの捕捉の集合は空で、header の課金は変わらない。fuel と tree の値は
 // 変わらない。tree との差（live・peak とも 640）は code artifact（§15.5）。
-const VM_EXPECTED: (u64, u64, u64) = (3996, 25844, 25844);
+// fuel-bulk-charge-b（版 4）で fuel が tree と同じく 21 増えた（上の TREE_EXPECTED の注記）。
+const VM_EXPECTED: (u64, u64, u64) = (4017, 25844, 25844);

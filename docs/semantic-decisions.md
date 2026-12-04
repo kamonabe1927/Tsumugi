@@ -2006,7 +2006,7 @@ run_frames dispatch loop:
 push_call_frame(...):      # frame を積む唯一の経路（Call / callback。root frame は数えない）
   watchdog_tick(line)?     # (W2) frame の追加
 
-fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 3 の表）:
+fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 4 の表）:
   (F1) ループの反復の開始 : body の先頭の `Charge(LoopIteration)`（`while` は条件の `JumpIfFalse` の後、
                              `for` は次の要素の判定の後。`Loop` は back-edge 専用で、`Loop` 自体は課金しない。
                              `for` の `continue` は前方 `Jump` で increment へ飛ばす）
@@ -2016,6 +2016,12 @@ fuel の論理課金点（tree の課金点と同じ。値は実行予算・協�
   (F4) 要素の課金（版 3）  : `exec_builtin` が `range` / `keys` / `values` / `slice` / `reverse` / `split` の結果の
                              要素数 n を確保の前に 1 回で直接課金する。COW の複製（`detach_list` / `detach_dict`）と
                              `for` の Dict・Str の反復列も複製・生成する要素数を 1 回で直接課金する（bytecode に出ない）
+  (F5) UTF-8 payload（版 4）: byte 長の `ceil(bytes / 64)` を Rust 側で直接課金する（bytecode に出ない。
+                             fuel-bulk-charge-b）。新しい String body の copy は `charge_string`（`track_result`・
+                             `new_iter_str_list`）、Str の引数の走査は `exec_builtin`・bulk の開始の段・`LenLocal`・
+                             `Index` / `IndexLocal` の Str の枝が走査の前に共有 helper で、stdio・filesystem builtin の
+                             request / response の payload は I/O の課金（`charge_output` など）が byte の counter と同じ
+                             reservation で払う
   ほか statement・expression・operation の `Charge`（compiler が文・式・演算の境界に出す）と、builtin の
   実行が直接課金する host call attempt。どれも dispatch 自体は課金しない
 ```

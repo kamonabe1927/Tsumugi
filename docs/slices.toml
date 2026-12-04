@@ -668,7 +668,7 @@ order      = 47
 [[slice]]
 id         = "fuel-bulk-charge-b"
 title      = "UTF-8 payload（ceil(bytes/64)、新しい String body の copy・Str の走査・I/O と filesystem の payload）の fuel 課金（§4.1）・fuel_accounting_revision 3 → 4・既定 total_fuel 再測定"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）" }
@@ -679,6 +679,7 @@ order      = 53
 sleep_round = 1
 woken_at   = "2026-12-04T03:30:43Z"
 issues     = [643, 645, 647]
+impl_pr    = 667
 
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # compile・link の fuel の払い手（execution の台帳か LinkRequest の budget か）は、ready にする設計 PR で決める。

@@ -1381,7 +1381,9 @@ fn windows_protected_env_keys_vm() {
 /// submission は try 文 1・let 文 1・外側の call 式 1 の後に invocation 5 を払う（計 8）。上限 7 では
 /// invocation の課金で callee 評価より前に止まる。`print(once())` の submission はちょうど 43
 /// （文 1・print の call 式 1・invocation 5・once の call 式 1・invocation 5・本体の print 文 18・
-/// return 文 2・print の host call attempt 10）で成功する。両 engine で stdout・stderr が一致する。
+/// return 文 2・print の host call attempt 10）で成功する。版 4（fuel-bulk-charge-b）で UTF-8 payload の
+/// `ceil(bytes / 64)` 3（文字列 literal `"once-body"` の copy 1・2 回の出力の payload 各 1）を足して 46。
+/// 両 engine で stdout・stderr が一致する。
 #[test]
 fn call_budget_is_checked_before_callee_in_both_engines() {
     let rejected_source = concat!(
@@ -1429,8 +1431,8 @@ fn call_budget_is_checked_before_callee_in_both_engines() {
             "{mode}で呼び出し位置の limit 診断が観測されない: {rejected_stderr}"
         );
 
-        // 上限 43: `print(once())` の submission がちょうど 43 fuel で成功し、本体を 1 回だけ実行する。
-        let normal = run_repl_process(normal_source, use_vm, &[("TSUMUGI_MAX_STEPS", "43")]);
+        // 上限 46: `print(once())` の submission がちょうど 46 fuel で成功し、本体を 1 回だけ実行する。
+        let normal = run_repl_process(normal_source, use_vm, &[("TSUMUGI_MAX_STEPS", "46")]);
         let (normal_stdout, normal_stderr) = output_text(&normal);
         assert!(
             normal.status.success(),
@@ -2069,8 +2071,9 @@ fn tree_repl_resets_step_budget_per_submission() {
     let output = run_repl_process(
         "fn one()\n    return 1\nend\nprint(one())\nprint(one())\n",
         false,
-        // `print(one())` の submission 1 回分（25 fuel、F-2c）。累積すれば 2 回目で超える。
-        &[("TSUMUGI_MAX_STEPS", "25")],
+        // `print(one())` の submission 1 回分（25 fuel、F-2c。版 4 で出力の payload `1` の
+        // `ceil(bytes / 64)` 1 を足して 26）。累積すれば 2 回目で超える。
+        &[("TSUMUGI_MAX_STEPS", "26")],
     );
     let (stdout, stderr) = output_text(&output);
 
@@ -3992,12 +3995,12 @@ fn f1_fuel_limit_is_not_catchable_in_both_engines() {
 // F-2a: fuel_accounting_revision の field（execution-control §14「F-2a 実装スライス」）
 // =============================================================
 
-/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3 へ更新）: `BudgetConfig::standard` の
-/// `fuel_accounting_revision` は 3 で、3 を明示した config は execution 作成の経路
-/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2）は同じ経路で
+/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3、FBCb-AT-05 で版 4 へ更新）: `BudgetConfig::standard` の
+/// `fuel_accounting_revision` は 4 で、4 を明示した config は execution 作成の経路
+/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2・3）は同じ経路で
 /// 拒否される（旧課金で動くのではない）。`language_revision` は変えない。
 #[test]
-fn f2c_at_04_explicit_fuel_revision_3_matches_default() {
+fn f2c_at_04_explicit_fuel_revision_4_matches_default() {
     use tsumugi::eval::Evaluator;
     use tsumugi::lexer::Lexer;
     use tsumugi::parser::Parser;
@@ -4005,15 +4008,15 @@ fn f2c_at_04_explicit_fuel_revision_3_matches_default() {
     let clock: std::sync::Arc<dyn tsumugi::MonotonicClock> =
         std::sync::Arc::new(tsumugi::FakeClock::new());
     let standard = tsumugi::BudgetConfig::standard(clock.as_ref()).expect("standard budget");
-    assert_eq!(standard.fuel_accounting_revision, 3);
+    assert_eq!(standard.fuel_accounting_revision, 4);
     assert_eq!(standard.total_fuel, 20_000_000);
 
     let mut explicit = standard;
-    explicit.fuel_accounting_revision = 3;
+    explicit.fuel_accounting_revision = 4;
     tsumugi::EmbeddingRequest::new(explicit, std::sync::Arc::clone(&clock))
-        .expect("明示した版 3 は execution 作成前の検証を通る")
+        .expect("明示した版 4 は execution 作成前の検証を通る")
         .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
-    for old in [1u32, 2] {
+    for old in [1u32, 2, 3] {
         let mut unsupported = standard;
         unsupported.fuel_accounting_revision = old;
         assert_eq!(
@@ -4126,6 +4129,8 @@ fn f2c_min_fuel_cli(label: &str, source: &str, args: &[&str]) -> u64 {
 ///
 /// 増やすのは `try` で囲んだ `read_file(p)` の文で、その内訳は try 文 1・式文 1・call 式 1・invocation 5・
 /// 引数 `p` 1・host call attempt 10 = 19（catch 本体は空）。差から host call attempt 以外を引いて 10 を得る。
+/// 版 4（fuel-bulk-charge-b）から、UTF-8 payload の `ceil(bytes / 64)` も差に入るので引く: request の path 1
+/// （3 経路とも）と、許可の経路だけ response（`"hi"`）1・結果の body の copy 1。
 #[test]
 fn f2c_at_02_filesystem_host_call_attempt_is_10_on_every_path() {
     let dir = TestDir::new("f2c-fs");
@@ -4133,20 +4138,21 @@ fn f2c_at_02_filesystem_host_call_attempt_is_10_on_every_path() {
     let root = format!("data={}", dir.path.display());
     let granted: Vec<&str> = vec!["--fs-root", &root, "--fs-op", "data=read"];
     let call = "try\n  read_file(p)\ncatch e\nend\n";
-    let paths: [(&str, &str, &[&str]); 3] = [
-        ("許可", "@data/x.txt", &granted),
-        ("拒否（grant なし）", "@data/x.txt", &[]),
+    let paths: [(&str, &str, &[&str], u64); 3] = [
+        ("許可", "@data/x.txt", &granted, 3),
+        ("拒否（grant なし）", "@data/x.txt", &[], 1),
         (
             "host error（存在しないファイル）",
             "@data/missing.txt",
             &granted,
+            1,
         ),
     ];
-    for (label, path, args) in paths {
+    for (label, path, args, utf8_payload) in paths {
         let prelude = format!("let p = \"{path}\"\n");
         let one = f2c_min_fuel_cli(label, &format!("{prelude}{call}print(1)\n"), args);
         let two = f2c_min_fuel_cli(label, &format!("{prelude}{call}{call}print(1)\n"), args);
-        let host_call_attempt = (two - one) - (1 + 1 + 1 + 5 + 1);
+        let host_call_attempt = (two - one) - (1 + 1 + 1 + 5 + 1) - utf8_payload;
         assert_eq!(host_call_attempt, 10, "[{label}] host call attempt");
     }
 }
