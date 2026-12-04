@@ -1328,6 +1328,8 @@ issues      = [673]
 #   両方の経路を一緒に直す。Terminal の outcome・その配送がまた Pending になったときの扱い・B2-AT-05 などの既存の期待値の更新は設計で決める。
 #   order は元のスライスの次（loop-guard §4.3 の引き継ぎと同じ形）で 141。見積もり: src/ 約 60〜150 行、触る仕組みは監査の失敗の経路（AuditDrive::Failed）1 つ
 #   （tree と VM で共有）、受入基準は設計で決める（5 以内）。
+#   同じ AuditDrive::Failed を通る実行の途中の sink の Failed・§11 の監査の予算の超過も Terminal を append しない（§10.1）ことは逸脱一覧の同じ行に書く
+#   （PR #674 の Q1=A、判断役が選択）。範囲は backpressure の 2 つの待ちのままで、その 2 つの経路も含めるかはこのスライスの設計の判断の候補にする。
 [[slice]]
 id         = "audit-backpressure-terminal"
 title      = "backpressure の待ち（sink Pending の待ちと engine 全体の audit drain queue の待ち）の cancel・deadline・backstop で AuditFailed(BackpressureDeadline) になるとき、予約済み Terminal を journal に append する（determinism-and-audit §10.2・§10.1、issue #673 の Q1=A）"
