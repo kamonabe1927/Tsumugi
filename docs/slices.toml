@@ -315,7 +315,7 @@ order      = 23
 # 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
 #   止まった原因（issue #458、HeapBytes の 256 charge ごとの確定が scope の drop の途中に当たる）は、fix-audit-vm-heap-queue-kd5（PR #583 の Q1=A）の
 #   §7.3 の改訂で heap のグループが yield 前・pause 前・terminal 前だけで出るようになり、残っていない。VM も範囲に入れ、
-#   reattach_heap_in_rollback の経路を足し、受入基準に同じ process での繰り返し実行の一致（HCN-AT-02）を足して ready に戻した。
+#   reattach_heap_in_rollback の経路を足し、受入基準に同じ process での繰り返し実行の一致（HCN-AT-02）を足して ready に戻した（PR #660。design_pr を #456 から #660 にした）。
 [[slice]]
 id         = "fix-heap-charge-audit-notify"
 title      = "heap の確保・解放を全経路（charge_heap・Tracked の Drop・new_via_handle）で heap 台帳から BudgetCharged の accumulator へ通知し、Terminal の live heap と突合できるようにする（determinism-and-audit §7.3・§15.3、loop:drift #342 D-53、issue #369 Q1=A）"
@@ -324,7 +324,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-heap-charge-audit-notify 実装スライス（heap の課金を `BudgetCharged` の accumulator へ通知する）" }
 acceptance = ["HCN-AT-01..05"]
-design_pr  = 456
+design_pr  = 660
 depends_on = ["A-1"]
 order      = 51
 sleep_round = 1
