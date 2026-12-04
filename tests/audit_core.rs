@@ -700,3 +700,316 @@ fn with_sink_but_missing_execution_id_fails_before_script_work() {
     // Started すら発行していないので sink は空。
     assert!(sink.is_empty());
 }
+
+// --- (f) fix-heap-charge-audit-notify（HCN-AT-01..04）: heap の増減が全経路で BudgetCharged に入る ---
+
+/// `print` の出力を捨てる stdout（HCN の script が `print` を使うため）。
+struct HcnDiscardOutput;
+
+impl tsumugi::Output for HcnDiscardOutput {
+    fn policy_id(&self) -> std::num::NonZeroU128 {
+        std::num::NonZeroU128::new(1).expect("nonzero")
+    }
+
+    fn write_all(&self, _bytes: &[u8]) -> Result<(), tsumugi::AdapterError> {
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), tsumugi::AdapterError> {
+        Ok(())
+    }
+}
+
+/// HCN の 1 回の監査付き run（`backend`、公開の `audit_slice_fuel`、live heap の上限を選ぶ）。
+fn hcn_run(
+    backend: tsumugi::Backend,
+    text: &'static str,
+    slice_fuel: Option<u64>,
+    heap_limit: Option<u64>,
+) -> (Vec<tsumugi::AuditEnvelope>, EmbeddingOutcome) {
+    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+    hcn_run_with_clock(backend, text, slice_fuel, heap_limit, clock)
+}
+
+/// [`hcn_run`] と同じだが、request の clock を渡す（HCN-AT-02 で回ごとに同じ clock の domain を使う）。
+fn hcn_run_with_clock(
+    backend: tsumugi::Backend,
+    text: &'static str,
+    slice_fuel: Option<u64>,
+    heap_limit: Option<u64>,
+    clock: Arc<dyn MonotonicClock>,
+) -> (Vec<tsumugi::AuditEnvelope>, EmbeddingOutcome) {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let mut builder = EmbeddingEngine::builder()
+        .config(tsumugi::EngineConfig {
+            backend,
+            language_revision: tsumugi::LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
+    if let Some(slice_fuel) = slice_fuel {
+        builder = builder.audit_slice_fuel(slice_fuel);
+    }
+    let engine = builder.build().expect("監査付きの engine");
+    let script = link_source(&engine, "m", text);
+    let linked = engine.link(&script, link_request()).expect("link");
+    let mut ctx = EmbeddingContext::new(&engine);
+    let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
+    if let Some(limit) = heap_limit {
+        budget.max_live_heap_bytes = limit;
+    }
+    let capabilities = tsumugi::CapabilitySet::builder()
+        .stdout(Arc::new(HcnDiscardOutput))
+        .expect("stdout grant")
+        .build();
+    let request = EmbeddingRequest::new(budget, clock)
+        .expect("standard budget は同 domain")
+        .with_capabilities(capabilities)
+        .with_execution_id(ExecutionId::new(900u128.try_into().expect("nonzero")));
+    let outcome = engine.run(&linked, &mut ctx, request);
+    (sink.snapshot(), outcome)
+}
+
+/// envelope 列の HeapBytes の `BudgetCharged` の (committed の合計, released の合計, 最後の peak_after, 件数)。
+fn hcn_heap_totals(envelopes: &[tsumugi::AuditEnvelope]) -> (u64, u64, Option<u64>, usize) {
+    let mut totals = (0u64, 0u64, None, 0usize);
+    for env in envelopes {
+        if let AuditEvent::BudgetCharged {
+            resource: tsumugi::BudgetResource::HeapBytes,
+            reason,
+            committed_delta,
+            released_delta,
+            peak_after,
+            ..
+        } = &env.event
+        {
+            assert_eq!(*reason, tsumugi::BudgetChargeReason::Allocation);
+            totals.0 += committed_delta;
+            totals.1 += released_delta;
+            totals.2 = *peak_after;
+            totals.3 += 1;
+        }
+    }
+    totals
+}
+
+/// HCN-AT-01 の突合: HeapBytes の `BudgetCharged` が 1 件以上あり、committed − released が Terminal の
+/// `live_heap_bytes`、最後の `peak_after` が Terminal の `peak_heap_bytes` と一致する。(committed, released)
+/// を返す。
+fn hcn_reconcile(label: &str, envelopes: &[tsumugi::AuditEnvelope]) -> (u64, u64) {
+    let usage = match &envelopes.last().expect("Terminal").event {
+        AuditEvent::Terminal { usage, .. } => *usage,
+        other => panic!("{label}: 期待 Terminal, 実際 {other:?}"),
+    };
+    let (committed, released, peak, count) = hcn_heap_totals(envelopes);
+    assert!(count >= 1, "{label}: HeapBytes の BudgetCharged が無い");
+    assert_eq!(
+        committed - released,
+        usage.live_heap_bytes,
+        "{label}: committed {committed} − released {released} が Terminal の live と一致しない"
+    );
+    assert_eq!(
+        peak,
+        Some(usage.peak_heap_bytes),
+        "{label}: 最後の peak_after が Terminal の peak と一致しない"
+    );
+    (committed, released)
+}
+
+const BACKENDS: [tsumugi::Backend; 2] =
+    [tsumugi::Backend::TreeWalk, tsumugi::Backend::VmExperimental];
+
+/// HCN-AT-01 の script: List・String・Dict・`let` の変数・closure の capture。
+const HCN_MIXED_SOURCE: &str = "let xs = [1, 2, 3]\nlet s = \"ab\" + \"cd\"\nlet d = {\"a\": 1, \"b\": [2]}\nlet k = 5\nlet f = fn(x)\n    return x + k\nend\nlet n = len(xs) + f(1) + len(s) + len(d)\nprint(n)\n";
+
+/// HCN-AT-02 の script: 関数の中の List・String は戻ると参照が消える。
+const HCN_RETURN_SOURCE: &str = "fn f(n)\n    let a = [n, n, n]\n    let s = \"x\" + \"y\"\n    return len(a) + len(s)\nend\nlet t = 0\nlet i = 0\nwhile i < 5\n    t = t + f(i)\n    i = i + 1\nend\n";
+
+/// HCN-AT-02 の決定性の script（#458 の審査役の再現と同じ形）: 大きさの違う local を 8 個以上持つ関数を
+/// 60 回以上呼ぶ。
+const HCN_MANY_LOCALS_SOURCE: &str = "fn f(n)\n    let a = [n]\n    let b = [n, n]\n    let c = \"ab\" + \"c\"\n    let d = {\"k\": n}\n    let e = [n, n, n, n]\n    let g = \"long-\" + \"string-value\"\n    let h = [[n], [n, n]]\n    let j = {\"x\": [n], \"y\": \"z\"}\n    let m = n * 2\n    return len(a) + len(b) + len(e) + m\nend\nlet t = 0\nlet i = 0\nwhile i < 64\n    t = t + f(i)\n    i = i + 1\nend\nprint(t)\n";
+
+/// HCN-AT-03 の script: retrack の縮小（`pop`）・frame の課金の戻し・try の課金の戻し。
+const HCN_SHRINK_SOURCE: &str = "let xs = [1, 2, 3, 4, 5, 6]\nlet v = pop(xs)\nv = pop(xs) + v\nfn g(n)\n    let q = [n]\n    return len(q)\nend\nlet w = g(1) + g(2)\ntry\n    let a = [1, 2]\n    let z = 1 / 0\ncatch e\n    let m = e\nend\ntry\n    let b = [3]\ncatch e\n    let m = e\nend\nlet u = len(xs) + w\n";
+
+/// HCN-AT-01（突合）: tree と VM のそれぞれで、HeapBytes の `BudgetCharged` の delta が Terminal の live heap・
+/// peak heap と突合できる。
+#[test]
+fn hcn_at_01_heap_charges_reconcile_with_terminal_on_tree_and_vm() {
+    for backend in BACKENDS {
+        // `concat` は小節に挙げた script そのもの。今の言語では List どうしの `+` が型エラーになるので、
+        // RuntimeError で終わる run でも突合が成り立つことを確かめる（`push` は `push` で同じ List を完了させる）。
+        for (name, text, completes) in [
+            ("mixed", HCN_MIXED_SOURCE, true),
+            ("concat", "print(len([1, 2, 3] + [4]))\n", false),
+            (
+                "push",
+                "let xs = [1, 2, 3]\npush(xs, 4)\nprint(len(xs))\n",
+                true,
+            ),
+        ] {
+            let label = format!("{backend:?} {name}");
+            let (envelopes, outcome) = hcn_run(backend, text, None, None);
+            assert_eq!(
+                matches!(outcome, EmbeddingOutcome::Completed { .. }),
+                completes,
+                "{label}: {outcome:?}"
+            );
+            assert_journal_invariants(&envelopes, ExecutionId::new(900u128.try_into().unwrap()));
+            let (committed, _) = hcn_reconcile(&label, &envelopes);
+            assert!(committed > 0, "{label}: 確保が通知されていない");
+        }
+    }
+}
+
+/// 実行ごとに変わる field（`timestamp`）を除いた envelope 列の表現。
+fn hcn_normalized(envelopes: &[tsumugi::AuditEnvelope]) -> Vec<String> {
+    envelopes
+        .iter()
+        .cloned()
+        .map(|mut env| {
+            env.timestamp = tsumugi::HostTimestamp {
+                unix_nanoseconds: 0,
+            };
+            format!("{env:?}")
+        })
+        .collect()
+}
+
+/// HCN-AT-02（寿命終了の解放と決定性）: 関数から戻ると消える List・String の解放（`Tracked` の `Drop`）が
+/// `released_delta` に入り、突合が成り立つ。local の多い関数を何度も呼ぶ script を同じ process の中で
+/// 6 回流し、既定の slice fuel（1 slice）と関数の本体の途中で yield が来る小さい slice fuel の両方で、
+/// envelope 列が回ごとに一致する（drop の順に依らない）。tree と VM の両方で確かめる。
+#[test]
+fn hcn_at_02_drop_release_is_reported_and_deterministic_on_tree_and_vm() {
+    for backend in BACKENDS {
+        let label = format!("{backend:?} return");
+        let (envelopes, outcome) = hcn_run(backend, HCN_RETURN_SOURCE, None, None);
+        assert!(
+            matches!(outcome, EmbeddingOutcome::Completed { .. }),
+            "{label}: {outcome:?}"
+        );
+        let (_, released) = hcn_reconcile(&label, &envelopes);
+        assert!(
+            released > 0,
+            "{label}: 寿命終了の解放が released_delta に無い"
+        );
+
+        for slice_fuel in [None, Some(7)] {
+            let label = format!("{backend:?} many_locals slice_fuel={slice_fuel:?}");
+            // `ExecutionStarted` の budget の deadline に載る clock の domain を回ごとに揃える。
+            let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+            let mut first: Option<Vec<String>> = None;
+            for round in 0..6 {
+                let (envelopes, outcome) = hcn_run_with_clock(
+                    backend,
+                    HCN_MANY_LOCALS_SOURCE,
+                    slice_fuel,
+                    None,
+                    Arc::clone(&clock),
+                );
+                assert!(
+                    matches!(outcome, EmbeddingOutcome::Completed { .. }),
+                    "{label}: {outcome:?}"
+                );
+                let (_, released) = hcn_reconcile(&label, &envelopes);
+                assert!(released > 0, "{label}: 解放が released_delta に無い");
+                if slice_fuel.is_some() {
+                    let yields = envelopes
+                        .iter()
+                        .filter(|env| matches!(env.event, AuditEvent::Yielded { .. }))
+                        .count();
+                    assert!(
+                        yields > 60,
+                        "{label}: 関数の本体の途中で yield が来ない（{yields} 回）"
+                    );
+                }
+                let normalized = hcn_normalized(&envelopes);
+                match &first {
+                    None => first = Some(normalized),
+                    Some(first) => assert_eq!(
+                        first, &normalized,
+                        "{label}: {round} 回目の envelope 列が 1 回目と違う"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// HCN-AT-03（二重計上なし）: `pop` の retrack の縮小（`release_heap`）と、関数の frame・try の課金の戻しを
+/// 含む script で突合が成り立つ。小さい slice fuel で途中の flush を挟んでも同じ。tree と VM の両方。
+#[test]
+fn hcn_at_03_no_double_count_on_shrink_and_scope_release_on_tree_and_vm() {
+    for backend in BACKENDS {
+        for slice_fuel in [None, Some(3)] {
+            let label = format!("{backend:?} shrink slice_fuel={slice_fuel:?}");
+            let (envelopes, outcome) = hcn_run(backend, HCN_SHRINK_SOURCE, slice_fuel, None);
+            assert!(
+                matches!(outcome, EmbeddingOutcome::Completed { .. }),
+                "{label}: {outcome:?}"
+            );
+            let (_, released) = hcn_reconcile(&label, &envelopes);
+            assert!(released > 0, "{label}: 解放が released_delta に無い");
+        }
+    }
+}
+
+/// HCN-AT-04（上限超過）: live heap の上限を少しずつ下げ、collection の確保（`Tracked::new`）と変数 cell の
+/// 確保（`new_via_handle`）で BudgetExceeded になる run で、超過した確保の分が `BudgetCharged` に入らず、
+/// 突合が成り立つ。tree と VM の両方。
+#[test]
+fn hcn_at_04_exceeded_charge_is_not_reported_on_tree_and_vm() {
+    // collection の確保が上限を超える script と、整数の `let`（cell の確保）だけの script。
+    let sources = [
+        (
+            "collection",
+            "let a = [1, 2, 3, 4]\nlet b = [a, a, [1, 2, 3, 4, 5, 6, 7, 8]]\nlet c = [b, b, \"xyz\" + \"abc\"]\n",
+        ),
+        (
+            "cell",
+            "let a = 1\nlet b = 2\nlet c = 3\nlet d = 4\nlet e = 5\nlet f = 6\nlet g = 7\nlet h = 8\nfn k(x)\n    let y = x\n    let z = y\n    return z\nend\nlet r = k(1)\n",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (name, text) in sources {
+            let (envelopes, outcome) = hcn_run(backend, text, None, None);
+            assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
+            let full_peak = match &envelopes.last().expect("Terminal").event {
+                AuditEvent::Terminal { usage, .. } => usage.peak_heap_bytes,
+                other => panic!("期待 Terminal, 実際 {other:?}"),
+            };
+            let mut exceeded = 0;
+            for below in 1..=160u64 {
+                let Some(limit) = full_peak.checked_sub(below) else {
+                    break;
+                };
+                let label = format!("{backend:?} {name} limit={limit}");
+                let (envelopes, outcome) = hcn_run(backend, text, None, Some(limit));
+                if !matches!(outcome, EmbeddingOutcome::BudgetExceeded { .. }) {
+                    continue;
+                }
+                match &envelopes.last().expect("Terminal").event {
+                    AuditEvent::Terminal {
+                        outcome: TerminalOutcome::BudgetExceeded(_),
+                        ..
+                    } => {}
+                    other => panic!("{label}: 期待 BudgetExceeded の Terminal, 実際 {other:?}"),
+                }
+                exceeded += 1;
+                hcn_reconcile(&label, &envelopes);
+                let (_, _, peak, _) = hcn_heap_totals(&envelopes);
+                assert!(
+                    peak.is_some_and(|peak| peak <= limit),
+                    "{label}: 超過した確保が peak_after に入った（{peak:?}）"
+                );
+            }
+            assert!(
+                exceeded > 0,
+                "{backend:?} {name}: 上限超過の run が 1 つも無い"
+            );
+        }
+    }
+}

@@ -321,12 +321,13 @@ order      = 23
 [[slice]]
 id         = "fix-heap-charge-audit-notify"
 title      = "heap の確保・解放を全経路（charge_heap・Tracked の Drop・new_via_handle）で heap 台帳から BudgetCharged の accumulator へ通知し、Terminal の live heap と突合できるようにする（determinism-and-audit §7.3・§15.3、loop:drift #342 D-53、issue #369 Q1=A）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-heap-charge-audit-notify 実装スライス（heap の課金を `BudgetCharged` の accumulator へ通知する）" }
 acceptance = ["HCN-AT-01..05"]
 design_pr  = 666
+impl_pr    = 669
 depends_on = ["A-1"]
 order      = 52
 sleep_round = 1
@@ -691,14 +692,14 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
-order      = 54
+order      = 56
 
 # fuel-bulk-charge-b の目覚めの前提の見直し（spec の小節「目覚めの前提の見直し」）で切り出した後続。b の課金点の一覧（正の一覧）の外で
 # UTF-8 を走査・copy する操作（既知: Dict の key の String body の copy（detach_dict・index 代入・Dict literal の key、issue #647）、
 # 比較・等価判定と key の検索の走査。網羅ではない）を、走査の形と copy の形の 2 種類以上で探し直し、b の共有の課金関数へ寄せる。
 # 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている番号（done のスライスの order を付け直さないため。
 # c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
-# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした。
+# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ）。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
@@ -708,7 +709,22 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 61
+order      = 62
+
+# fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
+# HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
+# baseline として持ち越したまま accumulator を空にし、baseline は ExecutionStarted にも BudgetCharged にも出ない）。#669 の前の main にもあった持ち越しで、
+# #669 が作った・広げたものではない。直し方（baseline の通知か、突合の定義の見直しか）は設計で決める。order は元のスライスの次（53 は done の fuel-bulk-charge-b なので todo で最初の空きの 54。loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した（done の order は変えない。55・57 は done）: fuel-bulk-charge-c 54 → 56、audit-strict-cbor-c4 56 → 58、audit-fs-builtin-scope 58 → 59、audit-host-boundary-scope 59 → 60、audit-yield-emission-engine-poll 60 → 61、fuel-bulk-charge-b2 61 → 62。
+# 見積もり: src/ 約 30〜100 行、触る仕組みは budget の accumulator への通知 1 つ（tree と VM の共有の口）、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-heap-charge-baseline-notify"
+title      = "値の残った ExecutionContext の 2 回目以降の実行で、持ち越した live heap（baseline）を BudgetCharged の突合に含め、committed − released が Terminal の live_heap_bytes と一致するようにする（determinism-and-audit §7.3・§15.3、fix-heap-charge-audit-notify の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["fix-heap-charge-audit-notify"]
+lineage    = "fix-heap-charge-audit-notify"
+order      = 54
 
 # audit-strict-cbor（strict deterministic CBOR、§9.2）は 1 PR の大きさの目安に収まらないため、
 # c1〜c4 の 4 スライスへ分割した（spec「audit-strict-cbor の sub-slice 分割」）。元の id は置き換えて残さない。
@@ -766,7 +782,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cb
 acceptance = ["SC-AT-16..20"]
 depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
 design_pr  = 256
-order      = 56
+order      = 58
 
 # 週次計画 #587 の P-4。設計 PR #652（判断の候補 Q1〜Q4 は判断役が A を選択）は審査の疑いで閉じ、
 # needs-design #654（判断 Q1=A: CLI の実行は監査を通さない shim で行う）を反映して設計し直した PR #655 で ready にした。
@@ -817,7 +833,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 58
+order      = 59
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
 # order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
@@ -828,7 +844,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 59
+order      = 60
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
@@ -837,7 +853,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 60
+order      = 61
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。

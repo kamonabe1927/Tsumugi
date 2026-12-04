@@ -3973,6 +3973,9 @@ struct AuditCase {
     fuel: Option<u64>,
     /// 注入する redaction policy（audit-strict-cbor-c3 の SC-AT-14）。`None` は既定の policy。
     redaction: Option<tsumugi::RedactionPolicy>,
+    /// stdout（出力を捨てる [`CaptureOutput`]）を grant するか（fix-heap-charge-audit-notify の HCN-AT-05。
+    /// `print` を使う script 用）。
+    stdout: bool,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -4127,6 +4130,11 @@ fn run_audited_case(
             builder = builder
                 .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
                 .expect("fs grant");
+        }
+        if case.stdout {
+            builder = builder
+                .stdout(Arc::new(CaptureOutput(Arc::new(Mutex::new(Vec::new())))))
+                .expect("stdout grant");
         }
         if case.import {
             let pid = policy(7);
@@ -4336,6 +4344,7 @@ fn audit_case(
         slice_fuel: None,
         fuel: None,
         redaction: None,
+        stdout: false,
     }
 }
 
@@ -4531,6 +4540,83 @@ fn audit_cases() -> Vec<AuditCase> {
         )
     });
     cases
+}
+
+/// HCN-AT-05（fix-heap-charge-audit-notify）: HCN-AT-01・02 の script の監査の軸のケース（名前, source,
+/// `audit_slice_fuel`）。source は `tests/audit_core.rs` の HCN の script と同じ。
+const HCN_AUDIT_SOURCES: &[(&str, &str, Option<u64>)] = &[
+    (
+        "hcn_mixed",
+        "let xs = [1, 2, 3]\nlet s = \"ab\" + \"cd\"\nlet d = {\"a\": 1, \"b\": [2]}\nlet k = 5\nlet f = fn(x)\n    return x + k\nend\nlet n = len(xs) + f(1) + len(s) + len(d)\nprint(n)\n",
+        None,
+    ),
+    ("hcn_concat", "print(len([1, 2, 3] + [4]))\n", None),
+    (
+        "hcn_push",
+        "let xs = [1, 2, 3]\npush(xs, 4)\nprint(len(xs))\n",
+        None,
+    ),
+    (
+        "hcn_return",
+        "fn f(n)\n    let a = [n, n, n]\n    let s = \"x\" + \"y\"\n    return len(a) + len(s)\nend\nlet t = 0\nlet i = 0\nwhile i < 5\n    t = t + f(i)\n    i = i + 1\nend\n",
+        None,
+    ),
+    ("hcn_many_locals", HCN_MANY_LOCALS_SOURCE, None),
+    ("hcn_many_locals_slice7", HCN_MANY_LOCALS_SOURCE, Some(7)),
+];
+
+/// HCN-AT-02 の決定性の script（大きさの違う local を 8 個以上持つ関数を 60 回以上呼ぶ）。
+const HCN_MANY_LOCALS_SOURCE: &str = "fn f(n)\n    let a = [n]\n    let b = [n, n]\n    let c = \"ab\" + \"c\"\n    let d = {\"k\": n}\n    let e = [n, n, n, n]\n    let g = \"long-\" + \"string-value\"\n    let h = [[n], [n, n]]\n    let j = {\"x\": [n], \"y\": \"z\"}\n    let m = n * 2\n    return len(a) + len(b) + len(e) + m\nend\nlet t = 0\nlet i = 0\nwhile i < 64\n    t = t + f(i)\n    i = i + 1\nend\nprint(t)\n";
+
+/// HCN-AT-05 のケース（ケース名 `audit/hcn_<名前>`）。
+fn hcn_audit_cases() -> Vec<AuditCase> {
+    HCN_AUDIT_SOURCES
+        .iter()
+        .map(|&(name, source, slice_fuel)| AuditCase {
+            slice_fuel,
+            stdout: true,
+            ..audit_case(name, source, AuditGrant::None, Vec::new(), None)
+        })
+        .collect()
+}
+
+/// HCN-AT-05（fix-heap-charge-audit-notify）: heap の増減を全経路で `BudgetCharged` へ通知するようにした後も、
+/// HCN-AT-01・02 の script の監査の軸（`HeapBytes` の `BudgetCharged` を除く既存の比較）が tree と VM で一致し、
+/// `KNOWN_DIFFS` が増えない。どの case も `HeapBytes` の `BudgetCharged` を両 backend で 1 件以上出す
+/// （除外が空振りでない）。
+#[test]
+fn hcn_at_05_heap_notify_audit_cases_match() {
+    assert!(KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit));
+    let diffs = with_stack(|| audit_diffs(hcn_audit_cases()));
+    let problems = gate(&diffs, KNOWN_DIFFS, "audit/hcn_");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    with_stack(|| {
+        for case in hcn_audit_cases() {
+            for backend in [tsumugi::Backend::TreeWalk, tsumugi::Backend::VmExperimental] {
+                let clock = fake_clock();
+                let run = run_audited_case(&case, backend, "hcn", &clock);
+                let heap = run
+                    .raw
+                    .iter()
+                    .filter(|env| {
+                        matches!(
+                            env.event,
+                            tsumugi::AuditEvent::BudgetCharged {
+                                resource: tsumugi::BudgetResource::HeapBytes,
+                                committed_delta: 1..,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                assert!(
+                    heap >= 1,
+                    "{} {backend:?}: heap の確保の通知が無い",
+                    case.name
+                );
+            }
+        }
+    });
 }
 
 /// audit-strict-cbor-c3（SC-AT-14）: redaction policy を注入するケース。Path の Allow・Deny、型エラーの
@@ -5270,22 +5356,30 @@ fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
 /// その分だけ更新した。`let_while` の `i` と `for` の `xs` の entry は submission の終わりまで持つので、
 /// usage_after と peak_after が +48（更新前は `let_while` が `[12, 501, 32032, 816, 976]`、`for` が
 /// `[11, 1497, 100608, 1544, 1864]`）。tree との比較（`comparable_audit`）はこの更新の前後とも一致する。
+///
+/// fix-heap-charge-audit-notify で、heap の確保（`charge_heap`・`new_via_handle`）と `Tracked` の `Drop` の解放、
+/// rollback の付け直しも `HeapBytes` の `BudgetCharged` に通知するようになったので、charge_count・released_delta・
+/// usage_after を更新した（位置・件数・peak_after は変わらない）。charge_count は確保の通知の分だけ増え、
+/// released_delta は rollback で cell・journal entry が drop されるときの解放の分だけ増え（`let_while` +96、
+/// `for` +264）、usage_after は最後の通知の時点の live（Terminal の live）になった（更新前は `empty_while` が
+/// `[9, 999, 95904, 304, 400]`、`let_while` が `[12, 501, 32032, 864, 1024]`、`for` が
+/// `[11, 1497, 100608, 1592, 1912]`、`try_while` が `[9, 1000, 96000, 928, 1120]`）。
 const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_empty_while",
         13,
-        &[[9, 999, 95904, 304, 400]],
+        &[[9, 1999, 95904, 304, 400]],
     ),
     (
         "audit/heap_cost_let_while",
         16,
-        &[[12, 501, 32032, 864, 1024]],
+        &[[12, 1007, 32128, 768, 1024]],
     ),
-    ("audit/heap_cost_for", 15, &[[11, 1497, 100608, 1592, 1912]]),
+    ("audit/heap_cost_for", 15, &[[11, 3006, 100872, 1328, 1912]]),
     (
         "audit/heap_cost_try_while",
         13,
-        &[[9, 1000, 96000, 928, 1120]],
+        &[[9, 2001, 96000, 928, 1120]],
     ),
 ];
 

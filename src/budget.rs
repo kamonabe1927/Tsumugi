@@ -974,6 +974,12 @@ pub struct AllocationLedger {
     peak_bytes: u64,
     /// live 上限（`BudgetConfig::max_live_heap_bytes`）。
     limit: u64,
+    /// `BudgetCharged` の accumulator（`BudgetLedger` と共有。fix-heap-charge-audit-notify）。
+    ///
+    /// live heap の増減（[`Self::charge`] の成功、[`Self::release`] で live が減ったとき、
+    /// [`Self::reattach`]）を、呼び出しの経路（`BudgetLedger`・`Tracked` の `Drop`・
+    /// `Tracked::new_via_handle`）を問わずここで通知する。`None`（単体の台帳）なら通知しない。
+    notifier: Option<crate::audit::SharedBudgetChargeAccumulator>,
 }
 
 impl AllocationLedger {
@@ -984,6 +990,30 @@ impl AllocationLedger {
             live_bytes: 0,
             peak_bytes: 0,
             limit,
+            notifier: None,
+        }
+    }
+
+    /// 通知先の accumulator を付けて空の台帳を作る（fix-heap-charge-audit-notify）。
+    fn with_notifier(limit: u64, notifier: crate::audit::SharedBudgetChargeAccumulator) -> Self {
+        let mut ledger = Self::new(limit);
+        ledger.notifier = Some(notifier);
+        ledger
+    }
+
+    /// live heap の確保 `bytes` を accumulator へ通知する（`bytes == 0` は論理 charge ではないので通知しない）。
+    /// borrow はこの呼び出しの中で閉じる。
+    fn notify_charge(&self, bytes: u64) {
+        if bytes > 0
+            && let Some(notifier) = &self.notifier
+        {
+            notifier.borrow_mut().note_heap_charge(
+                BudgetResource::HeapBytes,
+                charge_reason_for(BudgetResource::HeapBytes),
+                bytes,
+                self.live_bytes,
+                self.peak_bytes,
+            );
         }
     }
 
@@ -1014,6 +1044,7 @@ impl AllocationLedger {
                 if total > self.peak_bytes {
                     self.peak_bytes = total;
                 }
+                self.notify_charge(bytes);
                 Ok(())
             }
             Some(_) => Err(ControlStop::BudgetExceeded(BudgetExceeded {
@@ -1042,8 +1073,39 @@ impl AllocationLedger {
     /// live byte の減少であり、cumulative counter の refund ではない。二重 release で
     /// 0 未満へ回らないよう saturating で引く（§7.1 の禁止は saturating *更新* による
     /// 上限迂回であり、release の 0 下限 clamp は許される）。peak は据え置く。
+    ///
+    /// live が実際に減ったときは、減った分を `BudgetCharged` の accumulator へ release として
+    /// 通知する（fix-heap-charge-audit-notify）。`bytes == 0` と、live が 0 で減らない release は
+    /// 通知しない。
     pub fn release(&mut self, bytes: u64) {
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        let before = self.live_bytes;
+        self.live_bytes = before.saturating_sub(bytes);
+        let released = before - self.live_bytes;
+        if released > 0
+            && let Some(notifier) = &self.notifier
+        {
+            notifier.borrow_mut().note_release(
+                BudgetResource::HeapBytes,
+                charge_reason_for(BudgetResource::HeapBytes),
+                released,
+                self.live_bytes,
+                self.peak_bytes,
+            );
+        }
+    }
+
+    /// 上限を確かめず、失敗しない確保（[`BudgetLedger::reattach_heap_in_rollback`] の入口）。
+    ///
+    /// rollback の中で先に戻した分だけを付け直す用途に限る（付け直した後の live は rollback の前の
+    /// live を超えない）。live を saturating で足し、peak を `max` 更新し、増えた分を確保として
+    /// accumulator へ通知する（fix-heap-charge-audit-notify）。
+    pub(crate) fn reattach(&mut self, bytes: u64) {
+        let before = self.live_bytes;
+        self.live_bytes = before.saturating_add(bytes);
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes;
+        }
+        self.notify_charge(self.live_bytes - before);
     }
 
     /// 現在の live heap byte 数。
@@ -1127,12 +1189,13 @@ pub struct BudgetLedger {
     heap: HeapLedger,
     /// `BudgetCharged` 監査 event の集約器（Phase 6 REV-015、§7.3）。
     ///
-    /// charge/release funnel（[`Self::commit`] / [`Self::release_heap`]）から
-    /// [`crate::audit::BudgetChargeAccumulator::note_charge`] /
-    /// [`crate::audit::BudgetChargeAccumulator::note_release`] を呼んで集約する。加算は常に走る
-    /// 軽量操作で観測挙動を変えない。emission は embedding facade の監査経路だけが
-    /// [`Self::drain_budget_charges`]（＝ accumulator.flush）で drain して行う（§7.3 / §8 規則 7）。
-    accumulator: crate::audit::BudgetChargeAccumulator,
+    /// cumulative の charge funnel（[`Self::commit`]）から
+    /// [`crate::audit::BudgetChargeAccumulator::note_charge`] を呼んで集約する。live heap の増減は
+    /// heap 台帳（[`AllocationLedger`]）が同じ集約器へ通知するので、`heap` と共有ハンドルで持つ
+    /// （fix-heap-charge-audit-notify）。加算は常に走る軽量操作で観測挙動を変えない。emission は
+    /// 監査経路だけが [`Self::drain_budget_charges`]（＝ accumulator.flush）で drain して行う
+    /// （§7.3 / §8 規則 7）。
+    accumulator: crate::audit::SharedBudgetChargeAccumulator,
 }
 
 /// cumulative `BudgetResource` を §7.2 の [`crate::audit::BudgetChargeReason`] へ写す（§7.3）。
@@ -1182,9 +1245,11 @@ impl BudgetLedger {
 
     /// config と cancellation token から台帳を作る。
     pub fn new(config: BudgetConfig, cancellation: CancellationToken) -> Self {
+        let accumulator = Rc::new(RefCell::new(crate::audit::BudgetChargeAccumulator::new()));
         Self {
-            heap: Rc::new(RefCell::new(AllocationLedger::new(
+            heap: Rc::new(RefCell::new(AllocationLedger::with_notifier(
                 config.max_live_heap_bytes,
+                Rc::clone(&accumulator),
             ))),
             config,
             committed: BudgetCounters::default(),
@@ -1192,7 +1257,7 @@ impl BudgetLedger {
             peaks: BudgetPeaks::default(),
             cancellation,
             clock: None,
-            accumulator: crate::audit::BudgetChargeAccumulator::new(),
+            accumulator,
         }
     }
 
@@ -1582,7 +1647,7 @@ impl BudgetLedger {
         if committed > 0 {
             // commit 後の累積値を usage_after として渡す（§7.3）。
             let usage_after = self.committed_of(resource);
-            self.accumulator.note_charge(
+            self.accumulator.borrow_mut().note_charge(
                 resource,
                 charge_reason_for(resource),
                 committed,
@@ -2462,7 +2527,8 @@ impl BudgetLedger {
         self.committed = BudgetCounters::default();
         self.reserved = BudgetCounters::default();
         self.peaks = BudgetPeaks::default();
-        self.accumulator = crate::audit::BudgetChargeAccumulator::new();
+        // heap 台帳と共有しているので、ハンドルは差し替えずに中身を空にする。
+        *self.accumulator.borrow_mut() = crate::audit::BudgetChargeAccumulator::new();
     }
 
     /// 現在の committed fuel（REPL rollback の snapshot 用）。
@@ -2529,38 +2595,20 @@ impl BudgetLedger {
     /// ならない。[`Self::charge_heap`] は cancel・deadline を先に確かめるので（§7-1）、停止で終わった入力の
     /// rollback では必ず失敗する。この入口は cancel・deadline・上限を確かめずに live を足す。呼び出し元は、
     /// 同じ rollback の中で先に戻した分（捨てた cell の 32 など）だけを付け直す用途に限り、付け直した後の
-    /// live は rollback の前の live を超えない（したがって上限も peak も超えない）。`BudgetCharged` の
-    /// accumulator には [`Self::charge_heap`] と同じく通知しない。
+    /// live は rollback の前の live を超えない（したがって上限も peak も超えない）。付け直しは
+    /// [`AllocationLedger::reattach`] で行い、ほかの確保と同じく `BudgetCharged` の accumulator へ
+    /// 確保として通知する（fix-heap-charge-audit-notify）。
     pub(crate) fn reattach_heap_in_rollback(&mut self, bytes: u64) {
-        let mut heap = self.heap.borrow_mut();
-        heap.live_bytes = heap.live_bytes.saturating_add(bytes);
-        if heap.live_bytes > heap.peak_bytes {
-            heap.peak_bytes = heap.live_bytes;
-        }
+        self.heap.borrow_mut().reattach(bytes);
     }
 
     /// object の最後の execution 内参照が消えたときに live heap を戻す（§5.2 / §7-6）。
     ///
     /// cumulative counter は減らさない。二重 release でも 0 未満へ回らない。
-    /// release 後の live/peak を `BudgetCharged` アキュムレータへ通知する（§7.3）。`bytes == 0`
-    /// は論理 release ではないため通知しない。
+    /// release 後の live/peak の `BudgetCharged` アキュムレータへの通知は
+    /// [`AllocationLedger::release`] が行う（§7.3。ここで二重に通知しない。fix-heap-charge-audit-notify）。
     pub fn release_heap(&mut self, bytes: u64) {
-        // 台帳の borrow は 1 回にする（release の後の live と peak を同じ borrow で読む。
-        // fix-vm-heap-scope-charge-cost）。
-        let (live, peak) = {
-            let mut heap = self.heap.borrow_mut();
-            heap.release(bytes);
-            (heap.live_bytes(), heap.peak_bytes())
-        };
-        if bytes > 0 {
-            self.accumulator.note_release(
-                BudgetResource::HeapBytes,
-                charge_reason_for(BudgetResource::HeapBytes),
-                bytes,
-                live,
-                peak,
-            );
-        }
+        self.heap.borrow_mut().release(bytes);
     }
 
     /// 集約済み `BudgetCharged` 監査 event を drain して返す（§7.3 / §8 規則 7）。
@@ -2569,7 +2617,7 @@ impl BudgetLedger {
     /// 空にする。embedding facade の監査経路が Terminal 直前に 1 回呼び、返った event を journal
     /// へ `append_normal` する。sink 無し経路は呼ばない（emission ゼロ・挙動不変）。
     pub(crate) fn drain_budget_charges(&mut self) -> Vec<crate::audit::AuditEvent> {
-        self.accumulator.flush()
+        self.accumulator.borrow_mut().flush()
     }
 
     /// host call の開始前の drain（§7.3）。[`Self::drain_budget_charges`] と同じだが、live heap
@@ -2577,13 +2625,15 @@ impl BudgetLedger {
     pub(crate) fn drain_budget_charges_before_host_call(
         &mut self,
     ) -> Vec<crate::audit::AuditEvent> {
-        self.accumulator.flush_before_host_call()
+        self.accumulator.borrow_mut().flush_before_host_call()
     }
 
     /// 確定済み（256-charge cut 済み・未 drain）`BudgetCharged` が audit drain queue に占める
     /// 推定 byte 数（Phase 6 B-2、§10.2）。進行中の未確定集約は数えない。
     pub(crate) fn audit_finalized_charge_bytes(&self, envelope_overhead: u64) -> u64 {
-        self.accumulator.finalized_queue_bytes(envelope_overhead)
+        self.accumulator
+            .borrow()
+            .finalized_queue_bytes(envelope_overhead)
     }
 
     /// live heap の上限（`BudgetConfig::max_live_heap_bytes`。audit-vm-slice-fuel-a の compile の途中の上限）。
@@ -4710,5 +4760,85 @@ mod tests {
             let applied = config.apply_legacy_overrides(|k| (k == key).then(|| "5".to_string()));
             assert_eq!(applied, vec![key], "{key} が適用されない");
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_charge_audit_notify_tests {
+    //! fix-heap-charge-audit-notify（HCN-AT-03）: `BudgetLedger` の heap の増減が、どの入口からも 1 回ずつ
+    //! `BudgetCharged` の accumulator へ通知される。rollback の付け直し（`reattach_heap_in_rollback`）は
+    //! 監査付きの経路では起きない（VM の REPL・`ExecutionContext` の rollback）ので、ここで確保として通知する
+    //! ことを確かめる。
+    use super::*;
+    use crate::audit::{AuditEvent, BudgetChargeReason};
+
+    /// drain した event のうち HeapBytes の (committed, released, usage_after, peak_after, charge_count)。
+    fn heap_event(ledger: &mut BudgetLedger) -> Option<(u64, u64, u64, Option<u64>, u64)> {
+        ledger
+            .drain_budget_charges()
+            .into_iter()
+            .find_map(|event| match event {
+                AuditEvent::BudgetCharged {
+                    resource: BudgetResource::HeapBytes,
+                    reason: BudgetChargeReason::Allocation,
+                    committed_delta,
+                    released_delta,
+                    usage_after,
+                    peak_after,
+                    charge_count,
+                } => Some((
+                    committed_delta,
+                    released_delta,
+                    usage_after,
+                    peak_after,
+                    charge_count,
+                )),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn hcn_at_03_reattach_in_rollback_is_notified_as_charge_once() {
+        let mut ledger = BudgetLedger::with_config(BudgetConfig::for_legacy(1_000, 1_000));
+        ledger.charge_heap(32, ExecutionPhase::Run).expect("charge");
+        ledger.release_heap(32);
+        ledger.reattach_heap_in_rollback(32);
+        // 0 byte の付け直しと、live が 0 で減らない release は論理 charge ではない。
+        ledger.reattach_heap_in_rollback(0);
+        assert_eq!(ledger.live_heap_bytes(), 32);
+        assert_eq!(heap_event(&mut ledger), Some((64, 32, 32, Some(32), 3)));
+    }
+
+    #[test]
+    fn hcn_at_03_via_handle_and_drop_are_notified_once() {
+        let mut ledger = BudgetLedger::with_config(BudgetConfig::for_legacy(1_000, 1_000));
+        {
+            let handle = ledger.heap_handle();
+            let cell = crate::value::Value::new_cell(
+                crate::value::Value::Int(1),
+                &handle,
+                ExecutionPhase::Run,
+            )
+            .expect("cell");
+            drop(cell);
+        }
+        // 二重 release（live が 0）は減らないので通知しない。
+        ledger.release_heap(8);
+        assert_eq!(ledger.live_heap_bytes(), 0);
+        assert_eq!(heap_event(&mut ledger), Some((32, 32, 0, Some(32), 2)));
+        // 上限超過の確保は通知しない。
+        assert!(ledger.charge_heap(u64::MAX, ExecutionPhase::Run).is_err());
+        assert_eq!(heap_event(&mut ledger), None);
+    }
+
+    #[test]
+    fn hcn_at_03_repl_submission_keeps_shared_accumulator() {
+        // REPL の submission の開始で accumulator を空にしても、heap 台帳と共有したまま通知が届く。
+        let mut ledger = BudgetLedger::with_config(BudgetConfig::for_legacy(1_000, 1_000));
+        ledger.charge_heap(16, ExecutionPhase::Run).expect("charge");
+        let config = ledger.config();
+        ledger.begin_repl_submission(config, None, CancellationToken::new());
+        ledger.charge_heap(8, ExecutionPhase::Run).expect("charge");
+        assert_eq!(heap_event(&mut ledger), Some((8, 0, 24, Some(24), 1)));
     }
 }
