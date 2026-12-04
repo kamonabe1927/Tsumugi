@@ -3838,8 +3838,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 
 ##### fuel-bulk-charge-c 実装スライス（source の UTF-8 payload と AST node の fuel、compile・link の払い手、版 4 → 5）
 
-> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR、main `d6ea33f` で確かめた）。進捗は [`slices.toml`](slices.toml) の
-> `fuel-bulk-charge-c` を正とする。払い手（判断の候補 Q1）と `Engine::compile` の扱い（Q2）は設計 PR の判断の候補に書き、
+> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR #672、main `d6ea33f` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> `fuel-bulk-charge-c` を正とする。払い手（判断の候補 Q1）と `Engine::compile` の扱い（Q2）は設計 PR #672 の判断の候補に書き、
 > 本小節は推奨案（Q1・Q2 とも A）で書いた。判断役の選択が推奨案と違えば、この小節を選ばれた案に直す。
 
 §6.7 の VM parity フェーズの後のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する

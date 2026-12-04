@@ -685,7 +685,7 @@ impl_pr    = 667
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # compile・link の fuel の払い手（execution の台帳か LinkRequest の budget か）は、ready にする設計 PR で決める。
 # source（root・import）の UTF-8 payload の ceil(bytes/64) も、払い手が同じ問題なので本スライスで扱う（fuel-bulk-charge-b の設計の判断 Q3 = A。判断役が選択（PR #641））。
-# 設計 PR（2026-12-05、main d6ea33f）で小節と受入基準を書き ready にした。払い手（Q1）と Engine::compile の扱い（Q2）は判断の候補にし、
+# 設計 PR #672（2026-12-05、main d6ea33f）で小節と受入基準を書き ready にした。払い手（Q1）と Engine::compile の扱い（Q2）は判断の候補にし、
 # 小節は推奨案（Q1・Q2 とも A: source の fuel は charge_source で link と execution の両台帳が払い、AST node は run の Link フェーズの
 # linked program と Engine::link の root・module で払う。Engine::compile は budget を持たないまま未実装範囲に残す）で書いた。
 # 見積もり: src/ 約 200〜300 行、触る仕組みは compile・link の fuel の課金 1 つ（tree と VM と link の台帳に同じ関数）、受入基準 5。
@@ -697,6 +697,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-c 実装スライス（source の UTF-8 payload と AST node の fuel、compile・link の払い手、版 4 → 5）" }
 acceptance = ["FBCc-AT-01..05"]
+design_pr  = 672
 depends_on = ["fuel-bulk-charge-b"]
 order      = 56
 
