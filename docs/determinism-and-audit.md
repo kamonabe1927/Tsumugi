@@ -2187,6 +2187,8 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
 
 > 状態: **未実装**（設計のみ）。loop:drift #342 の D-53（機械的）で足した `fix` スライス。§7.3 の「Terminalのusageと全BudgetChargedのdeltaをcumulative/live resourceで突合」と §15.3 を、heap（live resource）で満たす。
 >
+> **目覚めの再設計（2026-12-04、loop-guard §4.5）**: 実装 PR #457 の審査の疑い（原則 5。issue #458）で `blocked` にしたスライスを、main `3236529` で前提を見直して設計し直した。小節の末尾の「目覚めの再設計」が、上の実装範囲・範囲外・受入基準・想定の変更規模のうち、そこに書いた項目を置き換える。上の文と決定記録（issue #369、PR #456）は設計時点の記録として残す。
+>
 > **改訂（needs-design [issue #369](https://github.com/kamonabe1927/Tsumugi/issues/369) の反映）**: 初版の設計（`charge_heap` だけに通知を足す、`src/budget.rs` 約 10〜20 行）では HCN-AT-01 の突合が成り立たないことを、実装役が main `92c338c` で試作して確かめた（`print(len([1, 2, 3] + [4]))` で committed − released = 176 に対し Terminal の live heap = 840）。判断役が Q1=A（heap の確保・解放を全経路（`charge_heap`、`Tracked` の `Drop` の release、`new_via_handle` の課金）で heap 台帳側に集め、flush の時点で accumulator へ移す）を選んだ（判断役が選択（issue #369））。このうち届け方の「flush の時点で移す」の部分は、設計 PR #456 の Q1=A（accumulator を共有し、通知のたびに直接書く）で置き換えた（実装範囲の「通知の届け先」の決定）。理由: §7.3 の「`committed_delta` は合計」「heap releaseは`released_delta`へ記録」「Terminalのusageと全BudgetChargedのdeltaを…live resourceで突合」と §15.3 の「BudgetChargedの合計とTerminal usageが…live resourceで一致」を文字どおり満たすのは A だけである（[マニフェスト](manifesto.md) 原則 7、優先順位の表「再現可能な検証」）。採らなかった案: B（突合を `charge_heap`・`release_heap` を通る分だけに弱める）は、Terminal の live heap と delta が一致しないまま §7.3・§15.3 の目標を受入基準の側で後退させ、原則 7 に反しうる。C（flush 時に live heap の差分から `committed_delta`/`released_delta` を合成する）は、突合が Terminal と同じ値から作った数どうしの比較になって通知漏れを検出できず（原則 9）、§7.3 の `committed_delta`・`charge_count`・`released_delta` の意味を変える。この改訂で、実装範囲・範囲外・受入基準・想定の変更規模を下のとおり書き直した（初版の受入基準 HCN-AT-01..03 を HCN-AT-01..05 に置き換えた）。
 
 設計時点（初版 main `d665a98`、改訂 main `84643e2`）の事実:
@@ -2226,6 +2228,42 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **HCN-AT-05（非破壊）**: 既存の `tests/audit_*.rs` は、`BudgetCharged` の件数・中身を固定している主張が HeapBytes の行の追加・変化に当たる場合と、`tests/audit_queue_bytes.rs` の `AuditBackpressure` の yield の回数・位置の主張が heap の確定済み event の追加に当たる場合だけ直し（どちらも PR 本文に挙げる）、それ以外は無改変で緑。sink 無しの経路の出力 byte・exit code・fuel・heap の課金（live・peak・BudgetExceeded の値）は変わらない。`src/budget.rs` の `AllocationLedger` の単体テストは無改変で緑。
 - **done PR で行う逸脱一覧の更新**: 逸脱一覧の「heap の増減の一部が `BudgetCharged` の accumulator へ通知されない」の行を削除する。B-2 の「audit drain queue byte 上限の判定がトップレベル境界だけの soft limit」の行の「超過量は host-call 回数 budget で有界」を、heap の通知分を含む書き方（host-call 回数 budget と、heap の確保・解放の回数（256 回ごとに確定 1 件）で有界）に直す。
 - **想定の変更規模**: `src/budget.rs`（accumulator の共有、`AllocationLedger` の通知、`release_heap` の整理）と `src/audit.rs`（heap の確保を live・peak 付きで受ける入口）に約 60〜100 行。`src/value.rs` は `Drop`・`new_via_handle` が `AllocationLedger` の口を通るため変えないか数行。テストは約 120〜200 行。触る仕組みは budget の accumulator への通知 1 つ、受入基準は 5 項目。
+
+**目覚めの再設計（2026-12-04、main `3236529`。loop-guard §4.5、手順書 §6.2 の 6）**
+
+止まった原因（issue #458、実装 PR #457 の審査 239701b）: `Tracked` の `Drop` の release を accumulator へ通知すると、関数から戻るときの scope の drop が `HashMap<String, SharedValue>`（`src/env.rs`、既定の hasher）の順で走り、256 charge ごとの確定（`CHARGE_FLUSH_THRESHOLD`）がその途中に当たると、確定した HeapBytes の `BudgetCharged` の `released_delta`・`usage_after` が process ごとに変わった（原則 5）。原因は「heap の確定 event の区切りが、順序の決まらない drop の途中に置かれうる」ことで、通知の経路そのものではない（`committed_delta`・`charge_count`・合計の突合は同じだった）。
+
+いまの main での前提の見直し:
+
+- **区切りの点は drop の途中に来なくなった。** fix-audit-vm-heap-queue-kd5（判断役が選択（PR #583）の Q1=A、実装 PR #586）で §7.3 が改訂され、`HeapBytes` のグループは 256 charge ごとと host call の開始前には切り出さず、yield 前・pause 前・terminal 前だけで出す。コードでは `cuts_at_threshold`（`src/audit.rs`）が `HeapBytes` で偽になり、`note_charge`・`note_release` は heap のグループを 256 charge で確定 buffer へ移さない。`flush_before_host_call` も heap のグループを残す。残る区切り（`BudgetLedger::drain_budget_charges` の呼び出し元。`src/eval.rs` の `flush_charges_into_audit_events`、`src/vm.rs` の同名の入口、`src/embedding.rs` の監査の driver の drain）は、評価器・VM の yield 可能点と Terminal の前で、Rust の `Drop` の連鎖の中からは呼ばれない（script のコードは drop の中で走らない）。1 つの scope の drop はその間で完結するので、区切りの時点で済んでいる release の集合は program の順で決まり、heap のグループの `committed_delta`・`released_delta`・`charge_count`・`usage_after`（live）・`peak_after`（peak。release は peak を動かさない）は drop の順に依らない。確かめ方は呼び出し元の grep（`drain_budget_charges`・`flush_before_host_call`・`cuts_at_threshold`）とコードの読みで、試作の実行はしていない。実行での確かめは下の HCN-AT-02 で行う。
+- このため #458 の進め方の案 B（確定を drop の途中に置かない）は、heap について #583 ですでに満たされている。案 A（`src/env.rs` の scope を挿入順にする）は要らず、案 C（非決定を許す）は採らない。
+- **PR #456 の決定記録 Q1=A の前提を直す**（判断役が選択（PR #583）の「ほかのスライスとの関係」の条件）。Q1=A（accumulator を `BudgetLedger` と `AllocationLedger` で共有し、通知のたびに直接書く）は保つ。理由のうち「256 charge ごとに確定 event が切られ、heap の live・peak の途中経過が event 列に残る」と、「B-2 の queue 会計への影響」の項は、いまの §7.3 では成り立たない（heap のグループは 256 charge で切れず、audit drain queue の判定にも入らない）。残る理由は、1 確保・1 解放の単位で `charge_count`・delta を数えて通知漏れ・二重計上を突合で検出できること（原則 9）と、既存の `HeapLedger` と同じ形の共有ハンドルで新しい仕組みを増やさないこと（原則 8）である。採らなかった案 B（`AllocationLedger` に集計値を溜め、flush でまとめて移す）は、いまの §7.3 では event の出方が A と同じになるので、§7.3 との食い違いを理由に退ける根拠は無くなったが、決定を覆す理由も無いので A のままとする（この点は判断の候補にしない。出る event が同じで、実装範囲・公開 API・データ構造・言語挙動の差にならないため）。
+- **VM も範囲に入る。** 上の範囲外の「VM（監査 sink と VM の同時設定は build で拒否される）」は、audit-vm-triple-c で VM の監査付き実行が公開 API から使えるようになったので成り立たない。VM の `BudgetLedger` も同じ `AllocationLedger` と accumulator を持ち、監査の driver が VM の accumulator を drain する（`src/embedding.rs` の `drain_budget_charges`）。通知の口を `AllocationLedger` に置けば VM の heap の増減も同じ口を通るので、tree だけに当てる形は作らない（手順書 §14.1 の「tree と VM の両方に当てる変更」）。heap の数値は backend ごとに違ってよい（§15.5）ので、突合は backend ごとに、その backend の Terminal の usage と比べる。
+- **通知しない経路が 1 つ増えている。** `BudgetLedger::reattach_heap_in_rollback`（`src/budget.rs`。vm-parity-binding-slot-heap）は、VM の REPL・`ExecutionContext` の rollback で `AllocationLedger` の `live_bytes`・`peak_bytes` を直接書き換え、`charge` を通らない。逸脱一覧の該当の行もこの経路をこのスライスで解消するものに挙げている。issue #369 の Q1=A（heap の確保・解放を全経路で heap 台帳側に集める）に従い、この経路も通知の口を通す。
+- 開いている `needs-design` issue は無い（#369・#458 は閉じている）。`loop:stuck` の PR は無い。
+
+置き換える項目:
+
+- **実装範囲**（上の項に足す・直す）:
+  - `reattach_heap_in_rollback` の付け直しを `AllocationLedger` の側の入口（上限・cancel・deadline を確かめない、失敗しない charge）に移し、その入口でも確保として通知する。付け直した後の live が rollback の前の live を超えない条件（BSH-AT-06）は変えない。
+  - 上の「通知の届け先」の「`charge_count`・256 charge ごとの確定・B-2 の確定済み byte 数の意味は今と変わらない」は、「heap のグループの切り出しは §7.3（yield 前・pause 前・terminal 前だけ。`cuts_at_threshold`）のまま変えず、`audit_finalized_charge_bytes` にも heap は入らない」と読み替える。「B-2 の queue 会計への影響」の項は削る（影響は無い）。
+  - tree と VM の両方に当てる。VM 側のコードの変更は、通知の口が共有なので無いか数行（`src/vm.rs` が `release_heap` を呼ぶ箇所は `AllocationLedger::release` の通知に寄せ、二重にしない）。
+- **範囲外**（上の項を置き換える）:
+  - §7.3 の flush の時点と heap の切り出しの規則の変更。
+  - per-item resource の `BudgetPeaks` の突合。heap 以外の resource の通知。
+  - Link で context に残る値の baseline の課金（`fix-link-context-baseline-charge`。その課金が `AllocationLedger::charge` を通れば、このスライスの口で通知される）。
+  - `restore_live_bytes` の通知（crate 内に呼び出し元が無い）。
+  - tree と VM の heap の数値の一致（§15.5、KD-2・KD-3）。`tests/vm_parity.rs` の監査の軸は `HeapBytes` の `BudgetCharged` を除いて比べたまま（audit-vm-triple-a の決定記録 Q1=A、判断役が選択（PR #531））とする。
+  - `HashMap` の順で回る処理のうち、drop 以外で heap を課金するもの（たとえば `Environment::capture_referenced` の名前の集合の順）が、途中で上限を超えたときに超えるまでの課金の量を順に依らせるかどうか。このスライスは drop の順だけを確かめ、ほかの `HashMap` の反復は調べていない（探し方は上の区切りの呼び出し元の grep だけ）。見つかれば整合点検のずれとして扱う。
+- **受入基準**（上の HCN-AT-01..05 を置き換える。数は 5 のまま）:
+  - **HCN-AT-01（突合）**: 上の HCN-AT-01 を、tree と VM（`VmExperimental` と監査 sink）の両方で確かめる。突合はそれぞれの backend の Terminal の `live_heap_bytes`・`peak_heap_bytes` と比べる。確かめ方: `tests/audit_core.rs` に足すテスト（backend を引数に取る 1 つの helper で両方を回す）。
+  - **HCN-AT-02（寿命終了の解放と決定性）**: 上の HCN-AT-02 に加え、大きさの違う local を 8 個以上持つ関数を 60 回以上呼ぶ script（#458 の審査役の再現と同じ形）を、同じ process の中で 6 回以上、`audit_slice_fuel` の既定（1 slice）と、小さい値（関数の本体の途中で yield が来る値）の 2 通りで実行し、envelope 列（全 event・全 field。`timestamp` など実行ごとに変わる field は既存のテストと同じ正規化で除く）が回ごとに一致する。tree と VM の両方で確かめる。既定の hasher（`RandomState`）は `HashMap` ごとに鍵が変わるので、同じ process の中でも drop の順は回ごとに変わりうる。確かめ方: `tests/audit_core.rs` に足すテスト。
+  - **HCN-AT-03（二重計上なし）**: 上の HCN-AT-03 を tree と VM の両方で確かめる。VM は block の scope の課金の戻し（`release_heap_scopes_to`）と、REPL・`ExecutionContext` の入力の rollback（`reattach_heap_in_rollback` の付け直しを含む）を、監査付きの経路で起きる範囲で含める。監査付きの経路で起きないなら、`AllocationLedger` の単体テストで、付け直しの入口が確保として通知することを確かめる。
+  - **HCN-AT-04（上限超過）**: 上の HCN-AT-04 を tree と VM の両方で確かめる。
+  - **HCN-AT-05（非破壊と差分テスト）**: 既存の `tests/audit_*.rs` は、`BudgetCharged` の件数・中身を固定している主張が HeapBytes の行の追加・変化に当たる場合だけ直し（PR 本文に挙げる）、それ以外は無改変で緑。`tests/audit_queue_bytes.rs` の `AuditBackpressure` の yield の回数・位置は変わらない（heap は queue の判定に入らない）。HCN-AT-01・02 の script を `tests/vm_parity.rs` の監査の軸（`Axis::Audit`）のケースとして足し（手順書 §14.1 の「§6.7 の差分テストへの追加」）、既存の除外（`HeapBytes` の `BudgetCharged` を除く。audit-vm-triple-a の決定記録 Q1=A、判断役が選択（PR #531））のまま tree と VM で一致し、`KNOWN_DIFFS` が増えない。`tests/vm_parity.rs` の既存のケースは無改変で緑。heap の数値の tree と VM の一致は求めない（範囲外の §15.5、KD-2・KD-3）。sink 無しの経路の出力 byte・exit code・fuel・heap の課金（live・peak・BudgetExceeded の値）は変わらない。`src/budget.rs` の `AllocationLedger` の単体テストは無改変で緑。
+- **done PR で行う逸脱一覧の更新**（上の項を置き換える）: 逸脱一覧の「heap の増減の一部が `BudgetCharged` の accumulator へ通知されない」の行を削除する。B-2 の「audit drain queue byte 上限の判定がトップレベル境界だけの soft limit」の行は変えない（heap は queue の判定に入らない）。
+- **想定の変更規模**（上の項を置き換える）: `src/budget.rs`・`src/audit.rs` に約 70〜120 行（上の見積もりに `reattach_heap_in_rollback` の付け替えを足す）。`src/value.rs`・`src/vm.rs` は変えないか数行。テストは約 180〜280 行（tree と VM の両方）。触る仕組みは budget の accumulator への通知 1 つ（tree と VM で共有の口なので 1 つと数える。手順書 §14.1）、受入基準は 5 項目。
+- **触る trust boundary と脅威**（ドキュメント運用ガイド「ready の条件」の 5）: [脅威モデル](threat-model.md) §6 の B5（audit sink）。TM-011（event の drop・reorder）に対しては、heap の増減の通知漏れを無くし、Terminal の usage との突合で漏れを検出できるようにする変更で、HCN-AT-01・03・04 と既存の TM-AT-11 で確かめる。TM-017（backend 差・非決定）は、同じ入力で event 列が実行ごとに変わらないことを HCN-AT-02 で、HCN-AT-01・02 の script で tree と VM の heap 以外の event 列が一致することを HCN-AT-05 で `tests/vm_parity.rs` に足すケースで確かめる。TM-006・TM-018（memory の枯渇）は、heap のグループが 1 件の集約のまま（§7.3）で accumulator の大きさが変わらないので、既存の audit drain queue の上限の受入（AVT-AT-12・AVT-AT-13）のまま。TM-010（payload の漏えい）は payload に新しい field を足さないので既存の TM-AT-10 のまま。B2（capability dispatcher）・B3（host function）は変えない。
 
 #### audit-sink-required 実装スライス（sink 必須化。sink 未設定の build を `ConfigError::AuditSinkRequired` で拒否する）
 
