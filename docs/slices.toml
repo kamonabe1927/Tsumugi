@@ -666,7 +666,7 @@ order      = 47
 [[slice]]
 id         = "fuel-bulk-charge-b"
 title      = "UTF-8 payload（ceil(bytes/64)、新しい String body の copy・Str の走査・I/O と filesystem の payload）の fuel 課金（§4.1）・fuel_accounting_revision 3 → 4・既定 total_fuel 再測定"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b 実装スライス（UTF-8 payload の copy・scan と I/O・host payload の fuel、版 3 → 4）" }

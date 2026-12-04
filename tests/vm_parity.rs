@@ -2696,6 +2696,64 @@ fn vpd_at_03_repl_continuation_matches_known_diffs() {
     assert_gate("repl/", repl_cases);
 }
 
+// -----------------------------------------------------------------------------
+// UTF-8 payload の copy・scan と I/O の fuel（fuel-bulk-charge-b、FBCb-AT-04）
+// -----------------------------------------------------------------------------
+
+fn fuel_bulk_charge_b_cases() -> Vec<Case> {
+    let long = "a".repeat(130);
+    let single = |name: &str, source: String| Case {
+        name: format!("fbcb/{name}"),
+        mode: Mode::Single,
+        inputs: vec![source],
+        baseline: None,
+    };
+    vec![
+        // 新しい String body の copy（literal・連結・f-string・to_str・slice・replace・split・join・for の Str）。
+        single(
+            "copy",
+            format!(
+                "let s = \"{long}\"\nlet t = s + s\nlet f = f\"{{s}}-{{t}}\"\nlet r = to_str([s, 1])\nlet c = slice(s, 0, 65)\nlet p = replace(t, \"a\", \"bb\")\nlet xs = split(f, \"-\")\nlet j = join(xs, \"+\")\nlet n = 0\nfor ch in \"あいう{long}\"\n  n = n + 1\nend\nprint(len(t))\nprint(len(p))\nprint(n)\n"
+            ),
+        ),
+        // Str の走査（builtin・`len(識別子)` の fast path・式の引数の len・Str の index 式（範囲外を含む））。
+        single(
+            "scan",
+            format!(
+                "let s = \"{long}\"\nlet xs = [s]\nprint(len(s))\nprint(len(xs[0]))\nprint(contains(s, \"b\"))\nprint(starts_with(s, \"aa\"))\nprint(ends_with(s, s))\nprint(to_int(\"0000000000\"))\nprint(upper(s) == lower(upper(s)))\nprint(trim(s) == s)\nprint(reverse(s) == s)\nprint(path_join(s, \"b\"))\nprint(format_time(0, s))\nprint(s[0])\nprint(s[-1])\nfn at(i)\n  let local = s\n  return local[i]\nend\nprint(at(3))\ntry\n  print(s[200])\ncatch e\n  print(e[\"type\"])\nend\n"
+            ),
+        ),
+        // I/O（print の payload）。
+        single(
+            "print",
+            format!("let s = \"{long}\"\nprint(s)\nprint([s, s])\nprint(s, 1, s)\n"),
+        ),
+        Case {
+            name: "fbcb/fs".to_string(),
+            mode: Mode::Linked(LinkedSetup {
+                stem: "fbcb_fs",
+                profile: Profile::Legacy,
+            }),
+            inputs: vec![format!(
+                "let dir = env(\"TSG_TEST_DIR\")\nlet path = path_join(dir, \"fbcb.txt\")\nwrite_file(path, \"{long}\")\nappend_file(path, [1, \"{long}\"])\nlet c = read_file(path)\nprint(len(c))\nprint(len(read_lines(path)))\n"
+            )],
+            baseline: None,
+        },
+    ]
+}
+
+/// FBCb-AT-04: UTF-8 payload の copy・scan（Str の index 式 `s[i]` と `len(識別子)` の fast path を含む）・I/O の
+/// 課金を通るケースで、値・出力・fuel・budget の各カウンタ・heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は 0 件）。
+#[test]
+fn fbcb_at_04_utf8_payload_matches_known_diffs() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = fuel_bulk_charge_b_cases();
+    for name in ["fbcb/copy", "fbcb/scan", "fbcb/print", "fbcb/fs"] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    assert_gate("fbcb/", fuel_bulk_charge_b_cases);
+}
+
 /// DRK-AT-04: index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラルで、
 /// 値・出力・fuel・budget の各カウンタ・heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は増やさない）。
 #[test]

@@ -3012,6 +3012,12 @@ impl Evaluator {
             // dispatch の段: 状態を作って式 frame に保存し、同じ段で最初の chunk を進める。評価済みの
             // 引数は同期経路の `evaluated` と同じく、結果を `track_result` するまで operand stack に残す。
             let revision = self.language_revision();
+            // Str の引数の走査の fuel（`join` の区切り・Str の `contains`）は呼び出しの最初の段で 1 回だけ
+            // 払う（fuel-bulk-charge-b。同期経路の `apply_pure_core_builtin` と同じ共有 helper）。
+            let operands = std::mem::take(&mut self.expr_frame_mut().operands);
+            let charged = crate::builtin_core::charge_str_scan(name, &operands, &mut self.budget);
+            self.expr_frame_mut().operands = operands;
+            charged.map_err(|stop| self.control_stop_to_error(stop, line))?;
             let state = crate::builtin_core::bulk_start(
                 name,
                 &self.expr_frame_mut().operands,
@@ -4120,6 +4126,11 @@ impl Evaluator {
                 let Value::Int(i) = index else {
                     return Err(TsumugiError::str_index_type(line, index));
                 };
+                // 走査（文字数の数え上げと範囲の検査）の前に `s` の byte 長の `ceil(bytes / 64)` を払う
+                // （fuel-bulk-charge-b。VM の `Index` / `IndexLocal` と同じ位置・同じ共有 helper）。
+                self.budget
+                    .charge_utf8_scan(s.len() as u64, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 let count = s.chars().count();
                 let len = count as i64;
                 let actual = if *i < 0 { len + *i } else { *i };

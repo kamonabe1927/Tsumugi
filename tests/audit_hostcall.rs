@@ -538,8 +538,10 @@ fn fbh_at_03_run_and_run_audited_agree() {
     // F-2c の版 2 の課金（§4.1）: `let` 3・`while` 41（文 1・条件 4 × 4・反復 3 ×（2 + 代入文 6））・
     // `write_file` の文 19（文 1・call 式 1・invocation 5・引数 2・host call attempt 10）・
     // `let c = read_file(..)` 19（文 1・call 式 1・invocation 5・引数 1・host call attempt 10・代入 1）。
+    // 版 4 の UTF-8 payload（fuel-bulk-charge-b、`ceil(bytes / 64)`）7: 文字列 literal 3（path 2・内容 1）、
+    // write の request（内容 5 + path 13）1、read の request（path 13）1、read の response 1、結果の body 1。
     assert!(
-        with.contains("committed: BudgetCounters { fuel: 82,"),
+        with.contains("committed: BudgetCounters { fuel: 89,"),
         "fuel が §4.1 の表の値でない: {with}"
     );
     assert_eq!(

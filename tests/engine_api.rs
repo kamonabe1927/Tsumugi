@@ -3887,6 +3887,8 @@ end
         // `let s = sort(ys)`: 文 1・call 式 1・invocation 5・引数 1・assignment 1 = 9。
         // `let j = join(ys, ",")`: 引数が 1 つ多く 10。`let c = contains(ys, [599])`: 引数 [599] が 2 で 11、2 文で 22。
         // `let xs = range(0, 600)` 10（結果の要素 600 は builtin 自体の fuel）・`let j = join(xs, ",")` 10・`let c = contains(xs, -1)`（`-1` は単項演算 3）12。
+        // 版 4（fuel-bulk-charge-b）から `join` は UTF-8 payload の `ceil(bytes / 64)` も払う: 区切りの literal `","` の
+        // copy 1・区切りの走査 1・結果の body の copy（`[0],[1],…,[599]` の 3,489 byte で 55、`0,1,…,599` の 2,289 byte で 36）。
         let cases: [(String, String, LanguageRevision, u64, u64); 6] = [
             (
                 nested.clone(),
@@ -3913,7 +3915,7 @@ end
                 nested.clone(),
                 "let j = join(ys, \",\")\n".to_string(),
                 LanguageRevision::CURRENT,
-                1200 - 600,
+                1200 - 600 + 1 + 1 + 55,
                 10,
             ),
             (
@@ -3928,8 +3930,9 @@ end
                 "let xs = range(0, 600)\nlet j = join(xs, \",\")\nlet c = contains(xs, -1)\n"
                     .to_string(),
                 LanguageRevision::CURRENT,
-                // `range(0, 600)` の結果の要素数 600（版 3 から、fuel-bulk-charge-a）。
-                600,
+                // `range(0, 600)` の結果の要素数 600（版 3 から、fuel-bulk-charge-a）と、版 4 の `join` の
+                // UTF-8 payload（区切りの literal 1・走査 1・結果の body 36）。
+                600 + 1 + 1 + 36,
                 32,
             ),
         ];

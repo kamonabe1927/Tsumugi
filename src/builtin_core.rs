@@ -2601,6 +2601,81 @@ pub fn result_element_count(name: &str, args: &[Value], max_collection: u64) -> 
 }
 
 // =============================================================================
+// Str 引数の走査の課金（fuel-bulk-charge-b、execution-control §4.1）
+// =============================================================================
+
+/// Str の引数を走査する builtin が走査しうる Str 引数の byte 長の合計を、走査の前に tree・VM が同じ
+/// 位置（arity・型の検査の後、走査の前）で `ceil(bytes / 64)` の fuel へ払うために数える。
+///
+/// 規則は「Str の引数を走査したら払う」の 1 つで、結果が新しい String body を作るか（作れば body の copy は
+/// 別に `charge_string` で払う）で分けない。arity・型が合わない呼び出しは `None`（課金せず、その後の
+/// builtin が同じ error を返す）。List の `slice` / `reverse`・List の `contains` は対象でない。
+pub fn str_scan_bytes(name: &str, args: &[Value]) -> Option<u64> {
+    fn len(s: &str) -> u64 {
+        s.len() as u64
+    }
+    let bytes = match (name, args) {
+        ("len", [Value::Str(s)])
+        | ("to_int", [Value::Str(s)])
+        | ("to_float", [Value::Str(s)])
+        | ("upper", [Value::Str(s)])
+        | ("lower", [Value::Str(s)])
+        | ("trim", [Value::Str(s)])
+        | ("reverse", [Value::Str(s)])
+        | ("contains", [Value::Str(s), Value::Str(_)])
+        | ("slice", [Value::Str(s), Value::Int(_), Value::Int(_)])
+        | ("format_time", [Value::Int(_), Value::Str(s)])
+        | ("join", [Value::List(_), Value::Str(s)]) => len(s),
+        ("starts_with", [Value::Str(s), Value::Str(t)])
+        | ("ends_with", [Value::Str(s), Value::Str(t)]) => len(s).min(len(t)),
+        ("split", [Value::Str(s), Value::Str(t)]) => len(s).saturating_add(len(t)),
+        ("replace", [Value::Str(s), Value::Str(old), Value::Str(new)]) => {
+            len(s).saturating_add(len(old)).saturating_add(len(new))
+        }
+        ("path_join", _) => {
+            let mut total: u64 = 0;
+            for arg in args {
+                let Value::Str(s) = arg else {
+                    return None;
+                };
+                total = total.saturating_add(len(s));
+            }
+            total
+        }
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+/// [`str_scan_bytes`] の走査の fuel を払う（tree・VM の builtin 境界と bulk の開始の段で共有する）。
+pub fn charge_str_scan(
+    name: &str,
+    args: &[Value],
+    budget: &mut crate::budget::BudgetLedger,
+) -> Result<(), crate::budget::ControlStop> {
+    match str_scan_bytes(name, args) {
+        Some(bytes) => budget.charge_utf8_scan(bytes, crate::budget::ExecutionPhase::Run),
+        None => Ok(()),
+    }
+}
+
+/// filesystem builtin の path 引数（Str）の byte 長の合計（fuel-bulk-charge-b）。`write_file` /
+/// `append_file` の第 2 引数（内容）は含めない。path は `host_request_bytes` の counter には数えない
+/// （[`host_call_request_bytes`]）が、host 境界へ渡して capability の path の検査で走査するので、
+/// request の fuel（`ceil(bytes / 64)`）には内容と合わせて数える。
+pub fn host_call_path_bytes(name: &str, args: &[Value]) -> u64 {
+    let content_index = matches!(name, "write_file" | "append_file").then_some(1);
+    args.iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != content_index)
+        .map(|(_, v)| match v {
+            Value::Str(s) => s.len() as u64,
+            _ => 0,
+        })
+        .fold(0u64, |acc, n| acc.saturating_add(n))
+}
+
+// =============================================================================
 // ディスパッチ関数
 // =============================================================================
 
