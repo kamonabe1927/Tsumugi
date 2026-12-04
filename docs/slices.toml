@@ -1887,12 +1887,13 @@ order      = 50
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
-status     = "ready"
+status     = "done"
 parent     = "REV-001"
 spec       = { doc = "docs/execution-control.md", section = "fix-vm-dict-literal-depth-settle 実装スライス（VM の Dict リテラルの構築で深度を読み直さない）" }
 acceptance = ["VDL-AT-01..05"]
 depends_on = ["fix-value-depth-settle-quadratic"]
 design_pr  = 668
+impl_pr    = 671
 order      = 113
 sleep_round = 1
 woken_at   = "2026-12-04T11:29:52Z"
@@ -1929,6 +1930,23 @@ acceptance = ["TWC-AT-01..04"]
 design_pr  = 449
 impl_pr    = 450
 order      = 115
+
+# fix-vm-dict-literal-depth-settle の実装 PR #671 の審査（manifesto-gate、原則 5）の引き継ぎ（loop-guard §4.3 の取り残し）から作った fix。
+#   Dict リテラルの key が Str でないときの型検査の位置が tree（key 評価の直後に検査し value を評価しない。execution-control の
+#   評価順「key → key の型検査 → value」）と VM（value を評価してから `DictInsert` で検査）で違い、エラー時の fuel が 1 違い、
+#   `{2: print("side")}` では tree も VM も同じ type エラーだが VM だけ先に副作用（print の出力）が出る。value の評価がエラーになるときは
+#   エラーの種別も変わる（`{2: 1 / 0}` は tree が type、VM がゼロ除算）。base 69d4d0f からある差で PR #671 は作っても広げてもいない。execution-control の
+#   逸脱一覧に行を足した。未設計（todo。受入基準・設計は設計役が書く）。parent・depends_on は元のスライスに倣う（元は done）。
+#   order は 114（fix-dict-retrack-key-bytes）・115 が done で使われており、done の order は触らないので、今ある todo の相対順を保ったまま
+#   空いている 116 に置いた（todo の付け直しは無い）。
+[[slice]]
+id         = "fix-vm-dict-key-check-order"
+title      = "VM の Dict リテラルで key が Str でないときの型検査を、tree と同じく key の評価の直後（value の評価の前）にし、エラー時の fuel・副作用・エラーの種別を一致させる（execution-control の評価順、PR #671 の引き継ぎ）"
+status     = "todo"
+parent     = "REV-001"
+depends_on = ["fix-vm-dict-literal-depth-settle"]
+lineage    = "fix-vm-dict-literal-depth-settle"
+order      = 116
 
 # needs-design #433（loop:drift #429 の D-124 が審査で manifesto 疑い、手順書 §12.3 の 4）への kamonabe の判断 (a)（2026-11-17）から作った fix。
 #   root 外を指す dangling final symlink への write_file / append_file の拒否を OS adapter と tree・VM の builtin の試験で固定し、同じ PR で

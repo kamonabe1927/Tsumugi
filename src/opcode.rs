@@ -185,8 +185,11 @@ pub enum OpCode {
     /// リストビルド用: スタックの [list, value] → list に value を push → list を残す
     ListPush,
 
-    /// 辞書ビルド用: スタックの [dict, key, value] → dict に key:value を挿入 → dict を残す
-    DictInsert,
+    /// 辞書ビルド用: スタックの [dict, key, value] → dict に key:value を挿入 → dict を残す。
+    /// operand はリテラルの最後の組かどうか。途中の挿入は深度の要約を上界のまま更新し、
+    /// 最後の組（`true`）で 1 回だけ全 entry から要約し直す。`false` だけを繰り返しても
+    /// 要約は実際の深度以上のままである（過小にならない）。
+    DictInsert(bool),
 
     /// インデックス代入: スタックの [index, value] を pop し、
     /// 対象 binding が保持するコレクションを in-place で更新する（値は積まない）。

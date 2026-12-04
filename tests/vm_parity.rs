@@ -1262,6 +1262,71 @@ fn dict_retrack_cases() -> Vec<Case> {
 }
 
 // -----------------------------------------------------------------------------
+// Dict リテラルの深度の要約（fix-vm-dict-literal-depth-settle、VDL-AT-02）
+// -----------------------------------------------------------------------------
+
+/// 最も深い値を浅い値で上書きする Dict リテラル（入れ子のものを含む）と、そのリテラルを入れ子にして
+/// 深度の上限（256）に届かせる / 超えさせる program。
+fn vdl_cases() -> Vec<Case> {
+    let deep =
+        |n: usize| format!("let e = 1\nlet i = 0\nwhile i < {n}\n  e = [e]\n  i = i + 1\nend\n");
+    let wrap = |k: usize| {
+        format!("let j = 0\nwhile j < {k}\n  d = [d]\n  j = j + 1\nend\nprint(len(d))\n")
+    };
+    let case = |name: &str, source: String| Case {
+        name: format!("vdl/{name}"),
+        mode: Mode::Single,
+        inputs: vec![source],
+        baseline: None,
+    };
+    vec![
+        case(
+            "overwrite_deepest",
+            format!(
+                "{}let d = {{\"a\": e, \"b\": 1, \"a\": 1, \"a\": e, \"a\": 2}}\nprint(d)\n{}",
+                deep(255),
+                wrap(255)
+            ),
+        ),
+        case(
+            "overwrite_deepest_overflow",
+            format!(
+                "{}let d = {{\"a\": e, \"b\": 1, \"a\": 1}}\n{}",
+                deep(255),
+                wrap(256)
+            ),
+        ),
+        case(
+            "nested_dict",
+            format!(
+                "{}let d = {{\"x\": {{\"a\": e, \"a\": 1}}, \"y\": [{{\"b\": e, \"b\": 2}}]}}\nprint(d)\n{}",
+                deep(255),
+                wrap(253)
+            ),
+        ),
+        case(
+            "literal_in_loop",
+            format!(
+                "{}let n = 0\nwhile n < 20\n  let d = {{\"a\": e, \"a\": n, \"b\": e, \"b\": 0}}\n  n = n + 1\nend\nprint(n)\n",
+                deep(100)
+            ),
+        ),
+        case(
+            "element_overflow",
+            format!("{}let d = {{\"a\": 1, \"a\": e}}\n", deep(256)),
+        ),
+    ]
+}
+
+/// VDL-AT-02: 最も深い値を浅い値で上書きする Dict リテラルが、tree と VM で値・出力・fuel・エラー・heap の
+/// 各軸で一致する（`KNOWN_DIFFS` は増やさない）。
+#[test]
+fn vdl_at_02_dict_literal_depth_matches_known_diffs() {
+    assert_eq!(vdl_cases().len(), 5);
+    assert_gate("vdl/", vdl_cases);
+}
+
+// -----------------------------------------------------------------------------
 // block の scope の heap 課金の戻す経路と cell の昇格（vm-parity-for-iter-peak-heap、FIH-AT-03・04）
 // -----------------------------------------------------------------------------
 
