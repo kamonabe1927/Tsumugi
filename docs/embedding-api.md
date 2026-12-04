@@ -1219,6 +1219,7 @@ EMB-AT-01 は「importなしpublic exampleがlow-level moduleなしでcompile→
 - **触る trust boundary と脅威**: B2（認可境界）・B3（native code 境界）・B5（情報流出境界）を、公開 API の正しい使い方の例として通る。実行時の挙動は変えない。
   例は stdout だけを明示に grant し（TM-001 の ambient 権限を持たない。CAP-AT の既存の受入試験のまま）、host function は外部に作用しない純粋な関数にする。
   監査 event に載せる値は descriptor の audit の値の扱いに従う（R-1 の既存の redaction の受入試験のまま）。この例のために受入基準を増やさない。
+- **後のスライスによる固定値の更新（経緯の記録。小節の上の本文はこのスライスの時点の記録のまま）**: [決定性と監査](determinism-and-audit.md) の fix-heap-charge-audit-notify（heap の確保・解放を全経路で `BudgetCharged` の accumulator へ通知する）で、EHX-AT-01 の `tests/embed_host_example.rs` が固定する監査 event の種類の列の `BudgetCharged` の件数を、heap の確保の通知で HeapBytes の行が増える分だけ直す（ほかの種類・順と、stdout・outcome の期待は変えない）。判断役が選択（issue #662、Q1=A）。更新前後の値は、そのスライスの実装 PR 本文とテストのコメントに残る。
 
 ## 15. 受入基準
 
