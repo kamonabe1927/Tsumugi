@@ -758,18 +758,22 @@ order      = 57
 # 再開の条件はこのスライスが done）より先に実装する。0〜50 に空きが無いので、この PR の中で付け直した（相対順は変えていない）:
 #   fix-heap-charge-audit-notify 51 → 52、fuel-bulk-charge-b 52 → 53、fuel-bulk-charge-c 53 → 54、audit-strict-cbor-c3 54 → 55、
 #   audit-strict-cbor-c4 55 → 56、audit-sink-required 56 → 57、audit-fs-builtin-scope 57 → 58、audit-host-boundary-scope 58 → 59。
-# 設計 PR #664。見積もり: src/ 0 行（作り直したテストで実装の欠陥が見つかったときだけ src/ を直す）、tests/ 約 20〜60 行、
-#   触る仕組みは ASR-AT-03 の debug のテストの script 1 つ、受入基準 4。
+# 設計 PR #664 のレビュー R1 で前提（反復を減らしても既定の max_events に届いたまま大きく速くなる）が反証され、PR #664 の判断
+# Q1=A で 3 つの観測（max_events を下げた公開の入口で Cancelled・CLI の tree と --vm の出荷の経路と同じ関数で envelope 0 件・
+# CLI のバイナリの 3 つの assert）に作り直した。Q2=A で設計の反映と実装を 1 本の実装 PR #NNN にし（#664 は閉じる）、
+# main にエントリが無い状態から done にした（design_pr・impl_pr とも #NNN）。
+# 見積もり: src/main.rs の #[cfg(test)] を除く約 60〜100 行、tests/ は差し引きで減る、触る仕組みは ASR-AT-03 のテストの形 1 つ、受入基準 4。
 [[slice]]
 id         = "fix-asr-at-03-cli-timeout"
-title      = "ASR-AT-03 の debug のテストの script を作り直し、公開の入口では max_events に届いて Cancelled・CLI の tree と --vm は done のまま、runner の速さで結果が変わらない形にする（issue #663 Q1=A）"
-status     = "ready"
+title      = "ASR-AT-03 を、max_events を下げた公開の入口で Cancelled・CLI の tree と --vm の経路は envelope 0 件・CLI のバイナリは done の 3 つの観測に作り直し、runner の速さで結果が変わらない形にする（issue #663 Q1=A・PR #664 Q1=A）"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-asr-at-03-cli-timeout 実装スライス（ASR-AT-03 の CLI のテストの script を、runner の速さで結果が変わらない形に作り直す）" }
 acceptance = ["FAT-AT-01..04"]
 depends_on = ["audit-sink-required"]
-design_pr  = 664
+design_pr  = NNN
+impl_pr    = NNN
 issues     = [663]
 order      = 51
 
