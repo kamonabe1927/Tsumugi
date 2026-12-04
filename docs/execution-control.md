@@ -3985,25 +3985,31 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
       `LegacyBudgetEnv` が起動時に 1 回読み、file・stdin・REPL の全経路に適用する）で渡す。既存の `fbcb_min_fuel_cli`（FBCb-AT-04）と
       同じ形で、N で両 engine とも成功し、N − 1 で両 engine とも fuel の超過になり、stdout・stderr・exit code が一致することを
       確かめる。`src/main.rs:1020` の後で root の program と linked program を取り違えると、`--vm` だけ N が小さくなって落ちる。
-      binary は run の前に `Engine::link` を同じ budget で通し、link の台帳は取り違えに関係なく正しく数えるので、script は import の後に
-      1 文以上を実行する形にする（run の使用量が link の台帳を上回り、N を run の側で決めるため。実行が 0 なら N が link の台帳で決まり、
-      取り違えが N に出ないことがある）。
+      binary は run の前に `Engine::link` を同じ budget で通し、link の台帳は取り違えに関係なく正しく数えるので、script は run の `Run`
+      フェーズで fuel を 1 以上払う形にする（root の import の後の文か、import する module の top-level の文。module の top-level の文は
+      linked program の import の位置に入り、run の `Run` フェーズで払う）。link の台帳の fuel を L、run の `Run` フェーズの fuel を E、
+      取り違えで減る分を d（import 文の数、1 以上）とすると、正しい N は max(L, L + E)、取り違えの N は max(L, L + E − d) で、E ≥ 1 なら
+      N = L + E が取り違えの N を上回り、取り違えが N に出る（N を run の側で決めるため。E = 0 なら N が link の台帳の L で決まり、取り違えが
+      N に出ない）。
     - REPL: 同じ形にできる。CLI は引数が無いと REPL になり（`src/cli_capability.rs` の `Source::Repl`）、tree・VM とも submission
       ごとに同じ `LegacyBudgetEnv` の budget を 0 から数える（`src/main.rs` の `execute_repl_submission`・`begin_repl_submission`）。
       stdin に import を含む 1 submission を流し（`--allow-import-root default=.` を付け、cwd を一時 directory にする。
       `tests/differential.rs` の `run_repl_process` に CLI 引数と cwd を渡せるようにする）、N では両 engine とも fuel の超過の診断を
       出さず、N − 1 では両 engine とも `  エラー:` の fuel の超過の診断を stderr に出して、プロンプトを除いた可視の出力
       （`repl_visible_lines`）・stderr・exit code が一致することを確かめる。REPL は超過でも session を続けるので、失敗は exit code では
-      なく診断で見る。submission も import の後に 1 文以上を実行する形にする（file 実行と同じ理由。REPL も submission ごとに
-      `Engine::link` を同じ budget で通す）。`src/main.rs:906` の取り違えは `--vm` の REPL だけ N が小さくなって落ちる。
+      なく診断で見る。import を含む submission は `import "…"` の 1 行だけになり（import は top-level だけで後に改行か EOF を要する）、
+      root の文を import の後に置けないので、import する module が top-level に 1 文以上を持つ形にする（run の `Run` フェーズで fuel を
+      1 以上払う、つまり E ≥ 1 にするため。理屈は file 実行と同じで、REPL も submission ごとに `Engine::link` を同じ budget で通す）。
+      `src/main.rs:906` の取り違えは `--vm` の REPL だけ N が小さくなって落ちる。
   - **FBCc-AT-03**（link の台帳）: `Engine::link` に `LinkRequest` の budget の `total_fuel` を N（root と import の source の `ceil` と
     AST node の和）で渡すと成功し、N − 1 は `LinkError::BudgetExceeded`（resource `Fuel`、phase `Link`）になる。N は同じ script の run の
     `Link` フェーズの execution の台帳の source と AST node の fuel（最初の run）と等しい。この等しさは、root に import 文が 1 文以上あり、
     module が子の import を持ち、同じ module への 2 回目の import 文がある script で確かめる（import 文の node を両方の台帳が数えること。
     Q3 = A）。module の source の fuel で超える場合は、その module の parse と子の import の resolver を呼ばない（`tests/` の link の受入試験）。
-  - **FBCc-AT-04**: FBCc-AT-01・02 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限（phase `Link`）で失敗し、
-    stdout・stderr・exit code が一致する。`max_single_source_bytes` と fuel の両方を超える source は、両 engine と link の台帳で §7.2 の順の
-    `Fuel` の error になる。import を含む script の N は FBCc-AT-02 と同じく import 文の node を含む数え方で求める。§6.7 の差分テスト
+  - **FBCc-AT-04**: FBCc-AT-01・02 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限（resource `Fuel`。
+    phase は最後に払う課金のもので、run が文を実行する script では `Run`）で失敗し、stdout・stderr・exit code が一致する。
+    `max_single_source_bytes` と fuel の両方を超える source は、両 engine と link の台帳で §7.2 の順の `Fuel` の error になる。
+    import を含む script の N は FBCc-AT-02 と同じく import 文の node を含む数え方で求める。§6.7 の差分テスト
     `tests/vm_parity.rs` に、source と AST node の課金を通るケース（import を含み、期待する fuel は import 文の node を含む数え方。
     このケースの VM の経路は `src/main.rs` の `execute_vm_with_path` を写したハーネス（`tests/vm_parity.rs:2285-2301`）で、
     `expand_for_cli` が返す root の program を `Vm::charge_link_graph` に渡す。ハーネスの写しの取り違えはここで落ち、`src/main.rs` の
