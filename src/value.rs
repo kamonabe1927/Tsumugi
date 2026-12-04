@@ -90,6 +90,8 @@ fn summarize_depths<'a>(values: impl Iterator<Item = &'a Value>) -> (u32, u32) {
     let mut max = 0u32;
     let mut count = 0u32;
     for v in values {
+        #[cfg(test)]
+        depth_summary_probe::note_entry();
         let d = v.depth();
         if d > max {
             max = d;
@@ -1349,20 +1351,27 @@ impl Value {
         budget: &mut crate::budget::BudgetLedger,
         phase: ExecutionPhase,
     ) -> Result<(), ControlStop> {
-        self.index_set_impl(target, value, budget, phase, true)
+        self.index_set_impl(target, value, budget, phase, None)
     }
 
-    /// [`Value::index_set_tracked`] の、深度の読み直しに fuel を課金しない版。VM の Dict
-    /// リテラルの構築（`DictInsert`）専用。tree の Dict リテラルは最後に 1 回だけ要約して
-    /// 読み直さないので、lowering の差を script の fuel に出さないために課金しない（§4.1）。
-    pub(crate) fn index_set_tracked_uncharged_settle(
+    /// VM の Dict リテラルの構築（`DictInsert`）専用の挿入（fix-vm-dict-literal-depth-settle）。
+    ///
+    /// 途中の挿入（`last == false`）は、深度の要約を**上界のまま**更新する。入れる値の深度で
+    /// `child_max` を上げるだけで、上書きで取り除いた古い値は要約から引かず、読み直しもしない。
+    /// 要約は常に「いま入っている子の深度の最大」以上なので、どの命令の並びでも過小にならず、
+    /// 深度の検査（`check_element_depth`）は `MAX_VALUE_DEPTH` を超える入れ子を許さない。
+    /// 作り終えた挿入（`last == true`）で 1 回だけ全 entry から要約し直す（tree の
+    /// [`Value::new_dict`] と同じ量の仕事）。fuel は課金しない（tree のリテラルと揃える、§4.1）。
+    /// `self` が Dict でなければ何もしない（呼び出し側が検査済み）。
+    pub(crate) fn dict_literal_insert(
         &mut self,
-        target: IndexTarget,
+        key: String,
         value: Value,
+        last: bool,
         budget: &mut crate::budget::BudgetLedger,
         phase: ExecutionPhase,
     ) -> Result<(), ControlStop> {
-        self.index_set_impl(target, value, budget, phase, false)
+        self.index_set_impl(IndexTarget::DictKey(key), value, budget, phase, Some(last))
     }
 
     fn index_set_impl(
@@ -1371,7 +1380,7 @@ impl Value {
         value: Value,
         budget: &mut crate::budget::BudgetLedger,
         phase: ExecutionPhase,
-        charge_settle: bool,
+        literal: Option<bool>,
     ) -> Result<(), ControlStop> {
         match (self, target) {
             (Value::List(list), IndexTarget::ListIndex(idx)) => {
@@ -1381,7 +1390,7 @@ impl Value {
                     .data
                     .get(idx)
                     .is_some_and(|old| list.settle_needed(old.depth(), Some(new_depth)));
-                if needed && charge_settle {
+                if needed {
                     budget.charge_fuel(list.data.len() as u64, phase)?;
                 }
                 Value::detach_list(list, budget, phase)?;
@@ -1400,11 +1409,13 @@ impl Value {
             (Value::Dict(dict), IndexTarget::DictKey(key)) => {
                 let new_depth = value.depth();
                 // 新しい key は何も取り除かないので読み直さない。
-                let needed = dict
-                    .data
-                    .get(&key)
-                    .is_some_and(|old| dict.settle_needed(old.depth(), Some(new_depth)));
-                if needed && charge_settle {
+                // Dict リテラルの構築（`literal` が `Some`）は要約を上界のまま更新し、読み直さない。
+                let needed = literal.is_none()
+                    && dict
+                        .data
+                        .get(&key)
+                        .is_some_and(|old| dict.settle_needed(old.depth(), Some(new_depth)));
+                if needed {
                     budget.charge_fuel(dict.data.len() as u64, phase)?;
                 }
                 Value::detach_dict(dict, budget, phase)?;
@@ -1415,13 +1426,16 @@ impl Value {
                     let old = tracked.data_mut().insert(key, value);
                     let inserted = match old {
                         Some(old) => {
-                            tracked.note_child_removed(old.depth());
+                            if literal.is_none() {
+                                tracked.note_child_removed(old.depth());
+                            }
                             None
                         }
                         None => Some(key_bytes),
                     };
                     tracked.note_child_added(new_depth);
-                    tracked.settle_child_depth(needed);
+                    // 作り終えた挿入で 1 回だけ全 entry から要約し直す（途中の挿入は上界のまま）。
+                    tracked.settle_child_depth(needed || literal == Some(true));
                     inserted
                 };
                 Value::retrack_dict(dict, old_bytes, inserted_key_bytes, budget, phase)?;
@@ -1486,6 +1500,29 @@ fn format_value_repr(v: &Value) -> String {
     match v {
         Value::Str(s) => format!("\"{}\"", s.as_str()),
         other => other.to_string(),
+    }
+}
+
+/// 深度の要約（`child_depth_summary`）が読んだ entry の数を数える、テスト専用の counter
+/// （fix-vm-dict-literal-depth-settle の VDL-AT-01）。thread ごとに持つ。
+#[cfg(test)]
+pub(crate) mod depth_summary_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENTRIES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_entry() {
+        ENTRIES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        ENTRIES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn entries_read() -> u64 {
+        ENTRIES.with(Cell::get)
     }
 }
 
@@ -2511,9 +2548,10 @@ mod tests {
         map.insert("a".to_string(), deep(&mut budget));
         let mut lit = Value::new_dict(map, &mut budget, ExecutionPhase::Run).unwrap();
         let before = budget.committed_fuel();
-        lit.index_set_tracked_uncharged_settle(
-            IndexTarget::DictKey("a".to_string()),
+        lit.dict_literal_insert(
+            "a".to_string(),
             Value::Int(1),
+            true,
             &mut budget,
             ExecutionPhase::Run,
         )
@@ -2932,5 +2970,112 @@ mod tests {
         let mut entries: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
         entries.extend((0..dup).map(|j| format!("\"k0\": {j}")));
         format!("{{{}}}", entries.join(", "))
+    }
+
+    /// `source` を実行し、その間に深度の要約が読んだ entry の数を返す（`use_vm` で backend を選ぶ）。
+    fn entries_read_by(source: &str, use_vm: bool) -> u64 {
+        let tokens = crate::lexer::Lexer::new(source).tokenize();
+        let program = crate::parser::Parser::new(tokens).parse().expect("parse");
+        depth_summary_probe::reset();
+        if use_vm {
+            let chunk = crate::compiler::Compiler::new()
+                .compile(&program)
+                .expect("compile");
+            let mut vm = crate::vm::Vm::new(chunk);
+            vm.set_max_steps(100_000_000);
+            vm.run().expect("vm run");
+        } else {
+            let mut evaluator = crate::eval::Evaluator::with_budget(BudgetConfig::for_legacy(
+                100_000_000,
+                1_000_000,
+            ));
+            evaluator
+                .run(&program, source.len() as u64)
+                .expect("tree run");
+        }
+        depth_summary_probe::entries_read()
+    }
+
+    /// 重複した key で最も深い値を浅い値に上書きし続ける Dict リテラル（key は `n` 個、上書きは `dup` 回）を
+    /// `loops` 回評価する script。
+    fn overwrite_literal_script(n: usize, dup: usize, loops: usize) -> String {
+        let mut entries: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+        for _ in 0..dup {
+            entries.push("\"k0\": e".to_string());
+            entries.push("\"k0\": 1".to_string());
+        }
+        format!(
+            "let e = [[[[1]]]]\nlet i = 0\nwhile i < {loops}\n  let d = {{{}}}\n  i = i + 1\nend\n",
+            entries.join(", ")
+        )
+    }
+
+    /// VDL-AT-01: リテラル 1 つにつき、深度の要約が全 entry を読むのは作り終えたときの 1 回だけで、
+    /// tree と VM で同じ。ループで L 回評価したとき L に比例し、上書きの回数に依らない。
+    #[test]
+    fn vdl_at_01_literal_summary_reads_entries_once_per_literal() {
+        let n = 20usize;
+        for dup in [1usize, 200] {
+            for use_vm in [false, true] {
+                let one = entries_read_by(&overwrite_literal_script(n, dup, 1), use_vm);
+                let eleven = entries_read_by(&overwrite_literal_script(n, dup, 11), use_vm);
+                assert_eq!(
+                    eleven - one,
+                    10 * n as u64,
+                    "vm={use_vm} dup={dup}: 10 回の評価の読み直し"
+                );
+            }
+        }
+    }
+
+    /// 値を再帰でたどった実際の深度（スカラーは 0、List / Dict は 1 + 子の最大）。
+    fn actual_depth(v: &Value) -> u32 {
+        match v {
+            Value::List(l) => 1 + l.iter().map(actual_depth).max().unwrap_or(0),
+            Value::Dict(m) => 1 + m.values().map(actual_depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// VDL-AT-04（unit）: 途中の挿入（`last == false`）だけを繰り返しても、最後の要約し直しを重ねても、
+    /// 上書きで最も深い値を浅い値にしても、保存済みの深度は実際の深度以上。作り終えた（`last == true`）
+    /// 挿入のあとは実際の深度と等しい。
+    #[test]
+    fn vdl_at_04_stored_depth_is_an_upper_bound_for_any_insert_order() {
+        let mut budget = heap_ledger(u64::MAX);
+        let deep = |budget: &mut BudgetLedger| {
+            let inner = Value::new_list(vec![Value::Int(1)], budget, ExecutionPhase::Run).unwrap();
+            Value::new_list(vec![inner], budget, ExecutionPhase::Run).unwrap()
+        };
+        let mut d = Value::new_dict(BTreeMap::new(), &mut budget, ExecutionPhase::Run).unwrap();
+        let steps: [(&str, bool, bool); 6] = [
+            ("a", true, false),
+            ("a", false, false),
+            ("b", false, false),
+            ("a", true, false),
+            ("a", false, true),
+            ("a", false, true),
+        ];
+        for (key, use_deep, last) in steps {
+            let value = if use_deep {
+                deep(&mut budget)
+            } else {
+                Value::Int(1)
+            };
+            d.dict_literal_insert(
+                key.to_string(),
+                value,
+                last,
+                &mut budget,
+                ExecutionPhase::Run,
+            )
+            .unwrap();
+            assert!(d.depth() >= actual_depth(&d), "{key} {use_deep} {last}");
+            if last {
+                assert_eq!(d.depth(), actual_depth(&d), "作り終えたあとは正確");
+            }
+        }
+        assert_eq!(actual_depth(&d), 1);
+        assert_eq!(d.depth(), 1);
     }
 }

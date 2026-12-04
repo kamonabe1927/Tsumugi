@@ -3415,7 +3415,7 @@ impl Vm {
                     )
                 })?;
             }
-            OpCode::DictInsert => {
+            OpCode::DictInsert(last) => {
                 let value = self.pop(line)?;
                 let key = self.pop(line)?;
                 let stack_index = self.stack.len().saturating_sub(1);
@@ -3448,10 +3448,11 @@ impl Vm {
                 value.check_element_depth(line)?;
                 let idx = self.stack.len().saturating_sub(1);
                 let mut collection = std::mem::replace(&mut self.stack[idx], Value::Null);
-                // リテラルの構築は読み直しに fuel を課金しない（tree のリテラルと揃える、§4.1）。
-                let result = collection.index_set_tracked_uncharged_settle(
-                    crate::value::IndexTarget::DictKey(k),
+                // 深度の要約は途中で読み直さず、最後の組で 1 回だけ要約し直す（課金しない。§4.1）。
+                let result = collection.dict_literal_insert(
+                    k,
                     value,
+                    last,
                     &mut self.budget,
                     ExecutionPhase::Run,
                 );

@@ -1887,12 +1887,13 @@ order      = 50
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
-status     = "ready"
+status     = "done"
 parent     = "REV-001"
 spec       = { doc = "docs/execution-control.md", section = "fix-vm-dict-literal-depth-settle 実装スライス（VM の Dict リテラルの構築で深度を読み直さない）" }
 acceptance = ["VDL-AT-01..05"]
 depends_on = ["fix-value-depth-settle-quadratic"]
 design_pr  = 668
+impl_pr    = 671
 order      = 113
 sleep_round = 1
 woken_at   = "2026-12-04T11:29:52Z"
