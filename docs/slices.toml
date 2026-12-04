@@ -317,7 +317,7 @@ order      = 23
 #   §7.3 の改訂で heap のグループが yield 前・pause 前・terminal 前だけで出るようになり、残っていない。VM も範囲に入れ、
 #   reattach_heap_in_rollback の経路を足し、受入基準に同じ process での繰り返し実行の一致（HCN-AT-02）を足して ready に戻した（PR #660。design_pr を #456 から #660 にした）。
 # needs-design issue #662（実装役が止まった件。HCN-AT-05 の範囲の外で HeapBytes の BudgetCharged を固定する既存テスト 3 本）の Q1=A を
-#   反映した設計 PR で、小節に決定記録と HCN-AT-05 の読み替えを足し、design_pr をその PR にした。status・order は変えない。
+#   反映した設計 PR（#666）で、小節に決定記録と HCN-AT-05 の読み替えを足し、design_pr を #660 から #666 にした。status・order は変えない。
 [[slice]]
 id         = "fix-heap-charge-audit-notify"
 title      = "heap の確保・解放を全経路（charge_heap・Tracked の Drop・new_via_handle）で heap 台帳から BudgetCharged の accumulator へ通知し、Terminal の live heap と突合できるようにする（determinism-and-audit §7.3・§15.3、loop:drift #342 D-53、issue #369 Q1=A）"
@@ -326,7 +326,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-heap-charge-audit-notify 実装スライス（heap の課金を `BudgetCharged` の accumulator へ通知する）" }
 acceptance = ["HCN-AT-01..05"]
-design_pr  = 660
+design_pr  = 666
 depends_on = ["A-1"]
 order      = 52
 sleep_round = 1
