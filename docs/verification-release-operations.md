@@ -418,8 +418,8 @@ issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target と�
 
 | `BudgetConfig` field | 単位・対象 | N+1で必要な結果 |
 |---|---|---|
-| `heap_accounting_revision` | revision | `3`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1） |
-| `fuel_accounting_revision` | revision | `3`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§4.1） |
+| `heap_accounting_revision` | revision | 現在版（`BudgetConfig::standard`の既定値）だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1） |
+| `fuel_accounting_revision` | revision | 現在版（`BudgetConfig::standard`の既定値）だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§4.1） |
 | `total_fuel` | logical fuel | `BudgetExceeded(Fuel)`、script catch不可 |
 | `max_live_heap_bytes` | live logical bytes | allocation前`HeapBytes`、reservation refund |
 | `max_string_allocations` | 累積count | `StringAllocations` |
