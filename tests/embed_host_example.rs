@@ -34,7 +34,9 @@ fn ehx_at_01_example_runs_and_reports_stdout_outcome_and_audit_events() {
         .filter(|kind| !kind.starts_with("HostCall"))
         .collect();
     let mut expected = vec!["ExecutionStarted"];
-    expected.extend(std::iter::repeat_n("BudgetCharged", 8));
+    // fix-heap-charge-audit-notify で heap の確保も `HeapBytes` の `BudgetCharged` に通知するようになり、
+    // HeapBytes の行が 1 件増えた（8 → 9）。
+    expected.extend(std::iter::repeat_n("BudgetCharged", 9));
     expected.push("Terminal");
     assert_eq!(kinds, expected);
     assert_eq!(report.first_events.first(), Some(&"ExecutionStarted"));
