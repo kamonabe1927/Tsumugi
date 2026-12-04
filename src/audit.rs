@@ -5018,6 +5018,33 @@ mod tests {
         assert!(is_omitted(&f["p"], AuditFieldClass::Path));
         assert!(matches!(f["i"], AuditField::Revealed { .. }));
 
+        // Body 10 + Path 10 + Identifier 70 KiB: Identifier の段まで縮退し、original_bytes を保つ。
+        let mut event = started_request(vec![
+            ("b", utf8_field(AuditFieldClass::Body, 10)),
+            ("p", utf8_field(AuditFieldClass::Path, 10)),
+            ("i", utf8_field(AuditFieldClass::Identifier, 70 * kib)),
+        ]);
+        shrink_event_to_fit(&mut event, overhead);
+        let f = started_fields(&event);
+        assert!(is_omitted(&f["b"], AuditFieldClass::Body));
+        assert!(is_omitted(&f["p"], AuditFieldClass::Path));
+        assert!(is_omitted(&f["i"], AuditFieldClass::Identifier));
+        assert!(matches!(
+            f["i"],
+            AuditField::Omitted { original_bytes, .. } if original_bytes == (70 * kib) as u64
+        ));
+        let id = exec_id(8);
+        let mut journal = AuditJournal::open(AuditBudget::default());
+        journal
+            .append_normal(&started_envelope(id, 0))
+            .expect("started");
+        let envelope = AuditEnvelope {
+            event,
+            sequence: journal.next_sequence(),
+            ..started_envelope(id, 0)
+        };
+        journal.append_normal(&envelope).expect("shrunk event fits");
+
         // 入れ子（外側は Public）の Body・Path・Identifier も class ごとに縮退する。
         let nested = AuditField::Revealed {
             class: AuditFieldClass::Public,
