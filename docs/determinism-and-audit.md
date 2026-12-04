@@ -2310,6 +2310,44 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **PR #655 Q1=A（[組み込みAPI仕様](embedding-api.md) §13.1 への記録）**: sink 必須化を §13.1 の表に 1 行で記録し、§13.1 の対象の文も「crate root の公開型の形、または公開 API の受理条件・振る舞いを変える破壊的変更」に直す（どちらも上の「done PR で行う逸脱一覧の更新」で行う）。理由: (1) `ConfigError` は `#[non_exhaustive]` で crate root から export されるので variant の追加は compile を壊さないが、sink 無しの `EngineBuilder::build` は実行時に `Err` になり、利用者のコードは壊れる。§13.1 は公開 API の変更の記録を公開 API の正本であるこの仕様にまとめるとしており、受容した破壊をそこに載せるのが原則 9（動機・保証・トレードオフの文書化）と原則 7（監査を前提にする変更を host が 1 か所で知れる）に合う。(2) 「公開型を変える」の読みはスライス小節（経緯の記録）でなく §13.1 の本文に置かないと、次の同種の変更（受理条件だけが変わる破壊）で同じ問いが出る（優先順位の表「再現可能な検証」）。(3) 表の既存の行（`tsumugi::audit::estimate_encoded_bytes` の削除）は crate root の `pub use` に無い関数で、今の対象の文はすでに表の実態より狭い。文を直すのは運用の明確化で、言語の挙動・公開 API・このスライスの目標・実装範囲・受入基準は変えない。採らなかった案: B（表に記録するが対象の文は直さず、読みを小節にだけ書く）は対象の文の 2 通りの読みが残り、読みの根拠が経緯の記録にしか無い。原則 8 の差は文 1 つ分で、A を外す理由にならない。C（`#[non_exhaustive]` で compile は壊れないので記録しない）は利用者のコードを実行時に壊す変更を公開 API の変更の記録に残さず、原則 9 に反しうるので選ばない（alpha の後方互換無保証は破壊を受容してよい根拠であって、記録を省く根拠ではない）。
 - **想定の変更規模**: `src/embedding.rs`（build の検査・`ConfigError` の variant・run の分岐の削除・`run_for_cli` の shim・link 専用の構築・doc）に約 80〜150 行、`src/main.rs` に約 10〜20 行、`src/engine.rs` に数行。テストは sink 無しの build 約 200 か所の機械的な書き換えと新しいテストで約 300〜600 行（§14.1 の行数には数えない）。触る仕組みは engine の構築の検証（公開の入口を監査付きにする）1 つで、tree と VM に同じ変更を当てる（§14.1 の「同じ変更を tree と VM に当てるものは 1 つと数える」）。`run_for_cli` は `run_for_repl` と同じ本体の CLI 用の入口で、新しい仕組みではない。受入基準は 5 項目。
 
+#### fix-asr-at-03-cli-timeout 実装スライス（ASR-AT-03 の CLI のテストの script を、runner の速さで結果が変わらない形に作り直す）
+
+> 状態: **未実装**（設計のみ）。needs-design issue #663 の判断（Q1=A・Q2=A・Q3=A）で足した修正スライス。audit-sink-required の ASR-AT-03 の debug のテスト `asr_at_03_cli_does_not_route_through_audit_with_legacy_override`（`tests/integration.rs`）が、遅い runner と計装のある `Coverage` で CLI の tree の 30 秒の上限に届いて落ちることがある。測る中身（下の「ASR-AT-03 が確かめること」）を変えずに、runner の速さで結果が変わらない script に作り直す。言語の挙動・監査の挙動・公開 API は変えない。
+
+設計時点（main `77fee0c`）の事実:
+
+- 失敗: PR #658 の a63b19d の `Test (windows-latest)` で `ASR-AT-03 CLI [vm=false]: 30秒以内に完了しませんでした`（再実行の attempt 2 で成功）。docs だけの PR #661 の af11b7b の `Coverage`（job 144797434961）で同じ失敗が 1 件だけ出た。main `77fee0c` の CI はすべて成功している。原因は main のテストで、#661 の差分とは関係がない。
+- テストは debug ビルドで、反復ごとに文字列を作る `while` を 150 万回まわし（`asr_at_03_while_then_done`）、`ASR_AT_03_ENVS`（`TSUMUGI_MAX_STEPS=100000000`・`TSUMUGI_MAX_STRING_ALLOCATIONS=10000000`）の legacy の上書きで、(1) 同じ script・同じ budget を公開の入口（`Engine::run`、sink あり、`FakeClock`）で流して `Cancelled` になる前提を確かめ、(2) CLI の tree と `--vm` を `assert_cli_completes_with_legacy_override` で流す。CLI の子プロセスは `tests/support/cli_fixture.rs` の `DEFAULT_TIMEOUT`（30 秒）を越えると kill され、テストが落ちる。
+- 150 万回は、実装の時点で debug の実行 deadline（30 秒）に収まるよう選んだ値で、遅い runner・計装のある `Coverage` では上限の近くにある。800 万回の審査役の再現の script（audit-sink-required の小節）は、release ビルドでだけ走る `asr_at_03_reviewer_reproduction_script_release`（debug では `cfg_attr(debug_assertions, ignore)`）が別に測る。
+- `BudgetCharged` は同じ resource・reason を 256 charge ごとに flush する（§7.3）ので、公開の入口の envelope 数は、1 反復で起きる charge の数と、その resource・reason の組の数で決まる。反復数を減らしても、1 反復あたりの charge を増やせば `max_events`（100,000、§11）に届く。envelope 数は script と budget から決まり（`FakeClock`）、runner の速さに依らない。
+
+- **ASR-AT-03 が確かめること**（判断 Q1=A のコメントと kamonabe の方針の説明（issue #663 の資料のコメント）から。壁時計の時間は測る対象ではない）:
+  1. 公開の入口（`Engine::run`、sink あり）では、その script が監査の予算（`max_events`、§11）に届いて `Cancelled` になる。これで、CLI の tree が監査付きの経路に入っていれば CLI も止まることが裏付けられる。
+  2. CLI の tree と `--vm` は監査を通らず、同じ script・同じ legacy の上書きで従来どおり完了する（exit code 0、stdout `done`、stderr は legacy の上書きの deprecation warning 1 行だけ）。
+- **実装範囲**:
+  - `asr_at_03_cli_does_not_route_through_audit_with_legacy_override` の script（`asr_at_03_while_then_done` の反復の中身と反復数、必要なら `ASR_AT_03_ENVS` の legacy の上書きの値）を作り直す。反復数を減らし、1 反復あたりの監査 event（`BudgetCharged` の flush）を増やして、公開の入口では `max_events` を確実に越え、debug ビルドの CLI の tree・`--vm` の実行時間を大きく縮める形にする。反復の中身は、flush の数を増やす charge（文字列の生成・連結、collection の生成など）を選んでよい。script の形を選ぶのは作り直しの範囲である。
+  - 前提の検査（公開の入口で `EmbeddingOutcome::Cancelled`。`FakeClock` で実時間の deadline に左右されない）と、CLI の確かめ（`assert_cli_completes_with_legacy_override` の 3 つの assert: exit code 0・stdout `done\n`・stderr の warning 1 行）は、同じ script・同じ budget に対して今の形のまま残す。前提の script と CLI の script を別のものにしない。
+  - テストの doc コメント（150 万回と deadline の説明）を、新しい script の形と、ここに書いた「ASR-AT-03 が確かめること」に合わせて直す。
+  - 作り直したテストで落ちるなら、テストを緩めず、実装を直す。たとえば CLI の tree・`--vm` が `done`・exit 0 にならない（監査付きの経路に入っている、stderr が変わった）、あるいは script を軽くしても debug の CLI の実行時間が縮まらず、その原因が実装（CLI の経路の固定費の退行など）にあるときは、`src/` の原因を直す。直す範囲が spec に書かれていない判断（実装範囲・公開 API・データ構造・言語挙動）に当たれば、推測で埋めずに止まり、判断の候補を出す。
+- **範囲外**（変えないもの）:
+  - `tests/support/cli_fixture.rs` の `DEFAULT_TIMEOUT`（30 秒）。延ばさない（ハングを失敗として見つける上限を緩めない。判断 Q1 の B を採らない）。
+  - `#[ignore]`・`cfg_attr(..., ignore)` の有無。debug のテストに `ignore` を付けず、release でだけ走らせる形にもしない（debug の CI と `Coverage` で CLI の非破壊を測り続ける。判断 Q1 の C を採らない）。release の `asr_at_03_reviewer_reproduction_script_release`（800 万回・`TSUMUGI_MAX_STEPS=100000000`・release でだけ走らせる `cfg_attr`）も変えない。
+  - `assert_cli_completes_with_legacy_override` の 3 つの assert と、前提の `Cancelled` の assert の条件。
+  - CI の設定（`.github/` は凍結ファイル）、監査の挙動（§7.3 の flush の規則・§11 の `max_events` の既定）、CLI の実行の経路（audit-sink-required の issue #654 Q1=A）。
+  - ASR-AT-03 のほかの CLI のテスト（`cli_default_budget_is_finite_in_both_engines` ほか）。同じ上限に近いテストがほかにあるかの点検はこのスライスではしない（見つかれば手順書 §6.1 の 6 の「main の既存テストの赤」の扱いで別に上げる）。
+- **受入基準**:
+  - **FAT-AT-01（公開の入口の前提）**: 作り直した script を、CLI と同じ budget（`BudgetConfig::standard` に同じ legacy の上書き）・`FakeClock`・sink ありで `Engine::run` に流すと `EmbeddingOutcome::Cancelled` になる（`max_events` に届く）。assert の条件は今のまま。確かめ方: `tests/integration.rs` の同じテスト。
+  - **FAT-AT-02（CLI の非破壊）**: 同じ script を CLI の tree と `--vm` で同じ legacy の上書きで流すと、両方で exit code 0、stdout `done\n`、stderr は deprecation warning 1 行だけになる（`assert_cli_completes_with_legacy_override` の 3 つの assert を変えない）。確かめ方: 同じテスト。
+  - **FAT-AT-03（変えないもの）**: PR の差分で、`DEFAULT_TIMEOUT` の値、テストの `#[ignore]`・`cfg_attr(..., ignore)` の有無、`asr_at_03_reviewer_reproduction_script_release`、`assert_cli_completes_with_legacy_override` の 3 つの assert、前提の `Cancelled` の assert が変わっていない。確かめ方: レビュー役が diff で確かめる。
+  - **FAT-AT-04（上限からの余裕）**: 同じ機械の debug ビルドで、変更前（main）と変更後のテストの CLI の tree・`--vm` の実行時間をそれぞれ測り、PR 本文に書く。変更後の CLI の tree は変更前の 1/3 以下にする（失敗が上限の近くで出ていたので、遅い runner・計装でも上限から十分に離す）。1/3 以下にならなければ、script を選び直し、それでも縮まらず原因が実装にあれば実装を直す（上の実装範囲）。PR の CI（`Coverage`・`Test (windows-latest)` を含む）が、再実行なしで成功する。確かめ方: PR 本文の実測と CI。
+- **触る trust boundary と脅威**: 該当なし。`src/` を変えず、B5（audit sink）の守りを測る ASR-AT-01・ASR-AT-02・TM-AT-11 も変えない。ASR-AT-03 の前提の検査（公開の入口で監査の予算に届く）と CLI の 3 つの assert を残すので、CLI が監査を通さないことの裏付けは弱まらない。作り直したテストで落ちて `src/` を直すことになり、それが B5 に触れるときは止まって判断の候補を出す。
+- **想定の変更規模**: `src/` 0 行（作り直したテストで実装の欠陥が見つかったときだけ直す）。`tests/integration.rs` に約 20〜60 行。触る仕組みは ASR-AT-03 の debug のテストの script 1 つ。受入基準は 4 項目。逸脱一覧の更新は無い（言語・監査の挙動を変えない）。
+- **ほかのスライスとの関係**: 一時停止中の設計 PR #661（fuel-bulk-charge-b の目覚め）は、この赤で CI が通らず止まっている。再開の条件はこのスライスが `done`（判断 Q2=A、手順書 §6.6）。そのため `order` を今ある `ready` より前に置いた。
+- **決定記録**（判断役が選択（issue #663）。Q1=A・Q2=A・Q3=A）:
+  - **Q1=A（ASR-AT-03 の CLI が遅い runner で 30 秒の上限に届く件の直し方）**: このスライスで script を作り直し、`DEFAULT_TIMEOUT` は延ばさない。理由: 原則 9・優先順位の表「再現可能な検証」。ASR-AT-03 が測るのは「公開の入口では `max_events` に届いて `Cancelled`」「CLI の tree・`--vm` は `done`・exit 0・stderr の warning 1 行」の 2 つで、壁時計の時間は測る対象ではない。150 万回は実装の時点で debug の deadline に合わせて選んだ値で、800 万回は release のテストが別に測る。A はこの 2 つの検査を残したまま、runner の速さで結果が変わる状態を無くすので、検査は弱まらず再現性が上がる。反復を減らす点は issue #615 の「スクリプトを軽くしない」と同じ向きに見えうるが、#615 では script の重さそのもの（実装の固定費の退行）が測る対象だったのに対し、ここでは反復数は `max_events` を越えるための手段である（#615 の方針は #615 のスライスと 2 つのテストについての書き込みで、すべてのテストに当てはまる方針ではない）。kamonabe の方針の説明（issue #663 の資料のコメント）のとおり、避けるのは「CI を通ればテストの中身はざるでよい」にすることで、あるべきテストの形を組んだうえで落ちるなら直すのは実装である（上の実装範囲の最後の項目）。採らなかった案: B（このテストだけ上限を延ばす）は、ハングを失敗として見つける上限を緩める方向で、runner がさらに遅ければまた落ちる（原則 9。マニフェストに反しうる）。C（CLI の部分を release ビルドでだけ走らせる）は、debug の CI（`Coverage` を含む）で CLI の非破壊を測らなくなり、CI で測る範囲が狭まる（原則 9。マニフェストに反しうる）。
+  - **Q2=A（止まった設計 PR #661 の扱い）**: #661 を手順書 §6.6 の一時停止（`loop:paused`）にし、再開の条件をこのスライスが `done` にする（反映済み）。
+  - **Q3=A（main の既存テストの赤の扱い）**: 手順書 §6.1 の 6 に、PR の差分と関係のない main の既存テストの赤の扱いを足す（この設計 PR で反映した）。
+
 ### Slice 6: VM conformance
 
 - Charge opcode、StableError、FunctionId、host boundary、transaction、audit semantic eventをtreeと一致させる
