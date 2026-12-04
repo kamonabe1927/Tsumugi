@@ -2312,7 +2312,7 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
 
 #### fix-asr-at-03-cli-timeout 実装スライス（ASR-AT-03 の CLI のテストの script を、runner の速さで結果が変わらない形に作り直す）
 
-> 状態: 設計時点の記録。needs-design issue #663 の判断（Q1=A・Q2=A・Q3=A）で足した修正スライスで、設計 PR #664 のレビュー R1 で前提が反証されたため、PR #664 の判断（Q1=A・Q2=A）で設計を作り直した。PR #664 の Q2=A により、設計の反映と実装を 1 本の実装 PR（#NNN）で行う（#664 は閉じる）。audit-sink-required の ASR-AT-03 の debug のテスト `asr_at_03_cli_does_not_route_through_audit_with_legacy_override`（`tests/integration.rs`）が、遅い runner と計装のある `Coverage` で CLI の 30 秒の上限に届いて落ちることがある。ASR-AT-03 が本来確かめること（下）を、壁時計に依らない 3 つの観測に作り直す。言語の挙動・監査の挙動・公開 API・出荷するバイナリの口は変えない。
+> 状態: 設計時点の記録。needs-design issue #663 の判断（Q1=A・Q2=A・Q3=A）で足した修正スライスで、設計 PR #664 のレビュー R1 で前提が反証されたため、PR #664 の判断（Q1=A・Q2=A）で設計を作り直した。PR #664 の Q2=A により、設計の反映と実装を 1 本の実装 PR（#665）で行う（#664 は閉じる）。audit-sink-required の ASR-AT-03 の debug のテスト `asr_at_03_cli_does_not_route_through_audit_with_legacy_override`（`tests/integration.rs`）が、遅い runner と計装のある `Coverage` で CLI の 30 秒の上限に届いて落ちることがある。ASR-AT-03 が本来確かめること（下）を、壁時計に依らない 3 つの観測に作り直す。言語の挙動・監査の挙動・公開 API・出荷するバイナリの口は変えない。
 
 設計時点（main `77fee0c`、PR #664 の 5652288）の事実:
 

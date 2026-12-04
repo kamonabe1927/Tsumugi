@@ -760,8 +760,8 @@ order      = 57
 #   audit-strict-cbor-c4 55 → 56、audit-sink-required 56 → 57、audit-fs-builtin-scope 57 → 58、audit-host-boundary-scope 58 → 59。
 # 設計 PR #664 のレビュー R1 で前提（反復を減らしても既定の max_events に届いたまま大きく速くなる）が反証され、PR #664 の判断
 # Q1=A で 3 つの観測（max_events を下げた公開の入口で Cancelled・CLI の tree と --vm の出荷の経路と同じ関数で envelope 0 件・
-# CLI のバイナリの 3 つの assert）に作り直した。Q2=A で設計の反映と実装を 1 本の実装 PR #NNN にし（#664 は閉じる）、
-# main にエントリが無い状態から done にした（design_pr・impl_pr とも #NNN）。
+# CLI のバイナリの 3 つの assert）に作り直した。Q2=A で設計の反映と実装を 1 本の実装 PR #665 にし（#664 は閉じる）、
+# main にエントリが無い状態から done にした（design_pr・impl_pr とも #665）。
 # 見積もり: src/main.rs の #[cfg(test)] を除く約 60〜100 行、tests/ は差し引きで減る、触る仕組みは ASR-AT-03 のテストの形 1 つ、受入基準 4。
 [[slice]]
 id         = "fix-asr-at-03-cli-timeout"
@@ -772,8 +772,8 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-asr-at-03-cli-timeout 実装スライス（ASR-AT-03 の CLI のテストの script を、runner の速さで結果が変わらない形に作り直す）" }
 acceptance = ["FAT-AT-01..04"]
 depends_on = ["audit-sink-required"]
-design_pr  = NNN
-impl_pr    = NNN
+design_pr  = 665
+impl_pr    = 665
 issues     = [663]
 order      = 51
 
