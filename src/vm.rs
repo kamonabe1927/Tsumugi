@@ -1126,9 +1126,14 @@ impl Vm {
     }
 
     /// 監査 event 1 件を buffer へ積む（tree の `Evaluator::push_audit_event` と同じ flag 規則）。
-    fn push_audit_event(&mut self, event: crate::audit::AuditEvent) {
+    fn push_audit_event(&mut self, mut event: crate::audit::AuditEvent) {
         if crate::builtin_core::audit_event_marks_host_effect(&event) {
             self.host_effects_may_remain = true;
+        }
+        // 通常 event を 60 KiB に収める縮退（§7.2、audit-strict-cbor-c4）。queue 計上の前に行う。
+        // 計器が無い（sink を通さない）経路は drain されないので測らない。
+        if let Some(meter) = self.audit_queue.as_ref() {
+            meter.shrink_to_fit(&mut event);
         }
         self.audit_queue_admit(&event);
         self.audit_events.push(event);

@@ -4751,6 +4751,25 @@ try\n    write_file(5, \"hello\")\ncatch e\n    n = n + 1\nend\n";
             ..audit_case(name, source, grant, Vec::new(), None)
         });
     }
+    // audit-strict-cbor-c4（SC-AT-20）: 60 KiB を超える file を書いて読む。Body を Reveal できる上限を
+    // 60 KiB より大きくするので、request・response の host-call event が 60 KiB を超えて Body が縮退する。
+    let big: &'static str = Box::leak(
+        format!(
+            "write_file(\"@data/a.txt\", \"{}\")\nlet c = read_file(\"@data/a.txt\")\n",
+            "a".repeat(70 * 1024)
+        )
+        .into_boxed_str(),
+    );
+    cases.push(AuditCase {
+        redaction: Some(policy(1 << 20)),
+        ..audit_case(
+            "redaction_oversize_body",
+            big,
+            AuditGrant::ReadWrite,
+            Vec::new(),
+            None,
+        )
+    });
     cases
 }
 
@@ -4797,6 +4816,13 @@ fn sc_at_14_redaction_cases_reveal_at_the_boundary() {
                 "{backend:?}: 1 byte 超えは Omitted"
             );
             assert!(below.contains("Omitted { class: Body, original_bytes: 10 }"));
+            // SC-AT-20: 60 KiB を超える Body は tree・VM とも Omitted になり original_bytes を保つ。
+            let big = run("redaction_oversize_body", backend);
+            assert!(
+                !big.contains("aaaaaaaa")
+                    && big.contains("Omitted { class: Body, original_bytes: 7"),
+                "{backend:?}: 60 KiB 超の Body は縮退する"
+            );
             let default = run("redaction_default", backend);
             assert!(
                 !default.contains("hello"),

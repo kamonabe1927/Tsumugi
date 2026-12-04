@@ -2769,7 +2769,9 @@ impl Engine {
             context_committed,
             host_effects_may_remain: context.host_effects_may_remain(),
         };
-        let terminal_envelope = delivery.envelope(journal.next_sequence(), terminal_event);
+        let mut terminal_envelope = delivery.envelope(journal.next_sequence(), terminal_event);
+        // Terminal の実長が 60 KiB を超えるときは `Full` を `Emergency` に置き換える（§7.2）。
+        crate::audit::fit_terminal_envelope(&mut terminal_envelope);
         let audited = match journal.append_terminal(&terminal_envelope) {
             Ok(terminal_seq) => {
                 // Terminal の配送結果を評価する（§10.1）。配送が成立し（Ack / backpressure 後の
