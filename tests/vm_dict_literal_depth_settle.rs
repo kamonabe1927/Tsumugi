@@ -41,7 +41,9 @@ fn run_backend(source: &str, use_vm: bool, config: BudgetConfig) -> Outcome {
 }
 
 /// 両 backend の結果（error の文言・種別。成功のときは fuel も）が同じであることを確かめ、その結果を返す
-/// （error で止まったときの fuel は、このスライスの前から tree と VM で 1 違うことがあるので比べない）。
+/// （error で止まったときの fuel は、key が Str でないときの型検査の位置が tree と VM で違う取り残しのため 1 違うことがあり、
+/// 比べない。docs/execution-control.md の逸脱一覧の「Dict リテラルの key が Str でないときの型検査の位置」の行、後続スライス
+/// fix-vm-dict-key-check-order で直す）。
 fn run_both(source: &str) -> Outcome {
     let cfg = || BudgetConfig::for_legacy(100_000_000, 1_000_000);
     let tree = run_backend(source, false, cfg());
