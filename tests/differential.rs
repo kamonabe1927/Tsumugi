@@ -2726,34 +2726,32 @@ fn fbcb_at_02_str_scan() {
     }
 }
 
-/// CLI で `source` を実行する（`args` は capability の引数、`stdin` は標準入力）。`(成功, stdout, stderr, exit code)`。
+/// CLI で `source` を実行する（`args` は capability の引数、`stdin_file` は標準入力にするファイル）。
+/// `(成功, stdout, stderr, exit code)`。
+///
+/// 標準入力は pipe でなくファイルから渡す。子プロセスは `input` の前（fuel の上限など）や `input` を呼ばずに
+/// 終わることがあり、pipe への書き込みはその時機によって `BrokenPipe` になりうる（runner の速さで結果が
+/// 変わる）。ファイルなら子プロセスが読む量にかかわらず、渡す内容と結果が実行ごとに同じになる。
 fn fbcb_run_cli(
     script: &std::path::Path,
     use_vm: bool,
     args: &[&str],
-    stdin: &str,
+    stdin_file: &std::path::Path,
     fuel: u64,
 ) -> (bool, String, String, Option<i32>) {
-    use std::io::Write as _;
     let mut command = Command::new(tsumugi_bin());
     if use_vm {
         command.arg("--vm");
     }
+    let stdin = std::fs::File::open(stdin_file).expect("標準入力のファイルを開けない");
     command
         .args(args)
         .arg(script)
         .env("TSUMUGI_MAX_STEPS", fuel.to_string())
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::from(stdin))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().expect("tsumugi プロセスの起動に失敗");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin.as_bytes())
-        .expect("stdin の書き込みに失敗");
-    let output = child.wait_with_output().expect("tsumugi の終了待ちに失敗");
+    let output = command.output().expect("tsumugi プロセスの起動に失敗");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -2775,9 +2773,11 @@ fn fbcb_min_fuel_cli(
     let dir = ImportTestDir::new("FBCb CLI");
     let script = dir.path.join("fbcb.tsg");
     std::fs::write(&script, source).expect("script の書き込みに失敗");
+    let stdin_file = dir.path.join("fbcb.stdin");
+    std::fs::write(&stdin_file, stdin).expect("標準入力のファイルの書き込みに失敗");
     let run = |use_vm: bool, fuel: u64| {
         setup();
-        fbcb_run_cli(&script, use_vm, args, stdin, fuel)
+        fbcb_run_cli(&script, use_vm, args, &stdin_file, fuel)
     };
     let search = |use_vm: bool| {
         let (mut lo, mut hi) = (0u64, 4096u64);
