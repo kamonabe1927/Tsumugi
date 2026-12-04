@@ -560,6 +560,100 @@ fn collect_referenced_names(
     names
 }
 
+/// 1 つの program の AST node（Stmt / Expr）の数（§4.1 の AST node 1 / node、fuel-bulk-charge-c）。
+///
+/// §5.1 の `ast_node` として heap に数える node と同じ集合で、program root は数えない。closure の
+/// body（`Block = Rc<[Stmt]>`）が共有されていても、program を走査して出会う node を論理的に数える
+/// （物理的な共有の有無で値を変えない）。worklist で走査し、host stack を使わない。
+pub(crate) fn count_ast_nodes(program: &Program) -> u64 {
+    let mut count = 0u64;
+    let mut worklist: Vec<AstNode<'_>> = program.iter().map(AstNode::Stmt).collect();
+    while let Some(node) = worklist.pop() {
+        count = count.saturating_add(1);
+        match node {
+            AstNode::Stmt(stmt) => match stmt {
+                Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
+                    worklist.push(AstNode::Expr(value));
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    worklist.push(AstNode::Expr(index));
+                    worklist.push(AstNode::Expr(value));
+                }
+                Stmt::Return { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    worklist.push(AstNode::Expr(value));
+                }
+                Stmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    worklist.push(AstNode::Expr(condition));
+                    worklist.extend(then_body.iter().map(AstNode::Stmt));
+                    worklist.extend(else_body.iter().map(AstNode::Stmt));
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    worklist.push(AstNode::Expr(condition));
+                    worklist.extend(body.iter().map(AstNode::Stmt));
+                }
+                Stmt::For { iter, body, .. } => {
+                    worklist.push(AstNode::Expr(iter));
+                    worklist.extend(body.iter().map(AstNode::Stmt));
+                }
+                Stmt::FnDef { body, .. } => worklist.extend(body.iter().map(AstNode::Stmt)),
+                Stmt::TryCatch {
+                    try_body,
+                    catch_body,
+                    ..
+                } => {
+                    worklist.extend(try_body.iter().map(AstNode::Stmt));
+                    worklist.extend(catch_body.iter().map(AstNode::Stmt));
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Import { .. } => {}
+            },
+            AstNode::Expr(expr) => match expr {
+                Expr::List(items) => worklist.extend(items.iter().map(AstNode::Expr)),
+                Expr::Dict(pairs) => {
+                    for (key, value) in pairs {
+                        worklist.push(AstNode::Expr(key));
+                        worklist.push(AstNode::Expr(value));
+                    }
+                }
+                Expr::BinOp { left, right, .. } => {
+                    worklist.push(AstNode::Expr(left));
+                    worklist.push(AstNode::Expr(right));
+                }
+                Expr::UnaryOp { expr, .. } => worklist.push(AstNode::Expr(expr)),
+                Expr::Call { callee, args } => {
+                    worklist.push(AstNode::Expr(callee));
+                    worklist.extend(args.iter().map(AstNode::Expr));
+                }
+                Expr::Lambda { body, .. } => worklist.extend(body.iter().map(AstNode::Stmt)),
+                Expr::Index { object, index } => {
+                    worklist.push(AstNode::Expr(object));
+                    worklist.push(AstNode::Expr(index));
+                }
+                Expr::FStr(parts) => {
+                    for part in parts {
+                        if let FStrExprPart::Expr(child) = part {
+                            worklist.push(AstNode::Expr(child));
+                        }
+                    }
+                }
+                Expr::Int(_)
+                | Expr::Float(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Ident(_) => {}
+            },
+        }
+    }
+    count
+}
+
 /// AST program（root + 全 node）の §5.1 論理サイズ合計を計算する（REV-015 PR-d）。
 ///
 /// `AST program root`（64）に、各 Stmt / Expr node の `ast_node(owned_bytes)`
@@ -1100,6 +1194,22 @@ mod tests {
         crate::parser::Parser::new(tokens)
             .parse()
             .expect("パースに失敗")
+    }
+
+    #[test]
+    fn count_ast_nodes_counts_stmt_and_expr_nodes() {
+        // Let + Int = 2、If + 条件 Bool + then の ExprStmt + Call + Ident + Int = 6。
+        assert_eq!(count_ast_nodes(&parse_program("let a = 1\n")), 2);
+        assert_eq!(count_ast_nodes(&parse_program("")), 0);
+        assert_eq!(
+            count_ast_nodes(&parse_program("if false\n  f(1)\nend\n")),
+            6
+        );
+        // closure body は共有の有無にかかわらず出会う node を数える。
+        assert_eq!(
+            count_ast_nodes(&parse_program("fn f()\n  return 1\nend\n")),
+            3
+        );
     }
 
     #[test]

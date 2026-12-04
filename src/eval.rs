@@ -1119,9 +1119,14 @@ impl Evaluator {
     /// §5.1・§5.3）。root と各 module の保持 source の
     /// byte 長で `charge_source`・`charge_import` を行い、imported module record を
     /// 96 + `ModuleId` の UTF-8 byte 長で heap に課金する。token は `graph_expanded` と同じ寿命で持つ。
+    ///
+    /// `root_program` は root の parse 済みの program（import 文を含む）で、AST node の fuel
+    /// （版 `5`、fuel-bulk-charge-c）の入力。`linked_program` は heap の `charge_linked_ast` の入力
+    /// （import 文を含まない）で、fuel の数え上げには使わない。
     fn charge_link_graph(
         &mut self,
         root_source_bytes: u64,
+        root_program: &Program,
         expanded: &[crate::module::ExpandedModule],
         linked_program: &Program,
     ) -> Result<(), TsumugiError> {
@@ -1143,6 +1148,14 @@ impl Evaluator {
             .map_err(|stop| self.control_stop_to_error(stop, module.line))?;
             self.graph_record_tokens.insert(module.id.clone(), token);
         }
+        let ast_nodes = expanded
+            .iter()
+            .fold(crate::ast::count_ast_nodes(root_program), |sum, module| {
+                sum.saturating_add(module.ast_nodes)
+            });
+        self.budget
+            .charge_ast_nodes(ast_nodes, ExecutionPhase::Link)
+            .map_err(|stop| self.control_stop_to_error(stop, 0))?;
         self.charge_linked_ast(linked_program)
     }
 
@@ -1259,7 +1272,7 @@ impl Evaluator {
             crate::module::expand_from_graph(program, &graph, &self.graph_expanded)
                 .map_err(|e| (RunPhase::Link, e))?;
         let target = linked.as_ref().unwrap_or(program);
-        self.charge_link_graph(root_source_bytes, &expanded, target)
+        self.charge_link_graph(root_source_bytes, program, &expanded, target)
             .map_err(|e| (RunPhase::Link, e))?;
         Ok(linked)
     }
@@ -1495,7 +1508,7 @@ impl Evaluator {
         let newly_expanded: Vec<crate::embedding::ModuleId> =
             expanded.iter().map(|module| module.id.clone()).collect();
         let target = linked.as_ref().unwrap_or(program);
-        if let Err(e) = self.charge_link_graph(root_source_bytes, &expanded, target) {
+        if let Err(e) = self.charge_link_graph(root_source_bytes, program, &expanded, target) {
             if transactional {
                 self.env.rollback_submission();
             }

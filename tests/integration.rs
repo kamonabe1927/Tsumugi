@@ -1383,7 +1383,9 @@ fn windows_protected_env_keys_vm() {
 /// （文 1・print の call 式 1・invocation 5・once の call 式 1・invocation 5・本体の print 文 18・
 /// return 文 2・print の host call attempt 10）で成功する。版 4（fuel-bulk-charge-b）で UTF-8 payload の
 /// `ceil(bytes / 64)` 3（文字列 literal `"once-body"` の copy 1・2 回の出力の payload 各 1）を足して 46。
-/// 両 engine で stdout・stderr が一致する。
+/// 版 5（fuel-bulk-charge-c）では、submission ごとに Link フェーズで source の `ceil(bytes / 64)` と AST node を
+/// 先に払う（try の submission は 85 byte で 2 と node 11 の 13、`print(once())` は 14 byte で 1 と node 5 の 6）ので、
+/// 上限はその分を足した 20（13 + 7）と 52（6 + 46）にする。両 engine で stdout・stderr が一致する。
 #[test]
 fn call_budget_is_checked_before_callee_in_both_engines() {
     let rejected_source = concat!(
@@ -1408,9 +1410,9 @@ fn call_budget_is_checked_before_callee_in_both_engines() {
     for use_vm in [false, true] {
         let mode = if use_vm { "VM" } else { "tree" };
 
-        // 予算 7: 呼び出しの invocation の課金で尽き、callee 本体は決して実行されない。fuel 超過は
+        // 予算 20（Link フェーズの 13 + 7）: 呼び出しの invocation の課金で尽き、callee 本体は決して実行されない。fuel 超過は
         // catch できないため、`limit` 診断は捕捉外（stderr）に出る。fn 定義の submission は文 1 だけ。
-        let rejected = run_repl_process(rejected_source, use_vm, &[("TSUMUGI_MAX_STEPS", "7")]);
+        let rejected = run_repl_process(rejected_source, use_vm, &[("TSUMUGI_MAX_STEPS", "20")]);
         let (rejected_stdout, rejected_stderr) = output_text(&rejected);
 
         assert!(
@@ -1427,12 +1429,12 @@ fn call_budget_is_checked_before_callee_in_both_engines() {
         );
         assert!(
             // REPL の行番号は submission（try ブロック）内の行で数える。
-            rejected_stderr.contains("エラー: 2行目: ステップ上限に達しました (上限: 7)"),
+            rejected_stderr.contains("エラー: 2行目: ステップ上限に達しました (上限: 20)"),
             "{mode}で呼び出し位置の limit 診断が観測されない: {rejected_stderr}"
         );
 
-        // 上限 46: `print(once())` の submission がちょうど 46 fuel で成功し、本体を 1 回だけ実行する。
-        let normal = run_repl_process(normal_source, use_vm, &[("TSUMUGI_MAX_STEPS", "46")]);
+        // 上限 52（Link フェーズの 6 + 46）: `print(once())` の submission がちょうど 52 fuel で成功し、本体を 1 回だけ実行する。
+        let normal = run_repl_process(normal_source, use_vm, &[("TSUMUGI_MAX_STEPS", "52")]);
         let (normal_stdout, normal_stderr) = output_text(&normal);
         assert!(
             normal.status.success(),
@@ -2072,8 +2074,9 @@ fn tree_repl_resets_step_budget_per_submission() {
         "fn one()\n    return 1\nend\nprint(one())\nprint(one())\n",
         false,
         // `print(one())` の submission 1 回分（25 fuel、F-2c。版 4 で出力の payload `1` の
-        // `ceil(bytes / 64)` 1 を足して 26）。累積すれば 2 回目で超える。
-        &[("TSUMUGI_MAX_STEPS", "26")],
+        // `ceil(bytes / 64)` 1 を足して 26。版 5 で Link フェーズの source の `ceil` 1 と AST node 5 を足して 32）。
+        // 累積すれば 2 回目で超える。
+        &[("TSUMUGI_MAX_STEPS", "32")],
     );
     let (stdout, stderr) = output_text(&output);
 
@@ -3877,8 +3880,9 @@ fn heap_released_after_repl_rollback_in_both_engines() {
 // =============================================================
 
 /// F1-AT-04（F2c-AT-04・05 で新しい既定値へ更新）: 既定上限（20,000,000）で、2 文ループ
-/// 1,111,109 反復（必要 fuel 18 × 1,111,109 + 29 = 19,999,991）は両 engine で成功し、1,111,110 反復
-/// （20,000,009）はループを終えた後の `print` で両 engine とも同じ診断で失敗する。fib(27) は両 engine で成功する。
+/// 1,111,108 反復（必要 fuel 18 × 1,111,108 + 29 + 版 5 の Link フェーズの source の `ceil` 2 と AST node 20 の 22
+/// = 19,999,995）は両 engine で成功し、1,111,109 反復（20,000,013）はループを終えた後の `print` で両 engine とも
+/// 同じ診断で失敗する。fib(27) は両 engine で成功する。
 #[test]
 fn f1_default_fuel_limit_matches_in_both_engines() {
     let dir = TestDir::new("f1-default-limit");
@@ -3890,10 +3894,10 @@ fn f1_default_fuel_limit_matches_in_both_engines() {
     let fib = "fn fib(n)\n  if n < 2\n    return n\n  end\n  return fib(n - 1) + fib(n - 2)\nend\nprint(fib(27))\n";
 
     let cases: Vec<(&str, String, Result<&str, &str>)> = vec![
-        ("loop 1,111,109", loop_source(1_111_109), Ok("done")),
+        ("loop 1,111,108", loop_source(1_111_108), Ok("done")),
         (
-            "loop 1,111,110",
-            loop_source(1_111_110),
+            "loop 1,111,109",
+            loop_source(1_111_109),
             Err("7行目: ステップ上限に達しました (上限: 20000000)"),
         ),
         ("fib(27)", fib.to_string(), Ok("196418")),
@@ -3922,21 +3926,22 @@ fn f1_default_fuel_limit_matches_in_both_engines() {
 
 /// F1-AT-08: REPL では submission ごとに fuel と instruction watchdog が reset され、tree と VM で
 /// 同じ入力列が同じ出力になる。上限 50（5 回呼び出す submission の必要 fuel。F-2c の版 2 で呼び出し 1 回
-/// 8・`+` 4 個の expression と operation 8・let 文 1・assignment 1）で、その submission を 20 回続けても
-/// watchdog が累積しないので VM も止まらない（累積すれば上限 50 × 2 + 16 を超える）。
+/// 8・`+` 4 個の expression と operation 8・let 文 1・assignment 1）に、版 5（fuel-bulk-charge-c）の Link フェーズ
+/// の source の `ceil` 1 と AST node 15（let 1・`+` 4・call 5・ident 5）の 16 を足した 66 を上限にして、その
+/// submission を 20 回続けても watchdog が累積しないので VM も止まらない（累積すれば上限 66 × 2 + 16 を超える）。
 #[test]
 fn f1_repl_resets_fuel_and_watchdog_per_submission() {
     let mut source = String::from("fn f()\n  return 1\nend\n");
     for _ in 0..20 {
         source.push_str("let r = f() + f() + f() + f() + f()\n");
     }
-    // 6 回呼ぶ submission（必要 60）は上限 50 を超える（両 engine で同じ診断）。
+    // 6 回呼ぶ submission（必要 60 + Link の 19 = 79）は上限 66 を超える（両 engine で同じ診断）。
     source.push_str("let over = f() + f() + f() + f() + f() + f()\n");
     source.push_str("print(\"alive\")\n");
 
     let mut outputs = Vec::new();
     for use_vm in [false, true] {
-        let output = run_repl_process(&source, use_vm, &[("TSUMUGI_MAX_STEPS", "50")]);
+        let output = run_repl_process(&source, use_vm, &[("TSUMUGI_MAX_STEPS", "66")]);
         let (stdout, stderr) = output_text(&output);
         assert!(
             output.status.success(),
@@ -3948,7 +3953,7 @@ fn f1_repl_resets_fuel_and_watchdog_per_submission() {
         );
         assert_eq!(
             stderr
-                .matches("ステップ上限に達しました (上限: 50)")
+                .matches("ステップ上限に達しました (上限: 66)")
                 .count(),
             1,
             "[vm={use_vm}] 上限超過は 6 回呼ぶ submission の 1 回だけのはず: {stderr}"
@@ -3995,12 +4000,12 @@ fn f1_fuel_limit_is_not_catchable_in_both_engines() {
 // F-2a: fuel_accounting_revision の field（execution-control §14「F-2a 実装スライス」）
 // =============================================================
 
-/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3、FBCb-AT-05 で版 4 へ更新）: `BudgetConfig::standard` の
-/// `fuel_accounting_revision` は 4 で、4 を明示した config は execution 作成の経路
-/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2・3）は同じ経路で
+/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3、FBCb-AT-05 で版 4、FBCc-AT-05 で版 5 へ更新）: `BudgetConfig::standard` の
+/// `fuel_accounting_revision` は 5 で、5 を明示した config は execution 作成の経路
+/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2・3・4）は同じ経路で
 /// 拒否される（旧課金で動くのではない）。`language_revision` は変えない。
 #[test]
-fn f2c_at_04_explicit_fuel_revision_4_matches_default() {
+fn f2c_at_04_explicit_fuel_revision_5_matches_default() {
     use tsumugi::eval::Evaluator;
     use tsumugi::lexer::Lexer;
     use tsumugi::parser::Parser;
@@ -4008,15 +4013,15 @@ fn f2c_at_04_explicit_fuel_revision_4_matches_default() {
     let clock: std::sync::Arc<dyn tsumugi::MonotonicClock> =
         std::sync::Arc::new(tsumugi::FakeClock::new());
     let standard = tsumugi::BudgetConfig::standard(clock.as_ref()).expect("standard budget");
-    assert_eq!(standard.fuel_accounting_revision, 4);
+    assert_eq!(standard.fuel_accounting_revision, 5);
     assert_eq!(standard.total_fuel, 20_000_000);
 
     let mut explicit = standard;
-    explicit.fuel_accounting_revision = 4;
+    explicit.fuel_accounting_revision = 5;
     tsumugi::EmbeddingRequest::new(explicit, std::sync::Arc::clone(&clock))
-        .expect("明示した版 4 は execution 作成前の検証を通る")
+        .expect("明示した版 5 は execution 作成前の検証を通る")
         .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
-    for old in [1u32, 2, 3] {
+    for old in [1u32, 2, 3, 4] {
         let mut unsupported = standard;
         unsupported.fuel_accounting_revision = old;
         assert_eq!(
@@ -4131,6 +4136,8 @@ fn f2c_min_fuel_cli(label: &str, source: &str, args: &[&str]) -> u64 {
 /// 引数 `p` 1・host call attempt 10 = 19（catch 本体は空）。差から host call attempt 以外を引いて 10 を得る。
 /// 版 4（fuel-bulk-charge-b）から、UTF-8 payload の `ceil(bytes / 64)` も差に入るので引く: request の path 1
 /// （3 経路とも）と、許可の経路だけ response（`"hi"`）1・結果の body の copy 1。
+/// 版 5（fuel-bulk-charge-c）からは、増やした文の AST node 5（try・式文・call・callee `read_file`・引数 `p`）と、
+/// source の `ceil(bytes / 64)` の増分（script の長さから計算する）も Link フェーズで払うので引く。
 #[test]
 fn f2c_at_02_filesystem_host_call_attempt_is_10_on_every_path() {
     let dir = TestDir::new("f2c-fs");
@@ -4150,9 +4157,13 @@ fn f2c_at_02_filesystem_host_call_attempt_is_10_on_every_path() {
     ];
     for (label, path, args, utf8_payload) in paths {
         let prelude = format!("let p = \"{path}\"\n");
-        let one = f2c_min_fuel_cli(label, &format!("{prelude}{call}print(1)\n"), args);
-        let two = f2c_min_fuel_cli(label, &format!("{prelude}{call}{call}print(1)\n"), args);
-        let host_call_attempt = (two - one) - (1 + 1 + 1 + 5 + 1) - utf8_payload;
+        let one_source = format!("{prelude}{call}print(1)\n");
+        let two_source = format!("{prelude}{call}{call}print(1)\n");
+        let one = f2c_min_fuel_cli(label, &one_source, args);
+        let two = f2c_min_fuel_cli(label, &two_source, args);
+        let source_ceil = |source: &str| (source.len() as u64).div_ceil(64);
+        let link_delta = 5 + source_ceil(&two_source) - source_ceil(&one_source);
+        let host_call_attempt = (two - one) - (1 + 1 + 1 + 5 + 1) - utf8_payload - link_delta;
         assert_eq!(host_call_attempt, 10, "[{label}] host call attempt");
     }
 }

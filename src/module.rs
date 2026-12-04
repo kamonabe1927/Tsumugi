@@ -155,6 +155,9 @@ pub struct ExpandedModule {
     pub source_hash: crate::embedding::SourceHash,
     /// 保持 source の生 UTF-8 byte 長。
     pub byte_len: u64,
+    /// module の parse 済みの program（import 文を含む）の AST node の数
+    /// （fuel-bulk-charge-c。[`crate::ast::count_ast_nodes`]）。
+    pub ast_nodes: u64,
     /// 展開のきっかけになった `import` 文の行番号。
     pub line: usize,
 }
@@ -265,6 +268,7 @@ impl GraphExpansion<'_> {
                 id,
                 source_hash: module.source_hash,
                 byte_len: module.byte_len,
+                ast_nodes: crate::ast::count_ast_nodes(&module.program),
                 line: *line,
             });
             self.expand_into(&module.program, depth + 1, out)?;

@@ -155,7 +155,7 @@ fn run(use_vm: bool, source: &str, adapter: &Arc<Fake>, ops: &[FsOperation]) -> 
         let chunk = Compiler::new().compile(&program).expect("compile");
         let mut vm = Vm::with_budget(chunk, config);
         vm.set_capabilities(caps(adapter, ops, &sink));
-        vm.charge_link_graph(source.len() as u64, &[])
+        vm.charge_link_graph(source.len() as u64, &program, &[])
             .expect("charge_link");
         let result = vm.run();
         (result, vm.budget_usage())

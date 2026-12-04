@@ -183,7 +183,10 @@ fn run_vm_single(source: &str, limits: Limits) -> (BudgetUsage, Result<(), Tsumu
     // tree の `run()` は root source を `charge_link` で課金する。VM 単発の `Vm::new().run()` は
     // この経路を通らず source counter が 0 のままになるため、tree と対称に root source を課金して
     // 比較を apples-to-apples にする（harness 側だけの対称化で prod 変更は無い）。
-    if vm.charge_link_graph(source.len() as u64, &[]).is_err() {
+    if vm
+        .charge_link_graph(source.len() as u64, &program, &[])
+        .is_err()
+    {
         return (
             vm.budget_usage(),
             Err(TsumugiError::runtime_with_kind(
@@ -356,7 +359,10 @@ fn vm_usage_per_input(inputs: &[&str]) -> Vec<BudgetUsage> {
         // CLI の流れのとおり、submission の開始で budget を据え直してから link を課金する。
         vm.begin_repl_submission(BudgetConfig::for_legacy(1_000_000, 1_000_000));
         // source 会計は実行可否と独立に行う（charge_link が超過なら以降は skip）。
-        if vm.charge_link_graph(input.len() as u64, &[]).is_err() {
+        if vm
+            .charge_link_graph(input.len() as u64, &program, &[])
+            .is_err()
+        {
             snapshots.push(vm.budget_usage());
             continue;
         }
@@ -1084,14 +1090,14 @@ fn run_tree_import_graph(dir: &std::path::Path, root_source: &str) -> BudgetUsag
 /// tree と対称に source/import を課金してから `run`。
 fn run_vm_import_graph(dir: &std::path::Path, root_source: &str) -> BudgetUsage {
     let (_engine, linked) = link_import_graph(dir, root_source);
-    let (program, expanded) = linked.expand_for_cli().expect("expand");
+    let (root_program, linked_program, expanded) = linked.expand_for_cli().expect("expand");
     let chunk = Compiler::new()
-        .compile(&program)
+        .compile(linked_program.as_ref().unwrap_or(&root_program))
         .expect("linked program の compile に失敗");
     let mut vm = Vm::new(chunk);
     vm.set_capabilities(print_capabilities());
     let _tokens = vm
-        .charge_link_graph(root_source.len() as u64, &expanded)
+        .charge_link_graph(root_source.len() as u64, &root_program, &expanded)
         .expect("VM arm の charge は成功するはず");
     vm.run().expect("VM 実行は成功するはず");
     vm.budget_usage()
@@ -1458,13 +1464,13 @@ fn ilg_at_05_graph_expansion_charge_parity() {
     };
 
     // VM arm: 同じ LinkedScript を CLI 内部 shim で展開し、ModuleId 版の入口で課金する。
-    let (program, expanded) = linked.expand_for_cli().expect("expand");
+    let (root_program, linked_program, expanded) = linked.expand_for_cli().expect("expand");
     let chunk = Compiler::new()
-        .compile(&program)
+        .compile(linked_program.as_ref().unwrap_or(&root_program))
         .expect("linked program の compile に失敗");
     let mut vm = Vm::new(chunk);
     let _tokens = vm
-        .charge_link_graph(root.len() as u64, &expanded)
+        .charge_link_graph(root.len() as u64, &root_program, &expanded)
         .expect("VM arm の charge は成功するはず");
     vm.run().expect("VM 実行は成功するはず");
     let vm_usage = vm.budget_usage();
@@ -1500,38 +1506,40 @@ fn ilg_at_05_graph_expansion_charge_parity() {
 /// 一致し、両 engine で同じ。
 #[test]
 fn f2c_at_01_loop_fuel_matches_hand_computed_table() {
+    // 各期待値の末尾の「+ N + M」は版 5（fuel-bulk-charge-c）の Link フェーズの課金で、N は script の AST node 数
+    // （import 文を含む parse 済みの program の Stmt・Expr の数）、M は source の `ceil(bytes / 64)`。
     let cases: &[(&str, &str, u64)] = &[
         // let 3（文 1・式 1・代入 1）+ while 文 1 + 条件 4（式 3・比較 1）× 4 回 + 反復 3 ×（2 + 代入文 6）。
         (
             "while",
             "let i = 0\nwhile i < 3\n  i = i + 1\nend\n",
-            3 + 1 + 4 * 4 + 3 * (2 + 6),
+            3 + 1 + 4 * 4 + 3 * (2 + 6) + 10 + 1,
         ),
         // let 3 + for 文 1 + 反復元の List 式 4（1 回だけ）+ 反復 3 ×（2 + 代入文 6）。
         (
             "for",
             "let s = 0\nfor x in [1, 2, 3]\n  s = s + x\nend\n",
-            3 + 1 + 4 + 3 * (2 + 6),
+            3 + 1 + 4 + 3 * (2 + 6) + 11 + 1,
         ),
         // 外側 for: 文 1 + List 3。外側の反復ごとに 2 + let 3 + while 文 1 + 条件 4 × 3 + 内側の反復 2 ×（2 + 6）。
         (
             "入れ子",
             "let s = 0\nfor x in [1, 2]\n  let j = 0\n  while j < 2\n    j = j + 1\n  end\nend\n",
-            3 + (1 + 3) + 2 * (2 + 3 + 1 + 4 * 3 + 2 * (2 + 6)),
+            3 + (1 + 3) + 2 * (2 + 3 + 1 + 4 * 3 + 2 * (2 + 6)) + 16 + 2,
         ),
         // while の continue は文 1 だけを払い、次の反復の開始で 2 を払う（条件は毎回 4）。
         // 反復 3 回 × (2 + 代入文 6 + if 文 5)、continue 文 1 回、条件 4 回。
         (
             "while + continue",
             "let i = 0\nwhile i < 3\n  i = i + 1\n  if i == 2\n    continue\n  end\nend\n",
-            3 + 1 + 4 * 4 + 3 * (2 + 6 + 5) + 1,
+            3 + 1 + 4 * 4 + 3 * (2 + 6 + 5) + 1 + 15 + 2,
         ),
         // for 文 1 + List 5。x=1・3: 2 + if 5 + if 5 + 代入文 6、x=2: 2 + if 5 + continue 1、
         // x=4: 2 + if 5 + if 5 + break 1（break で抜ける反復も 2 を払う）。
         (
             "for + continue + break",
             "let n = 0\nfor x in [1, 2, 3, 4]\n  if x == 2\n    continue\n  end\n  if x == 4\n    break\n  end\n  n = n + x\nend\n",
-            3 + (1 + 5) + 2 * (2 + 5 + 5 + 6) + (2 + 5 + 1) + (2 + 5 + 5 + 1),
+            3 + (1 + 5) + 2 * (2 + 5 + 5 + 6) + (2 + 5 + 1) + (2 + 5 + 5 + 1) + 22 + 2,
         ),
     ];
     for (label, source, expected) in cases {
@@ -1552,11 +1560,12 @@ fn f2c_at_01_invocation_and_iteration_differences() {
     let prelude = "fn f()\nend\n";
     let plain = assert_fuel_parity("参照", &format!("{prelude}let g = f\n"));
     let called = assert_fuel_parity("呼び出し", &format!("{prelude}let g = f()\n"));
-    assert_eq!(called - plain, 5, "user function の invocation");
+    // call 式の node が 1 つ増える（版 5 の AST node。`f` は ident 1、`f()` は call 1 + ident 1）。
+    assert_eq!(called - plain, 5 + 1, "user function の invocation");
     // lambda も invocation 5。lambda の本体は空にできないので、本体の return 文 2（文 1・式 1）が加わる。
     let plain = assert_fuel_parity("lambda 参照", "let h = fn() null end\nlet g = h\n");
     let called = assert_fuel_parity("lambda 呼び出し", "let h = fn() null end\nlet g = h()\n");
-    assert_eq!(called - plain, 5 + 2, "lambda の invocation");
+    assert_eq!(called - plain, 5 + 2 + 1, "lambda の invocation");
     // callback は要素 1 つにつき invocation 5 と、`map` の走査 1・`range` の生成 1（版 3、fuel-bulk-charge-a。
     // `range` の引数だけが違い、AST の大きさは同じ）。
     let cb = "fn f(x)\nend\n";
@@ -1618,7 +1627,7 @@ fn rsb_at_03_vm_repl_carries_live_heap_as_baseline() {
         let tokens = Lexer::new(src).tokenize();
         let program = Parser::new(tokens).parse().expect("パースに失敗");
         vm.begin_repl_submission(config);
-        vm.charge_link_graph(src.len() as u64, &[])?;
+        vm.charge_link_graph(src.len() as u64, &program, &[])?;
         // CLI と同じく、失敗した submission の compiler の状態は巻き戻す。
         let checkpoint = compiler.clone();
         let chunk = compiler.compile_repl_line(&program).expect("compile");
@@ -1679,7 +1688,8 @@ fn rsb_at_03_vm_repl_previous_chunk_is_not_in_next_peak() {
             .parse()
             .expect("パースに失敗");
         vm.begin_repl_submission(loose);
-        vm.charge_link_graph(src.len() as u64, &[]).expect("link");
+        vm.charge_link_graph(src.len() as u64, &program, &[])
+            .expect("link");
         let chunk = compiler.compile_repl_line(&program).expect("compile");
         vm.run_repl_chunk(chunk).expect("run");
         vm.budget_usage()
@@ -1893,7 +1903,7 @@ fn ccu_at_03_vm_repl_rollback_after_promotion() {
             .parse()
             .expect("パースに失敗");
         vm.begin_repl_submission(BudgetConfig::for_legacy(1_000_000, 1_000_000));
-        vm.charge_link_graph(src.len() as u64, &[])?;
+        vm.charge_link_graph(src.len() as u64, &program, &[])?;
         let checkpoint = compiler.clone();
         let chunk = compiler.compile_repl_line(&program).expect("compile");
         let result = vm.run_repl_chunk(chunk);
@@ -2102,7 +2112,11 @@ fn ccp_at_01_03_cli_stdout_stderr_exit_code_match() {
 fn fbca_marginal(label: &str, with: &str, without: &str) -> u64 {
     let a = assert_fuel_parity(&format!("{label} [with]"), with);
     let b = assert_fuel_parity(&format!("{label} [without]"), without);
-    a - b
+    // 版 5（fuel-bulk-charge-c）から Link フェーズで払う source の `ceil(bytes / 64)` は、script の長さで
+    // 64 byte の境界をまたぐかが変わるので差から除く（対象の文の AST node の分は n によらず同じで、
+    // n を変えた差では打ち消し合う。絶対値で比べるときはその分を含める）。
+    let ceil = |source: &str| (source.len() as u64).div_ceil(64);
+    a - b - (ceil(with) - ceil(without))
 }
 
 /// tree の poll 経路（埋め込みの `Engine::run`。`run_slice` の driver で、callback は式 frame の
@@ -2505,7 +2519,10 @@ fn fbca_at_03_repl_first_write_in_input_parity() {
                 .parse()
                 .expect("parse");
             vm.begin_repl_submission(config);
-            if vm.charge_link_graph(src.len() as u64, &[]).is_err() {
+            if vm
+                .charge_link_graph(src.len() as u64, &program, &[])
+                .is_err()
+            {
                 return false;
             }
             let chunk = compiler.compile_repl_line(&program).expect("compile");
@@ -2589,7 +2606,10 @@ fn fbcb_rep(c: &str, n: usize) -> String {
 fn fbcb_diff(label: &str, a: &str, b: &str) -> i64 {
     let na = assert_fuel_parity(&format!("{label} [a]"), a) as i64;
     let nb = assert_fuel_parity(&format!("{label} [b]"), b) as i64;
-    nb - na
+    // 版 5（fuel-bulk-charge-c）から Link フェーズで払う source の `ceil(bytes / 64)` の差は、文字列 literal の
+    // 長さを変えると入るので除く（この関数が見るのは新しい String body の copy・走査の差）。
+    let ceil = |source: &str| (source.len() as i64 + 63) / 64;
+    nb - na - (ceil(b) - ceil(a))
 }
 
 /// FBCb-AT-01: 新しい String body を作る操作で、結果の byte 長だけが違う 2 本の N の差が、結果の
@@ -2923,11 +2943,8 @@ fn fbcb_run_limits(
     let mut vm = Vm::with_budget(chunk, config());
     vm.set_capabilities(print_capabilities());
     let vm_result = vm
-        .charge_link_graph(source.len() as u64, &[])
-        .map_err(|_| {
-            TsumugiError::runtime_with_kind(0, tsumugi::error::ErrorKind::Internal, "link")
-        })
-        .and_then(|_| vm.run());
+        .charge_link_graph(source.len() as u64, &program, &[])
+        .and_then(|_tokens| vm.run());
     (tree, vm_result)
 }
 
@@ -2990,16 +3007,525 @@ fn fbcb_at_04_fuel_and_single_string_priority() {
     }
 }
 
-/// FBCb-AT-05: `fuel_accounting_revision` の既定は 4 で、3 は execution 作成前に拒否される。
+/// FBCb-AT-05・FBCc-AT-05: `fuel_accounting_revision` の既定は 5 で、4 と 3 は execution 作成前に拒否される。
 #[test]
-fn fbcb_at_05_revision_4() {
+fn fbcb_at_05_revision_5() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 4);
-    let mut old = standard;
-    old.fuel_accounting_revision = 3;
-    assert_eq!(
-        old.validate(&clock),
-        Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(3))
+    assert_eq!(standard.fuel_accounting_revision, 5);
+    for old_revision in [3u32, 4] {
+        let mut old = standard;
+        old.fuel_accounting_revision = old_revision;
+        assert_eq!(
+            old.validate(&clock),
+            Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(old_revision))
+        );
+    }
+}
+
+// =============================================================================
+// fuel-bulk-charge-c: source の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の fuel
+// （版 5、execution-control §4.1。FBCc-AT-01〜04）
+// =============================================================================
+
+/// tree と VM の 2 つの backend で、link した script を `total_fuel` の上限で `runs` 回、同じ context で流す。
+/// 各回の結果は `Ok(committed fuel)` か `Err(超過した resource と phase の Debug)`。
+fn fbcc_runs(
+    dir: &std::path::Path,
+    root: &str,
+    backend: tsumugi::Backend,
+    total_fuel: u64,
+    runs: usize,
+) -> Vec<Result<u64, String>> {
+    use tsumugi::embedding::{ExecutionContext, ExecutionOutcome, ExecutionRequest};
+    use tsumugi::{
+        CompileOptions, EmbeddingEngine, EngineConfig, ExecutionId, FilesystemModuleResolver,
+        LanguageRevision, LinkRequest, MonotonicClock, MountName, OsDirectoryHandle, Source,
+        SourceId, SymlinkPolicy, SystemMonotonicClock,
+    };
+
+    let pid = NonZeroU128::new(7).expect("non-zero");
+    let handle = OsDirectoryHandle::new(dir.to_path_buf(), pid, SymlinkPolicy::DenyAll);
+    let resolver = FilesystemModuleResolver::new(
+        pid,
+        [(MountName::new("default").expect("mount"), Arc::new(handle))],
+    )
+    .expect("resolver");
+    let caps = CapabilitySet::builder()
+        .module_resolver(Arc::new(resolver))
+        .expect("grant resolver")
+        .build();
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
+    let script = engine
+        .compile(
+            Source::new(SourceId::new("main").expect("id"), root),
+            &CompileOptions {
+                retain_source: true,
+            },
+        )
+        .expect("compile");
+    let clock: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    // link は十分な budget で通す（link の台帳の fuel は FBCc-AT-03 が確かめる）。
+    let linked = engine
+        .link(
+            &script,
+            LinkRequest::new(
+                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                caps,
+                BudgetConfig::standard(clock.as_ref()).expect("budget"),
+            ),
+        )
+        .expect("link は成功するはず");
+    let mut context = ExecutionContext::new(&engine);
+    (0..runs)
+        .map(|_| {
+            let mut budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
+            budget.total_fuel = total_fuel;
+            let request = ExecutionRequest::new(budget, Arc::clone(&clock))
+                .expect("request")
+                .with_capabilities(print_capabilities())
+                .with_execution_id(tsumugi::ExecutionId::new(NonZeroU128::MIN));
+            match engine.run(&linked, &mut context, request) {
+                ExecutionOutcome::Completed { usage } => Ok(usage.committed.fuel),
+                ExecutionOutcome::BudgetExceeded { error, usage } => {
+                    Err(format!("{:?} fuel={}", error.code, usage.committed.fuel))
+                }
+                other => panic!("想定外の terminal: {other:?}"),
+            }
+        })
+        .collect()
+}
+
+/// `root`（と `dir` の module）の最初の run の fuel N を両 backend で求める。N で成功、N − 1 で fuel の上限
+/// （`StepLimit`）の失敗になり、tree と VM が一致することを確かめて N を返す（FBCc-AT-04）。
+fn fbcc_fuel(dir: &std::path::Path, root: &str) -> u64 {
+    use tsumugi::Backend::{TreeWalk, VmExperimental};
+    let big = 1_000_000;
+    let tree = fbcc_runs(dir, root, TreeWalk, big, 1)[0]
+        .clone()
+        .expect("tree");
+    let vm = fbcc_runs(dir, root, VmExperimental, big, 1)[0]
+        .clone()
+        .expect("vm");
+    assert_eq!(tree, vm, "N が tree/VM で違う\n{root}");
+    for backend in [TreeWalk, VmExperimental] {
+        assert_eq!(
+            fbcc_runs(dir, root, backend, tree, 1)[0],
+            Ok(tree),
+            "{backend:?} N"
+        );
+        let below = fbcc_runs(dir, root, backend, tree - 1, 1)[0]
+            .clone()
+            .expect_err("N − 1 は失敗する");
+        assert!(below.starts_with("StepLimit"), "{backend:?} {below}");
+    }
+    tree
+}
+
+/// 2 回目の run（同じ context。module は cache hit）の fuel を両 backend で求め、一致を確かめて返す。
+fn fbcc_second_run_fuel(dir: &std::path::Path, root: &str) -> u64 {
+    use tsumugi::Backend::{TreeWalk, VmExperimental};
+    let tree = fbcc_runs(dir, root, TreeWalk, 1_000_000, 2)[1]
+        .clone()
+        .expect("tree");
+    let vm = fbcc_runs(dir, root, VmExperimental, 1_000_000, 2)[1]
+        .clone()
+        .expect("vm");
+    assert_eq!(tree, vm, "2 回目の N が tree/VM で違う\n{root}");
+    tree
+}
+
+/// 行末のコメントで丁度 `len` byte にした source（`body` が `len` 以下であること）。
+fn fbcc_pad(body: &str, len: usize) -> String {
+    assert!(body.len() <= len, "body が長い: {body:?}");
+    if body.len() == len {
+        return body.to_string();
+    }
+    // `#` と改行で最低 2 byte。残りは `a`。
+    assert!(len - body.len() >= 2, "padding に 2 byte 要る");
+    format!("{body}#{}\n", "a".repeat(len - body.len() - 2))
+}
+
+/// FBCc-AT-01: AST node の数が同じで（コメントの長さだけが違う）root source の byte 長の `ceil(bytes / 64)` が
+/// k 違う 2 本の N の差が k で、両 engine で一致する。import の module の source を同じように変えた 2 本も差が k で、
+/// 同じ context の 2 回目の run（module は cache hit）では module の分を払わない。
+#[test]
+fn fbcc_at_01_source_utf8_payload_ceil() {
+    let dir = ImportTestDir::new("FBCc-AT-01");
+    let empty = std::path::Path::new(&dir.path);
+    // root: 0 byte は 0、1・64 byte は 1、65 byte は 2（AST node は 0・コメントだけ）。
+    assert_eq!(fbcc_fuel_allow_zero(empty, ""), 0);
+    for (len, expected) in [(1usize, 1u64), (64, 1), (65, 2), (128, 2), (129, 3)] {
+        let source = if len == 1 {
+            "\n".to_string()
+        } else {
+            fbcc_pad("", len)
+        };
+        assert_eq!(source.len(), len);
+        assert_eq!(fbcc_fuel(empty, &source), expected, "root {len} byte");
+    }
+    // 同じ AST（let 1 つ）で、コメントの長さだけを変える。
+    let a = fbcc_fuel(empty, &fbcc_pad("let a = 1\n", 64));
+    let b = fbcc_fuel(empty, &fbcc_pad("let a = 1\n", 65));
+    let c = fbcc_fuel(empty, &fbcc_pad("let a = 1\n", 200));
+    assert_eq!((b - a, c - b), (1, 2));
+
+    // import の module の source。root は `import "m.tsg"\n` で固定。
+    let root = "import \"m.tsg\"\n";
+    let module = |len: usize| fbcc_pad("let m = 1\n", len);
+    std::fs::write(dir.path.join("m.tsg"), module(64)).expect("m.tsg");
+    let m64 = fbcc_fuel(&dir.path, root);
+    std::fs::write(dir.path.join("m.tsg"), module(65)).expect("m.tsg");
+    let m65 = fbcc_fuel(&dir.path, root);
+    std::fs::write(dir.path.join("m.tsg"), module(200)).expect("m.tsg");
+    let m200 = fbcc_fuel(&dir.path, root);
+    assert_eq!((m65 - m64, m200 - m65), (1, 2), "module の source の ceil");
+    // 同じ context の 2 回目の run は module が cache hit で、module の分（source・AST node・実行）を払わない:
+    // root の source の `ceil` 1 と import 文の node 1 だけ。
+    for len in [64, 65, 200] {
+        std::fs::write(dir.path.join("m.tsg"), module(len)).expect("m.tsg");
+        assert_eq!(fbcc_second_run_fuel(&dir.path, root), 1 + 1, "module {len}");
+    }
+}
+
+/// 0 fuel の script は「N − 1」が無いので `fbcc_fuel` を通さず、両 backend の fuel だけ確かめる。
+fn fbcc_fuel_allow_zero(dir: &std::path::Path, root: &str) -> u64 {
+    use tsumugi::Backend::{TreeWalk, VmExperimental};
+    let tree = fbcc_runs(dir, root, TreeWalk, 0, 1)[0]
+        .clone()
+        .expect("tree");
+    let vm = fbcc_runs(dir, root, VmExperimental, 0, 1)[0]
+        .clone()
+        .expect("vm");
+    assert_eq!(tree, vm);
+    tree
+}
+
+/// FBCc-AT-02（in-process）: 実行しない部分（呼ばない関数の body・`if false` の枝）の node の数だけが k 違い、
+/// source の `ceil` が同じ（コメントで揃える）2 本の N の差が k で、両 engine で一致する。import の module の中の node
+/// も数え、cache hit の module は 2 回目の run で数えない。import を含む script の期待値は、import 文の node を含む
+/// 数え方（root と新しく展開した各 module の parse 済みの program の node 数の和）で求める。
+#[test]
+fn fbcc_at_02_ast_node_count() {
+    let dir = ImportTestDir::new("FBCc-AT-02");
+    let empty = std::path::Path::new(&dir.path);
+    // 呼ばない関数の body: `let a = 1` は node 2。
+    let fn_body = |n: usize| {
+        let body = format!("fn f()\n{}end\n", "  let a = 1\n".repeat(n));
+        fbcc_pad(&body, 200)
+    };
+    let (f1, f4) = (fbcc_fuel(empty, &fn_body(1)), fbcc_fuel(empty, &fn_body(4)));
+    // `fn f` 文の実行 1 は同じ。node は 1 つあたり 2 が 3 つ増える。
+    assert_eq!(f4 - f1, 3 * 2, "呼ばない関数の body の node");
+    // `if false` の枝。
+    let if_body = |n: usize| {
+        let body = format!("if false\n{}end\n", "  let a = 1\n".repeat(n));
+        fbcc_pad(&body, 200)
+    };
+    let (i1, i5) = (fbcc_fuel(empty, &if_body(1)), fbcc_fuel(empty, &if_body(5)));
+    assert_eq!(i5 - i1, 4 * 2, "`if false` の枝の node");
+
+    // import の module の中の node（呼ばない関数の body）。module の source の `ceil` は 200 byte で揃える。
+    let root = "import \"m.tsg\"\n";
+    let write_module = |n: usize| {
+        let body = format!("fn g()\n{}end\n", "  let a = 1\n".repeat(n));
+        std::fs::write(dir.path.join("m.tsg"), fbcc_pad(&body, 200)).expect("m.tsg");
+    };
+    write_module(1);
+    let m1 = fbcc_fuel(&dir.path, root);
+    write_module(4);
+    let m4 = fbcc_fuel(&dir.path, root);
+    assert_eq!(m4 - m1, 3 * 2, "module の中の node");
+    // 2 回目の run は module の node も実行も払わない（root の source 1 と import 文 1 だけ）。
+    assert_eq!(fbcc_second_run_fuel(&dir.path, root), 2);
+
+    // import 文の node を含む数え方: root `import "m.tsg"` + `let z = 2`（node 3: import 1・let 1・値 1。source 27 byte で
+    // `ceil` 1）と、module `let m = 1`（node 2、10 byte で `ceil` 1）。実行は module の `let` 3 と root の `let` 3。
+    // 合計 = (1 + 3) + (1 + 2) + 6 = 13。linked program（import 文を含まない。node 2 + 2 = 4）を数えると 12 になる。
+    std::fs::write(dir.path.join("m.tsg"), "let m = 1\n").expect("m.tsg");
+    assert_eq!(fbcc_fuel(&dir.path, "import \"m.tsg\"\nlet z = 2\n"), 13);
+}
+
+/// FBCc-AT-02（CLI の binary）: file 実行。import を含む script を tree と `--vm` の両方に subprocess で流し、
+/// 上限は legacy の環境変数 `TSUMUGI_MAX_STEPS`（`fbcb_min_fuel_cli`）で渡す。N で両 engine とも成功し、N − 1 で両
+/// engine とも fuel の超過になり、stdout・stderr・exit code が一致する。`src/main.rs` の `expand_for_cli` の戻り値
+/// を取り違えて linked program を `charge_link_graph` に渡すと、`--vm` だけ N が import 文の数だけ小さくなって
+/// 期待値（link の台帳 L = 7 と run の `Link` フェーズ・`Run` フェーズ E のあわせた 13）と合わず落ちる。
+#[test]
+fn fbcc_at_02_cli_file_import() {
+    let dir = ImportTestDir::new("FBCc-AT-02 CLI");
+    std::fs::write(dir.path.join("m.tsg"), "let m = 1\n").expect("m.tsg");
+    let root_mount = format!("default={}", dir.path.display());
+    let n = fbcb_min_fuel_cli(
+        "FBCc import",
+        "import \"m.tsg\"\nlet z = 2\n",
+        &["--allow-import-root", &root_mount],
+        "",
+        &|| {},
     );
+    // root の source 1 + node 3、module の source 1 + node 2、module の `let` 3 と root の `let` 3。
+    assert_eq!(n, 13);
+}
+
+/// FBCc-AT-02（CLI の binary）: REPL。stdin に import を含む 1 submission を流し（`--allow-import-root default=.`、cwd は
+/// 一時 directory）、N では両 engine とも fuel の超過の診断を出さず、N − 1 では両 engine とも `  エラー:` の fuel の超過の
+/// 診断を stderr に出して、プロンプトを除いた可視の出力・stderr・exit code が一致する。
+#[test]
+fn fbcc_at_02_cli_repl_import() {
+    let dir = ImportTestDir::new("FBCc-AT-02 REPL");
+    std::fs::write(dir.path.join("m.tsg"), "let m = 1\nprint(m)\n").expect("m.tsg");
+    let run = |use_vm: bool, fuel: u64| {
+        use std::io::Write as _;
+        let mut command = Command::new(tsumugi_bin());
+        if use_vm {
+            command.arg("--vm");
+        }
+        command
+            .args(["--allow-import-root", "default=."])
+            .current_dir(&dir.path)
+            .env("TSUMUGI_MAX_STEPS", fuel.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().expect("REPL の起動に失敗");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"import \"m.tsg\"\n").expect("stdin");
+        drop(stdin);
+        let output = child.wait_with_output().expect("待機に失敗");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (
+            repl_visible_lines(&stdout, use_vm),
+            stderr_without_vm_warning(&output.stderr),
+            output.status.code(),
+        )
+    };
+    let exceeded = |stderr: &str| stderr.contains("  エラー:") && stderr.contains("ステップ上限");
+    // root `import "m.tsg"`（15 byte で `ceil` 1・node 1）と module（`let m = 1\nprint(m)\n` 20 byte で `ceil` 1・node 2 + 4）
+    // の Link の fuel は link の台帳と run の `Link` フェーズのどちらも 1 + 1 + 1 + 6 = 9。run の `Run` フェーズは module の
+    // `let` 3 と `print(m)` 文（文 1・call 1・invocation 5・引数 1・host call attempt 10・payload 1 = 19）の 22。
+    // 上限 N = max(L, L + E) = 9 + 22 = 31。
+    let n = 31;
+    let (tree_ok, vm_ok) = (run(false, n), run(true, n));
+    assert!(!exceeded(&tree_ok.1), "tree N: {}", tree_ok.1);
+    assert!(!exceeded(&vm_ok.1), "vm N: {}", vm_ok.1);
+    assert_eq!(tree_ok, vm_ok, "N の出力が tree/VM で違う");
+    let (tree_ng, vm_ng) = (run(false, n - 1), run(true, n - 1));
+    assert!(exceeded(&tree_ng.1), "tree N − 1: {}", tree_ng.1);
+    assert!(exceeded(&vm_ng.1), "vm N − 1: {}", vm_ng.1);
+    assert_eq!(tree_ng, vm_ng, "N − 1 の出力が tree/VM で違う");
+}
+
+/// `Engine::link` を `total_fuel`（と `max_single_source_bytes`）の上限の budget で行う。
+fn fbcc_link(
+    dir: &std::path::Path,
+    root: &str,
+    total_fuel: u64,
+    max_single_source_bytes: Option<u64>,
+) -> Result<(), tsumugi::LinkError> {
+    use tsumugi::{
+        CompileOptions, EmbeddingEngine, ExecutionId, FilesystemModuleResolver, LinkRequest,
+        MonotonicClock, MountName, OsDirectoryHandle, Source, SourceId, SymlinkPolicy,
+        SystemMonotonicClock,
+    };
+    let pid = NonZeroU128::new(7).expect("non-zero");
+    let handle = OsDirectoryHandle::new(dir.to_path_buf(), pid, SymlinkPolicy::DenyAll);
+    let resolver = FilesystemModuleResolver::new(
+        pid,
+        [(MountName::new("default").expect("mount"), Arc::new(handle))],
+    )
+    .expect("resolver");
+    let caps = CapabilitySet::builder()
+        .module_resolver(Arc::new(resolver))
+        .expect("grant resolver")
+        .build();
+    let engine = EmbeddingEngine::builder()
+        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
+    let script = engine
+        .compile(
+            Source::new(SourceId::new("main").expect("id"), root),
+            &CompileOptions {
+                retain_source: true,
+            },
+        )
+        .expect("compile");
+    let clock: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    let mut budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
+    budget.total_fuel = total_fuel;
+    if let Some(limit) = max_single_source_bytes {
+        budget.max_single_source_bytes = limit;
+    }
+    engine
+        .link(
+            &script,
+            LinkRequest::new(
+                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                caps,
+                budget,
+            ),
+        )
+        .map(|_| ())
+}
+
+/// link の失敗が fuel の超過（resource `Fuel`、phase `Link`）か。
+fn fbcc_is_fuel_exceeded(result: &Result<(), tsumugi::LinkError>) -> bool {
+    matches!(
+        result,
+        Err(tsumugi::LinkError::BudgetExceeded(exceeded))
+            if exceeded.resource == tsumugi::budget::BudgetResource::Fuel
+                && exceeded.phase == tsumugi::budget::ExecutionPhase::Link
+    )
+}
+
+/// FBCc-AT-03: `Engine::link` に `LinkRequest` の budget の `total_fuel` を N（root と import の source の `ceil` と
+/// AST node の和）で渡すと成功し、N − 1 は `LinkError::BudgetExceeded`（resource `Fuel`、phase `Link`）になる。N は
+/// 同じ script の run の `Link` フェーズの execution の台帳の source と AST node の fuel（最初の run）と等しい。root に
+/// import 文があり、module が子の import を持ち、同じ module への 2 回目の import 文がある script で確かめる。
+#[test]
+fn fbcc_at_03_link_ledger() {
+    let dir = ImportTestDir::new("FBCc-AT-03");
+    std::fs::write(dir.path.join("a.tsg"), "import \"b.tsg\"\nlet a = 1\n").expect("a.tsg");
+    std::fs::write(dir.path.join("b.tsg"), "let b = 1\n").expect("b.tsg");
+    // root は a と b を import し（b は a の子としても import されるので 2 回目）、`let` を持つ。
+    let root = "import \"a.tsg\"\nimport \"b.tsg\"\nlet r = 1\n";
+    // source: root 40 byte・a 25 byte・b 10 byte でそれぞれ `ceil` 1 の 3。AST node（import 文を含む）: root 4
+    // （import 2・let 1・値 1）、a 3（import 1・let 1・値 1）、b 2 の 9。同じ module への 2 回目の import 文は、それを
+    // 含む program の 1 node で、module の program は 1 回だけ数える。
+    let n = 3 + 9;
+    assert!(fbcc_link(&dir.path, root, n, None).is_ok(), "N で成功");
+    assert!(
+        fbcc_is_fuel_exceeded(&fbcc_link(&dir.path, root, n - 1, None)),
+        "N − 1 は fuel の超過"
+    );
+    // N は最初の run の `Link` フェーズの source と AST node の fuel と等しい。run の fuel の合計は、それに実行（module b の
+    // `let` 3・module a の `let` 3・root の `let` 3 の 9）を足した値で、両 engine で同じ。
+    assert_eq!(fbcc_fuel(&dir.path, root), n + 9);
+}
+
+/// FBCc-AT-03: module の source の fuel で超える場合は、その module の parse と子の import の resolver を呼ばない。
+/// AST node の fuel で超える場合は、その module の子の import の resolver を呼ばない。
+#[test]
+fn fbcc_at_03_link_stops_before_parse_and_child_resolve() {
+    let dir = ImportTestDir::new("FBCc-AT-03 stop");
+    // root `import "a.tsg"`（15 byte で `ceil` 1・node 1）の 2。
+    let root = "import \"a.tsg\"\n";
+    // module の source が構文エラーで 128 byte 超（`ceil` 3）。fuel が足りなければ parse に進まず fuel の超過、
+    // 足りれば parse して `InvalidModule`。
+    let invalid = format!("let = \n#{}\n", "a".repeat(130));
+    std::fs::write(dir.path.join("a.tsg"), &invalid).expect("a.tsg");
+    let source_ceil = (invalid.len() as u64).div_ceil(64);
+    assert!(
+        fbcc_is_fuel_exceeded(&fbcc_link(&dir.path, root, 2 + source_ceil - 1, None)),
+        "module の source の fuel で超える"
+    );
+    assert!(matches!(
+        fbcc_link(&dir.path, root, 2 + source_ceil, None),
+        Err(tsumugi::LinkError::InvalidModule { .. })
+    ));
+    // module `import "missing.tsg"`（import 1 node・source 1）: AST node の fuel で超えれば子の resolver を呼ばず
+    // fuel の超過、足りれば子を解決して存在しないので `Resolve`。
+    std::fs::write(dir.path.join("a.tsg"), "import \"missing.tsg\"\n").expect("a.tsg");
+    assert!(
+        fbcc_is_fuel_exceeded(&fbcc_link(&dir.path, root, 2 + 1 + 1 - 1, None)),
+        "module の node の fuel で超える"
+    );
+    assert!(matches!(
+        fbcc_link(&dir.path, root, 2 + 1 + 1, None),
+        Err(tsumugi::LinkError::Resolve(_))
+    ));
+}
+
+/// FBCc-AT-04: N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗する（FBCc-AT-01・02 の各 script は
+/// `fbcc_fuel` が確かめる）。`max_single_source_bytes` と fuel の両方を超える source は、link の台帳と両 engine の run で
+/// §7.2 の順の `Fuel` の error になる。
+#[test]
+fn fbcc_at_04_fuel_before_single_source_bytes() {
+    use tsumugi::Backend::{TreeWalk, VmExperimental};
+    let dir = ImportTestDir::new("FBCc-AT-04");
+    // 200 byte の root（fuel は `ceil` 4）を、`max_single_source_bytes` 100・fuel 3 で流す。
+    let root = fbcc_pad("", 200);
+    // link の台帳。
+    let link = fbcc_link(&dir.path, &root, 3, Some(100));
+    assert!(fbcc_is_fuel_exceeded(&link), "{link:?}");
+    // fuel が足りていれば、`SingleSourceBytes` になる。
+    assert!(matches!(
+        fbcc_link(&dir.path, &root, 4, Some(100)),
+        Err(tsumugi::LinkError::BudgetExceeded(e))
+            if e.resource == tsumugi::budget::BudgetResource::SingleSourceBytes
+    ));
+    // run（link は十分な budget で通し、run の budget だけを絞る）。
+    for backend in [TreeWalk, VmExperimental] {
+        let result = fbcc_runs_limited(&dir.path, &root, backend, 3, 100);
+        assert!(result.starts_with("StepLimit"), "{backend:?}: {result}");
+        let result = fbcc_runs_limited(&dir.path, &root, backend, 4, 100);
+        assert!(result.starts_with("SourceLimit"), "{backend:?}: {result}");
+    }
+}
+
+/// run の budget の `total_fuel` と `max_single_source_bytes` を絞った最初の run の結果（`Debug` の文字列）。
+fn fbcc_runs_limited(
+    dir: &std::path::Path,
+    root: &str,
+    backend: tsumugi::Backend,
+    total_fuel: u64,
+    max_single_source_bytes: u64,
+) -> String {
+    use tsumugi::embedding::{ExecutionContext, ExecutionOutcome, ExecutionRequest};
+    use tsumugi::{
+        CompileOptions, EmbeddingEngine, EngineConfig, ExecutionId, LanguageRevision, LinkRequest,
+        MonotonicClock, Source, SourceId, SystemMonotonicClock,
+    };
+    let _ = dir;
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
+    let script = engine
+        .compile(
+            Source::new(SourceId::new("main").expect("id"), root),
+            &CompileOptions {
+                retain_source: true,
+            },
+        )
+        .expect("compile");
+    let clock: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    let linked = engine
+        .link(
+            &script,
+            LinkRequest::new(
+                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                CapabilitySet::empty(),
+                BudgetConfig::standard(clock.as_ref()).expect("budget"),
+            ),
+        )
+        .expect("link");
+    let mut context = ExecutionContext::new(&engine);
+    let mut budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
+    budget.total_fuel = total_fuel;
+    budget.max_single_source_bytes = max_single_source_bytes;
+    let request = ExecutionRequest::new(budget, Arc::clone(&clock))
+        .expect("request")
+        .with_execution_id(tsumugi::ExecutionId::new(NonZeroU128::MIN));
+    match engine.run(&linked, &mut context, request) {
+        ExecutionOutcome::BudgetExceeded { error, .. } => format!("{:?}", error.code),
+        other => format!("{other:?}"),
+    }
 }

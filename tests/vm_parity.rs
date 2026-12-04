@@ -325,7 +325,7 @@ fn run_vm(mode: Mode, inputs: &[String]) -> Run {
             };
             let mut vm = Vm::with_budget(chunk, config());
             vm.set_capabilities(capabilities);
-            let result = match vm.charge_link_graph(source.len() as u64, &[]) {
+            let result = match vm.charge_link_graph(source.len() as u64, &program, &[]) {
                 Err(error) => Err(error),
                 Ok(_tokens) => match compile_error {
                     Some(error) => Err(error),
@@ -351,7 +351,7 @@ fn run_vm(mode: Mode, inputs: &[String]) -> Run {
                     };
                     vm.begin_repl_submission(config());
                     let result = vm
-                        .charge_link_graph(source.len() as u64, &[])
+                        .charge_link_graph(source.len() as u64, &program, &[])
                         .map(|_| ())
                         .and_then(|()| {
                             // CLI と同じく、失敗した submission の compiler の状態は巻き戻す。
@@ -2289,16 +2289,26 @@ fn run_vm_linked(setup: LinkedSetup, source: &str) -> Run {
     };
     // `src/main.rs` の `execute_vm_with_path` と同じ組み立て。expand・compile の error は、root
     // source を課金した台帳の上の terminal として観測する（vm-parity-diff-a の `Mode::Single` と同じ）。
-    let (chunk, expanded, early_error) = match linked.expand_for_cli() {
-        Ok((program, expanded)) => match Compiler::new().compile(&program) {
-            Ok(chunk) => (chunk, expanded, None),
-            Err(error) => (empty_chunk(), expanded, Some(error)),
-        },
-        Err(error) => (empty_chunk(), Vec::new(), Some(error)),
+    // fuel の AST node は root の parse 済みの program（import 文を含む）を数えるので、linked program ではなく
+    // `expand_for_cli` が返す root の program を `Vm::charge_link_graph` に渡す（fuel-bulk-charge-c）。
+    let (chunk, root_program, expanded, early_error) = match linked.expand_for_cli() {
+        Ok((root_program, linked_program, expanded)) => {
+            match Compiler::new().compile(linked_program.as_ref().unwrap_or(&root_program)) {
+                Ok(chunk) => (chunk, root_program, expanded, None),
+                Err(error) => (empty_chunk(), root_program, expanded, Some(error)),
+            }
+        }
+        // link が成功した root なので parse は通る。
+        Err(error) => (
+            empty_chunk(),
+            parse(source).expect("root の parse"),
+            Vec::new(),
+            Some(error),
+        ),
     };
     let mut vm = Vm::with_budget(chunk, config());
     vm.set_capabilities(capabilities);
-    let result = match vm.charge_link_graph(source.len() as u64, &expanded) {
+    let result = match vm.charge_link_graph(source.len() as u64, &root_program, &expanded) {
         Err(error) => Err(error),
         Ok(_tokens) => match early_error {
             Some(error) => Err(error),
@@ -2941,7 +2951,7 @@ fn run_repl_heap_limited(vm: bool, inputs: &[String], heap: u64) -> Vec<Step> {
                 let program = parse(source).expect("parse");
                 machine.begin_repl_submission(limited());
                 let result = machine
-                    .charge_link_graph(source.len() as u64, &[])
+                    .charge_link_graph(source.len() as u64, &program, &[])
                     .map(|_| ())
                     .and_then(|()| {
                         let checkpoint = compiler.clone();
@@ -3266,7 +3276,7 @@ fn bsh_at_03_repl_capture_rollback_near_heap_limit() {
                 let program = parse(source).expect("parse");
                 vm.begin_repl_submission(limited(heap));
                 let result = vm
-                    .charge_link_graph(source.len() as u64, &[])
+                    .charge_link_graph(source.len() as u64, &program, &[])
                     .map(|_| ())
                     .and_then(|()| {
                         let checkpoint = compiler.clone();
@@ -5429,22 +5439,28 @@ fn heap_charged_in_raw(raw: &[tsumugi::AuditEnvelope]) -> Vec<[u64; 5]> {
 /// `for` +264）、usage_after は最後の通知の時点の live（Terminal の live）になった（更新前は `empty_while` が
 /// `[9, 999, 95904, 304, 400]`、`let_while` が `[12, 501, 32032, 864, 1024]`、`for` が
 /// `[11, 1497, 100608, 1592, 1912]`、`try_while` が `[9, 1000, 96000, 928, 1120]`）。
+///
+/// fuel-bulk-charge-c（版 5）で、Link フェーズが source の `ceil(bytes / 64)` と AST node の fuel を先に払うので、
+/// fuel の上限で止まるまでの反復が減り、usage_after（`HeapBytes` の通知の時点の live）の位置が前へずれた
+/// （件数・peak_after・released_delta は変わらない。更新前は `empty_while` が `[9, 1999, 95904, 304, 400]`、
+/// `let_while` が `[12, 1007, 32128, 768, 1024]`、`for` が `[11, 3006, 100872, 1328, 1912]`、`try_while` が
+/// `[9, 2001, 96000, 928, 1120]`）。tree との比較（`comparable_audit`）はこの更新の前後とも一致する。
 const HEAP_COST_VM_RAW: &[(&str, usize, &[[u64; 5]])] = &[
     (
         "audit/heap_cost_empty_while",
         13,
-        &[[9, 1999, 95904, 304, 400]],
+        &[[9, 1997, 95808, 304, 400]],
     ),
     (
         "audit/heap_cost_let_while",
         16,
-        &[[12, 1007, 32128, 768, 1024]],
+        &[[12, 1003, 32000, 768, 1024]],
     ),
-    ("audit/heap_cost_for", 15, &[[11, 3006, 100872, 1328, 1912]]),
+    ("audit/heap_cost_for", 15, &[[11, 2994, 100424, 1328, 1912]]),
     (
         "audit/heap_cost_try_while",
         13,
-        &[[9, 2001, 96000, 928, 1120]],
+        &[[9, 1993, 95616, 928, 1120]],
     ),
 ];
 
@@ -5520,8 +5536,11 @@ fn bjh_at_06_context_compile_stops_on_capture_name_entries() {
             Some(tsumugi::error::ErrorKind::HeapLimit),
             "heap = {heap}: {error:?}"
         );
+        // 文を 1 つも実行しない: fuel は Link フェーズの source の `ceil(bytes / 64)` と AST node（版 5、
+        // fuel-bulk-charge-c。`fn` 64・`return` 1・List 1・名前 500）だけ。
+        let link_fuel = (source.len() as u64).div_ceil(64) + (64 + 1 + 1 + 500);
         assert_eq!(
-            step.usage.committed.fuel, 0,
+            step.usage.committed.fuel, link_fuel,
             "heap = {heap}: 実行の前に止まる"
         );
     }
@@ -5676,4 +5695,48 @@ fn asr_at_04_build_without_sink_is_rejected_identically_on_both_backends() {
         "sink 未設定の build の結果が tree と VM で分かれた"
     );
     assert_eq!(tree, Some(tsumugi::ConfigError::AuditSinkRequired));
+}
+
+/// FBCc-AT-04（fuel-bulk-charge-c）: import を含む script の source と AST node の課金を、tree（`Engine::run`）と
+/// VM（`src/main.rs` の `execute_vm_with_path` を写したハーネス。`expand_for_cli` が返す root の program を
+/// `Vm::charge_link_graph` に渡す）で通し、両 engine の usage（fuel を含む）が一致して、期待する fuel は import 文の
+/// node を含む数え方（root と新しく展開した module の parse 済みの program の node 数の和）になる。ハーネスの写しの
+/// 取り違え（linked program を渡す）は、import 文の数だけ VM の fuel が小さくなってここで落ちる。
+#[test]
+fn fbcc_at_04_import_graph_fuel_matches() {
+    let setup = LinkedSetup {
+        stem: "fbcc_at_04_import",
+        profile: Profile::Import,
+    };
+    let source = "import \"import_lib.tsg\"\nprint(\"ok\")\n";
+    let (tree, vm) = with_stack(move || {
+        let inputs = vec![source.to_string()];
+        (
+            run_tree(Mode::Linked(setup), &inputs),
+            run_vm(Mode::Linked(setup), &inputs),
+        )
+    });
+    let fuel_of = |run: &Run| match run {
+        Run::Steps(steps) => {
+            assert_eq!(steps[0].result, Ok(()));
+            steps[0].usage.committed.fuel
+        }
+        Run::NoRoute(reason) => panic!("経路なし: {reason}"),
+    };
+    let module = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/import_lib.tsg"),
+    )
+    .expect("fixture");
+    // source: root と module の `ceil(bytes / 64)`。
+    let source_fuel = (source.len() as u64).div_ceil(64) + (module.len() as u64).div_ceil(64);
+    // AST node（import 文を含む）: root 5（import 1・式文 1・call 1・`print` 1・"ok" 1）、module 12（`add` 5・`greet` 5・
+    // `let LIB_VERSION = 1` 2）。linked program（import 文を含まない）なら 16。
+    let ast_fuel = 5 + 12;
+    // 実行: module の `fn` 文 1 × 2 と `let` 3、root の `print("ok")` 20（文 1・call 式 1・invocation 5・引数 1・
+    // host call attempt 10・literal の copy 1・出力の payload 1）。
+    let exec_fuel = 1 + 1 + 3 + 20;
+    let expected = source_fuel + ast_fuel + exec_fuel;
+    assert_eq!(fuel_of(&tree), expected, "tree");
+    assert_eq!(fuel_of(&vm), expected, "vm");
+    assert!(compare("fbcc_at_04", &tree, &vm, None).is_empty());
 }
