@@ -693,8 +693,9 @@ order      = 54
 # fuel-bulk-charge-b の目覚めの前提の見直し（spec の小節「目覚めの前提の見直し」）で切り出した後続。b の課金点の一覧（正の一覧）の外で
 # UTF-8 を走査・copy する操作（既知: Dict の key の String body の copy（detach_dict・index 代入・Dict literal の key、issue #647）、
 # 比較・等価判定と key の検索の走査。網羅ではない）を、走査の形と copy の形の 2 種類以上で探し直し、b の共有の課金関数へ寄せる。
-# 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている 59（done のスライスの order を付け直さないため。
-# c は source・AST node の課金で b2 と独立）。
+# 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている番号（done のスライスの order を付け直さないため。
+# c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
+# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
@@ -704,7 +705,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 59
+order      = 61
 
 # audit-strict-cbor（strict deterministic CBOR、§9.2）は 1 PR の大きさの目安に収まらないため、
 # c1〜c4 の 4 スライスへ分割した（spec「audit-strict-cbor の sub-slice 分割」）。元の id は置き換えて残さない。
