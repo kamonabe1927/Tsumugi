@@ -688,7 +688,7 @@ impl_pr    = 667
 # 設計 PR #672（2026-12-05、main d6ea33f）で小節と受入基準を書き ready にした。判断役が選択（PR #672）: Q1 = A（source の fuel は
 # charge_source で link と execution の両台帳が払い、AST node は run の Link フェーズの linked program と Engine::link の root・module で払う）、
 # Q2 = C（Engine::compile は本スライスで変えず、compile の lex・parse の仕事を未実装範囲の §4.1 の行に残し、後続の compile-parse-budget へ回す）。
-# 見積もり: src/ 約 200〜300 行、触る仕組みは compile・link の fuel の課金 1 つ（tree と VM と link の台帳に同じ関数）、受入基準 5。
+# 見積もり: src/ 約 220〜330 行、触る仕組みは compile・link の fuel の課金 1 つ（tree と VM と link の台帳に同じ関数）、受入基準 5。
 [[slice]]
 id         = "fuel-bulk-charge-c"
 title      = "source の UTF-8 payload（ceil(bytes/64)）と compile・import link 中の AST node（1/node）の fuel 課金（§4.1）・fuel_accounting_revision 4 → 5・既定 total_fuel 再測定"
