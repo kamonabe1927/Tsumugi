@@ -711,6 +711,21 @@ depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
 order      = 61
 
+# fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
+# HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
+# baseline として持ち越したまま accumulator を空にし、baseline は ExecutionStarted にも BudgetCharged にも出ない）。#669 の前の main にもあった持ち越しで、
+# #669 が作った・広げたものではない。直し方（baseline の通知か、突合の定義の見直しか）は設計で決める。order は 61 までが使用済みなので空いている 62。
+# 見積もり: src/ 約 30〜100 行、触る仕組みは budget の accumulator への通知 1 つ（tree と VM の共有の口）、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-heap-charge-baseline-notify"
+title      = "値の残った ExecutionContext の 2 回目以降の実行で、持ち越した live heap（baseline）を BudgetCharged の突合に含め、committed − released が Terminal の live_heap_bytes と一致するようにする（determinism-and-audit §7.3・§15.3、fix-heap-charge-audit-notify の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["fix-heap-charge-audit-notify"]
+lineage    = "fix-heap-charge-audit-notify"
+order      = 62
+
 # audit-strict-cbor（strict deterministic CBOR、§9.2）は 1 PR の大きさの目安に収まらないため、
 # c1〜c4 の 4 スライスへ分割した（spec「audit-strict-cbor の sub-slice 分割」）。元の id は置き換えて残さない。
 # 「strict CBOR スライス」と書かれた既存の延期先は c1〜c4 全体を指す。
