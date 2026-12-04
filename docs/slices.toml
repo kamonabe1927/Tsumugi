@@ -696,7 +696,7 @@ impl_pr    = 667
 [[slice]]
 id         = "fuel-bulk-charge-c"
 title      = "source の UTF-8 payload（ceil(bytes/64)）と compile・import link 中の AST node（1/node）の fuel 課金（§4.1）・fuel_accounting_revision 4 → 5・既定 total_fuel 再測定"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-c 実装スライス（source の UTF-8 payload と AST node の fuel、compile・link の払い手、版 4 → 5）" }
@@ -704,6 +704,7 @@ acceptance = ["FBCc-AT-01..05"]
 design_pr  = 672
 depends_on = ["fuel-bulk-charge-b"]
 order      = 56
+impl_pr    = 675
 
 # fuel-bulk-charge-b の目覚めの前提の見直し（spec の小節「目覚めの前提の見直し」）で切り出した後続。b の課金点の一覧（正の一覧）の外で
 # UTF-8 を走査・copy する操作（既知: Dict の key の String body の copy（detach_dict・index 代入・Dict literal の key、issue #647）、
