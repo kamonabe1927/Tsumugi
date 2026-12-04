@@ -28,7 +28,10 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 - `loop:paused` の PR（一時停止。手順書 §6.6）: 以下の片付け（レビュー・修正・審査・マージ）の対象から外し、§4 の同時の枠にも数えない。`main` の `slices.toml` で再開の条件のスライスがすべて `done` か確かめ、満たせば手順書 §6.6 の「再開」のとおり外す。条件のスライスが `blocked`、または 7 日たっても再開していなければ、`loop:paused` を外して `loop:stuck` を付けて閉じ、閉じるコメントに `スライス: <スライスID>` を書く（loop-guard §7 の回数に入る。一時停止のあいだは数えない）
 - `owner_writes_to_handle`: 手順書 §5 のとおり応える（`修正依頼:` は書いた役に直させる）
   - `issue #492`（回答箱。手順書 §6.5 の試行）: 回答ごとに対象を読み、開いている PR・issue が対象ならそこに書かれたときと同じに、マージ済み・閉じたもの・`blocked`・`needs-design` が対象なら kamonabe の新しい issue と同じに受け付ける（反映は手順書 §6.2 の 6 の設計、PR 本文に `Refs #492` と回答の URL）。1 つの書き込みの回答にすべて応えてから、書き込みごとに 1 件、回答箱に `🤖 Claude Code 回答箱: <回答の URL>` で返信する。途中で時間切れになったら返信しない
-- `gate` が `ng` の PR: loop-guard §4.3・手順書 §6.1 の 3 のとおり止める。`needs-design` issue に疑いを消す選択肢を「判断の候補」で書き、`state.py` を取り直して `gate_doubt_counts` のそのスライス（`D-N`）の値が `gate_doubt_limit` 以上なら `blocked` にする状態整理の PR を出す。未満なら、その回のうちに判断役にかける（`blocked` にしない。判断役が `blocked` と返したときだけ状態整理の PR）
+- `gate` が `ng` の PR: loop-guard §4.3・手順書 §6.1 の 3 のとおり止める。`needs-design` issue に疑いを消す選択肢を「判断の候補」で書き、`state.py` を取り直して `gate_doubt_next` のそのスライス（`D-N`）の値で進める。`block` なら `blocked` にする状態整理の PR（`blocked_at`・`sleep_round` を書く。loop-guard §4.5）、`premise_review` なら前提の見直しの形の候補（手順書 §6.1 の 3 の 2）を書いてその回のうちに判断役にかけ、`redesign` ならその回のうちに判断役にかける（判断役が `blocked` と返したときだけ状態整理の PR）
+- `gate_carryover` が true の PR（審査が取り残しを `引き継ぎ:` に挙げた。loop-guard §4.3）: マージしない。書いた役に、取り残しを spec の逸脱一覧に書き、後続のスライスを `lineage` 付きの `todo` で足す commit を加えさせ（手順書 §6.1 の 6）、再レビュー・再審査に回す
+- `blocked_sleep` で `wakeable` が true のスライス: 設計の枠の対象になる（手順書 §6.2 の 6 の「目覚め」）。`woken_slices` にあるスライスは、目覚めたあとの審査の疑い 1 件・完了できなかった回 1 回で `blocked` に戻す（`sleep_round` を 1 つ進める。loop-guard §4.5）
+- 環境の疑い（push・pull や CI の検査が繰り返しても失敗する、Jev などの API が成功しない、など）: 手順書 §6.9 のとおり、`#tsumugi-dev` に 1 回だけ kamonabe 宛てに知らせ、その作業は止めてほかを進める。規則や上限を緩めて回避しない
 - `pending_decisions`: 判断役（`model: "fable"`、loop-decide）を起動し、決まった内容を書いた役に反映させる
 - 閉じた `loop:stuck` の PR がある（`stuck_counts` が空でない）: スライスごとに数え直し、2 本以上のスライスを `blocked` にする状態整理の PR を出す。`stuck_counts` の値が 2 未満でも数え直しは省かない（出し直しの接尾辞の付いたブランチは `stuck_counts` で別の ID に分かれ、1 本ずつに見えるため。閉じるコメントの `スライス: <スライスID>` を主にし、`slices.toml` の ID と突き合わせる。`-<数字>` を機械的に除かない。手順書 §6.1 の 5）
 - CI のジョブが runner 起因で取り消された PR（`conclusion` が `cancelled`、runner が割り当てられず step が 0 件）: 手順書 §6.4 のとおり判定し、`gh api -X POST repos/kamonabe1927/Tsumugi/actions/runs/<run_id>/rerun-failed-jobs` で再実行する（同じ commit につき 2 回まで、`run_attempt` で数える）。`failure` や step が始まってからの取り消しが混じれば再実行せず「CI が赤」として扱う。`state.py` は判定しないので `gh api` で見る
@@ -53,7 +56,7 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 - ずれの修正（§6.2 の 3）の前に、直前にマージされた `loop:design` の PR の `head.ref` を見る（数え方は §6.3）。`docs/drift-*` か `docs/plan-*` なら、§6.2 の 3 の例外の `D-N` があるときだけずれの修正に進み、設計役には例外の `D-N` だけを渡す。例外が無ければ 3 を飛ばす。`すり抜け` かどうかは `loop:drift` の行の印だけで見て、PM が判定しない
 - 設計（§6.2 の 6）で `todo` から選ぶときは、§6.2 の 6 の組の順（`すり抜け` の印の fix → ロードマップ由来と §6.3 の表の「該当」→ それ以外の fix）で選ぶ
 
-手順書 §6.7 の差分をなくすフェーズのあいだは、§6.2 の 5・6 で `todo` から選ぶのはフェーズのスライス（`parent = "VM parity"` と `audit-vm-triple-*`）だけにする（§6.3 の組の順は、その中で使う）。既知の差分一覧（`tests/vm_parity.rs` の `KNOWN_DIFFS`）の項目を減らすスライスは、§10 の分割で切る（手順書 §6.7）。
+手順書 §6.7 の差分をなくすフェーズのあいだは、§6.2 の 5・6 で `todo` から選ぶのはフェーズのスライス（`parent = "VM parity"` と `audit-vm-triple-*`）だけにする（§6.3 の組の順は、その中で使う）。フェーズ・「優先」の issue・Phase の gate で絞った対象が `blocked` のスライスとその後ろだけになったら、その回は絞り込みを外す（手順書 §6.2 の「絞り込みを外すとき」）。既知の差分一覧（`tests/vm_parity.rs` の `KNOWN_DIFFS`）の項目を減らすスライスは、§10 の分割で切る（手順書 §6.7）。
 
 §6.2 の 1〜6 のどれにも当たらず `loop:design` PR が無いときは、終了する前に手順書 §10.1 の空振りの拾いを確かめる。開いている `loop:plan` issue の項目で、完了の状態に届いておらず、結びつく `todo` が無く、足りない部分（完了の状態に書かれたもののうち、結びつく `ready`・`todo`・開いている PR のどれも名前を挙げていないもの）があれば、PM がそれを §10 の分割で切る。読み取れなければ切らず、進行の報告に「空振り: P-<番号> の足りない部分を読み取れず」と書く。
 
