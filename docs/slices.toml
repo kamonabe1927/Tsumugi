@@ -1866,7 +1866,7 @@ order      = 50
 #   （取り消し済み）が、元の実装範囲のままでは戻る。共通する原因（要約の正しさが後に来る命令の並びに依る）を消す形として、途中の挿入で
 #   要約を上界のまま更新し（取り除いた子を引かない）、作り終えたときに 1 回だけ要約し直す形に設計し直した。受入基準を VDL-AT-01..05 に
 #   直し、ホストの chunk で上限を超えられないこと（VDL-AT-04）と、PR #582 の Q1=A で置くと決めた時間の確かめ（VDL-AT-05）を入れて
-#   ready に戻した。order は変えない。
+#   ready に戻した（PR #668。design_pr を #447 から #668 にした）。order は変えない。
 [[slice]]
 id         = "fix-vm-dict-literal-depth-settle"
 title      = "VM の Dict リテラルの構築で途中の深度の読み直しを無くし、tree と同じく作り終えたときに 1 回だけ要約する（semantic-decisions §21.3、issue #374）"
@@ -1875,10 +1875,10 @@ parent     = "REV-001"
 spec       = { doc = "docs/execution-control.md", section = "fix-vm-dict-literal-depth-settle 実装スライス（VM の Dict リテラルの構築で深度を読み直さない）" }
 acceptance = ["VDL-AT-01..05"]
 depends_on = ["fix-value-depth-settle-quadratic"]
-design_pr  = 447
+design_pr  = 668
 order      = 113
 sleep_round = 1
-woken_at   = "2026-12-04T11:28:47Z"
+woken_at   = "2026-12-04T11:29:52Z"
 
 # fix-dict-retrack-key-bytes: needs-design issue #584（実装役が止まった件。DRK-AT-02・03 の「既定の budget の CLI で 10 秒以内」が
 #   debug build で修正の有無によらず満たせない）の Q1=A を反映した設計 PR で、DRK-AT-02・03 の壁時計の確かめを、fuel だけを
