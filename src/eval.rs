@@ -1340,8 +1340,19 @@ impl Evaluator {
     /// `limit` は `AuditBudget.max_pending_bytes`、`envelope_overhead` はこの実行の envelope
     /// 固定部（`audit::queue_envelope_overhead_bytes(language_revision)`）。監査付き facade が
     /// budget install（[`Self::reset_budget`]、計器を外す）の後に呼ぶ。
-    pub(crate) fn set_audit_queue(&mut self, limit: u64, envelope_overhead: u64) {
-        self.audit_queue = Some(crate::audit::AuditQueueMeter::new(limit, envelope_overhead));
+    ///
+    /// `engine` は engine 全体の計器への登録（audit-queue-engine-limit。監査付き facade が渡す）。
+    pub(crate) fn set_audit_queue(
+        &mut self,
+        limit: u64,
+        envelope_overhead: u64,
+        engine: Option<std::sync::Arc<crate::audit::EngineAuditQueueRegistration>>,
+    ) {
+        self.audit_queue = Some(crate::audit::AuditQueueMeter::new(
+            limit,
+            envelope_overhead,
+            engine,
+        ));
         self.audit_queue_progress = false;
         self.yield_for_audit_queue = false;
     }
@@ -1366,6 +1377,8 @@ impl Evaluator {
     pub(crate) fn audit_queue_release(&mut self, event: &crate::audit::AuditEvent) {
         if let Some(meter) = self.audit_queue.as_mut() {
             meter.release(event);
+            // ack の後の値を engine 全体の計器へ公表する（audit-queue-engine-limit）。
+            meter.publish(&self.budget);
         }
     }
 
@@ -1374,6 +1387,7 @@ impl Evaluator {
     /// 評価器 buffer 由来の未 ack 分に、accumulator 内の確定済み `BudgetCharged` を足す。
     pub(crate) fn audit_queue_bytes(&self) -> Option<u64> {
         self.audit_queue
+            .as_ref()
             .map(|meter| meter.queued_bytes(&self.budget))
     }
 
@@ -1382,6 +1396,7 @@ impl Evaluator {
     /// この slice で 1 文以上実行済み（前進保証）かつ queue が上限以上のときだけ `true`。
     fn audit_queue_exceeded(&self) -> bool {
         self.audit_queue
+            .as_ref()
             .is_some_and(|meter| meter.exceeded(self.audit_queue_progress, &self.budget))
     }
 
@@ -1929,7 +1944,8 @@ impl Evaluator {
             // 判定する soft limit で、関数呼び出し・callback の本体（`can_yield = false` の再入と、
             // driver 上の Call frame の中）では判定しない（tree-expr-continuation-e1）。計器が無い
             // 経路（sink 無し・engine-poll・REPL）では常に false。
-            if can_yield && self.audit_queue_exceeded() && !self.in_driver_call() {
+            // 判定（engine 全体の計器への公表を含む）は判定点でだけ行う（audit-queue-engine-limit）。
+            if can_yield && !self.in_driver_call() && self.audit_queue_exceeded() {
                 self.yield_for_audit_queue = true;
                 return Ok(DriveOutcome::Yielded);
             }
@@ -6991,7 +7007,7 @@ mod tests {
         fn admit_and_release_use_encoder_length() {
             let overhead = queue_envelope_overhead_bytes("0.21");
             let mut eval = Evaluator::new();
-            eval.set_audit_queue(u64::MAX, overhead);
+            eval.set_audit_queue(u64::MAX, overhead, None);
             assert_eq!(eval.audit_queue_bytes(), Some(0));
             let event = started(0);
             let expected = overhead + queued_event_bytes(&event);
@@ -7010,7 +7026,7 @@ mod tests {
         fn exceeded_requires_progress_in_slice() {
             // 前進保証: 上限 0 でも、この slice で 1 文も進めていなければ yield しない。
             let mut eval = Evaluator::new();
-            eval.set_audit_queue(0, queue_envelope_overhead_bytes("0.21"));
+            eval.set_audit_queue(0, queue_envelope_overhead_bytes("0.21"), None);
             eval.push_host_call_events([started(0)]);
             assert!(!eval.audit_queue_exceeded(), "進捗なしでは判定しない");
             eval.audit_queue_progress = true;

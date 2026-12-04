@@ -1439,7 +1439,10 @@ pub(crate) fn queue_envelope_overhead_bytes(language_revision: &str) -> u64 {
 /// in-flight の event も ack まで queue に残る）。accumulator 内の確定済み `BudgetCharged` は
 /// [`crate::budget::BudgetLedger::audit_finalized_charge_bytes`] の合計を判定時に足す。
 /// tree（`Evaluator`）と VM（`Vm`）が同じ型・同じ関数で持つ（片方だけ直る差を作らない）。
-#[derive(Debug, Clone, Copy)]
+///
+/// engine 全体の計器への登録（audit-queue-engine-limit）を持つ実行では、判定点（[`Self::exceeded`]）と
+/// ack の後（[`Self::publish`]）に `queued_bytes` を登録へ公表し、判定に engine 全体の合計も使う。
+#[derive(Debug, Clone)]
 pub(crate) struct AuditQueueMeter {
     /// `AuditBudget.max_pending_bytes`（per-execution 上限）。
     limit: u64,
@@ -1447,15 +1450,22 @@ pub(crate) struct AuditQueueMeter {
     envelope_overhead: u64,
     /// backend の buffer 由来の未 ack event の推定 byte 合計。
     bytes: u64,
+    /// engine 全体の計器への登録（§10.2 の engine 全体の上限。監査付き facade だけが張る）。
+    engine: Option<Arc<EngineAuditQueueRegistration>>,
 }
 
 impl AuditQueueMeter {
-    /// 監査付き実行の計器を作る（`bytes` は 0）。
-    pub(crate) fn new(limit: u64, envelope_overhead: u64) -> Self {
+    /// 監査付き実行の計器を作る（`bytes` は 0）。`engine` は engine 全体の計器への登録。
+    pub(crate) fn new(
+        limit: u64,
+        envelope_overhead: u64,
+        engine: Option<Arc<EngineAuditQueueRegistration>>,
+    ) -> Self {
         Self {
             limit,
             envelope_overhead,
             bytes: 0,
+            engine,
         }
     }
 
@@ -1484,8 +1494,221 @@ impl AuditQueueMeter {
 
     /// トップレベル境界で queue 上限による yield が必要か（B-2）。`progress`（この区切りで 1 文・
     /// 1 反復以上進めたか、前進保証）が真で、queue が上限以上のときだけ真。
+    ///
+    /// engine 全体の計器への登録があれば、判定点の `queued_bytes` を公表し、engine 全体の合計が
+    /// 上限以上のときも真にする（audit-queue-engine-limit。前進の条件は同じ）。
     pub(crate) fn exceeded(&self, progress: bool, ledger: &crate::budget::BudgetLedger) -> bool {
-        progress && self.queued_bytes(ledger) >= self.limit
+        let queued = self.queued_bytes(ledger);
+        let engine_over = self.engine.as_ref().is_some_and(|registration| {
+            registration.publish(queued);
+            registration.queue.over_limit()
+        });
+        progress && (queued >= self.limit || engine_over)
+    }
+
+    /// 現在の `queued_bytes` を engine 全体の計器の登録へ公表する（ack による release の後に呼ぶ。
+    /// 登録が無ければ no-op。audit-queue-engine-limit）。
+    pub(crate) fn publish(&self, ledger: &crate::budget::BudgetLedger) {
+        if let Some(registration) = &self.engine {
+            registration.publish(self.queued_bytes(ledger));
+        }
+    }
+}
+
+/// engine 全体の audit drain queue の上限の既定値（§10.2、16 MiB）。
+pub(crate) const AUDIT_ENGINE_QUEUE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// engine 全体の計器の上の待ちが起き直す間隔（host call の待ちの `HOST_CALL_PARK_INTERVAL` と同じ
+/// 5 ms）。cancel の token と deadline の clock は計器の `Condvar` を起こさないので、知らせが来なくても
+/// この間隔で起き直して checkpoint を見る（audit-queue-engine-limit の Q2=A）。
+pub(crate) const AUDIT_ENGINE_QUEUE_WAIT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(5);
+
+/// engine 全体の計器の上の待ちの backstop（起き直しの回数の上限。audit-queue-engine-limit の Q4=A）。
+///
+/// timeout だけで起き直すとき 12,000 × 5 ms ≈ 60 秒。超えたら `AuditFailure::BackpressureDeadline`
+/// で fail-closed にする（sink `Pending` の待ちの `AUDIT_BACKPRESSURE_MAX_RESENDS` と同じ写像）。
+pub(crate) const AUDIT_ENGINE_QUEUE_MAX_WAKEUPS: u64 = 12_000;
+
+/// engine 全体の audit drain queue の計器（audit-queue-engine-limit、§10.2）。
+///
+/// 1 つの embedding の `Engine` が `Arc` で 1 つ持つ。監査付きの実行ごとの登録（その実行が最後に
+/// 公表した queue の byte 数）と、その合計を持つ。合計が減ったら `Condvar` で待ち手へ知らせる。
+/// 合計は `u128` で数え、`u64` の公表値をいくつ足しても overflow しない。
+#[derive(Debug)]
+pub(crate) struct EngineAuditQueue {
+    /// engine 全体の上限（既定 [`AUDIT_ENGINE_QUEUE_LIMIT`]）。
+    limit: u64,
+    /// 待ちの起き直しの回数の上限（既定 [`AUDIT_ENGINE_QUEUE_MAX_WAKEUPS`]）。
+    max_wakeups: u64,
+    state: std::sync::Mutex<EngineAuditQueueState>,
+    changed: std::sync::Condvar,
+}
+
+/// [`EngineAuditQueue`] の `Mutex` の中身。
+#[derive(Debug, Default)]
+struct EngineAuditQueueState {
+    /// 次の登録の id。
+    next_id: u64,
+    /// 登録ごとの最後の公表値。
+    published: std::collections::BTreeMap<u64, u64>,
+    /// 公表値の合計。
+    total: u128,
+}
+
+impl EngineAuditQueue {
+    /// 計器を作る（登録なし・合計 0）。
+    pub(crate) fn new(limit: u64, max_wakeups: u64) -> Self {
+        Self {
+            limit,
+            max_wakeups,
+            state: std::sync::Mutex::new(EngineAuditQueueState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// 状態を lock する（中で panic しないので poison は中身をそのまま使う）。
+    fn lock(&self) -> std::sync::MutexGuard<'_, EngineAuditQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn over_limit_locked(&self, state: &EngineAuditQueueState) -> bool {
+        state.total >= u128::from(self.limit)
+    }
+
+    /// 実行を 1 つ登録する（公表値 0）。返した guard の `Drop` で登録を外す。
+    pub(crate) fn register(self: &Arc<Self>) -> EngineAuditQueueGuard {
+        let mut state = self.lock();
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.published.insert(id, 0);
+        drop(state);
+        EngineAuditQueueGuard(Arc::new(EngineAuditQueueRegistration {
+            queue: Arc::clone(self),
+            id,
+        }))
+    }
+
+    /// 登録 `id` の公表値を `bytes` にする（登録が外れていれば no-op）。合計が減ったら知らせる。
+    fn publish(&self, id: u64, bytes: u64) {
+        let mut state = self.lock();
+        let Some(slot) = state.published.get_mut(&id) else {
+            return;
+        };
+        let old = std::mem::replace(slot, bytes);
+        state.total = state
+            .total
+            .saturating_sub(u128::from(old))
+            .saturating_add(u128::from(bytes));
+        drop(state);
+        if bytes < old {
+            self.changed.notify_all();
+        }
+    }
+
+    /// 登録 `id` を外し、公表値を合計から引いて待ち手へ知らせる。
+    fn unregister(&self, id: u64) {
+        let mut state = self.lock();
+        if let Some(old) = state.published.remove(&id) {
+            state.total = state.total.saturating_sub(u128::from(old));
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// engine 全体の合計が上限以上か。
+    pub(crate) fn over_limit(&self) -> bool {
+        let state = self.lock();
+        self.over_limit_locked(&state)
+    }
+
+    /// engine 全体の合計（確認用。`u64` に飽和させる）。
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u64 {
+        u64::try_from(self.lock().total).unwrap_or(u64::MAX)
+    }
+
+    /// 登録の数（確認用）。
+    #[cfg(test)]
+    pub(crate) fn registrations(&self) -> usize {
+        self.lock().published.len()
+    }
+
+    /// engine 全体の合計が上限未満になるまで待つ（audit-queue-engine-limit の Q2=A・Q4=A）。
+    ///
+    /// 合計が上限以上なら、[`AUDIT_ENGINE_QUEUE_WAIT_INTERVAL`] の timeout 付きで `Condvar` を待ち、
+    /// 起き直すたびに（timeout でも知らせでも）`stop`（cancel → deadline の checkpoint）を見る。
+    /// 立っていれば `BackpressureDeadline`。合計がまだ上限以上なら起き直しを 1 回と数え、
+    /// `max_wakeups` を超えたら `BackpressureDeadline`（backstop）。回数は待ちごとに 0 から数える。
+    pub(crate) fn wait_below_limit(
+        &self,
+        mut stop: impl FnMut() -> bool,
+    ) -> Result<(), AuditFailure> {
+        let mut wakeups: u64 = 0;
+        let mut state = self.lock();
+        while self.over_limit_locked(&state) {
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, AUDIT_ENGINE_QUEUE_WAIT_INTERVAL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(guard);
+            if stop() {
+                return Err(AuditFailure::BackpressureDeadline);
+            }
+            state = self.lock();
+            if self.over_limit_locked(&state) {
+                wakeups = wakeups.saturating_add(1);
+                if wakeups > self.max_wakeups {
+                    return Err(AuditFailure::BackpressureDeadline);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// engine 全体の計器への 1 実行の登録（audit-queue-engine-limit）。
+///
+/// [`AuditQueueMeter`] が `Arc` で持って公表に使う。登録を外すのは [`EngineAuditQueueGuard`] の
+/// `Drop` だけで、外れた後の公表は no-op になる（前の実行の byte を持ち越さない）。
+#[derive(Debug)]
+pub(crate) struct EngineAuditQueueRegistration {
+    queue: Arc<EngineAuditQueue>,
+    id: u64,
+}
+
+impl EngineAuditQueueRegistration {
+    /// この実行の queue の byte 数を公表する。
+    pub(crate) fn publish(&self, bytes: u64) {
+        self.queue.publish(self.id, bytes);
+    }
+
+    /// 登録先の engine 全体の計器。
+    pub(crate) fn queue(&self) -> &EngineAuditQueue {
+        &self.queue
+    }
+}
+
+/// 登録を `Drop` で外す guard（audit-queue-engine-limit の「登録の後始末」）。
+///
+/// 実行がどの形で終わっても（Terminal・`AuditFailed`・link の失敗・pre-cancel・panic を
+/// `InternalFailure` にする経路）、監査付きの実行の入口で作ったこの guard が落ちるときに登録を外し、
+/// 公表した値を合計から引いて待ち手へ知らせる。
+#[derive(Debug)]
+pub(crate) struct EngineAuditQueueGuard(Arc<EngineAuditQueueRegistration>);
+
+impl EngineAuditQueueGuard {
+    /// 計器（[`AuditQueueMeter`]）に渡す登録。
+    pub(crate) fn registration(&self) -> Arc<EngineAuditQueueRegistration> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for EngineAuditQueueGuard {
+    fn drop(&mut self) {
+        self.0.queue.unregister(self.0.id);
     }
 }
 
@@ -5677,5 +5900,72 @@ mod cbor_tests {
             envelope_fixed_len_upper_bound("0.20"),
             Ok(1 + 1 + 17 + 34 + 5 + 9 + 18)
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // audit-queue-engine-limit: engine 全体の計器（EQL-AT-01..03 の部品）
+    // -------------------------------------------------------------------------
+
+    /// 合計は登録ごとの最後の公表値の和で、外した登録の値は引かれ、外れた後の公表は無視される。
+    #[test]
+    fn engine_queue_total_is_sum_of_last_published() {
+        let queue = Arc::new(EngineAuditQueue::new(100, 3));
+        let a = queue.register();
+        let b = queue.register();
+        a.registration().publish(60);
+        b.registration().publish(30);
+        assert_eq!(queue.total(), 90);
+        assert!(!queue.over_limit());
+        a.registration().publish(70);
+        assert_eq!(queue.total(), 100);
+        assert!(queue.over_limit(), "合計 ≥ 上限");
+        let stale = a.registration();
+        drop(a);
+        assert_eq!(queue.total(), 30);
+        stale.publish(1_000);
+        assert_eq!(queue.total(), 30, "外れた登録の公表は no-op");
+        b.registration().publish(u64::MAX);
+        let c = queue.register();
+        c.registration().publish(u64::MAX);
+        assert_eq!(queue.total(), u64::MAX, "u128 で数え、確認用の値は飽和");
+        drop((b, c));
+        assert_eq!(queue.total(), 0);
+        assert_eq!(queue.registrations(), 0);
+    }
+
+    /// 待ち: 上限未満ならすぐ戻り、stop（cancel → deadline）が立てば、または起き直しの回数を超えれば
+    /// `BackpressureDeadline`。他の登録が外れれば待ちが解ける。
+    #[test]
+    fn engine_queue_wait_observes_stop_backstop_and_release() {
+        let queue = Arc::new(EngineAuditQueue::new(10, 3));
+        assert_eq!(queue.wait_below_limit(|| panic!("呼ばない")), Ok(()));
+        let other = queue.register();
+        other.registration().publish(10);
+        assert_eq!(
+            queue.wait_below_limit(|| true),
+            Err(AuditFailure::BackpressureDeadline)
+        );
+        let mut checks = 0;
+        assert_eq!(
+            queue.wait_below_limit(|| {
+                checks += 1;
+                false
+            }),
+            Err(AuditFailure::BackpressureDeadline)
+        );
+        assert_eq!(
+            checks, 4,
+            "起き直すたびに checkpoint を見て、3 回を超えたら止める"
+        );
+        // 知らせで解ける待ち（既定の回数の上限で、thread の速さに依らず解けるまで待つ）。
+        let queue = Arc::new(EngineAuditQueue::new(10, AUDIT_ENGINE_QUEUE_MAX_WAKEUPS));
+        let other = queue.register();
+        other.registration().publish(10);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| queue.wait_below_limit(|| false));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            other.registration().publish(9);
+            assert_eq!(waiter.join().expect("waiter"), Ok(()));
+        });
     }
 }

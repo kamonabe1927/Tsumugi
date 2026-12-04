@@ -329,6 +329,12 @@ pub struct EngineBuilder {
     /// shim [`Self::audit_redaction_policy_for_test`] だけが差し替える（公開 setter と
     /// `ConfigError` 接続は sink 必須化スライスへ延期）。
     redaction_policy: crate::audit::RedactionPolicy,
+    /// engine 全体の audit drain queue の上限（§10.2、既定 16 MiB。audit-queue-engine-limit）。
+    /// 公開 setter は無く、test 専用 shim [`Self::audit_engine_queue_limit_for_test`] だけが差し替える。
+    audit_engine_queue_limit: u64,
+    /// engine 全体の計器の上の待ちの起き直しの回数の上限（既定 12,000。test 専用 shim
+    /// [`Self::audit_engine_queue_max_wakeups_for_test`] だけが差し替える）。
+    audit_engine_queue_max_wakeups: u64,
 }
 
 impl Default for EngineBuilder {
@@ -349,6 +355,8 @@ impl EngineBuilder {
             host_registry: std::sync::Arc::new(crate::host_function::HostFunctionRegistry::empty()),
             audit_budget: crate::audit::AuditBudget::default(),
             redaction_policy: crate::audit::RedactionPolicy::default(),
+            audit_engine_queue_limit: crate::audit::AUDIT_ENGINE_QUEUE_LIMIT,
+            audit_engine_queue_max_wakeups: crate::audit::AUDIT_ENGINE_QUEUE_MAX_WAKEUPS,
         }
     }
 
@@ -433,6 +441,43 @@ impl EngineBuilder {
         self
     }
 
+    /// **test 専用 shim**: engine 全体の audit drain queue の上限（§10.2、既定 16 MiB）を差し替える
+    /// （audit-queue-engine-limit の Q3=A）。
+    ///
+    /// 同時に走る監査付きの実行の合計で yield・待ちになる境界テストのためだけに置く。外部 embedder
+    /// 向けの安定した公開契約ではない（`audit_budget_for_test` と同じ扱いで `#[doc(hidden)]`）。
+    /// 公開の `AuditBudget` は変えない。
+    ///
+    /// # Panics
+    ///
+    /// `limit` が 0 の場合。
+    #[doc(hidden)]
+    pub fn audit_engine_queue_limit_for_test(mut self, limit: u64) -> Self {
+        assert!(
+            limit > 0,
+            "audit_engine_queue_limit_for_test: 上限 0 は指定できません"
+        );
+        self.audit_engine_queue_limit = limit;
+        self
+    }
+
+    /// **test 専用 shim**: engine 全体の計器の上の待ちの backstop（起き直しの回数の上限、既定
+    /// 12,000）を差し替える（audit-queue-engine-limit の Q4=A）。`#[doc(hidden)]` の扱いは
+    /// [`Self::audit_engine_queue_limit_for_test`] と同じ。
+    ///
+    /// # Panics
+    ///
+    /// `max_wakeups` が 0 の場合。
+    #[doc(hidden)]
+    pub fn audit_engine_queue_max_wakeups_for_test(mut self, max_wakeups: u64) -> Self {
+        assert!(
+            max_wakeups > 0,
+            "audit_engine_queue_max_wakeups_for_test: 回数 0 は指定できません"
+        );
+        self.audit_engine_queue_max_wakeups = max_wakeups;
+        self
+    }
+
     /// build 済みの host function registry を engine へ登録する（Phase 2、E7、第11.1節）。
     ///
     /// registry は engine 単位の build-time 設定（link 時に name→ID を固定する）であり、実行ごとに
@@ -493,6 +538,10 @@ impl EngineBuilder {
             host_registry: self.host_registry,
             audit_budget: self.audit_budget,
             redaction_policy: self.redaction_policy,
+            audit_engine_queue: Arc::new(crate::audit::EngineAuditQueue::new(
+                self.audit_engine_queue_limit,
+                self.audit_engine_queue_max_wakeups,
+            )),
         }
     }
 }
@@ -516,6 +565,9 @@ pub struct Engine {
     /// 監査付き run 経路の host-call redaction policy（§9.1）。既定は `RedactionPolicy::default()`
     /// （[`EngineBuilder::audit_redaction_policy_for_test`] でだけ差し替わる、Phase 6 R-1）。
     redaction_policy: crate::audit::RedactionPolicy,
+    /// engine 全体の audit drain queue の計器（§10.2、audit-queue-engine-limit）。この Engine を
+    /// 共有する監査付きの実行が、実行ごとに登録して queue の byte 数を公表する。
+    audit_engine_queue: Arc<crate::audit::EngineAuditQueue>,
 }
 
 impl Engine {
@@ -2647,6 +2699,9 @@ impl Engine {
         // backpressure 突入ごとに公開 PollResult::Yielded(AuditBackpressure) を積む。本番では None。
         #[cfg(test)]
         let collect_poll_trace = poll_trace.is_some();
+        // engine 全体の audit drain queue の計器へ登録する（audit-queue-engine-limit）。guard はこの
+        // 関数の終わり（どの return でも）で落ち、登録を外して待ち手へ知らせる。
+        let engine_queue_guard = self.audit_engine_queue.register();
         let mut delivery = AuditDelivery {
             sink: Arc::clone(&sink),
             engine_id: self.id,
@@ -2655,6 +2710,7 @@ impl Engine {
             source_hash,
             language_revision: language_revision.clone(),
             timestamp,
+            engine_queue: engine_queue_guard.registration(),
             #[cfg(test)]
             poll_trace: collect_poll_trace.then(Vec::new),
             #[cfg(not(test))]
@@ -2806,6 +2862,7 @@ impl Engine {
         context.evaluator.set_audit_queue(
             self.audit_budget.max_pending_bytes,
             crate::audit::queue_envelope_overhead_bytes(&delivery.language_revision),
+            Some(Arc::clone(&delivery.engine_queue)),
         );
         // Phase 6 R-1: host-call payload 構築へ注入 redaction policy を渡す（§9.1 / R-AT-04）。
         // set_audit_queue と同じく install（据え直し）後に設定する。
@@ -2864,9 +2921,22 @@ impl Engine {
             match slice {
                 // queue 上限（B-2）の yield も、上の flush_events で queue を 0 へ戻してから
                 // 次の run_slice（Resumed{AuditBackpressure} を積む）で resume する。
-                SliceOutcome::YieldedSliceFuel
-                | SliceOutcome::YieldedExplicit
-                | SliceOutcome::YieldedAuditQueue => continue,
+                SliceOutcome::YieldedSliceFuel | SliceOutcome::YieldedExplicit => continue,
+                // queue 上限の yield では、自分の queue を 0 に戻した後、engine 全体の合計が上限未満に
+                // なるまで待つ（audit-queue-engine-limit の Q2=A）。待ちの cancel・deadline・backstop は
+                // yield の配送の途中の失敗と同じく、畳んで `withheld: Cancelled` の `Failed` にする。
+                SliceOutcome::YieldedAuditQueue => {
+                    if let Err(failure) = wait_for_engine_audit_queue(context, delivery) {
+                        context.evaluator.abort_session();
+                        context.evaluator.clear_capabilities();
+                        context.evaluator.clear_host_registry();
+                        return AuditDrive::Failed {
+                            withheld: crate::audit::TerminalOutcome::Cancelled,
+                            failure,
+                        };
+                    }
+                    continue;
+                }
                 // host call の Pending だけは ticket の完了を待って結果を注入する（continue すると
                 // 次の run_slice が同じ文を評価し直し、start() が重複する。issue #360）。待ちに入る
                 // 前に、この slice 境界までの event（Yielded(HostCallPending) まで）は上の
@@ -2932,6 +3002,7 @@ impl Engine {
         state.vm.set_audit_queue(
             self.audit_budget.max_pending_bytes,
             crate::audit::queue_envelope_overhead_bytes(&delivery.language_revision),
+            Some(Arc::clone(&delivery.engine_queue)),
         );
         // Phase 6 R-1: host-call payload 構築へ注入 redaction policy を渡す（§9.1）。
         state.vm.set_redaction_policy(self.redaction_policy.clone());
@@ -2941,7 +3012,16 @@ impl Engine {
         state
             .vm
             .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
-        let mut on_yield = |context: &mut ExecutionContext| delivery.flush_events(context, journal);
+        // queue 上限の yield では、配送で自分の queue を 0 に戻した後、engine 全体の合計が上限未満に
+        // なるまで待つ（tree の `YieldedAuditQueue` と同じ。audit-queue-engine-limit の Q2=A）。
+        let mut on_yield = |context: &mut ExecutionContext,
+                            reason: crate::audit::AuditYieldReason| {
+            delivery.flush_events(context, journal)?;
+            if reason == crate::audit::AuditYieldReason::AuditBackpressure {
+                wait_for_engine_audit_queue(context, delivery)?;
+            }
+            Ok(())
+        };
         let result =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield);
         if let Some(state) = context.vm.as_deref_mut() {
@@ -3022,7 +3102,7 @@ impl Engine {
         // 監査を通さない経路は queue の計器と slice fuel を持たないので yield しない（強制 yield フックの
         // yield は配送せずに続きを回す）。
         state.vm.set_slice_fuel(None);
-        let mut on_yield = |_: &mut ExecutionContext| Ok(());
+        let mut on_yield = |_: &mut ExecutionContext, _: crate::audit::AuditYieldReason| Ok(());
         let outcome =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield)
                 .unwrap_or_else(|_| internal_failure("監査の無い VM の実行が中断しました"));
@@ -3073,7 +3153,10 @@ impl Engine {
         program: &Program,
         root_source_bytes: u64,
         graph: &crate::module::GraphModules,
-        on_yield: &mut dyn FnMut(&mut ExecutionContext) -> Result<(), crate::audit::AuditFailure>,
+        on_yield: &mut dyn FnMut(
+            &mut ExecutionContext,
+            crate::audit::AuditYieldReason,
+        ) -> Result<(), crate::audit::AuditFailure>,
     ) -> Result<ExecutionOutcome, crate::audit::AuditFailure> {
         use crate::error::ErrorKind;
         use crate::vm::VmRunStep;
@@ -3128,7 +3211,7 @@ impl Engine {
                         crate::audit::AuditYieldReason::AuditBackpressure
                             | crate::audit::AuditYieldReason::SliceFuelExhausted
                     ));
-                    let delivered = on_yield(context);
+                    let delivered = on_yield(context, reason);
                     let Some(state) = context.vm.as_deref_mut() else {
                         return Ok(internal_failure("VM の状態を持たない実行コンテキストです"));
                     };
@@ -3658,6 +3741,22 @@ enum AuditDrive {
     },
 }
 
+/// engine 全体の audit drain queue の合計が上限未満になるまで待つ（audit-queue-engine-limit、§10.2）。
+///
+/// queue 上限の yield を配送して自分の queue を 0 に戻した後に呼ぶ。合計が上限未満ならすぐ戻る。
+/// 待つ間は起き直すたびに sink `Pending` の待ちと同じ cancel → deadline の checkpoint
+/// （`audit_backpressure_stop_requested`）を見て、立てば `BackpressureDeadline`。起き直しの回数の
+/// backstop を超えても `BackpressureDeadline`（Q4=A）。
+fn wait_for_engine_audit_queue(
+    context: &ExecutionContext,
+    delivery: &AuditDelivery,
+) -> Result<(), crate::audit::AuditFailure> {
+    delivery
+        .engine_queue
+        .queue()
+        .wait_below_limit(|| context.audit_backpressure_stop_requested())
+}
+
 /// backpressure 中の resend 安全上限（Phase 6 B-1、§10.2 の deadline backstop）。
 ///
 /// 通常は execution deadline（`checkpoint_deadline`）が永続 Pending を終わらせるが、clock 未注入
@@ -3680,6 +3779,9 @@ struct AuditDelivery {
     source_hash: [u8; 32],
     language_revision: String,
     timestamp: crate::audit::HostTimestamp,
+    /// この実行の engine 全体の計器への登録（audit-queue-engine-limit）。登録を外すのは
+    /// `run_audited_inner` が持つ guard の `Drop` だけ。
+    engine_queue: Arc<crate::audit::EngineAuditQueueRegistration>,
     /// facade poll driver が観測した公開 `PollResult` の trace（Phase 6 B-1）。
     ///
     /// sink が `Pending` を返して execution が実際に `Yielded(AuditBackpressure)` へ遷移するたびに
@@ -7082,6 +7184,164 @@ mod tests {
             .build()
             .expect("registry を設定した TreeWalk は build できる");
     }
+
+    // -------------------------------------------------------------------------
+    // audit-queue-engine-limit（EQL-AT-02 の登録の外れ・EQL-AT-03）
+    // -------------------------------------------------------------------------
+
+    /// engine 全体の上限を下げた engine（backend・sink・backstop の回数を指定）。
+    fn eql_engine(
+        backend: Backend,
+        sink: Arc<dyn crate::audit::AuditSink>,
+        limit: u64,
+        max_wakeups: u64,
+    ) -> Engine {
+        Engine::builder()
+            .config(EngineConfig {
+                backend,
+                ..EngineConfig::default()
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink)
+            .audit_engine_queue_limit_for_test(limit)
+            .audit_engine_queue_max_wakeups_for_test(max_wakeups)
+            .build()
+            .expect("engine")
+    }
+
+    /// 合計と登録の数が 0 に戻っていることを確かめる。
+    fn assert_engine_queue_released(engine: &Engine, what: &str) {
+        assert_eq!(engine.audit_engine_queue.total(), 0, "{what}: 合計");
+        assert_eq!(engine.audit_engine_queue.registrations(), 0, "{what}: 登録");
+    }
+
+    /// stdout への書き込みで panic する Output（host の panic を `InternalFailure` にする経路）。
+    struct PanickingOutput;
+    impl crate::capability::Output for PanickingOutput {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::MIN
+        }
+        fn write_all(&self, _bytes: &[u8]) -> Result<(), crate::capability::AdapterError> {
+            panic!("injected host panic (test only)");
+        }
+        fn flush(&self) -> Result<(), crate::capability::AdapterError> {
+            Ok(())
+        }
+    }
+
+    /// EQL-AT-03: 実行が `Completed`・`RuntimeError`・sink の `Failed` による `AuditFailed`・host の
+    /// panic による `InternalFailure`・pre-cancel のどれで終わっても、engine 全体の合計と登録が 0 に戻る。
+    #[test]
+    fn eql_at_03_registration_is_released_on_every_end() {
+        // 1 byte の上限: 判定点の公表値が 0 でない間は合計が上限以上になる（登録の漏れが残れば後の
+        // 実行が待ちに入る）。
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let sink: Arc<dyn crate::audit::AuditSink> =
+                Arc::new(crate::audit::SyncAuditSink::new());
+            let engine = eql_engine(backend, sink, 1, 2);
+            let source = "let a = 1\nlet b = a + 1\nlet c = b * 2\n";
+            let linked = compile_link(&engine, "m", source);
+            let mut ctx = ExecutionContext::new(&engine);
+            let completed = engine.run_audited(&linked, &mut ctx, standard_request());
+            assert!(
+                matches!(
+                    completed.outcome(),
+                    Some(ExecutionOutcome::Completed { .. })
+                ),
+                "{backend:?}: {completed:?}"
+            );
+            assert_engine_queue_released(&engine, "Completed");
+
+            let linked = compile_link(&engine, "m", "let a = 1\nlet b = 1 / 0\n");
+            let mut ctx = ExecutionContext::new(&engine);
+            let failed = engine.run_audited(&linked, &mut ctx, standard_request());
+            assert!(
+                matches!(
+                    failed.outcome(),
+                    Some(ExecutionOutcome::RuntimeError { .. })
+                ),
+                "{backend:?}: {failed:?}"
+            );
+            assert_engine_queue_released(&engine, "RuntimeError");
+
+            let mut ctx = ExecutionContext::new(&engine);
+            let linked = compile_link(&engine, "m", source);
+            let cancelled = engine.run_audited(&linked, &mut ctx, standard_request_cancelled());
+            assert!(
+                matches!(
+                    cancelled.outcome(),
+                    Some(ExecutionOutcome::Cancelled { .. })
+                ),
+                "{backend:?}: {cancelled:?}"
+            );
+            assert_engine_queue_released(&engine, "pre-cancel");
+
+            let sink: Arc<dyn crate::audit::AuditSink> =
+                Arc::new(crate::audit::ScriptedAuditSink::new([
+                    crate::audit::ScriptedResponse::AckCorrect,
+                    crate::audit::ScriptedResponse::Fail,
+                ]));
+            let engine = eql_engine(backend, sink, 1, 2);
+            let linked = compile_link(&engine, "m", source);
+            let mut ctx = ExecutionContext::new(&engine);
+            let audit_failed = engine.run_audited(&linked, &mut ctx, standard_request());
+            assert!(
+                matches!(audit_failed, AuditedOutcome::AuditFailed { .. }),
+                "{backend:?}: {audit_failed:?}"
+            );
+            assert_engine_queue_released(&engine, "AuditFailed");
+        }
+
+        // host の panic（tree の stdout）。
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::new(crate::audit::SyncAuditSink::new());
+        let engine = eql_engine(Backend::TreeWalk, sink, 1, 2);
+        let set = crate::capability::CapabilitySet::builder()
+            .stdout(Arc::new(PanickingOutput))
+            .unwrap()
+            .build();
+        let linked = compile_link(&engine, "m", "let a = 1\nprint(\"x\")\n");
+        let mut ctx = ExecutionContext::new(&engine);
+        let panicked = with_silent_panic_hook(|| {
+            engine.run_audited(&linked, &mut ctx, standard_request().with_capabilities(set))
+        });
+        assert!(
+            matches!(
+                panicked.outcome(),
+                Some(ExecutionOutcome::InternalFailure { .. })
+            ),
+            "{panicked:?}"
+        );
+        assert_engine_queue_released(&engine, "InternalFailure");
+    }
+
+    /// EQL-AT-02（登録の外れ）: 他の登録の公表値が上限以上のまま、cancel も deadline も無い実行は
+    /// 起き直しの回数の backstop で `AuditFailed(BackpressureDeadline)` になり、その実行の登録が外れて
+    /// 合計が他の登録の公表値だけになる（Q4=A）。
+    #[test]
+    fn eql_at_02_backstop_releases_own_registration() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let sink: Arc<dyn crate::audit::AuditSink> =
+                Arc::new(crate::audit::SyncAuditSink::new());
+            let engine = eql_engine(backend, sink, 1000, 3);
+            let other = engine.audit_engine_queue.register();
+            other.registration().publish(5000);
+            let linked = compile_link(&engine, "m", "let a = 1\nlet b = 2\n");
+            let mut ctx = ExecutionContext::new(&engine);
+            let audited = engine.run_audited(&linked, &mut ctx, standard_request());
+            match &audited {
+                AuditedOutcome::AuditFailed { failure, .. } => assert_eq!(
+                    *failure,
+                    crate::audit::AuditFailure::BackpressureDeadline,
+                    "{backend:?}"
+                ),
+                other => panic!("{backend:?}: AuditFailed を期待: {other:?}"),
+            }
+            assert_eq!(engine.audit_engine_queue.total(), 5000, "{backend:?}");
+            assert_eq!(engine.audit_engine_queue.registrations(), 1, "{backend:?}");
+            drop(other);
+            assert_engine_queue_released(&engine, "他の登録の後始末");
+        }
+    }
 }
 
 // ===========================================================================
@@ -9646,8 +9906,8 @@ let y = 2
         let mut tree = crate::eval::Evaluator::new();
         let mut vm = crate::vm::Vm::new_repl();
         assert_eq!(vm.audit_queue_bytes(), None, "計器の無い VM");
-        tree.set_audit_queue(u64::MAX, overhead);
-        vm.set_audit_queue(u64::MAX, overhead);
+        tree.set_audit_queue(u64::MAX, overhead, None);
+        vm.set_audit_queue(u64::MAX, overhead, None);
         // 同じ yield/resume の手順（共有の AuditYieldPairs）で buffer へ積む。
         tree.record_backpressure_yield().expect("yield");
         vm.record_backpressure_yield().expect("yield");

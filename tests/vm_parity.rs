@@ -5677,3 +5677,238 @@ fn asr_at_04_build_without_sink_is_rejected_identically_on_both_backends() {
     );
     assert_eq!(tree, Some(tsumugi::ConfigError::AuditSinkRequired));
 }
+
+// audit-queue-engine-limit（EQL-AT-05）: engine 全体の audit drain queue の上限の筋書き（B の gate を先に
+// 閉じた状態で A を始める。spec の条件 (i)〜(iv)）を tree と VM に流し、A の `Yielded`/`Resumed
+// (AuditBackpressure)` の位置と数を含む envelope 列と outcome が一致することを `Axis::Audit` で gate する。
+
+/// engine 全体の上限（`audit_engine_queue_limit_for_test` でだけ届く）。B の host-call triple 20 組より
+/// 小さく、A の 1 実行ぶんの queue と B の再開後の queue の和より大きい。
+const EQL_ENGINE_LIMIT: u64 = 2 * 1024;
+
+/// 実行 B: 関数本体の中の host call 20 回（判定点が無い）の後、トップレベルの判定点で B 自身の公表値が
+/// 上限以上になって yield し、その配送で gate を待つ。gate を開けた後の B に判定点は残らない（条件 (ii)）。
+const EQL_B_SOURCE: &str = "fn work()\n    let i = 0\n    while i < 20\n        append_file(\"@data/b.txt\", \"x\")\n        i = i + 1\n    end\nend\nwork()\nlet done = 1\n";
+
+/// 実行 A: host call の無い 3 文（最初の判定点は 2 文目の前）。
+const EQL_A_SOURCE: &str = "let a = 1\nlet b = a + 1\nlet c = b * 2\n";
+
+#[derive(Default)]
+struct EqlGateState {
+    open: bool,
+    b_waiting: bool,
+    a_yielded: bool,
+    envelopes: Vec<tsumugi::AuditEnvelope>,
+}
+
+/// B の Started 以外の batch を gate が開くまで submit の中で止める sink（条件 (i)）。
+struct EqlGatedSink {
+    gated: tsumugi::ExecutionId,
+    state: Mutex<EqlGateState>,
+    changed: std::sync::Condvar,
+}
+
+impl EqlGatedSink {
+    fn wait_until(&self, mut cond: impl FnMut(&EqlGateState) -> bool) {
+        let mut state = self.state.lock().expect("gate");
+        while !cond(&state) {
+            state = self.changed.wait(state).expect("gate");
+        }
+    }
+}
+
+impl tsumugi::AuditSink for EqlGatedSink {
+    fn submit(
+        &self,
+        batch: Arc<[tsumugi::AuditEnvelope]>,
+        _waker: tsumugi::AuditWaker,
+    ) -> tsumugi::AuditSubmit {
+        use tsumugi::{AuditEvent, AuditYieldReason};
+        let last = batch.last().expect("空でない batch");
+        let ack = tsumugi::AuditAck {
+            execution_id: last.execution_id,
+            through_sequence: last.sequence,
+        };
+        let mut state = self.state.lock().expect("gate");
+        state.envelopes.extend(batch.iter().cloned());
+        if last.execution_id == self.gated {
+            if !matches!(last.event, AuditEvent::ExecutionStarted { .. }) {
+                state.b_waiting = true;
+                self.changed.notify_all();
+                while !state.open {
+                    state = self.changed.wait(state).expect("gate");
+                }
+            }
+        } else if matches!(
+            last.event,
+            AuditEvent::Yielded {
+                reason: AuditYieldReason::AuditBackpressure,
+                ..
+            }
+        ) {
+            state.a_yielded = true;
+            self.changed.notify_all();
+        }
+        tsumugi::AuditSubmit::Ack(ack)
+    }
+}
+
+/// 筋書きを 1 つの backend で流し、A の観測を返す（A の clock は呼び出し側が tree と VM で共有する）。
+fn run_eql_scenario(backend: tsumugi::Backend, a_clock: &Arc<tsumugi::FakeClock>) -> AuditRun {
+    use tsumugi::{
+        AuditSink, CompileOptions, EmbeddingContext, EmbeddingEngine, EmbeddingRequest,
+        EngineConfig, ExecutionId, FilesystemCapability, FilesystemRoot, FsOperation,
+        LanguageRevision, LinkRequest, MountName, OsDirectoryHandle, Source, SourceId,
+        SymlinkPolicy,
+    };
+    let sink = Arc::new(EqlGatedSink {
+        gated: ExecutionId::new(policy(0xB)),
+        state: Mutex::new(EqlGateState::default()),
+        changed: std::sync::Condvar::new(),
+    });
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+        .audit_engine_queue_limit_for_test(EQL_ENGINE_LIMIT)
+        .build()
+        .expect("engine");
+    static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_index = RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = FreshDir({
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "tsg-vm-parity-eql-{}-{backend:?}-{run_index}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("temp dir");
+        path
+    });
+    let capabilities = || {
+        let pid = policy(11);
+        let handle = OsDirectoryHandle::new(dir.0.clone(), pid, SymlinkPolicy::DenyAll);
+        let root = FilesystemRoot::new(
+            MountName::new("data").expect("mount"),
+            pid,
+            [FsOperation::Read, FsOperation::Write, FsOperation::Create]
+                .into_iter()
+                .collect(),
+            SymlinkPolicy::DenyAll,
+            Arc::new(handle),
+        )
+        .expect("root");
+        CapabilitySet::builder()
+            .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
+            .expect("fs grant")
+            .build()
+    };
+    let run = |source: &'static str, id: u128, clock: Arc<dyn tsumugi::MonotonicClock>| {
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("main").expect("id"), source),
+                &CompileOptions {
+                    retain_source: true,
+                },
+            )
+            .expect("compile");
+        let linked = engine
+            .link(
+                &script,
+                LinkRequest::new(
+                    ExecutionId::new(policy(1)),
+                    capabilities(),
+                    tree_budget(clock.as_ref()),
+                ),
+            )
+            .expect("link");
+        let request = EmbeddingRequest::new(tree_budget(clock.as_ref()), Arc::clone(&clock))
+            .expect("request")
+            .with_capabilities(capabilities())
+            .with_execution_id(ExecutionId::new(policy(id)));
+        let mut context = EmbeddingContext::new(&engine);
+        engine.run_audited(&linked, &mut context, request)
+    };
+    let a_outcome = std::thread::scope(|scope| {
+        let b = scope.spawn(|| {
+            run(
+                EQL_B_SOURCE,
+                0xB,
+                Arc::new(tsumugi::FakeClock::new()) as Arc<dyn tsumugi::MonotonicClock>,
+            )
+        });
+        // 条件 (iii): B が gate で止まった後に A を始める。
+        sink.wait_until(|state| state.b_waiting);
+        let a = scope.spawn(|| {
+            run(
+                EQL_A_SOURCE,
+                0xA,
+                Arc::clone(a_clock) as Arc<dyn tsumugi::MonotonicClock>,
+            )
+        });
+        // 条件 (iv): A の Yielded(AuditBackpressure) が届いた後に gate を開ける。
+        sink.wait_until(|state| state.a_yielded);
+        sink.state.lock().expect("gate").open = true;
+        sink.changed.notify_all();
+        let b = b.join().expect("B");
+        assert!(
+            matches!(
+                b.outcome(),
+                Some(tsumugi::EmbeddingOutcome::Completed { .. })
+            ),
+            "{backend:?}: B は完了する: {b:?}"
+        );
+        a.join().expect("A")
+    });
+    let a_id = ExecutionId::new(policy(0xA));
+    let raw: Vec<tsumugi::AuditEnvelope> = sink
+        .state
+        .lock()
+        .expect("gate")
+        .envelopes
+        .iter()
+        .filter(|e| e.execution_id == a_id)
+        .cloned()
+        .collect();
+    AuditRun {
+        envelopes: comparable_audit(&raw),
+        outcome: comparable_audited(&a_outcome),
+        raw,
+    }
+}
+
+/// EQL-AT-05: engine 全体の上限の筋書きで、A の envelope 列（`Yielded`/`Resumed(AuditBackpressure)` の
+/// 位置と数を含む）と outcome が tree と VM で一致する（`KNOWN_DIFFS` に `Axis::Audit` の項目を足さない）。
+#[test]
+fn eql_at_05_engine_queue_limit_scenario_matches() {
+    use tsumugi::{AuditEvent, AuditYieldReason};
+    assert!(KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit));
+    let clock = Arc::new(tsumugi::FakeClock::new());
+    let tree = run_eql_scenario(tsumugi::Backend::TreeWalk, &clock);
+    let vm = run_eql_scenario(tsumugi::Backend::VmExperimental, &clock);
+    for run in [&tree, &vm] {
+        let yields = run
+            .raw
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    AuditEvent::Yielded {
+                        reason: AuditYieldReason::AuditBackpressure,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(yields, 1, "A は engine 全体の上限で 1 回 yield する");
+        assert!(run.outcome.contains("Completed"), "{}", run.outcome);
+    }
+    let diffs = compare_audit("audit/eql_at_05", &tree, &vm);
+    let problems = gate(&diffs, KNOWN_DIFFS, "audit/eql_at_05");
+    assert!(problems.is_empty(), "EQL-AT-05 の差: {problems:#?}");
+}

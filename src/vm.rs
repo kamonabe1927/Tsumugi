@@ -885,8 +885,19 @@ impl Vm {
 
     /// 監査付き実行の audit drain queue 上限を設定する（audit-vm-triple-c。tree の
     /// `Evaluator::set_audit_queue` と同じ意味）。据え直し（[`Self::begin_execution`]）の後に呼ぶ。
-    pub(crate) fn set_audit_queue(&mut self, limit: u64, envelope_overhead: u64) {
-        self.audit_queue = Some(crate::audit::AuditQueueMeter::new(limit, envelope_overhead));
+    ///
+    /// `engine` は engine 全体の計器への登録（audit-queue-engine-limit。監査付き facade が渡す）。
+    pub(crate) fn set_audit_queue(
+        &mut self,
+        limit: u64,
+        envelope_overhead: u64,
+        engine: Option<std::sync::Arc<crate::audit::EngineAuditQueueRegistration>>,
+    ) {
+        self.audit_queue = Some(crate::audit::AuditQueueMeter::new(
+            limit,
+            envelope_overhead,
+            engine,
+        ));
         self.audit_queue_progress = false;
         self.yield_for_audit_queue = false;
     }
@@ -909,12 +920,15 @@ impl Vm {
     pub(crate) fn audit_queue_release(&mut self, event: &crate::audit::AuditEvent) {
         if let Some(meter) = self.audit_queue.as_mut() {
             meter.release(event);
+            // ack の後の値を engine 全体の計器へ公表する（audit-queue-engine-limit）。
+            meter.publish(&self.budget);
         }
     }
 
     /// 現在の queue の推定 byte 数（計器が無ければ `None`）。VM の ledger の確定済み分を足す。
     pub(crate) fn audit_queue_bytes(&self) -> Option<u64> {
         self.audit_queue
+            .as_ref()
             .map(|meter| meter.queued_bytes(&self.budget))
     }
 
@@ -922,6 +936,7 @@ impl Vm {
     /// と同じ関数で判定する）。
     fn audit_queue_exceeded(&self) -> bool {
         self.audit_queue
+            .as_ref()
             .is_some_and(|meter| meter.exceeded(self.audit_queue_progress, &self.budget))
     }
 
