@@ -41,13 +41,16 @@ pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 
 /// fuel 課金表（§4.1）の版。F-2c で §4.1 の主要 charge point へ移行して 2 にし、fuel-bulk-charge-a で
 /// collection element の走査・copy・生成の課金を足して 3 にし、fuel-bulk-charge-b で UTF-8 payload の
-/// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にした。
+/// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にし、fuel-bulk-charge-c で
+/// source（root・import）の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の課金を足して 5 にした。
 pub const FUEL_ACCOUNTING_REVISION: u32 = 5;
 
 /// 既定の `total_fuel`（§3.1）。版 `2` の課金で代表 script 集合を測って決めた（F-2c。最大は F1-AT-04 の
 /// 2 文ループ 1,000,000 反復の 18,000,029 で、それが通る最小の切りの良い値）。版 `3` で測り直しても
 /// 代表 script 集合は同じ値で通るので変えない（fuel-bulk-charge-a。ループは `while` で要素の課金が無い）。
 /// 版 `4` でも同じ値で通るので変えない（fuel-bulk-charge-b。最大の 2 文ループは文字列を作らない）。
+/// 版 `5` の課金で代表 script 集合を測り直しても 20,000,000 のまま通るので変えない（fuel-bulk-charge-c。
+/// source と AST node の課金は script の大きさに比例する 1 回きりで、反復では増えない。spec §3.1）。
 pub const DEFAULT_TOTAL_FUEL: u64 = 20_000_000;
 
 const MIB: u64 = 1_048_576;
