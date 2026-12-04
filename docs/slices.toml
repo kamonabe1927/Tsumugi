@@ -1270,14 +1270,25 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 order      = 80
 
+# 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
+#   止まった原因（blocked_reason「E10 統合後」。複数 execution 共有の queue 会計と wake 経路が scheduler と不可分）は main 69d4d0f にも残る
+#   （E10 は未実装でスライスも無く、scheduler の Engine は sink を持たない）。前提を見直し、§10.2 の queue がある facade（embedding の Engine。
+#   Send + Sync で run_audited は &self）の中の合計と待ち方だけを入れ、scheduler の wake は E10 に残す形に設計し直した（判断の候補 Q1〜Q3、
+#   設計 PR で判断役が選ぶ。Q1 が B なら寝かせ直す）。depends_on に VM の queue を入れた audit-vm-triple-c を足した（done）。受入基準 EQL-AT-01..05。
+#   見積もり src/ 約 170〜320 行、触る仕組みは audit drain queue の会計 1 つ（tree と VM に同じ変更）。order は loop-runbook §8 の
+#   「それ以外」の既定（すべてのスライスより後）で 140。
 [[slice]]
-id             = "audit-queue-engine-limit"
-title          = "audit drain queue の engine 全体上限（16 MiB、§10.2）"
-status         = "blocked"
-parent         = "Phase 6 残"
-spec_slice     = "determinism Slice 5"
-depends_on     = ["B-2"]
-blocked_reason = "E10 統合後（roadmap.md「Phase 6 残」の記載どおり）"
+id          = "audit-queue-engine-limit"
+title       = "audit drain queue の engine 全体上限（16 MiB、§10.2）を facade の監査付き経路に入れる（scheduler の経路は E10）"
+status      = "ready"
+parent      = "Phase 6 残"
+spec_slice  = "determinism Slice 5"
+spec        = { doc = "docs/determinism-and-audit.md", section = "audit-queue-engine-limit 実装スライス（engine 全体の audit drain queue の上限 16 MiB を facade の監査付き経路に入れる）" }
+acceptance  = ["EQL-AT-01..05"]
+depends_on  = ["B-2", "audit-vm-triple-c"]
+order       = 140
+sleep_round = 1
+woken_at    = "2026-12-04T13:32:10Z"
 
 # issue #327（kamonabe）から作った 3 本（PR #339）。判断役の Q1=A・Q2=A・Q3=A（issue #327）を capability-model §10 に書いた。
 # order は loop-runbook §8 の既定（「優先」でも不具合の報告でもないので、すべてのスライスより後）。parent は #291 の 2 本と同じ AUD-020。
