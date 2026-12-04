@@ -1,6 +1,6 @@
 # Tsumugi — 検証・リリース・運用設計
 
-最終更新: 2026-12-03
+最終更新: 2026-12-04
 設計ステータス: **実装仕様確定・部分実装**
 
 本文書の §1〜§19 は **到達目標の確定仕様**であり、現在の実装状態ではない。現在の実装が目標からどう逸脱しているか・どこが未実装かは、
@@ -39,6 +39,10 @@ D-99・D-100 で capability-model に合わせた）。
 | `README.md`・`README.ja.md` に Git tag からの `cargo install`・`$HOME/.cargo/bin` を PATH に足す手順・uninstall の案内が無い | §7.1・§16 Slice 1 | Slice 1 |
 | `tsumugi --version` の stdout が目標の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)` でなく、`tsumugi <package-version>` だけである（`src/main.rs` の `CliOutcome::Version` の分岐が `CARGO_PKG_VERSION` だけを出す） | §7.1 | — |
 | `FilesystemModuleResolver` の resolve の契約を確かめる unit test（`src/capability.rs` の C6-b の節）は、空 root・重複 mount の 2 件を除き `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する） | §4.1.1 | capability-model C6-b |
+| secure OS adapter の unit test（`src/capability.rs` の `mod os_adapter`。C5-b）のうち symlink を作るもの（`std::os::unix::fs::symlink` を使う `rename_src_symlink_is_rejected`・`deny_all_rejects_final_symlink_open`・`dangling_final_symlink_upsert_denied_for_all_policies`・`intermediate_symlink_*` の 3 件・`metadata_follow_final_false_sees_symlink_kind`・`remove_final_symlink_does_not_touch_target`。CAP-AT-11・DSW-AT-01、TM-AT-03 の分）は `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Windows を範囲外とすることは capability-model の fix-dangling-final-symlink-write の判断 Q1=A〔PR #472〕。Phase 7 で解除する） | §4.1.1 | capability-model C5-b・fix-dangling-final-symlink-write |
+| filesystem builtin を `CapabilitySet` の grant 経路で実行する VM の unit test（`src/vm.rs` の `mod fs_capability`。CAP-AT-12/13/14）は module ごと `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する）。module の上のコメントは理由を「secure OS adapter は Unix 限定」とするが、`os_secure` は `cfg(any(unix, windows))`（capability-model の fix-dangling-final-symlink-write の判断 Q1=A の記録）で、この理由は今の実装と合わない。module の中で Unix に依存するのは `std::os::unix::fs::symlink` を使う `remove_tree_on_symlink_removes_link_not_target` である。コメントはテストを変えずに今の状態へ直す（挙動は変わらない） | §4.1.1 | capability-model C5-c |
+| legacy profile の symlink の CLI test（`tests/cli_legacy_profile.rs` の `legacy_symlink_follow_within_root_intermediate`・`legacy_symlink_escaping_root_is_denied`。CAP-AT-24 の「legacy symlink は `FollowWithinRoot`」の分）は `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Phase 7 で解除する） | §4.1.1 | capability-model C9 |
+| dangling final symlink への `write_file` / `append_file` の CLI test（`tests/cli_safe_profile.rs` の `dangling_final_symlink_write_and_append_are_denied`〔DSW-AT-02〕と `tests/cli_legacy_profile.rs` の `legacy_dangling_final_symlink_write_and_append_are_denied`〔DSW-AT-03〕、TM-AT-03 の分）は `#[cfg(unix)]` で、Windows の CI では走らない（§4.1.1 の先送り。Windows を範囲外とすることは capability-model の同スライスの判断 Q1=A〔PR #472〕。Phase 7 で解除する） | §4.1.1 | capability-model fix-dangling-final-symlink-write |
 | release workflow・release artifact・GitHub Release が無い（リポジトリに release 用の workflow が無い） | §7・§8・§17 VRO-AT-10/11 | — |
 | `tests/random_input_robustness.rs` は、§5.4 の「生成器の範囲」が VM パリティのフェーズの終わりのあとに加えるとする fuel・budget の各カウンタ・heap の軸の比較と、監査付き実行（sink を付けた `Engine::run_audited`）と REPL の入力の列を含まない（フェーズが終わり既知の差分一覧が 0 件になるまで入れない範囲） | §5.4 | —（未実装範囲。robustness-seed-b で足す） |
 | fuzz target と stress・資源制約・failure injection の test 階層が無い（リポジトリに `fuzz/` が無い）。`ci.yml` に `fuzz-smoke` job も無い | §4.1・§5・§17 VRO-AT-04/05 | — |
@@ -182,6 +186,7 @@ Tsumugiは最終的にOSへ依存しない言語を目指すが、その**機能
   2. **セキュリティ境界の健全性:** capabilityモデル・secure resolution・sandboxに関わるWindowsテストはgreenを優先する。OS固有のセキュリティホール（例: junction / reparse pointによるroot脱出）はWindowsでのみ露出し、Tsumugiの中核価値であるcapability境界を直接脅かす。これらを「releaseまで未検出」にすると、崩れた前提の上に後続Phaseの設計が積み上がる。
 - **重いOS固有対応の先送りの作法:** OS境界機能でWindows対応が重く、当該sliceのスコープを超える場合は、該当する個別テストを**削除せず** `#[ignore]`（または `#[cfg(unix)]`）＋理由コメント＋本書の逸脱一覧への行の追加（対象の節と発生スライスを書く）で可視化を保つ。テストを消して「都合よくgreen」にしない。先送りの事実と返済先を常に追跡可能にする。
   - 先送りの記録先は、ロードマップでなく本書の逸脱一覧とする。ロードマップは項目の状態だけを持ち、個別のTODOを持たない（[ドキュメント運用ガイド](documentation-guide.md)「ロードマップと spec の責務分離」）。逸脱一覧の行（対象の節・発生スライス）で、先送りの事実と返済先を同じく追跡できる。ロードマップのステータス一覧に「Phase 7 TODO」の行を足して受ける案（B）は、ロードマップに個別のTODOが戻り責務分離を崩すので選ばなかった（loop:drift #318 の D-35 Q1=A。判断役が選択（issue #318））。
+  - 先送りした `#[cfg(unix)]` の OS 境界・security 境界のテストは、ほかの spec（capability-model のスライス小節と脅威モデルの TM-AT-03）に「Windows は範囲外・未検証」と記録してあっても、本書の逸脱一覧にも行を足す。他の spec の記録はそのまま残し、本書の逸脱一覧の行を返済先の索引にする（loop:drift #656 の D-168 Q1=A。判断役が選択（issue #656））。理由: 本節がすでに記録先を本書の逸脱一覧と決めていて（上の D-35 Q1=A）、C6-b の行という先例もある。1 か所にあれば Phase 7 の release gate が解除の対象を数えられる（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証 ＞ 根拠のない安全性の主張」、[ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」）。capability-model の PR #472 Q1=A は試験を Unix だけで走らせ Windows を未検証として残す決定で、逸脱一覧に行を足すことと食い違わない。記録先を「本書の逸脱一覧、または対象の spec の小節と脅威モデルの AT」に広げる案（B）は、先送りの記録が 3 か所に分かれ、Phase 7 で OS 境界・security 境界の試験の解除漏れを拾いにくくするので選ばなかった。
 - **release（Phase 7）での引き上げ:** release gate（§4.1の全job + §6 matrix）でWindowsを含む全対象OSの機能完全性を検証する。`#[ignore]` / `#[cfg(unix)]` で先送りしたOS境界テストは、Phase 7で解除・実装し、全対象OSでgreenにすることをreleaseの前提とする。
 
 この区別は[ロードマップ](roadmap.md)のPhase 7完了gateに紐づく。開発フェーズのWindows CIは「機能の完全性保証」ではなく「退行検出とセキュリティ境界の番人」として位置づける。
@@ -413,6 +418,7 @@ issue #548 を受け入れて足した。§5.2 の cargo-fuzz の 4 target と�
 | `BudgetConfig` field | 単位・対象 | N+1で必要な結果 |
 |---|---|---|
 | `heap_accounting_revision` | revision | `3`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§5.1） |
+| `fuel_accounting_revision` | revision | `3`だけ受理、他はconfiguration error（[実行予算・協調実行仕様](execution-control.md) §3.1・§4.1） |
 | `total_fuel` | logical fuel | `BudgetExceeded(Fuel)`、script catch不可 |
 | `max_live_heap_bytes` | live logical bytes | allocation前`HeapBytes`、reservation refund |
 | `max_string_allocations` | 累積count | `StringAllocations` |
