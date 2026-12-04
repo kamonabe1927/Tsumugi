@@ -3976,7 +3976,26 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     の parse 済みの program の node 数の和。Q3 = A）で求め、linked program の node 数とは import 文の数だけ違うことを 1 ケースで確かめる
     （`tests/differential.rs`）。このケースは tree の経路と VM の経路（`Vm::charge_link_graph` に root の program を渡す facade の
     `run_vm_transactional` と、CLI の shim を通る経路）の両方で流し、どちらかが linked program を数えると N が import 文の数だけ小さく
-    なって落ちることで、tree の `linked_program` と VM の root の program の取り違えを落とす（Q4 = A）。
+    なって落ちることで、tree の `linked_program` と VM の root の program の取り違えを落とす（Q4 = A）。ここでの「CLI の shim を通る
+    経路」は `tests/` の中で `src/main.rs` の組み立てを写したハーネス（`tests/vm_parity.rs:2285-2301`、`tests/differential.rs:1087`・
+    `:1461`）で、`src/main.rs` の配線そのもの（`:906`・`:1020` で shim の戻り値の root の program を `charge_link_graph` に、linked
+    program を compile に渡す）は通らない。そこで同じ import を含む script を CLI の binary にも流す（`tests/differential.rs`）:
+    - file 実行: script と module を一時 directory に置き、binary を subprocess で tree と `--vm` の両方に流す。上限は legacy の
+      環境変数 `TSUMUGI_MAX_STEPS`（`BudgetConfig::LEGACY_OVERRIDE_KEYS` の 1 つで `total_fuel` へ写る。`src/main.rs` の
+      `LegacyBudgetEnv` が起動時に 1 回読み、file・stdin・REPL の全経路に適用する）で渡す。既存の `fbcb_min_fuel_cli`（FBCb-AT-04）と
+      同じ形で、N で両 engine とも成功し、N − 1 で両 engine とも fuel の超過になり、stdout・stderr・exit code が一致することを
+      確かめる。`src/main.rs:1020` の後で root の program と linked program を取り違えると、`--vm` だけ N が小さくなって落ちる。
+      binary は run の前に `Engine::link` を同じ budget で通し、link の台帳は取り違えに関係なく正しく数えるので、script は import の後に
+      1 文以上を実行する形にする（run の使用量が link の台帳を上回り、N を run の側で決めるため。実行が 0 なら N が link の台帳で決まり、
+      取り違えが N に出ないことがある）。
+    - REPL: 同じ形にできる。CLI は引数が無いと REPL になり（`src/cli_capability.rs` の `Source::Repl`）、tree・VM とも submission
+      ごとに同じ `LegacyBudgetEnv` の budget を 0 から数える（`src/main.rs` の `execute_repl_submission`・`begin_repl_submission`）。
+      stdin に import を含む 1 submission を流し（`--allow-import-root default=.` を付け、cwd を一時 directory にする。
+      `tests/differential.rs` の `run_repl_process` に CLI 引数と cwd を渡せるようにする）、N では両 engine とも fuel の超過の診断を
+      出さず、N − 1 では両 engine とも `  エラー:` の fuel の超過の診断を stderr に出して、プロンプトを除いた可視の出力
+      （`repl_visible_lines`）・stderr・exit code が一致することを確かめる。REPL は超過でも session を続けるので、失敗は exit code では
+      なく診断で見る。submission も import の後に 1 文以上を実行する形にする（file 実行と同じ理由。REPL も submission ごとに
+      `Engine::link` を同じ budget で通す）。`src/main.rs:906` の取り違えは `--vm` の REPL だけ N が小さくなって落ちる。
   - **FBCc-AT-03**（link の台帳）: `Engine::link` に `LinkRequest` の budget の `total_fuel` を N（root と import の source の `ceil` と
     AST node の和）で渡すと成功し、N − 1 は `LinkError::BudgetExceeded`（resource `Fuel`、phase `Link`）になる。N は同じ script の run の
     `Link` フェーズの execution の台帳の source と AST node の fuel（最初の run）と等しい。この等しさは、root に import 文が 1 文以上あり、
@@ -3986,9 +4005,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     stdout・stderr・exit code が一致する。`max_single_source_bytes` と fuel の両方を超える source は、両 engine と link の台帳で §7.2 の順の
     `Fuel` の error になる。import を含む script の N は FBCc-AT-02 と同じく import 文の node を含む数え方で求める。§6.7 の差分テスト
     `tests/vm_parity.rs` に、source と AST node の課金を通るケース（import を含み、期待する fuel は import 文の node を含む数え方。
-  VM の経路は `expand_for_cli` が返す root の program を `Vm::charge_link_graph` に渡すので、FBCc-AT-02 の取り違えのケースが CLI の
-  shim の経路でも効く）を足し、
-    `KNOWN_DIFFS` は 0 件のままである。
+    このケースの VM の経路は `src/main.rs` の `execute_vm_with_path` を写したハーネス（`tests/vm_parity.rs:2285-2301`）で、
+    `expand_for_cli` が返す root の program を `Vm::charge_link_graph` に渡す。ハーネスの写しの取り違えはここで落ち、`src/main.rs` の
+    配線そのものの取り違えは FBCc-AT-02 の binary のケース（file 実行と REPL）で落ちる）を足し、`KNOWN_DIFFS` は 0 件のままである。
   - **FBCc-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `5` で、`4` は execution 作成前に
     `UnsupportedFuelAccountingRevision(4)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費
     fuel を実装 PR 本文に記録する。fuel の期待値を持つ既存テストを新しい課金へ更新して両 engine で緑で、watchdog の停止性ケースは
@@ -4023,13 +4042,17 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     `tests/list_dir_metadata_grant.rs`・`tests/print_newline_charge.rs`・`tests/random_input_robustness.rs`・
     `tests/rename_destination_delete.rs`・`tests/vm_builtin_call_lowering.rs`・`tests/vm_parity.rs`・`tests/while_condition_once.rs`、
     と `src/vm.rs` のテスト。ほかに fuel の期待値を持つテストの更新（FBCc-AT-05）がある。
+  - 新しいテスト（§14.1 の行数の外）: FBCc-AT-02 の CLI の binary のケースは、file 実行が既存の `fbcb_min_fuel_cli` を使って
+    約 30〜50 行、REPL が `run_repl_process` に CLI 引数と cwd を渡す変更と N・N − 1 の比較で約 40〜70 行（`tests/differential.rs`）。
   - root の program が手元にあるか（同じ head で各箇所を読んだ）: `tests/` の直接の呼び出し 23 か所は、どれも同じ関数（closure を含む）
     の中で呼び出しより前に root を parse して `program` を持つ（例 `tests/for_iter_charge.rs:30-33`、`tests/differential.rs:355-359`・
     `:1619-1621`、`tests/vm_parity.rs:2941-2944`）。`src/vm.rs` の `:5451`・`:6952` も前に持つ。`src/vm.rs` の `:5774` は呼び出しの後
     （`:5776`）で、`:6604` は呼び出しの後の `compile_repl_line(&parse(input))` の中で parse しているので、どちらも parse を呼び出しの前へ
     移してその program を渡す。shim 経由の 3 か所は shim の新しい戻り値の root の program を渡す。ただし `tests/vm_parity.rs:2292` の
     `expand_for_cli` が error を返す枝は root の program を受け取れないので、その枝ではその場で `source` を parse して渡す（link が成功した
-    root なので parse は通る）。
+    root なので parse は通る）。この枝では VM のハーネスが root を課金してから error を返し、tree の `link_import_free`
+    （`src/eval.rs:1252-1262`）は課金の前に返るという main にある使用量の非対称に root の AST node が加わるが、既知の差として残し
+    本スライスでは直さない（比較が使用量を見ないので観測されない）。
 - **触る trust boundary と脅威**: B1（lexer・parser・linker。非信頼の source と import graph）。脅威は TM-005（CPU の占有）と TM-019
   （import graph を大きくして実行前に資源を使わせる）。本スライスで fuel に「現れる」（usage に数えられ上限の判定に入る）ことと、
   その仕事を fuel で「止める」（仕事の前に払い、超えればその仕事をしない）ことは分けて読む（main `d6ea33f` で確かめた順）:
