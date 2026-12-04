@@ -3840,8 +3840,8 @@ c（AST node）の直列にする。各 sub-slice は課金点を足す同じ PR
 
 > 状態: **未実装**（設計のみ。2026-12-05 の設計 PR #672、main `d6ea33f` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-c` を正とする。払い手（判断の候補 Q1）と `Engine::compile` の扱い（Q2）は設計 PR #672 の判断の候補に書き、
-> 判断役が選択（PR #672）: Q1 = A・Q2 = C。レビュー R1 の指摘 1 に対する Q3 も判断役が選択（PR #672）: Q3 = A。本小節は選ばれた案で
-> 書いた（下の「判断の記録」）。
+> 判断役が選択（PR #672）: Q1 = A・Q2 = C。レビュー R1 の指摘 1 に対する Q3 も判断役が選択（PR #672）: Q3 = A。レビュー R2 の
+> 指摘 1 に対する Q4 も判断役が選択（PR #672）: Q4 = A。本小節は選ばれた案で書いた（下の「判断の記録」）。
 
 §6.7 の VM parity フェーズの後のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
@@ -3873,7 +3873,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     払い、VM は bytecode へ compile して chunk を heap へ払う（§5.3「AST または bytecode」）。
 - いまの fuel は、上のどの台帳でも source・AST node の分を払っていない（版 `4`）。
 
-- **範囲**（判断役が選択（PR #672）: Q1 = A・Q2 = C・Q3 = A）:
+- **範囲**（判断役が選択（PR #672）: Q1 = A・Q2 = C・Q3 = A・Q4 = A）:
   - **source の UTF-8 payload**: `BudgetLedger::charge_source` が受理する source 1 本ごとに、その byte 長の `ceil(bytes / 64)`
     （`FuelSchedule::utf8_payload`）を、`SourceCount`・`SourceBytes` と同じ 1 個の atomic reservation に入れて払う（§7 の「複数
     resource を使う操作は 1 個の atomic reservation」）。`charge_source` は link の台帳と execution の台帳の両方が同じ関数を通るので、
@@ -3898,15 +3898,28 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
       - 新しく展開した module の node 数は、`expand_from_graph`（`src/module.rs`。`GraphModules` を読める唯一の場所）が module を新しく
         展開するときに、その `GraphModule.program` を共有の数え上げで数え、`ExpandedModule` に持たせる（例: `ast_nodes`）。同じ run の
         2 回目の import は `known_hash` で展開しないので、module の program を 2 度数えない。
-      - root の node 数は、root の parse 済みの program を持つ呼び出し元が共有の数え上げで数え、`charge_link_graph` に渡す。tree の
-        2 か所（`link_import_free`・`begin_execution_from_graph`）と facade の `run_vm_transactional` は root の `program` を持っている。
-        CLI の VM REPL（`src/main.rs:906` の `expand_for_repl`）と CLI の VM の file/stdin（`src/main.rs:1020` の `expand_for_cli`）は、
-        root を shim の中で parse し（`src/embedding.rs:993`）linked program と `ExpandedModule` の一覧だけを受け取るので、今は root の
-        program を持たない。この 2 つの shim（`#[doc(hidden)]` の CLI 内部専用で、公開契約ではない）の戻り値に root の node 数を足し、
-        CLI はそれを渡す（テストの `tests/differential.rs`・`tests/vm_parity.rs` の `expand_for_cli` の呼び出しも合わせる）。
-      - tree の `Evaluator::charge_link_graph` と VM の `Vm::charge_link_graph` は、どちらも root の node 数と `ExpandedModule` の一覧
-        （各 module の node 数を持つ）を受け取り、その和を 1 回で払う。tree が今受け取る linked program は heap の `charge_linked_ast`
-        にだけ使い、fuel の数え上げには使わない。
+      - VM の `Vm::charge_link_graph`（`src/vm.rs:686`、`pub mod vm` の low-level の関数）は、root の node 数ではなく root の parse 済みの
+        `&Program`（import 文を含む。linked program ではない）と `ExpandedModule` の一覧（各 module の node 数を持つ）を受け取り、root の
+        node 数を VM の中で共有の数え上げ（`src/ast.rs`。`pub(crate)` のまま）で数えて、module の node 数との和を 1 回で払う（Q4 = A）。
+        呼び出し元が数を数えて渡す形にしないので、数え上げを crate の外へ公開する必要が無く、呼び出し元が別の program の数や 0 を渡す
+        余地も無い。引数の名前と doc は「root の parse 済みの program（import 文を含む）」とし（例: `root_program`）、tree の
+        `Evaluator::charge_link_graph` の `linked_program`（heap の `charge_linked_ast` の入力）と取り違えないように分ける。linked program
+        を渡すと、import のある script で fuel が root の top-level の import 文の数だけ少なくなる（FBCc-AT-02・04 で落とす）。
+      - VM の呼び出し元は root の program を次のように渡す（main `d6ea33f` で確かめた）。facade の `run_vm_transactional`
+        （`src/embedding.rs:3071`）は引数の `program` が root で、`expand_from_graph` の後に `program` を linked program で覆う
+        （`:3099` の `let program = expanded_program.as_ref().unwrap_or(program)`）ので、覆う前の root を渡す。CLI の VM REPL
+        （`src/main.rs:906` の `expand_for_repl`）と CLI の VM の file/stdin（`src/main.rs:1020` の `expand_for_cli`）は、root を shim の中で
+        parse し（`src/embedding.rs:993`）linked program と `ExpandedModule` の一覧だけを受け取るので、今は root の program を持たない。
+        この 2 つの shim（`#[doc(hidden)]` の CLI 内部専用で、公開契約ではない。capability-model の fix-import-run-from-link-graph 実装範囲 4）
+        の戻り値を、root の parse 済みの program・linked program・`ExpandedModule` の一覧を返す形に直し（今は import の無い root で
+        `linked.unwrap_or(program)` として root を linked program に流用している。import の無い root で linked program を root の複製で返すか
+        `Option` で返すかは実装で決めてよい。どちらも shim の中のことで観測は変わらない）、CLI は root の program を `charge_link_graph` に、
+        linked program を compile に渡す。shim が root の node 数だけを返す形にはしない（VM に渡すために数え上げを crate の外へ公開する
+        ことになり、Q4 = A の利点が消える）。
+      - tree の `Evaluator::charge_link_graph`（private）も root の program の node 数と `ExpandedModule` の一覧の node 数の和を払う。
+        root の node 数を引数で受け取るか root の program を受け取るかは Q4 の外で、実装で決めてよい（tree の 2 か所
+        `link_import_free`・`begin_execution_from_graph` は root の `program` を持っている）。tree が今受け取る linked program は heap の
+        `charge_linked_ast` にだけ使い、fuel の数え上げには使わない。
       fuel は生成した program（root と各 module を parse した program。import 文を含む）を数え、heap の `charge_linked_ast` は保持する
       linked program（import 文を含まない）を数える。入力が別なのは意図したもので、実装で同じ入力に揃えない。heap の課金は本スライス
       で変えない。import の無い root は linked program と root の program が同じなので、どちらの数え方でも値は同じである。
@@ -3961,7 +3974,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     `ceil` が同じ（コメントで揃える）2 本の N の差が k で、両 engine で一致する。import の module の中の node も同じく数え、cache hit の
     module は 2 回目の run で数えない。import を含む script の期待値は、import 文の node を含む数え方（root と新しく展開した各 module
     の parse 済みの program の node 数の和。Q3 = A）で求め、linked program の node 数とは import 文の数だけ違うことを 1 ケースで確かめる
-    （`tests/differential.rs`）。
+    （`tests/differential.rs`）。このケースは tree の経路と VM の経路（`Vm::charge_link_graph` に root の program を渡す facade の
+    `run_vm_transactional` と、CLI の shim を通る経路）の両方で流し、どちらかが linked program を数えると N が import 文の数だけ小さく
+    なって落ちることで、tree の `linked_program` と VM の root の program の取り違えを落とす（Q4 = A）。
   - **FBCc-AT-03**（link の台帳）: `Engine::link` に `LinkRequest` の budget の `total_fuel` を N（root と import の source の `ceil` と
     AST node の和）で渡すと成功し、N − 1 は `LinkError::BudgetExceeded`（resource `Fuel`、phase `Link`）になる。N は同じ script の run の
     `Link` フェーズの execution の台帳の source と AST node の fuel（最初の run）と等しい。この等しさは、root に import 文が 1 文以上あり、
@@ -3970,7 +3985,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   - **FBCc-AT-04**: FBCc-AT-01・02 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限（phase `Link`）で失敗し、
     stdout・stderr・exit code が一致する。`max_single_source_bytes` と fuel の両方を超える source は、両 engine と link の台帳で §7.2 の順の
     `Fuel` の error になる。import を含む script の N は FBCc-AT-02 と同じく import 文の node を含む数え方で求める。§6.7 の差分テスト
-    `tests/vm_parity.rs` に、source と AST node の課金を通るケース（import を含み、期待する fuel は import 文の node を含む数え方）を足し、
+    `tests/vm_parity.rs` に、source と AST node の課金を通るケース（import を含み、期待する fuel は import 文の node を含む数え方。
+  VM の経路は `expand_for_cli` が返す root の program を `Vm::charge_link_graph` に渡すので、FBCc-AT-02 の取り違えのケースが CLI の
+  shim の経路でも効く）を足し、
     `KNOWN_DIFFS` は 0 件のままである。
   - **FBCc-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `5` で、`4` は execution 作成前に
     `UnsupportedFuelAccountingRevision(4)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費
@@ -3985,14 +4002,34 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   PR #672 で足したものを残す）。後続の列から「source・AST node は fuel-bulk-charge-c」を外し、「cache hit の module の parse し直しは
   未設計」を足す。「全数」「残りは〜だけ」のような、一覧の外に未課金が無いと読める文は書かない。[脅威モデル](threat-model.md)
   の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
-- **想定の変更規模**: `src/` 約 220〜330 行（`ChargeKind`・`FuelSchedule`・版と既定値 約 30、`charge_source` の reservation と §7.2 の順
-  約 30、AST node の共有の数え上げ（`src/ast.rs`、worklist） 約 50〜70、tree と VM の `charge_link_graph` の AST node の課金（root の
-  node 数と `ExpandedModule` の node 数を受け取る）と呼び出し元 5 か所（tree 2・facade の VM 1・CLI の VM 2）の変更 約 30〜50、
-  `expand_from_graph` で新しく展開した module の node 数を `ExpandedModule` に持たせる変更と CLI 内部の shim 2 つ（`expand_for_cli`・
-  `expand_for_repl`）の戻り値に root の node 数を足す変更 約 20〜30、`Engine::link` の root と module の AST node の課金と
-  `CompiledScript` の node 数 約 30〜50、doc 約 30〜60）。ほかに `tests/` の shim の呼び出し 3 か所の追従。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは compile・link の fuel の課金 1 つ
-  （`charge_source` と AST node の数え上げは両 engine と link の台帳が同じ関数を通る）、受入基準 5。§14.1 の tree と VM の両方に当てる
-  変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
+- **想定の変更規模**: `src/` 約 250〜360 行（§14.1 の数え方で `#[cfg(test)]` とテスト・文書を除く。`ChargeKind`・`FuelSchedule`・版と
+  既定値 約 30、`charge_source` の reservation と §7.2 の順 約 30、AST node の共有の数え上げ（`src/ast.rs`、worklist、`pub(crate)`）
+  約 50〜70、tree と VM の `charge_link_graph` の AST node の課金（VM は root の `&Program` を受け取って中で数える。Q4 = A）と呼び出し元
+  5 か所（tree 2・facade の VM 1・CLI の VM 2）の変更 約 35〜55、`expand_from_graph` で新しく展開した module の node 数を
+  `ExpandedModule` に持たせる変更 約 10〜15、CLI 内部の shim 2 つ（`expand_for_cli`・`expand_for_repl`）の戻り値を root の program・
+  linked program・`ExpandedModule` の一覧に直す変更と `src/main.rs` の 2 か所の受け取り 約 30〜45、`Engine::link` の root と module の
+  AST node の課金と `CompiledScript` の node 数 約 30〜50、doc 約 30〜60）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは
+  compile・link の fuel の課金 1 つ（`charge_source` と AST node の数え上げは両 engine と link の台帳が同じ関数を通る）、受入基準 5。
+  §14.1 の単独の上限（1000 行）にも、tree と VM の両方に当てる変更の上限（2000 行）にも収まる。1000 行を超える見込みになったら、
+  実装に入る前に止めて報告する。
+  - テストの追従（§14.1 の行数の外。head `6eaa51f`（main `d6ea33f` と同じ `tests/`・`src/vm.rs`）で `charge_link_graph(` の呼び出しを
+    `grep` で数え直した。doc・コメントの言及は除く）: `Vm::charge_link_graph` の呼び出しは `tests/` に 14 ファイル 26 か所で、うち直接の
+    呼び出しが 23 か所（どれも root の source の byte 長と `&[]` を渡す。`tests/differential.rs` 7・`tests/vm_parity.rs` 4・
+    ほか 12 ファイル各 1）、shim 経由が 3 か所（`tests/differential.rs:1094`・`:1467`、`tests/vm_parity.rs:2301`。`expand_for_cli` の
+    受け取りは `:1087`・`:1461`、`tests/vm_parity.rs:2292`）。`src/vm.rs` の `#[cfg(test)]` に 4 か所（`:5451`・`:5774`・`:6604`・
+    `:6952`）。どの呼び出しも、第 1 引数の前に root の program（`&program`）を足す機械的な変更で、1 か所 1〜3 行（約 40〜60 行）。
+    触るテストのファイル: `tests/cow_copy_journal.rs`・`tests/differential.rs`・`tests/for_iter_charge.rs`・`tests/for_iter_copy_order.rs`・
+    `tests/fs_builtin_host_call_charge.rs`・`tests/fs_write_content_budgeted_render.rs`・`tests/join_replace_path_join_limit.rs`・
+    `tests/list_dir_metadata_grant.rs`・`tests/print_newline_charge.rs`・`tests/random_input_robustness.rs`・
+    `tests/rename_destination_delete.rs`・`tests/vm_builtin_call_lowering.rs`・`tests/vm_parity.rs`・`tests/while_condition_once.rs`、
+    と `src/vm.rs` のテスト。ほかに fuel の期待値を持つテストの更新（FBCc-AT-05）がある。
+  - root の program が手元にあるか（同じ head で各箇所を読んだ）: `tests/` の直接の呼び出し 23 か所は、どれも同じ関数（closure を含む）
+    の中で呼び出しより前に root を parse して `program` を持つ（例 `tests/for_iter_charge.rs:30-33`、`tests/differential.rs:355-359`・
+    `:1619-1621`、`tests/vm_parity.rs:2941-2944`）。`src/vm.rs` の `:5451`・`:6952` も前に持つ。`src/vm.rs` の `:5774` は呼び出しの後
+    （`:5776`）で、`:6604` は呼び出しの後の `compile_repl_line(&parse(input))` の中で parse しているので、どちらも parse を呼び出しの前へ
+    移してその program を渡す。shim 経由の 3 か所は shim の新しい戻り値の root の program を渡す。ただし `tests/vm_parity.rs:2292` の
+    `expand_for_cli` が error を返す枝は root の program を受け取れないので、その枝ではその場で `source` を parse して渡す（link が成功した
+    root なので parse は通る）。
 - **触る trust boundary と脅威**: B1（lexer・parser・linker。非信頼の source と import graph）。脅威は TM-005（CPU の占有）と TM-019
   （import graph を大きくして実行前に資源を使わせる）。本スライスで fuel に「現れる」（usage に数えられ上限の判定に入る）ことと、
   その仕事を fuel で「止める」（仕事の前に払い、超えればその仕事をしない）ことは分けて読む（main `d6ea33f` で確かめた順）:
@@ -4009,7 +4046,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   確かめる。B2〜B6 は触らない（capability 判定・host function・audit sink の経路を変えない。resolver の呼び出しの順も変えず、fuel で
   超えた module の後の resolver を呼ばないことだけを FBCc-AT-03 で確かめる）。
 
-**判断の記録**（設計 PR #672 の判断の候補 Q1・Q2 とレビュー R1 の指摘 1 の Q3。判断役が選択（PR #672）、Q1 = A・Q2 = C・Q3 = A）:
+**判断の記録**（設計 PR #672 の判断の候補 Q1・Q2、レビュー R1 の指摘 1 の Q3、レビュー R2 の指摘 1 の Q4。判断役が選択（PR #672）、Q1 = A・Q2 = C・Q3 = A・Q4 = A）:
 
 - **Q1 = A（source の fuel と AST node の fuel を、link の台帳と execution の台帳の両方が同じ数え方で払う。source の fuel は共有の
   `charge_source` に入れ、AST node は run の `Link` フェーズの root と新しく展開した各 module の parse 済みの program（Q3 = A で
@@ -4048,6 +4085,20 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   §4.1 と §5.1 の集合に例外（heap は数えて fuel は数えない node）を作るので、原則 3 と既存の決定との一貫性・変更の小ささで A に劣る。
   C（数え方を変えず FBCc-AT-03 を「差は import 文の数」に書き換える）は、同じ budget で link が超えて run が通る形を残し、Q1 = A で B を
   外した理由（原則 5）と食い違う。
+- **Q4 = A（レビュー R2 の指摘 1。判断役が選択（PR #672）。`Vm::charge_link_graph` は root の node 数ではなく root の parse 済みの
+  `&Program` を受け取り、VM の中で共有の数え上げ（`src/ast.rs`、`pub(crate)` のまま）で数える）**: `tests/` の `Vm::charge_link_graph`
+  の直接の呼び出しは tree（`Evaluator::run` → `link_import_free`）と VM の使用量を並べるハーネスで（`tests/differential.rs:183-186` の
+  注記「tree と対称に root source を課金して比較を apples-to-apples にする」）、tree が root の node を払うなら VM 側も同じ数を払わないと
+  比較が成り立たない。`tests/` は別 crate なので、呼び出し元が数を数えて渡す形では `pub(crate)` の数え上げを呼べない。A は数を VM の
+  中で数えるので、呼び出し元が数を間違える・0 を渡す余地が無く、本番とテストが同じ数え上げを通る（原則 5、優先順位の表「一貫した
+  意味論」「再現可能な検証」）。新しい pub の item は要らない（原則 8）。`Vm::charge_link_graph` は `pub mod vm` の low-level の関数で
+  crate root の `pub use` に無く、引数の形の変更は [組み込みAPI仕様](embedding-api.md) §13.1 の記録の対象（crate root の公開型の形）に
+  当たらない（前例は `root_source_bytes` を足した変更）。直接の呼び出しはどれも root の `program` を持つか、その場で parse できるので
+  機械的に直せる（上の「想定の変更規模」）。採らなかった案: B（共有の数え上げを low-level module の `pub` にし、テストで数えて渡す）は、
+  テストのためだけに公開面が 1 つ増え（原則 8）、呼び出し元が数を渡す形が残るので違う program の数や 0 を渡せる余地も残る。
+  マニフェストには反しないが A に劣る。C（引数は数のままにし、テストは 0 を渡して期待値を直す）は、tree と VM の使用量の比較のずれを
+  テストの側で吸収することになり、root の AST node の fuel について parity の確かめが効かなくなる（原則 5・原則 9、優先順位の表
+  「再現可能な検証」）。
 - **後続のスライス `compile-parse-budget` の決め方**（設計役が決めた。判断役の決定が設計役に任せた点）:
   - 題は手段を先取りしない（「`Engine::compile`（facade・scheduler）の root source の lex・parse の仕事を予算で止める」）。手段は
     その設計 PR の判断の候補に残す。

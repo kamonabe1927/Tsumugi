@@ -690,7 +690,9 @@ impl_pr    = 667
 # （import 文を含む。Q3 = A で linked program から改めた）と Engine::link の root・module で払う）、
 # Q2 = C（Engine::compile は本スライスで変えず、compile の lex・parse の仕事を未実装範囲の §4.1 の行に残し、後続の compile-parse-budget へ回す）。
 # Q3 = A（レビュー R1 の指摘 1。link と run の Link フェーズが同じ入力を数え、FBCc-AT-03 の等しさが import を含む script でも成り立つ）。
-# 見積もり: src/ 約 220〜330 行、触る仕組みは compile・link の fuel の課金 1 つ（tree と VM と link の台帳に同じ関数）、受入基準 5。
+# Q4 = A（レビュー R2 の指摘 1。Vm::charge_link_graph は root の parse 済みの &Program を受け取り VM の中で共有の数え上げで数える。
+# CLI の shim は root の program を返し、tests/ の 26 か所と src/vm.rs のテスト 4 か所の呼び出しを追従する）。
+# 見積もり: src/ 約 250〜360 行、触る仕組みは compile・link の fuel の課金 1 つ（tree と VM と link の台帳に同じ関数）、受入基準 5。
 [[slice]]
 id         = "fuel-bulk-charge-c"
 title      = "source の UTF-8 payload（ceil(bytes/64)）と compile・import link 中の AST node（1/node）の fuel 課金（§4.1）・fuel_accounting_revision 4 → 5・既定 total_fuel 再測定"
