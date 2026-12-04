@@ -108,7 +108,8 @@ AI エージェント・人間のどちらも、新しい情報を書く前に�
 | todo → ready | 設計 PR | spec の実装スライス小節の追加・更新、`status` の変更、`spec`・`acceptance`・`design_pr` の記入 |
 | ready → done | 実装 PR | 実装・テスト、spec の逸脱一覧の更新（新しい逸脱・未実装範囲の追加、解消した行の削除）、`status` の変更、`impl_pr` の記入、ロードマップの「ステータス一覧」の該当行の更新（項目の状態が変わる場合）、そのスライスの id が `docs/phase-gates.toml` の `open` にあれば外し、満たすテストを `tests` に足すこと（[検証・リリース運用](verification-release-operations.md) §19.2 の「満たした」と §19.3 の 3） |
 | ready → todo（差し戻しの確定） | 設計 PR | spec の修正、`issues` への追記、needs-design issue のクローズ |
-| → blocked / blocked → todo | 状態整理 PR | `blocked_reason` の記入・削除 |
+| → blocked | 状態整理 PR | `blocked_reason`・`blocked_at`・`sleep_round` の記入（[開発ループの守り](loop-guard.md) §4.5） |
+| blocked → todo / ready（目覚め・kamonabe の issue） | 設計 PR | `blocked_reason` の削除、`woken_at` の記入（`blocked_at`・`sleep_round` は残す）、ready なら todo → ready と同じもの |
 
 ### 実効状態
 
@@ -122,7 +123,7 @@ main 上の `status` には承認済みの状態だけを書く。設計中・�
 | ready | オープンな実装 PR あり | 実装レビュー待ち |
 | ready | オープンな `needs-design` issue あり | 差し戻し中（着手しない） |
 | done | — | 完了 |
-| blocked | — | 着手不可 |
+| blocked | — | 着手不可（寝かせ中。期限が来たらループが再挑戦する） |
 
 PR・issue とスライスは次の命名で紐付ける。
 
@@ -153,6 +154,6 @@ PR・issue とスライスは次の命名で紐付ける。
 
 ### 実装中に止まる場合
 
-実装中に spec に書かれていない判断が必要になり、その判断が実装範囲・公開 API・データ構造・言語挙動に影響する場合は、推測で埋めずに実装を止める。止めたときは `needs-design` issue を立て、どこで止まったか・考えられる選択肢・推奨案を書く。ループでは、選択肢を出した役とは別の判断役が選び、選んだ内容と理由を spec に記録する（[開発ループの守り](loop-guard.md) §5.2、[開発ループ手順書](loop-runbook.md)「判断の扱い」）。人間の返信は待たない。マニフェストに反しない選択肢が無い場合は、そのスライスを `blocked` にする（同 §4.3）。設計中に同じ種類の判断が必要になった場合も同様に扱う（このときは issue ではなく設計 PR に書く）。
+実装中に spec に書かれていない判断が必要になり、その判断が実装範囲・公開 API・データ構造・言語挙動に影響する場合は、推測で埋めずに実装を止める。止めたときは `needs-design` issue を立て、どこで止まったか・考えられる選択肢・推奨案を書く。ループでは、選択肢を出した役とは別の判断役が選び、選んだ内容と理由を spec に記録する（[開発ループの守り](loop-guard.md) §5.2、[開発ループ手順書](loop-runbook.md)「判断の扱い」）。人間の返信は待たない。マニフェストに反しない選択肢が無い場合は、そのスライスを `blocked` にする（同 §4.3）。`blocked` は人の答えを待つ状態ではなく、ループが寝かせてから再挑戦する（同 §4.5）。設計中に同じ種類の判断が必要になった場合も同様に扱う（このときは issue ではなく設計 PR に書く）。
 
 止めるほどではない小さな判断は実装 PR 本文の「仕様外で判断した点」に必ず列挙する（[PR テンプレート](../.github/pull_request_template.md)）。レビューでその判断が誤りと分かった場合は、レビューコメントに `[判断NG]` を付ける。

@@ -233,7 +233,9 @@ class GateDoubt(unittest.TestCase):
                   self.iss(5, "[needs-design] a: 判断が要る")]  # 審査の疑いでない needs-design は数えない
         out = s.judge([], [], [], NOW, (), issues)
         self.assertEqual(out["gate_doubt_counts"], {"a": 2, "b": 1, "c": 1, "D-124": 1})
-        self.assertEqual(out["gate_doubt_limit"], 3)
+        self.assertEqual(out["gate_doubt_review_at"], 3)
+        self.assertEqual(out["gate_doubt_limit"], 4)
+        self.assertEqual(out["gate_doubt_next"], {"a": "redesign", "b": "redesign", "c": "redesign", "D-124": "redesign"})
 
     def test_only_agent_issues_count(self):
         issues = [self.iss(1, "[needs-design] a: manifesto 疑い", user=OWNER, body="自分で立てた"),
@@ -241,6 +243,23 @@ class GateDoubt(unittest.TestCase):
                   self.iss(3, "[needs-design] a: manifesto 疑い", body="🔷 Gemini review"),
                   self.iss(4, "[needs-design] a: manifesto 疑い", pr=True)]
         self.assertEqual(s.gate_doubt_counts(issues), {})
+
+    def test_next_by_count_lineage_and_woken(self):
+        t = "[needs-design] {}: manifesto 疑い"
+        issues = ([self.iss(i, t.format("a")) for i in range(3)]
+                  + [self.iss(10 + i, t.format("b")) for i in range(4)]
+                  + [self.iss(20 + i, t.format("child")) for i in range(3)])
+        # 目覚めたスライス w: 目覚めの前の 3 件は数えず、あとの 1 件で block
+        for i, at in enumerate(["2026-10-01T00:00:00Z"] * 3 + ["2026-10-20T00:00:00Z"]):
+            d = self.iss(30 + i, t.format("w"))
+            d["created_at"] = at
+            issues.append(d)
+        slices = [{"id": "child", "status": "todo", "lineage": "a"},
+                  {"id": "w", "status": "ready", "woken_at": "2026-10-10T00:00:00Z", "sleep_round": 2}]
+        out = s.judge([], [], [], NOW, (), issues, slices)
+        self.assertEqual(out["gate_doubt_counts"]["w"], 1)
+        self.assertEqual(out["gate_doubt_next"], {"a": "premise_review", "b": "block", "child": "block", "w": "block"})
+        self.assertEqual(out["woken_slices"], {"w": "2026-10-10T00:00:00+00:00"})
 
     def test_collect_reads_closed_needs_design(self):
         calls = []
@@ -385,3 +404,55 @@ class Gemini(unittest.TestCase):
     def test_other_accounts_and_edited_are_ignored(self):
         out = self.one(ok_comments() + [gem(user=IMPOSTOR), gem(user=OWNER), gem(updated="2026-11-01T08:05:00Z")])
         self.assertEqual(out["gemini_to_handle"], [])
+
+
+class Sleep(unittest.TestCase):
+    def test_schedule_without_count_cap(self):
+        self.assertEqual([s.sleep_days(n) for n in (1, 2, 3, 4, 5, 40)], [3, 6, 12, 24, 24, 24])
+
+    def test_blocked_sleep(self):
+        slices = [
+            {"id": "early", "status": "blocked", "blocked_reason": "x", "blocked_at": "2026-10-30T00:00:00Z", "sleep_round": 1},
+            {"id": "due", "status": "blocked", "blocked_reason": "x", "blocked_at": "2026-10-20T00:00:00Z", "sleep_round": 3},
+            {"id": "legacy", "status": "blocked", "blocked_reason": "x"},
+            {"id": "owner", "status": "blocked", "blocked_reason": "kamonabe: 待つ"},
+            {"id": "t", "status": "todo"},
+        ]
+        got = {x["id"]: x for x in s.judge([], [], [], NOW, (), (), slices)["blocked_sleep"]}
+        self.assertEqual(set(got), {"early", "due", "legacy", "owner"})
+        self.assertFalse(got["early"]["wakeable"])  # 3 日後は 11/2
+        self.assertEqual(got["early"]["wake_at"], "2026-11-02T00:00:00+00:00")
+        self.assertTrue(got["due"]["wakeable"])  # 12 日後は 11/1 0:00
+        self.assertTrue(got["legacy"]["wakeable"])
+        self.assertEqual(got["legacy"]["sleep_round"], 1)
+        self.assertFalse(got["owner"]["wakeable"])
+        self.assertTrue(got["owner"]["held_by_owner"])
+
+    def test_stuck_counts_since_woken(self):
+        def closed(ref, at):
+            return {"labels": [{"name": "loop:stuck"}], "head": {"ref": ref}, "closed_at": at}
+        prs = [closed("feat/w", "2026-10-01T00:00:00Z"), closed("feat/w-2", "2026-10-02T00:00:00Z"),
+               closed("feat/w", "2026-10-21T00:00:00Z"), closed("feat/x", "2026-10-01T00:00:00Z")]
+        slices = [{"id": "w", "status": "ready", "woken_at": "2026-10-20T00:00:00Z"}]
+        out = s.judge([], [], [], NOW, prs, (), slices)
+        self.assertEqual(out["stuck_counts"], {"w": 1, "w-2": 1, "x": 1})
+
+    def test_load_slices_missing_file(self):
+        self.assertEqual(s.load_slices(s.Path("/nonexistent/slices.toml")), [])
+
+
+class Carryover(unittest.TestCase):
+    def test_carryover_blocks_merge(self):
+        gate = "🤖 Claude Code manifesto-gate abc1234\n| x |\n疑い: なし\n引き継ぎ: detach_dict の key の copy\n判定: 適合"
+        p = pr(comments=[c(LOOP, REVIEW_OK, "2026-11-01T07:00:00Z"), c(LOOP, gate, "2026-11-01T07:10:00Z")])
+        got = s.judge([p], [], [], NOW)["open_loop_prs"][0]
+        self.assertEqual(got["gate"], "ok")
+        self.assertTrue(got["gate_carryover"])
+        self.assertFalse(got["merge_candidate"])
+
+    def test_no_carryover(self):
+        gate = "🤖 Claude Code manifesto-gate abc1234\n疑い: なし\n引き継ぎ: なし\n判定: 適合"
+        p = pr(comments=[c(LOOP, REVIEW_OK, "2026-11-01T07:00:00Z"), c(LOOP, gate, "2026-11-01T07:10:00Z")])
+        got = s.judge([p], [], [], NOW)["open_loop_prs"][0]
+        self.assertFalse(got["gate_carryover"])
+        self.assertTrue(got["merge_candidate"])

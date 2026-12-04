@@ -18,7 +18,9 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 OWNER_ID = 19951033  # kamonabe（loop-guard §2。login ではなく user id で見分ける）
 LOOP_ID = 348768222  # kamonabe1927-stack
@@ -40,7 +42,12 @@ RUNNING_STALE = timedelta(hours=2)
 MERGE_WAIT = timedelta(minutes=90)  # loop-guard §6 の 6
 DAILY_MERGES = {"impl": 9, "design": 12}  # loop-guard §7（種類ごと。loop:revert は数えない）
 GATE_DOUBT_TITLE = re.compile(r"^\[needs-design\] (.+?): manifesto 疑い")  # loop-guard §4.3 の issue のタイトル
-GATE_DOUBT_LIMIT = 3  # 同じスライス・D-N の疑いがこの件数（その issue を含む）に達したら blocked（loop-guard §4.3）
+GATE_DOUBT_REVIEW_AT = 3  # 同じスライス・D-N の疑いがこの件数（その issue を含む）で前提の見直し（loop-guard §4.3）
+GATE_DOUBT_LIMIT = 4  # この件数で blocked。lineage のあるスライスは GATE_DOUBT_REVIEW_AT で blocked（loop-guard §4.3）
+STUCK_LIMIT = 2  # 閉じた loop:stuck の PR がこの数で blocked（loop-guard §7）
+SLEEP_DAYS = (3, 6, 12, 24)  # sleep_round 1・2・3・4 の寝かせる日数。5 以上は最後の値（loop-guard §4.5）
+OWNER_BLOCK_PREFIX = "kamonabe:"  # この blocked_reason のスライスは寝かせない（kamonabe の issue で blocked にしたもの。loop-guard §4.5）
+GATE_CARRY = "引き継ぎ:"  # 審査のコメントの取り残しの行（loop-guard §4.3、manifesto-gate）
 
 
 # ---------------------------------------------------------------- 判定（純粋関数）
@@ -206,27 +213,34 @@ def gemini_to_handle(ws: list[dict]) -> tuple[list[str], int]:
     return todo[: max(0, GEMINI_MAX_PER_PR - done)], done
 
 
-def stuck_counts(closed: list[dict]) -> dict[str, int]:
+def stuck_counts(closed: list[dict], since: dict[str, datetime] | None = None) -> dict[str, int]:
     """閉じた `loop:stuck` の PR の数を、ブランチ名（`feat/<スライスID>` など）のスライス ID ごとに数える（loop-guard §7）。
 
     渡すのは `loop:stuck` の付いた閉じた PR のすべて（collect の `stuck_closed`）。直近の 100 本に限らない。
+    since に ID があれば（寝かせから目覚めたスライス。loop-guard §4.5）、その時刻より後に閉じたものだけを数える。
     """
+    since = since or {}
     out: dict[str, int] = {}
     for pr in closed:
         if "loop:stuck" not in {lb["name"] for lb in pr.get("labels", [])}:
             continue
         ref = (pr.get("head") or {}).get("ref", "")
         sid = ref.split("/", 1)[1] if "/" in ref else ref
+        at = parse_time(pr.get("closed_at"))
+        if sid in since and (at is None or at < since[sid]):
+            continue
         out[sid] = out.get(sid, 0) + 1
     return out
 
 
-def gate_doubt_counts(issues: list[dict]) -> dict[str, int]:
+def gate_doubt_counts(issues: list[dict], since: dict[str, datetime] | None = None) -> dict[str, int]:
     """審査の疑いで立てた `needs-design` issue（開閉を問わない）の数を、スライス ID・`D-N` ごとに数える（loop-guard §4.3）。
 
     タイトル `[needs-design] <ID>: manifesto 疑い` の issue のうち、エージェントが立てたものだけを数える。
     1 件に複数の ID が `・` で並ぶときは、それぞれに 1 と数える。PR は数えない。
+    since に ID があれば（寝かせから目覚めたスライス。loop-guard §4.5）、その時刻より後に立てたものだけを数える。
     """
+    since = since or {}
     out: dict[str, int] = {}
     for iss in issues:
         if "pull_request" in iss:
@@ -236,9 +250,108 @@ def gate_doubt_counts(issues: list[dict]) -> dict[str, int]:
         m = GATE_DOUBT_TITLE.match(iss.get("title") or "")
         if not m:
             continue
+        at = parse_time(iss.get("created_at"))
         for sid in {x.strip() for x in m.group(1).split("・") if x.strip()}:
+            if sid in since and (at is None or at < since[sid]):
+                continue
             out[sid] = out.get(sid, 0) + 1
     return out
+
+
+def slice_info(slices: list[dict]) -> dict[str, dict]:
+    """`slices.toml` のスライスを ID で引ける形にする（寝かせ・系統の判定に使うフィールドだけ）。"""
+    return {x["id"]: x for x in slices if isinstance(x, dict) and x.get("id")}
+
+
+def woken_since(slices: list[dict]) -> dict[str, datetime]:
+    """寝かせから目覚めたスライス（`woken_at` があり、いま blocked でないもの）の目覚めた時刻（loop-guard §4.5）。"""
+    out = {}
+    for x in slices:
+        at = parse_time(x.get("woken_at"))
+        if at is not None and x.get("status") != "blocked":
+            out[x["id"]] = at
+    return out
+
+
+def gate_doubt_next(counts: dict[str, int], slices: list[dict]) -> dict[str, str]:
+    """疑いの issue を立てたあとの数で、次にすることを決める（loop-guard §4.3）。
+
+    redesign = 直せる疑いとして設計し直す / premise_review = 前提の見直し / block = blocked にする。
+    目覚めたスライスは 1 件目で block、lineage のあるスライスは前提の見直しをせず GATE_DOUBT_REVIEW_AT で block。
+    """
+    info = slice_info(slices)
+    woken = woken_since(slices)
+    out = {}
+    for sid, n in counts.items():
+        x = info.get(sid, {})
+        if sid in woken:
+            out[sid] = "block" if n >= 1 else "redesign"
+        elif x.get("lineage"):
+            out[sid] = "block" if n >= GATE_DOUBT_REVIEW_AT else "redesign"
+        elif n >= GATE_DOUBT_LIMIT:
+            out[sid] = "block"
+        elif n >= GATE_DOUBT_REVIEW_AT:
+            out[sid] = "premise_review"
+        else:
+            out[sid] = "redesign"
+    return out
+
+
+def sleep_days(sleep_round: int) -> int:
+    """`sleep_round` の寝かせる日数（loop-guard §4.5。回数の上限は置かない）。"""
+    return SLEEP_DAYS[min(max(sleep_round, 1), len(SLEEP_DAYS)) - 1]
+
+
+def blocked_sleep(slices: list[dict], now: datetime) -> list[dict]:
+    """blocked のスライスの寝かせの状態（loop-guard §4.5）。
+
+    `blocked_at` が無いもの（この規則の前から blocked のもの）は、寝かせが終わったものとして目覚めの対象にする。
+    `blocked_reason` が `kamonabe:` で始まるものは寝かせない（目覚めない）。
+    """
+    out = []
+    for x in slices:
+        if x.get("status") != "blocked":
+            continue
+        rnd = x.get("sleep_round") if isinstance(x.get("sleep_round"), int) else 1
+        at = parse_time(x.get("blocked_at"))
+        wake = at + timedelta(days=sleep_days(rnd)) if at else None
+        owner = str(x.get("blocked_reason") or "").startswith(OWNER_BLOCK_PREFIX)
+        out.append({
+            "id": x["id"],
+            "sleep_round": rnd,
+            "blocked_at": x.get("blocked_at"),
+            "wake_at": wake.isoformat() if wake else None,
+            "held_by_owner": owner,
+            "wakeable": not owner and (wake is None or now >= wake),
+        })
+    return out
+
+
+def gate_carryover(ws: list[dict], head_sha: str | None) -> bool:
+    """最新 commit を名指しした最後の審査に、なし でない `引き継ぎ:` の行があるか（loop-guard §4.3）。"""
+    if not head_sha:
+        return False
+    last = None
+    for w in ws:
+        body = w["body"].lstrip()
+        if is_agent(w) and body.startswith(GATE_HEAD) and head_sha[:7] in body.splitlines()[0] and not w["edited"]:
+            last = body
+    if last is None:
+        return False
+    for ln in last.splitlines():
+        ln = ln.strip()
+        if ln.startswith(GATE_CARRY):
+            return ln[len(GATE_CARRY):].strip() not in ("", "なし")
+    return False
+
+
+def load_slices(path: Path) -> list[dict]:
+    """`docs/slices.toml` を読む。読めなければ空にする（寝かせ・系統の判定を出さないだけで、ほかは止めない）。"""
+    try:
+        with open(path, "rb") as f:
+            return list(tomllib.load(f).get("slice", []))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
 
 
 COMPARE_FILES_MAX = 300  # compare API が返すファイルの上限。これに届けば数えきれないとみなす
@@ -314,7 +427,8 @@ def merged_today(merged: list[dict], now: datetime) -> dict[str, int]:
 
 
 def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime, closed: list[dict] = (),
-          doubt_issues: list[dict] = ()) -> dict:
+          doubt_issues: list[dict] = (), slices: list[dict] = ()) -> dict:
+    slices = list(slices)
     halt = [i["number"] for i in issues if "loop:halt" in {lb["name"] for lb in i.get("labels", [])}]
     today = merged_today(merged, now)
     out_prs, owner_new, triage, decisions = [], [], [], []
@@ -329,6 +443,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
         running_at = parse_time(pr.get("running_labeled_at"))
         review = verdict(ws, head_sha, REVIEW_HEAD, REVIEW_OK)
         gate = verdict(ws, head_sha, GATE_HEAD, GATE_OK, GATE_NG)
+        carry = gate == "ok" and gate_carryover(ws, head_sha)
         new_owner = unanswered_owner(ws)
         gemini, gemini_done = gemini_to_handle(ws)
         held = hold(ws)
@@ -343,6 +458,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
             not labels & BLOCK_LABELS
             and review == "ok"
             and gate == "ok"
+            and not carry
             and not held
             and not new_owner
             and not pending
@@ -363,6 +479,8 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
             "running_stale": "loop:running" in labels and (running_at is None or now - running_at >= RUNNING_STALE),
             "review": review,  # ok / findings / None（最新 commit より後のレビューが無い）
             "gate": gate,  # ok / ng / findings / None
+            # 審査が取り残しを引き継ぎに挙げた。記録の commit を足して再レビュー・再審査するまでマージしない（loop-guard §4.3）
+            "gate_carryover": carry,
             "gate_substituted": any("（代替: Opus）" in w["body"].splitlines()[0]
                                     for w in ws if is_agent(w) and w["body"].lstrip().startswith(GATE_HEAD)),
             "hold": held,
@@ -390,6 +508,8 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
                 owner_new.append({"where": f"issue #{iss['number']}", "count": len(new_owner_iss)})
             if pending_candidates(ws):
                 decisions.append(f"issue #{iss['number']}")
+    woken = woken_since(slices)
+    doubts = gate_doubt_counts(list(doubt_issues), woken)
     return {
         "halt": halt,
         "merged_today": today,
@@ -398,10 +518,17 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
         "owner_writes_to_handle": owner_new,
         "issues_to_triage": triage,
         "pending_decisions": decisions,
-        "stuck_counts": stuck_counts(list(closed)),
-        # 審査の疑いの回数。新しい疑いの issue を立てたあと、その ID の値が GATE_DOUBT_LIMIT 以上なら blocked（loop-guard §4.3）
-        "gate_doubt_counts": gate_doubt_counts(list(doubt_issues)),
+        "stuck_counts": stuck_counts(list(closed), woken),
+        "stuck_limit": STUCK_LIMIT,
+        # 審査の疑いの回数（目覚めたスライスは目覚めたあとの分）と、立てたあとに次にすること（loop-guard §4.3）
+        "gate_doubt_counts": doubts,
+        "gate_doubt_next": gate_doubt_next(doubts, slices),
+        "gate_doubt_review_at": GATE_DOUBT_REVIEW_AT,
         "gate_doubt_limit": GATE_DOUBT_LIMIT,
+        # 目覚めたスライス。目覚めたあとの審査の疑い 1 件・完了できなかった回 1 回で blocked に戻す（loop-guard §4.5）
+        "woken_slices": {k: v.isoformat() for k, v in woken.items()},
+        # blocked の寝かせ。wakeable が true のものが目覚めの対象（loop-guard §4.5、手順書 §6.2 の 6）
+        "blocked_sleep": blocked_sleep(slices, now),
     }
 
 
@@ -490,12 +617,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default="kamonabe1927/Tsumugi")
     ap.add_argument("--now", help="判定に使う現在時刻（ISO 8601。試験用）")
+    ap.add_argument("--slices", default=str(Path(__file__).resolve().parents[4] / "docs" / "slices.toml"),
+                    help="slices.toml のパス（寝かせ・系統の判定に使う。既定は clone の docs/slices.toml）")
     args = ap.parse_args()
     now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
     try:
         prs, issues, merged, stuck_closed = collect(args.repo, now)
         doubts = collect_gate_doubts(args.repo)
-        result = judge(prs, issues, merged, now, stuck_closed, doubts)
+        result = judge(prs, issues, merged, now, stuck_closed, doubts, load_slices(Path(args.slices)))
     except Exception as e:  # noqa: BLE001
         detail = getattr(e, "stderr", "") or repr(e)
         print(json.dumps({"error": str(detail).strip()[:500]}, ensure_ascii=False))

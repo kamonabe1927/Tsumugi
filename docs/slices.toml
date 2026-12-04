@@ -8,7 +8,7 @@
 #   todo     未設計。spec に実装範囲・受入基準がまだない
 #   ready    設計承認済み。実装ループが着手してよい
 #   done     実装済み（実装 PR がマージされた）
-#   blocked  外部要因で着手不可。blocked_reason 必須
+#   blocked  着手不可（寝かせ中）。blocked_reason 必須。ループが寝かせて再挑戦する（loop-guard §4.5）
 #
 # ── フィールド ─────────────────────────────────────────────────
 #   id              必須。リポジトリ全体で一意。spec に既存の名前（R-1b、F-2 など）があればそれを使う。
@@ -21,7 +21,11 @@
 #   acceptance      ready で必須（空配列不可）。受入基準 ID のみ。範囲は "B2-AT-01..10" と書く
 #   depends_on      任意。先に done になっている必要があるスライスの id
 #   order           todo / ready で必須。着手順。小さいほど先。ループは ready のうち最小を選ぶ
-#   blocked_reason  blocked で必須
+#   blocked_reason  blocked で必須。`kamonabe:` で始まるもの（kamonabe の issue で blocked にしたもの）は寝かせない
+#   blocked_at      blocked にしたとき書く。その状態整理 PR を出した時刻（UTC の ISO 8601 の文字列）。目覚めのあとも残す
+#   sleep_round     blocked にしたとき書く。そのスライスが blocked になった回数（整数。初めては 1）。寝かせる日数を決める
+#   woken_at        目覚め（blocked から todo / ready に戻した設計 PR）で書く。その PR を出した時刻（UTC の ISO 8601 の文字列）
+#   lineage         任意。前提の見直しや審査の引き継ぎで生まれたスライスに、元のスライスの id を書く（loop-guard §4.3）
 #   design_pr       todo → ready にした設計 PR の番号（PR 作成後、同じ PR に追記する）
 #   impl_pr         ready → done にした実装 PR の番号（同上）
 #   issues          任意。このスライスで立った needs-design issue の番号（履歴として残す）
