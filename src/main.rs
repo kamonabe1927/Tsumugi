@@ -3,6 +3,11 @@
 
 mod cli_capability;
 
+// fix-asr-at-03-cli-timeout: ASR-AT-03 の 3 つの観測が同じ script・legacy の上書きを使うための共有の定義。
+#[cfg(test)]
+#[path = "../tests/support/asr_at_03.rs"]
+mod asr_at_03_fixture;
+
 use std::env as std_env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -271,6 +276,14 @@ fn cli_audit_sink() -> Arc<dyn tsumugi::AuditSink> {
     Arc::new(SyncAuditSink::new())
 }
 
+/// CLI が実行に使う embedding Engine を build する（[`cli_audit_sink`] を設定する）。
+fn cli_engine() -> EmbeddingEngine {
+    EmbeddingEngine::builder()
+        .audit_sink(cli_audit_sink())
+        .build()
+        .expect("既定 backend と sink を設定した Engine build は失敗しない")
+}
+
 /// ツリーウォーク版で source を実行する（ファイル / stdin 共通、C6-c = E7-import）。
 ///
 /// import の有無によらず embedding Engine API（[`EmbeddingEngine`]）を通す。import があれば
@@ -284,11 +297,62 @@ fn run_source(
     frozen: CapabilitySet,
     budget_env: &LegacyBudgetEnv,
 ) {
-    let engine = EmbeddingEngine::builder()
-        .audit_sink(cli_audit_sink())
-        .build()
-        .expect("既定 backend と sink を設定した Engine build は失敗しない");
+    // REV-015 最終形移行 Slice 1（option B）: CLI 経路の既定を有限 budget にする。
+    // 単一の SystemMonotonicClock を 1 個だけ作り、BudgetConfig::standard の deadline 生成と
+    // link/run request への clock 注入で同一 instance を共有する（clock_id を一致させ
+    // ForeignClock を避ける）。legacy `TSUMUGI_MAX_*` の上書きは §13 の CLI adapter が適用する。
+    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    match execute_tree_source(
+        &cli_engine(),
+        source,
+        script_path,
+        script_args,
+        frozen,
+        budget_env,
+        clock,
+    ) {
+        TreeSourceRun::CompileFailed(errors) => {
+            print_compile_errors(&errors);
+            std::process::exit(1);
+        }
+        TreeSourceRun::LinkFailed(error) => {
+            print_link_error(&error);
+            std::process::exit(1);
+        }
+        TreeSourceRun::Finished(outcome) => {
+            let exit_code = exit_code_for_outcome(*outcome);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+        }
+    }
+}
 
+/// [`execute_tree_source`] の結果。診断の表示と exit code への写像は呼び出し側（[`run_source`]）が行う。
+enum TreeSourceRun {
+    /// compile が失敗した（exit 1）。
+    CompileFailed(CompileErrors),
+    /// link が失敗した（exit 1）。
+    LinkFailed(LinkError),
+    /// `run_for_cli` が終わった。
+    Finished(Box<EmbeddingOutcome>),
+}
+
+/// CLI の tree の file/stdin の実行本体（`compile`→`link`→`run_for_cli`）。
+///
+/// 出荷する CLI は [`run_source`] から [`cli_engine`] と `SystemMonotonicClock` で呼ぶ。engine と
+/// clock を引数に取るのは、fix-asr-at-03-cli-timeout の FAT-AT-02 が、envelope を保持する sink と
+/// 低い `max_events` を設定した engine でこの同じ関数を呼び、CLI の tree の経路が監査 event を
+/// 1 件も出さないことを観測するため（bin の `#[cfg(test)]`）。
+fn execute_tree_source(
+    engine: &EmbeddingEngine,
+    source: &str,
+    script_path: &str,
+    script_args: Vec<String>,
+    frozen: CapabilitySet,
+    budget_env: &LegacyBudgetEnv,
+    clock: Arc<dyn tsumugi::MonotonicClock>,
+) -> TreeSourceRun {
     // source を保持して compile する。embedding の `run` は実行スレッド上で保持 source を
     // 再 parse して Program を得る（案 A）ため、`retain_source=true` が実行の前提になる。
     let source_id = source_id_for(script_path);
@@ -297,17 +361,9 @@ fn run_source(
     };
     let script = match engine.compile(EmbeddingSource::new(source_id, source), &options) {
         Ok(script) => script,
-        Err(errors) => {
-            print_compile_errors(&errors);
-            std::process::exit(1);
-        }
+        Err(errors) => return TreeSourceRun::CompileFailed(errors),
     };
 
-    // REV-015 最終形移行 Slice 1（option B）: CLI 経路の既定を有限 budget にする。
-    // 単一の SystemMonotonicClock を 1 個だけ作り、BudgetConfig::standard の deadline 生成と
-    // link/run request への clock 注入で同一 instance を共有する（clock_id を一致させ
-    // ForeignClock を避ける）。legacy `TSUMUGI_MAX_*` の上書きは §13 の CLI adapter が適用する。
-    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
     let budget = budget_env.budget(clock.as_ref());
     // 実行 1 回ぶんの cancellation token を 1 個生成し、link と run の両 request へ同じ clone を
     // 渡す（設計 §4.6。link 開始前 cancel が実 token で機能する）。CLI は別スレッド cancel を
@@ -321,13 +377,10 @@ fn run_source(
         .with_cancellation(cancellation.clone());
     let linked = match engine.link(&script, link_request) {
         Ok(linked) => linked,
-        Err(error) => {
-            print_link_error(&error);
-            std::process::exit(1);
-        }
+        Err(error) => return TreeSourceRun::LinkFailed(error),
     };
 
-    let mut context = EmbeddingContext::new(&engine);
+    let mut context = EmbeddingContext::new(engine);
     context.set_script_path(script_path);
     // C9/C10: CLI が profile（safe/legacy）から組んだ frozen capability set を注入する。
     let request = EmbeddingRequest::new(budget, Arc::clone(&clock))
@@ -337,10 +390,7 @@ fn run_source(
         .cancellation(cancellation);
 
     // CLI の実行は監査を通さない shim で行う（audit-sink-required、issue #654 の Q1=A）。
-    let exit_code = exit_code_for_outcome(engine.run_for_cli(&linked, &mut context, request));
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+    TreeSourceRun::Finished(Box::new(engine.run_for_cli(&linked, &mut context, request)))
 }
 
 /// CLI の script 識別子（[`SourceId`]）を作る。表示専用で secret を含めない。
@@ -724,7 +774,16 @@ fn run_source_vm(
     frozen: CapabilitySet,
     budget_env: &LegacyBudgetEnv,
 ) {
-    match execute_vm_with_path(source, script_path, script_args, frozen, budget_env) {
+    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    match execute_vm_with_path(
+        &cli_engine(),
+        source,
+        script_path,
+        script_args,
+        frozen,
+        budget_env,
+        clock,
+    ) {
         Ok(0) => {}
         // C7（REV-023）: VM の exit() は structured terminal。CLI 境界で実際の exit code へ写す。
         Ok(code) => std::process::exit(code),
@@ -914,21 +973,24 @@ fn execute_repl_submission_vm(
 /// `Engine::run` と同じ関数で、link が resolver で読んだ source だけから展開する（capability-model
 /// §10、fix-import-run-from-link-graph）。script 本体の実行は `Compiler` + `Vm` の alpha 経路で、
 /// VM backend adapter 本体（run 経路の Engine 統合）は E9 残。
+///
+/// 出荷する CLI は [`run_source_vm`] から [`cli_engine`] と `SystemMonotonicClock` で呼ぶ。engine と
+/// clock を引数に取るのは、fix-asr-at-03-cli-timeout の FAT-AT-02 が、envelope を保持する sink と
+/// 低い `max_events` を設定した engine でこの同じ関数を呼び、engine を link の gate にしか使わない
+/// `--vm` の経路が監査 event を 1 件も出さないことを観測するため（bin の `#[cfg(test)]`）。
 fn execute_vm_with_path(
+    engine: &EmbeddingEngine,
     source: &str,
     path: &str,
     script_args: Vec<String>,
     frozen: CapabilitySet,
     budget_env: &LegacyBudgetEnv,
+    clock: Arc<dyn tsumugi::MonotonicClock>,
 ) -> Result<i32, Vec<TsumugiError>> {
     // --- link 層 capability gate（tree file/stdin と対称）---
-    // VM backend adapter は作らず、gate 専用に TreeWalk engine を build して compile→link を
+    // VM backend adapter は作らず、gate 専用に TreeWalk engine（呼び出し側が build）で compile→link を
     // 通す。gate は import の有無で分岐しない（import 0 件は空 graph で必ず通過）。gate 通過後は
     // link の graph から展開した program を Compiler + Vm で実行する。
-    let engine = EmbeddingEngine::builder()
-        .audit_sink(cli_audit_sink())
-        .build()
-        .expect("既定 backend と sink を設定した Engine build は失敗しない");
     let source_id = source_id_for(path);
     let options = CompileOptions {
         retain_source: true,
@@ -941,7 +1003,6 @@ fn execute_vm_with_path(
         }
     };
     // tree `run_source` と同一構成の clock/budget/cancellation/operation_id で LinkRequest を組む。
-    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
     let budget = budget_env.budget(clock.as_ref());
     let cancellation = CancellationToken::new();
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
@@ -1093,5 +1154,156 @@ mod cli_tests {
             usage: Default::default(),
         };
         assert_eq!(exit_code_for_outcome(outcome), 70);
+    }
+
+    // --- fix-asr-at-03-cli-timeout FAT-AT-01・FAT-AT-02: ASR-AT-03 の (1)(2) ---
+
+    use crate::asr_at_03_fixture::{ASR_AT_03_ENVS, ASR_AT_03_TEST_MAX_EVENTS, asr_at_03_script};
+    use std::sync::Mutex;
+    use tsumugi::{AuditSink, FakeClock, InMemoryAuditSink, MonotonicClock};
+
+    /// print の出力を集める stdout adapter（CLI の `SystemOutput` の代わりに frozen set へ入れる）。
+    struct CapturingStdout(Arc<Mutex<Vec<u8>>>);
+
+    impl tsumugi::capability::Output for CapturingStdout {
+        fn policy_id(&self) -> std::num::NonZeroU128 {
+            std::num::NonZeroU128::new(0xA503).expect("非ゼロ")
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), tsumugi::AdapterError> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), tsumugi::AdapterError> {
+            Ok(())
+        }
+    }
+
+    fn capturing_frozen(stdout: &Arc<Mutex<Vec<u8>>>) -> CapabilitySet {
+        CapabilitySet::builder()
+            .stdout(Arc::new(CapturingStdout(Arc::clone(stdout))))
+            .expect("stdout の grant")
+            .build()
+    }
+
+    fn take_stdout(stdout: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(std::mem::take(&mut *stdout.lock().expect("lock"))).expect("utf8")
+    }
+
+    /// fix-asr-at-03-cli-timeout FAT-AT-01・FAT-AT-02（audit-sink-required ASR-AT-03 の (1)(2)）。
+    ///
+    /// envelope を保持する sink（[`InMemoryAuditSink`]）と、test 専用 shim `audit_budget_for_test` で
+    /// `max_events` を [`ASR_AT_03_TEST_MAX_EVENTS`] に下げた 1 つの engine に、ASR-AT-03 の script と
+    /// legacy の上書き（[`ASR_AT_03_ENVS`]。CLI と同じ [`LegacyBudgetEnv`] で適用する）を流す。clock は
+    /// `FakeClock` で、壁時計に依らない。
+    ///
+    /// - FAT-AT-02: 出荷する CLI の tree（[`run_source`]）・`--vm`（[`run_source_vm`]）が呼ぶのと同じ関数
+    ///   [`execute_tree_source`]・[`execute_vm_with_path`] にこの engine を渡すと、どちらも完了して
+    ///   stdout が `done`、sink の envelope は 0 件のまま（CLI の経路は監査 event を 1 件も出さない）。
+    /// - FAT-AT-01: 同じ engine・同じ script・同じ budget を公開の入口（`Engine::run`、監査付き）で流すと
+    ///   監査の予算に届いて `Cancelled` になる（この script と budget で監査 event が出ることの裏付け）。
+    ///
+    /// 「CLI の tree が監査付きの経路に入っていれば `max_events` に届いて止まる」という届くまで回す
+    /// 間接の裏付けを、envelope 数（script と budget だけで決まる値）の直接の観測に置き換えた。
+    /// CLI のバイナリの非破壊（FAT-AT-03）は `tests/integration.rs` の
+    /// `asr_at_03_cli_does_not_route_through_audit_with_legacy_override` が同じ script で測る。
+    #[test]
+    fn asr_at_03_cli_paths_emit_no_audit_events_while_public_entry_reaches_max_events() {
+        let budget_env = LegacyBudgetEnv {
+            values: ASR_AT_03_ENVS
+                .iter()
+                .map(|&(key, value)| {
+                    let key = BudgetConfig::LEGACY_OVERRIDE_KEYS
+                        .iter()
+                        .copied()
+                        .find(|k| *k == key)
+                        .expect("legacy の key");
+                    (key, value.to_string())
+                })
+                .collect(),
+        };
+        assert_eq!(
+            budget_env.apply(&mut BudgetConfig::for_legacy(0, 0)).len(),
+            ASR_AT_03_ENVS.len(),
+            "legacy の上書きが効く"
+        );
+        let source = asr_at_03_script();
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .audit_budget_for_test(tsumugi::audit::AuditBudget {
+                max_events: ASR_AT_03_TEST_MAX_EVENTS,
+                ..tsumugi::audit::AuditBudget::default()
+            })
+            .build()
+            .expect("sink を設定した build");
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+
+        // FAT-AT-02（tree）: 出荷する `run_source` と同じ関数。
+        let outcome = execute_tree_source(
+            &engine,
+            &source,
+            "loop.tsg",
+            Vec::new(),
+            capturing_frozen(&stdout),
+            &budget_env,
+            Arc::clone(&clock),
+        );
+        assert!(
+            matches!(&outcome, TreeSourceRun::Finished(outcome)
+                if matches!(**outcome, EmbeddingOutcome::Completed { .. })),
+            "CLI の tree の経路は完了する"
+        );
+        assert_eq!(take_stdout(&stdout), "done\n", "CLI の tree の stdout");
+        assert_eq!(sink.len(), 0, "CLI の tree の経路は監査 event を出さない");
+
+        // FAT-AT-02（--vm）: 出荷する `run_source_vm` と同じ関数。engine は link の gate にだけ使う。
+        let result = execute_vm_with_path(
+            &engine,
+            &source,
+            "loop.tsg",
+            Vec::new(),
+            capturing_frozen(&stdout),
+            &budget_env,
+            Arc::clone(&clock),
+        );
+        assert!(matches!(result, Ok(0)), "CLI の --vm の経路は完了する");
+        assert_eq!(take_stdout(&stdout), "done\n", "CLI の --vm の stdout");
+        assert_eq!(sink.len(), 0, "CLI の --vm の経路は監査 event を出さない");
+
+        // FAT-AT-01: 同じ engine・script・budget を公開の入口で流すと監査の予算に届いて Cancelled。
+        let script = engine
+            .compile(
+                EmbeddingSource::new(SourceId::new("main").expect("id"), &source),
+                &CompileOptions {
+                    retain_source: true,
+                },
+            )
+            .expect("compile");
+        let budget = budget_env.budget(clock.as_ref());
+        let linked = engine
+            .link(
+                &script,
+                LinkRequest::new(
+                    ExecutionId::new(std::num::NonZeroU128::new(1).expect("非ゼロ")),
+                    capturing_frozen(&stdout),
+                    budget,
+                ),
+            )
+            .expect("link");
+        let mut context = EmbeddingContext::new(&engine);
+        let request = EmbeddingRequest::new(budget, Arc::clone(&clock))
+            .expect("request")
+            .with_capabilities(capturing_frozen(&stdout))
+            .with_execution_id(ExecutionId::new(
+                std::num::NonZeroU128::new(2).expect("非ゼロ"),
+            ));
+        let outcome = engine.run(&linked, &mut context, request);
+        assert!(
+            matches!(outcome, EmbeddingOutcome::Cancelled { .. }),
+            "公開の入口では監査の予算に届いて Cancelled になる: {outcome:?}（envelope {} 件）",
+            sink.len()
+        );
+        assert!(!sink.is_empty(), "公開の入口は監査 event を出す");
     }
 }
