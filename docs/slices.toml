@@ -1308,7 +1308,7 @@ order      = 80
 [[slice]]
 id          = "audit-queue-engine-limit"
 title       = "audit drain queue の engine 全体上限（16 MiB、§10.2）を facade の監査付き経路に入れる（scheduler の経路は E10）"
-status      = "ready"
+status      = "blocked"
 parent      = "Phase 6 残"
 spec_slice  = "determinism Slice 5"
 spec        = { doc = "docs/determinism-and-audit.md", section = "audit-queue-engine-limit 実装スライス（engine 全体の audit drain queue の上限 16 MiB を facade の監査付き経路に入れる）" }
@@ -1316,8 +1316,10 @@ acceptance  = ["EQL-AT-01..05"]
 depends_on  = ["B-2", "audit-vm-triple-c"]
 design_pr   = 670
 order       = 140
-sleep_round = 1
+sleep_round = 2
 woken_at    = "2026-12-04T13:33:06Z"
+blocked_at  = "2026-12-04T20:05:06Z"
+blocked_reason = "manifesto: 原則7（観測・監査）— engine 全体の待ちの cancel・deadline・backstop の終了で Terminal を journal に append しない設計（issue #673 Q1=A の反映 PR #674）が、新しく作る待ちで AuditDrive::Failed の Terminal 無しの経路を広げる（審査 PR #674、needs-design #676）— 目覚めのあとの疑い"
 
 # issue #327（kamonabe）から作った 3 本（PR #339）。判断役の Q1=A・Q2=A・Q3=A（issue #327）を capability-model §10 に書いた。
 # order は loop-runbook §8 の既定（「優先」でも不具合の報告でもないので、すべてのスライスより後）。parent は #291 の 2 本と同じ AUD-020。
