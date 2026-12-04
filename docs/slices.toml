@@ -1307,7 +1307,7 @@ order      = 80
 #   「それ以外」の既定（すべてのスライスより後）で 140。
 # needs-design issue #673（実装役が止まった件。待ちの cancel・deadline・backstop の失敗で Terminal を journal に append する経路が main に無い）の
 #   Q1=A を spec の小節の「決定記録（issue #673）」に書いた（EQL-AT-02 から「Terminal が journal に append されている」を外し、sink Pending の待ちと
-#   同じ AuditDrive::Failed の経路にする）。後続のスライス audit-backpressure-terminal（todo）を足した。status・order は変えない（受入基準の ID・数と実装範囲の仕組みは変わらない）。
+#   同じ AuditDrive::Failed の経路にする。反映の設計 PR #674 で design_pr を #670 から #674 にした）。後続のスライス audit-backpressure-terminal（todo）を足した。status・order は変えない（受入基準の ID・数と実装範囲の仕組みは変わらない）。
 [[slice]]
 id          = "audit-queue-engine-limit"
 title       = "audit drain queue の engine 全体上限（16 MiB、§10.2）を facade の監査付き経路に入れる（scheduler の経路は E10）"
@@ -1317,7 +1317,7 @@ spec_slice  = "determinism Slice 5"
 spec        = { doc = "docs/determinism-and-audit.md", section = "audit-queue-engine-limit 実装スライス（engine 全体の audit drain queue の上限 16 MiB を facade の監査付き経路に入れる）" }
 acceptance  = ["EQL-AT-01..05"]
 depends_on  = ["B-2", "audit-vm-triple-c"]
-design_pr   = 670
+design_pr   = 674
 order       = 140
 sleep_round = 1
 woken_at    = "2026-12-04T13:33:06Z"
