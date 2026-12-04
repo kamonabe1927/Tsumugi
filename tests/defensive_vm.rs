@@ -6,9 +6,11 @@
 //!
 //! ライブラリの公開APIだけを使うため、VM側の実装を差し戻してもこのテストは残る。
 
+use std::collections::BTreeMap;
+
 use tsumugi::chunk::Chunk;
 use tsumugi::opcode::OpCode;
-use tsumugi::value::Value;
+use tsumugi::value::{Tracked, Value};
 use tsumugi::verifier::VerifiedChunk;
 use tsumugi::vm::Vm;
 
@@ -437,5 +439,98 @@ fn f2c_at_05_fuel_limit_comes_before_watchdog() {
             vm.watchdog_ticks() <= 2 * fuel + 16,
             "{source}: watchdog の上限に先に達した"
         );
+    }
+}
+
+// --- VDL-AT-04（fix-vm-dict-literal-depth-settle）-------------------------------
+
+const DEPTH_OVERFLOW: &str = "値のネストが深すぎます";
+
+/// host chunk の組み方。
+#[derive(Clone, Copy)]
+enum Shape {
+    /// 各段で `{"a": slot0}` を作って slot 0 へ戻す（取り消しの PR #465 の再現の形）。
+    Plain,
+    /// 同じ key を浅い値で上書きしてから入れ子にする（深い値は要約に残る）。
+    OverwriteThenNest,
+    /// 構築中の Dict を `SetLocal` で別の slot（slot 1）と共有してから浅い値で上書きし、
+    /// 共有した側を入れ子にする。`OpCode` に `Dup` は無いので、`Dup` してから要約し直す並びの読み替え。
+    SharedThenOverwrite,
+}
+
+fn host_chunk(levels: usize, op: OpCode, shape: Shape) -> Chunk {
+    let mut chunk = Chunk::new();
+    chunk.max_locals = 2;
+    chunk.emit_constant(Value::Int(1), 1); // slot 0
+    chunk.emit_constant(Value::Int(0), 1); // slot 1（共有の相手）
+    for _ in 0..levels {
+        chunk.emit_constant(Value::Dict(Tracked::constant(BTreeMap::new())), 1);
+        chunk.emit_constant(Value::Str(Tracked::constant("a".to_string())), 1);
+        chunk.emit(OpCode::GetLocal(0), 1);
+        chunk.emit(op.clone(), 1);
+        match shape {
+            Shape::Plain => {}
+            Shape::OverwriteThenNest => {
+                chunk.emit_constant(Value::Str(Tracked::constant("a".to_string())), 1);
+                chunk.emit_constant(Value::Int(1), 1);
+                chunk.emit(op.clone(), 1);
+            }
+            Shape::SharedThenOverwrite => {
+                chunk.emit(OpCode::SetLocal(1), 1);
+                chunk.emit_constant(Value::Str(Tracked::constant("a".to_string())), 1);
+                chunk.emit_constant(Value::Int(1), 1);
+                chunk.emit(op.clone(), 1);
+                // 上書きした側を捨て、共有していた（深い）側を次の段の値にする。
+                chunk.emit(OpCode::Pop, 1);
+                chunk.emit(OpCode::GetLocal(1), 1);
+            }
+        }
+        chunk.emit(OpCode::SetLocal(0), 1);
+        chunk.emit(OpCode::Pop, 1);
+    }
+    chunk.emit(OpCode::Return, 1);
+    chunk
+}
+
+/// VDL-AT-04: ホストが組んだ chunk（`from_trusted`）で、最後の要約し直しを出さなくても、重ねて出しても、
+/// 上書きしてから入れ子にしても、構築中の Dict を共有してから要約し直しても、256 段を超える入れ子は
+/// 作れず `overflow` の構造化エラーで止まる。
+#[test]
+fn vdl_at_04_host_chunk_cannot_exceed_depth_limit() {
+    for (label, op, shape) in [
+        ("途中の挿入だけ", OpCode::DictInsert(false), Shape::Plain),
+        ("要約し直しだけ", OpCode::DictInsert(true), Shape::Plain),
+        (
+            "上書きしてから入れ子",
+            OpCode::DictInsert(false),
+            Shape::OverwriteThenNest,
+        ),
+        (
+            "共有してから上書き（途中の挿入）",
+            OpCode::DictInsert(false),
+            Shape::SharedThenOverwrite,
+        ),
+        (
+            "共有してから上書き（要約し直し）",
+            OpCode::DictInsert(true),
+            Shape::SharedThenOverwrite,
+        ),
+    ] {
+        let chunk = host_chunk(300, op, shape);
+        let result = Vm::new(VerifiedChunk::from_trusted(chunk)).run();
+        let error = result.expect_err(label);
+        assert!(
+            error.message().contains(DEPTH_OVERFLOW),
+            "{label}: {}",
+            error.message()
+        );
+        assert_eq!(error.error_type(), "overflow", "{label}");
+    }
+    // 256 段に届かないなら成功する（過剰に止めない）。
+    for shape in [Shape::Plain, Shape::SharedThenOverwrite] {
+        let chunk = host_chunk(100, OpCode::DictInsert(false), shape);
+        Vm::new(VerifiedChunk::from_trusted(chunk))
+            .run()
+            .expect("100 段は作れる");
     }
 }

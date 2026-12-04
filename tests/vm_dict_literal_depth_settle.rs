@@ -2,21 +2,16 @@
 //! 作り終えたときに 1 回だけ要約する。受入基準 VDL-AT-02..05 の両 backend / host chunk での確認
 //! （docs/execution-control.md の同名スライス小節、規範は同 semantic-decisions §21.3 の「リテラル」）。
 //! VDL-AT-01（読み直しの回数）と上界の unit test は `src/value.rs`、差分テストは `tests/vm_parity.rs` の
-//! `vdl/*`。
+//! `vdl/*`。host chunk の VDL-AT-04 は `tests/defensive_vm.rs`。
 
-use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tsumugi::budget::{BudgetConfig, FakeClock};
-use tsumugi::chunk::Chunk;
 use tsumugi::compiler::Compiler;
 use tsumugi::eval::Evaluator;
 use tsumugi::lexer::Lexer;
-use tsumugi::opcode::OpCode;
 use tsumugi::parser::Parser;
-use tsumugi::value::{Tracked, Value};
-use tsumugi::verifier::VerifiedChunk;
 use tsumugi::vm::Vm;
 
 /// `(error の文言（成功なら空）, 種別, committed の fuel)`。
@@ -122,55 +117,6 @@ fn vdl_at_03_checks_keep_position_and_order() {
         deep_prelude(5)
     ));
     assert_eq!(ok.0, "");
-}
-
-fn host_chunk(levels: usize, op: OpCode, overwrite_first: bool) -> Chunk {
-    // slot 0 に値を置き、各段で `{"a": slot0}` を作って slot 0 へ戻す（取り消しの PR #465 の再現の形）。
-    let mut chunk = Chunk::new();
-    chunk.max_locals = 1;
-    chunk.emit_constant(Value::Int(1), 1);
-    for _ in 0..levels {
-        chunk.emit_constant(Value::Dict(Tracked::constant(BTreeMap::new())), 1);
-        chunk.emit_constant(Value::Str(Tracked::constant("a".to_string())), 1);
-        chunk.emit(OpCode::GetLocal(0), 1);
-        chunk.emit(op.clone(), 1);
-        if overwrite_first {
-            // 同じ key を浅い値で上書きしてから入れ子にする（深い値は要約に残る）。
-            chunk.emit_constant(Value::Str(Tracked::constant("a".to_string())), 1);
-            chunk.emit_constant(Value::Int(1), 1);
-            chunk.emit(op.clone(), 1);
-        }
-        chunk.emit(OpCode::SetLocal(0), 1);
-        chunk.emit(OpCode::Pop, 1);
-    }
-    chunk.emit(OpCode::Return, 1);
-    chunk
-}
-
-/// VDL-AT-04: ホストが組んだ chunk（`from_trusted`）で、最後の要約し直しを出さなくても、重ねて出しても、
-/// 上書きしてから入れ子にしても、256 段を超える入れ子は作れず `overflow` の構造化エラーで止まる。
-#[test]
-fn vdl_at_04_host_chunk_cannot_exceed_depth_limit() {
-    for (label, op, overwrite) in [
-        ("途中の挿入だけ", OpCode::DictInsert(false), false),
-        ("要約し直しだけ", OpCode::DictInsert(true), false),
-        ("上書きしてから入れ子", OpCode::DictInsert(false), true),
-    ] {
-        let chunk = host_chunk(300, op, overwrite);
-        let result = Vm::new(VerifiedChunk::from_trusted(chunk)).run();
-        let error = result.expect_err(label);
-        assert!(
-            error.message().contains(OVERFLOW),
-            "{label}: {}",
-            error.message()
-        );
-        assert_eq!(error.error_type(), "overflow", "{label}");
-    }
-    // 256 段に届かないなら成功する（過剰に止めない）。
-    let chunk = host_chunk(100, OpCode::DictInsert(false), false);
-    Vm::new(VerifiedChunk::from_trusted(chunk))
-        .run()
-        .expect("100 段は作れる");
 }
 
 // --- VDL-AT-05 -------------------------------------------------------------
