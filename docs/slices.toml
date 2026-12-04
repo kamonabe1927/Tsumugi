@@ -1934,7 +1934,8 @@ order      = 115
 # fix-vm-dict-literal-depth-settle の実装 PR #671 の審査（manifesto-gate、原則 5）の引き継ぎ（loop-guard §4.3 の取り残し）から作った fix。
 #   Dict リテラルの key が Str でないときの型検査の位置が tree（key 評価の直後に検査し value を評価しない。execution-control の
 #   評価順「key → key の型検査 → value」）と VM（value を評価してから `DictInsert` で検査）で違い、エラー時の fuel が 1 違い、
-#   `{2: print("side")}` では副作用とエラーの種別が変わる。base 69d4d0f からある差で PR #671 は作っても広げてもいない。execution-control の
+#   `{2: print("side")}` では tree も VM も同じ type エラーだが VM だけ先に副作用（print の出力）が出る。value の評価がエラーになるときは
+#   エラーの種別も変わる（`{2: 1 / 0}` は tree が type、VM がゼロ除算）。base 69d4d0f からある差で PR #671 は作っても広げてもいない。execution-control の
 #   逸脱一覧に行を足した。未設計（todo。受入基準・設計は設計役が書く）。parent・depends_on は元のスライスに倣う（元は done）。
 #   order は 114（fix-dict-retrack-key-bytes）・115 が done で使われており、done の order は触らないので、今ある todo の相対順を保ったまま
 #   空いている 116 に置いた（todo の付け直しは無い）。
