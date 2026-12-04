@@ -196,8 +196,15 @@ fn build_target_with(
     target
 }
 
-fn no_sink_engine() -> Arc<EmbeddingEngine> {
-    Arc::new(EmbeddingEngine::builder().build().expect("build"))
+/// 記録を残さない sink（`SyncAuditSink`）の Engine。audit-sink-required までは sink 無しの Engine だった
+/// （公開の build は sink を必須にしたので、記録を残さない sink に置き換えた）。
+fn sync_sink_engine() -> Arc<EmbeddingEngine> {
+    Arc::new(
+        EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build"),
+    )
 }
 
 /// `target` の 6 入口を callback の中から呼び、拒否の値が期待どおりでなかったものを返す。
@@ -547,7 +554,7 @@ fn rg_at_03_calling_another_engine_from_callback_is_allowed() {
     within_timeout(|| {
         let (baseline_log, _) = baseline("rg03-base");
 
-        // sink なしの別 Engine と、sink ありの別 Engine。
+        // 記録を残さない sink の別 Engine と、記録する sink の別 Engine。
         for with_sink in [false, true] {
             let other_engine = if with_sink {
                 Arc::new(
@@ -559,7 +566,7 @@ fn rg_at_03_calling_another_engine_from_callback_is_allowed() {
                         .expect("build"),
                 )
             } else {
-                no_sink_engine()
+                sync_sink_engine()
             };
             let other_dir = temp_dir("rg03-other");
             let inner_results: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
@@ -787,8 +794,8 @@ fn rg_at_05_non_reentrant_sink_and_no_sink_observations_are_unchanged() {
         let (second, _) = baseline("rg05-b");
         assert_eq!(normalized(&first), normalized(&second));
 
-        // sink なしの経路: 同じ script が通常どおり Completed になる（guard は何もしない）。
-        let engine = no_sink_engine();
+        // 記録を残さない sink の経路: 同じ script が通常どおり Completed になる（guard は何もしない）。
+        let engine = sync_sink_engine();
         let compiled = compile(&engine, SCRIPT);
         let linked = engine.link(&compiled, link_request()).expect("link");
         let dir = temp_dir("rg05-nosink");

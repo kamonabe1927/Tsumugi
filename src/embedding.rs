@@ -171,25 +171,26 @@ pub struct EngineConfig {
     pub backend: Backend,
     /// 言語 revision。
     pub language_revision: LanguageRevision,
-    /// 監査 sink（Phase 6 A-1、opt-in）。既定は `None`。
+    /// 監査 sink（Phase 6 A-1）。既定は `None`。
     ///
-    /// `None` のときは監査を一切 emission せず、既存挙動と bit-identical。`Some` を
-    /// [`EngineBuilder::audit_sink`] で設定すると、[`Engine::run`] が `ExecutionStarted` と
-    /// `Terminal` を journal 経由で emission する（§8/§10）。§1.1 の sink 必須ポリシーは
-    /// 後続スライスへ延期する（opt-in の逸脱、`docs/determinism-and-audit.md` §14 参照）。
+    /// [`EngineBuilder::build`] は `None` のまま build すると [`ConfigError::AuditSinkRequired`]
+    /// を返す（§1.1 の sink 必須、audit-sink-required）。build 済みの [`Engine`] の
+    /// [`Engine::run`] / [`Engine::run_audited`] は常に `ExecutionStarted` と `Terminal` を journal
+    /// 経由で emission する（§8/§10）。
     pub audit_sink: Option<Arc<dyn crate::audit::AuditSink>>,
     /// 監査付き run 経路（`run_transactional`）が 1 slice に許す fuel 上限（Phase 6、D3）。
     ///
     /// 既定 `None` は従来どおり `u64::MAX`（単一 slice で terminal まで回す）で、観測結果・出力
     /// byte 列・課金は従来と完全一致する。小さい値を設定すると監査付き実行が複数 slice に分かれ、
     /// 文/反復境界で実際に `Yielded(SliceFuelExhausted)` が起きて `Yielded`/`Resumed` 監査 event が
-    /// 流れる。これは実 yield を監査下で観測可能にするための非破壊な橋渡しであり、`run_guarded`
-    /// （sink 無し経路）には影響しない（そちらは常に `u64::MAX`、§1.1 opt-in）。
+    /// 流れる。これは実 yield を監査下で観測可能にするための非破壊な橋渡しであり、監査を通さない
+    /// CLI の shim の経路（`run_guarded`）には影響しない（そちらは常に `u64::MAX`）。
     pub audit_slice_fuel: Option<u64>,
 }
 
 impl Default for EngineConfig {
-    /// 既定は `TreeWalk` + 現行 revision、監査 sink なし（opt-in）。
+    /// 既定は `TreeWalk` + 現行 revision、監査 sink なし（sink を設定しないと build できない。
+    /// [`ConfigError::AuditSinkRequired`]）。
     ///
     /// budget は engine 単位ではなく [`ExecutionRequest`] が必須所有する（REV-015 最終形移行
     /// Slice 1、[実行制御仕様](../docs/execution-control.md) §2 不変条件6 / §3）。
@@ -249,6 +250,12 @@ pub enum ConfigError {
     },
     /// 実験 backend が許可されていない。
     ExperimentalBackendNotEnabled,
+    /// 監査 sink を設定せずに build した（§1.1 の sink 必須、audit-sink-required）。
+    ///
+    /// sink 未指定を in-memory fallback などへ暗黙に変えず、build を拒否する。
+    /// [`EngineBuilder::audit_sink`] で sink を明示に設定する（記録を残さない
+    /// [`crate::audit::SyncAuditSink`] を選ぶことも host の明示の選択として扱う）。
+    AuditSinkRequired,
     /// 空でない host function registry と `VmExperimental` backend を同時に設定した
     /// （vm-engine-run-route、決定記録 Q2=A）。
     ///
@@ -360,11 +367,11 @@ impl EngineBuilder {
         self
     }
 
-    /// 監査 sink を設定する（Phase 6 A-1、opt-in、§10）。
+    /// 監査 sink を設定する（Phase 6 A-1、§10）。build に必須（§1.1）。
     ///
-    /// 設定すると [`Engine::run`] が `ExecutionStarted`（最初の semantic work の前）と
+    /// [`Engine::run`] は `ExecutionStarted`（最初の semantic work の前）と
     /// `Terminal`（各 terminal commit 点）を journal 経由で emission する。設定しなければ
-    /// 監査は一切起きず、既存挙動と bit-identical（§1.1 の sink 必須は後続スライスへ延期）。
+    /// [`EngineBuilder::build`] が [`ConfigError::AuditSinkRequired`] を返す（audit-sink-required）。
     ///
     /// `VmExperimental` backend とも組み合わせられる（audit-vm-triple-c）。[`Self::audit_slice_fuel`] も
     /// 同時に設定でき、VM の監査付き実行も tree と同じ位置で slice fuel の yield をする
@@ -379,7 +386,8 @@ impl EngineBuilder {
     /// 既定（未設定）は `u64::MAX` 相当で、監査付き実行も単一 slice で terminal まで回す
     /// （従来挙動・byte-for-byte 不変）。小さい値を設定すると監査付き実行が複数 slice に分かれ、
     /// 文/反復境界で実際の `Yielded(SliceFuelExhausted)` が起き、`Yielded`/`Resumed` 監査 event が
-    /// Started と Terminal の間に流れる。sink 無し経路（`run_guarded`）はこの設定に影響されない。
+    /// Started と Terminal の間に流れる。監査を通さない CLI の shim の経路（`run_guarded`）は
+    /// この設定に影響されない。
     /// `VmExperimental` backend でも、yield 可能点（文/反復境界・block の末尾・式 frame の入口と operand の
     /// 境界・callback の中・`join`・`contains`・`sort` の chunk 境界、builtin 名を上書きした呼び出しを含む）は
     /// tree と同じ位置になる（audit-vm-slice-fuel-a・b1・b2a・b2b）。
@@ -442,9 +450,31 @@ impl EngineBuilder {
     /// `VmExperimental` を選びつつ許可していない場合は
     /// [`ConfigError::ExperimentalBackendNotEnabled`] を返す。空でない host function registry を `VmExperimental`
     /// と同時に設定した場合は [`ConfigError::HostFunctionsWithExperimentalBackend`] を返す（VM に
-    /// host function の経路が無いため）。host function registry の validation は
-    /// registry build 時に済んでいるため、ここでは再検証しない。
+    /// host function の経路が無いため）。それらの検査を通ったうえで監査 sink が未設定なら
+    /// [`ConfigError::AuditSinkRequired`] を返す（§1.1、backend によらない。audit-sink-required）。
+    /// host function registry の validation は registry build 時に済んでいるため、ここでは再検証しない。
     pub fn build(self) -> Result<Engine, ConfigError> {
+        self.validate_common()?;
+        // audit-sink-required（§1.1）: sink 未指定を fallback へ暗黙に変えず拒否する。既存の検査の後に
+        // 置き、既存の error の返り方を変えない。
+        if self.config.audit_sink.is_none() {
+            return Err(ConfigError::AuditSinkRequired);
+        }
+        Ok(self.into_engine())
+    }
+
+    /// import の link だけに使う Engine を sink の検査なしで build する（crate 内専用）。
+    ///
+    /// scheduler（`crate::engine`）が import を含む script を link 済み graph へ展開するためだけに使い、
+    /// この Engine では run を呼ばない（audit-sink-required）。公開の build に sink 無しの抜け道を
+    /// 足さないため `pub(crate)` に留める。
+    pub(crate) fn build_for_link(self) -> Result<Engine, ConfigError> {
+        self.validate_common()?;
+        Ok(self.into_engine())
+    }
+
+    /// backend と host function registry の組み合わせを検査する（公開の build と link 専用の build の共通部分）。
+    fn validate_common(&self) -> Result<(), ConfigError> {
         if self.config.backend == Backend::VmExperimental && !self.allow_experimental_backend {
             return Err(ConfigError::ExperimentalBackendNotEnabled);
         }
@@ -453,13 +483,17 @@ impl EngineBuilder {
         if self.config.backend == Backend::VmExperimental && !self.host_registry.is_empty() {
             return Err(ConfigError::HostFunctionsWithExperimentalBackend);
         }
-        Ok(Engine {
+        Ok(())
+    }
+
+    fn into_engine(self) -> Engine {
+        Engine {
             id: EngineId::allocate(),
             config: self.config,
             host_registry: self.host_registry,
             audit_budget: self.audit_budget,
             redaction_policy: self.redaction_policy,
-        })
+        }
     }
 }
 
@@ -485,7 +519,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// builder を作る（`Engine::builder().build()`）。
+    /// builder を作る（`Engine::builder().audit_sink(sink).build()`）。
     pub fn builder() -> EngineBuilder {
         EngineBuilder::new()
     }
@@ -1768,9 +1802,11 @@ pub struct ExecutionRequest {
     cancellation: crate::budget::CancellationToken,
     /// host 供給の実行 ID（Phase 6 A-1、監査 envelope の `execution_id`、§7.1）。
     ///
-    /// 監査 sink を設定した engine で実行する場合に必須（`.with_execution_id(..)` で設定）。
-    /// engine は ambient random source へ触れないため、未設定で sink がある場合は script work
-    /// 前に fail-closed にする（§7.1 / §10.1）。sink 未設定なら無視する。
+    /// 公開の入口（[`Engine::run`] / [`Engine::run_audited`]）で実行する場合に必須
+    /// （`.with_execution_id(..)` で設定）。公開の build は sink を必須にし、公開の入口は常に監査付きなので
+    /// （audit-sink-required）、engine は ambient random source へ触れず、未設定なら script work 前に
+    /// fail-closed にする（`InternalFailure`、context は poison。§7.1 / §10.1）。監査を通さない CLI の
+    /// shim（`run_for_cli` / `run_for_repl`）では使わない。
     execution_id: Option<ExecutionId>,
 }
 
@@ -1849,8 +1885,9 @@ impl ExecutionRequest {
 
     /// host 供給の実行 ID を設定する（Phase 6 A-1、監査 envelope の `execution_id`、§7.1）。
     ///
-    /// 監査 sink を設定した engine で実行する場合に必須。engine は ambient random source へ
-    /// 触れないため、host が一意な ID を生成して渡す。sink 未設定の engine では無視される。
+    /// 公開の入口（[`Engine::run`] / [`Engine::run_audited`]）で実行する場合に必須（未設定なら
+    /// `InternalFailure`）。engine は ambient random source へ触れないため、host が一意な ID を生成して
+    /// 渡す。監査を通さない CLI の shim（`run_for_cli` / `run_for_repl`）では使わない。
     pub fn with_execution_id(mut self, id: ExecutionId) -> Self {
         self.execution_id = Some(id);
         self
@@ -2203,22 +2240,11 @@ impl Engine {
         // （[`Self::run_audited`] も同様に立てる）。
         context.running = true;
 
-        // 監査 sink が設定されていなければ、従来どおりの実行経路（監査 wiring なし。opt-in の
-        // ため挙動は bit-identical、§1.1 の sink 必須は後続スライス）。設定されていれば監査付き
-        // 経路へ委譲し、audit 成功時は本来の outcome を、失敗時は fail-closed の非成功
+        // 公開の入口は常に監査付き経路を通る（§1.1、audit-sink-required。公開の build は sink を
+        // 必須にする）。audit 成功時は本来の outcome を、失敗時は fail-closed の非成功
         // outcome（下記 D1）を `ExecutionOutcome` へ写して返す。audit 失敗を観測したい caller は
         // [`Self::run_audited`] を使う（`ExecutionOutcome` は `AuditFailure` を表現できないため、
         // 既存の `InternalFailure` には畳まず別 surface で返す）。
-        if self.config.audit_sink.is_none() {
-            let outcome = self.run_guarded(linked, context, request);
-            context.running = false;
-            if matches!(outcome, ExecutionOutcome::InternalFailure { .. }) {
-                context.poisoned = true;
-            }
-            return outcome;
-        }
-
-        // 監査付き経路。audit 失敗でない限り本来の outcome を返す。
         let audited = self.run_audited_inner(
             linked,
             context,
@@ -2250,15 +2276,58 @@ impl Engine {
     ///   `string_bytes_cumulative_limit_gates_shared_builtin_in_both_engines`）が、1 行ずつの
     ///   submission ごとの判定を固定している。
     /// - budget のライフサイクルは [`Self::run`] と同じ（台帳を作り直さず持ち越す。
-    ///   fix-link-context-baseline-charge）。違いは REPL が監査 sink を使わない点だけである。
+    ///   fix-link-context-baseline-charge）。違いは監査を通さない点だけである。
     ///
     /// # 可視性（内部 shim であり公開契約ではない）
     ///
     /// crate の binary（REPL）が lib とは別 crate として呼ぶため
     /// `pub` にせざるを得ないが、CLI 内部専用の shim であって外部 embedder 向けの公開契約ではない。
-    /// その意図を明示するため `#[doc(hidden)]` を付ける。外部からは [`Engine::run`] を使うこと。
+    /// その意図を明示するため `#[doc(hidden)]` を付ける。
+    ///
+    /// **CLI 専用で、監査を通さない。外部からは [`Engine::run`] を使うこと。** engine に sink が
+    /// 設定されていても（公開の build は sink を必須にする）、`ExecutionStarted`・`Terminal` などの
+    /// 監査 event を一切出さない。fuel・時間などの実行の予算は [`Self::run`] と同じく掛かる。
+    /// 監査を通さないことは §1.1 からの逸脱として `docs/determinism-and-audit.md` の逸脱一覧に
+    /// 記録している（audit-sink-required、PR #652 の Q2=A）。
     #[doc(hidden)]
     pub fn run_for_repl(
+        &self,
+        linked: &LinkedScript,
+        context: &mut ExecutionContext,
+        request: ExecutionRequest,
+    ) -> ExecutionOutcome {
+        self.run_unaudited_for_cli(linked, context, request)
+    }
+
+    /// CLI の tree の file/stdin 専用の実行入口（audit-sink-required、issue #654 の Q1=A）。
+    ///
+    /// 挙動は [`Self::run`] と同じ（transaction・poison・再入検査・import は link が確かめた graph
+    /// から展開・capability 注入・`exit` 写像・fuel・時間などの実行の予算）で、違いは監査を通さない
+    /// 点だけである。本体は [`Self::run_for_repl`] と共通。
+    ///
+    /// # 可視性（内部 shim であり公開契約ではない）
+    ///
+    /// **CLI 専用で、監査を通さない。外部からは [`Engine::run`] を使うこと。** crate の binary が
+    /// lib とは別 crate として呼ぶため `pub` だが、外部 embedder 向けの公開契約ではないので
+    /// `#[doc(hidden)]` を付ける。engine に sink が設定されていても監査 event を一切出さない。
+    /// これにより CLI の stdout・stderr・exit code は legacy の budget の上書きを含めて
+    /// 監査の予算（§11）に左右されず、tree と VM（`Compiler`・`Vm` を直接呼ぶ）が同じ扱いになる。
+    /// 監査を通さないことは §1.1 からの逸脱として `docs/determinism-and-audit.md` の逸脱一覧に
+    /// 記録している。
+    #[doc(hidden)]
+    pub fn run_for_cli(
+        &self,
+        linked: &LinkedScript,
+        context: &mut ExecutionContext,
+        request: ExecutionRequest,
+    ) -> ExecutionOutcome {
+        self.run_unaudited_for_cli(linked, context, request)
+    }
+
+    /// CLI の shim（[`Self::run_for_cli`]・[`Self::run_for_repl`]）の共通本体。再入・poison の検査の
+    /// 後に監査を通さない `run_guarded` を回す。budget のライフサイクルは `Engine::run` と同じ
+    /// （台帳を持ち越す）。
+    fn run_unaudited_for_cli(
         &self,
         linked: &LinkedScript,
         context: &mut ExecutionContext,
@@ -2276,8 +2345,6 @@ impl Engine {
             return internal_failure("実行コンテキストが実行中です（再入は許可されません）");
         }
         context.running = true;
-        // REPL は監査 sink を使わない（engine builder に sink を設定しない）ため、常に no-sink の
-        // guarded 経路を通す。budget のライフサイクルは `Engine::run` と同じ（台帳を持ち越す）。
         let outcome = self.run_guarded(linked, context, request);
         context.running = false;
         if matches!(outcome, ExecutionOutcome::InternalFailure { .. }) {
@@ -2300,8 +2367,8 @@ impl Engine {
     ///   `Completed`/`Exited`（`AuditFailure` ではない）。`Completed`/`Exited` の language-state は
     ///   既に commit 済みで rollback しない。caller はこの context を再利用してはならない。
     ///
-    /// sink が未設定の engine で呼ぶと監査は起きず、本来の outcome をそのまま
-    /// [`AuditedOutcome::Outcome`] で返す（opt-in）。
+    /// 公開の build は sink を必須にする（[`ConfigError::AuditSinkRequired`]）ので、この入口は
+    /// 常に監査付きで実行する（§1.1、audit-sink-required）。
     pub fn run_audited(
         &self,
         linked: &LinkedScript,
@@ -2324,17 +2391,14 @@ impl Engine {
             )));
         }
         context.running = true;
-        let audited = if self.config.audit_sink.is_none() {
-            AuditedOutcome::Outcome(Box::new(self.run_guarded(linked, context, request)))
-        } else {
-            self.run_audited_inner(
-                linked,
-                context,
-                request,
-                #[cfg(test)]
-                None,
-            )
-        };
+        // 公開の入口は常に監査付き経路を通る（§1.1、audit-sink-required）。
+        let audited = self.run_audited_inner(
+            linked,
+            context,
+            request,
+            #[cfg(test)]
+            None,
+        );
         context.running = false;
         if matches!(
             audited.outcome_for_poison(),
@@ -2435,11 +2499,13 @@ impl Engine {
 
         let sink = match &self.config.audit_sink {
             Some(sink) => Arc::clone(sink),
-            // 呼び出し規約違反（sink 未設定で呼ばれた）。従来経路へフォールバック。
+            // 公開の build は sink を必須にする（audit-sink-required）ので、ここに来るのは crate 内の
+            // link 専用の Engine（`EngineBuilder::build_for_link`、run を呼ばない）だけである。監査を
+            // 通さない経路へ黙って落とさず、fail-closed で拒否する（§1.1・§10.1）。
             None => {
-                return AuditedOutcome::Outcome(Box::new(
-                    self.run_guarded(linked, context, request),
-                ));
+                return AuditedOutcome::Outcome(Box::new(internal_failure(
+                    "監査 sink の無い Engine では実行できません",
+                )));
             }
         };
 
@@ -2830,7 +2896,7 @@ impl Engine {
 
     /// 監査付きの VM の driver（audit-vm-triple-b）。
     ///
-    /// sink 無しの [`Self::execute_program_vm`] と同じ手順（据え直し → pre-cancel → 注入 → 展開・課金 →
+    /// 監査を通さない [`Self::execute_program_vm`] と同じ手順（据え直し → pre-cancel → 注入 → 展開・課金 →
     /// compile・実行 → 写像 → capability の後始末）で実行し、注入の後・実行の前に audit drain queue の
     /// 上限と engine の redaction policy を VM へ渡す（tree の [`Self::run_audited_driver`] と同じ位置）。
     /// VM はトップレベル境界で queue が上限以上なら `Yielded(AuditBackpressure)` を積んで中断する
@@ -2953,7 +3019,7 @@ impl Engine {
             return *pre_cancel;
         }
 
-        // sink 無しの経路は queue の計器と slice fuel を持たないので yield しない（強制 yield フックの
+        // 監査を通さない経路は queue の計器と slice fuel を持たないので yield しない（強制 yield フックの
         // yield は配送せずに続きを回す）。
         state.vm.set_slice_fuel(None);
         let mut on_yield = |_: &mut ExecutionContext| Ok(());
@@ -3259,7 +3325,9 @@ impl Engine {
             .set_host_registry(std::sync::Arc::clone(&self.host_registry));
 
         // Phase 6（D3）: 監査付き経路だけ、config の slice fuel で複数 slice に分けて回す。
-        // sink 無し経路（run_guarded）は常に u64::MAX で単一 slice のまま（byte-for-byte 不変）。
+        // 監査を通さない CLI の shim の経路（run_for_cli・run_for_repl → run_guarded）は、CLI が
+        // `audit_slice_fuel` を設定しないので sink を設定していても u64::MAX で単一 slice のまま
+        // （fuel・heap・出力は sink 必須化の前と変わらない、audit-sink-required）。
         // 既定（audit_slice_fuel 未設定）は監査付きでも u64::MAX で、従来挙動と一致する。
         let slice_fuel = if self.config.audit_sink.is_some() {
             self.config.audit_slice_fuel.unwrap_or(u64::MAX)
@@ -4135,6 +4203,9 @@ mod tests {
             .expect("standard budget の生成は成功する");
         ExecutionRequest::new(budget, clock)
             .expect("standard budget は自身を生成した clock と同 domain なので検証を通る")
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ))
     }
 
     /// `standard_request()` に実行前 cancel 済みの token を載せた [`ExecutionRequest`] を作る
@@ -4171,14 +4242,23 @@ mod tests {
 
     #[test]
     fn builder_default_builds_tree_walk_engine() {
-        let engine = Engine::builder().build().expect("default build");
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .expect("default build");
         assert_eq!(engine.config().backend, Backend::TreeWalk);
     }
 
     #[test]
     fn engine_ids_are_distinct_and_nonzero() {
-        let a = Engine::builder().build().unwrap();
-        let b = Engine::builder().build().unwrap();
+        let a = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let b = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         assert_ne!(a.id(), b.id());
         assert_ne!(a.id().get(), 0);
     }
@@ -4193,6 +4273,7 @@ mod tests {
         };
         let err = Engine::builder()
             .config(config.clone())
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
             .build()
             .expect_err("must reject without opt-in");
         assert_eq!(err, ConfigError::ExperimentalBackendNotEnabled);
@@ -4200,6 +4281,7 @@ mod tests {
         let engine = Engine::builder()
             .config(config)
             .allow_experimental_backend(true)
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
             .build()
             .expect("opt-in build");
         assert_eq!(engine.config().backend, Backend::VmExperimental);
@@ -4235,13 +4317,6 @@ mod tests {
             .build()
             .expect("audit_sink + audit_slice_fuel + VmExperimental は build できる");
         assert_eq!(engine.config().audit_slice_fuel, Some(10));
-        // sink の無い audit_slice_fuel + VmExperimental は通る。
-        Engine::builder()
-            .config(config)
-            .allow_experimental_backend(true)
-            .audit_slice_fuel(10)
-            .build()
-            .expect("sink の無い audit_slice_fuel + VmExperimental は build できる");
         // 監査 sink + audit_slice_fuel + TreeWalk は通る。
         Engine::builder()
             .audit_sink(sink as Arc<dyn crate::audit::AuditSink>)
@@ -4397,7 +4472,10 @@ mod tests {
 
     #[test]
     fn compile_produces_source_hash_over_raw_bytes() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let text = "let x = 1\n";
         let script = engine
             .compile(src("main.tsg", text), &CompileOptions::default())
@@ -4415,7 +4493,10 @@ mod tests {
 
     #[test]
     fn compile_does_not_retain_source_by_default() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(src("m", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4434,7 +4515,10 @@ mod tests {
 
     #[test]
     fn compile_reports_parse_diagnostics() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let err = engine
             .compile(src("bad", "let = = ="), &CompileOptions::default())
             .expect_err("must fail");
@@ -4449,7 +4533,10 @@ mod tests {
     #[test]
     fn compile_diagnostic_debug_is_secret_free() {
         // 診断 message は開発者が入れない限り secret を含まない。
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let err = engine
             .compile(src("bad", "@@@"), &CompileOptions::default())
             .expect_err("must fail");
@@ -4459,7 +4546,10 @@ mod tests {
 
     #[test]
     fn source_hash_changes_with_one_byte_diff() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let a = engine
             .compile(src("m", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4471,7 +4561,10 @@ mod tests {
 
     #[test]
     fn link_import_less_produces_empty_graph_and_hashes() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(src("m", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4501,7 +4594,10 @@ mod tests {
     #[test]
     fn link_denies_imports_without_resolver() {
         use crate::capability::{CapabilityKind, DenialCode};
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(
                 src("m", "import \"other\"\nlet x = 1\n"),
@@ -4525,8 +4621,14 @@ mod tests {
 
     #[test]
     fn link_rejects_foreign_engine() {
-        let engine_a = Engine::builder().build().unwrap();
-        let engine_b = Engine::builder().build().unwrap();
+        let engine_a = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let engine_b = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine_a
             .compile(src("m", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4545,7 +4647,10 @@ mod tests {
     /// compile(retain) → link → run が Completed を返す。
     #[test]
     fn run_completes_import_less_script() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(
                 retained("m", "let x = 1\nlet y = x + 2\n"),
@@ -4563,7 +4668,10 @@ mod tests {
     /// 未捕捉 runtime error は RuntimeError outcome へ写り、code / trace が付く。
     #[test]
     fn run_surfaces_runtime_error_with_code_and_trace() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         // 未定義変数の参照 → Name エラー。
         let script = engine
             .compile(
@@ -4587,7 +4695,10 @@ mod tests {
     /// 関数内で発生したエラーは trace に呼び出し経路を持つ。
     #[test]
     fn run_runtime_error_includes_call_trace() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let source = "fn boom()\n  return missing\nend\nlet r = boom()\n";
         let script = engine
             .compile(
@@ -4615,7 +4726,10 @@ mod tests {
     /// retain_source=false の script を実行すると InternalFailure（host 前提条件違反）。
     #[test]
     fn run_without_retained_source_is_internal_failure() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(retained("m", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4632,8 +4746,14 @@ mod tests {
     /// 別 engine の context で実行すると InternalFailure（engine 不一致）。
     #[test]
     fn run_rejects_foreign_context() {
-        let engine_a = Engine::builder().build().unwrap();
-        let engine_b = Engine::builder().build().unwrap();
+        let engine_a = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let engine_b = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine_a
             .compile(
                 retained("m", "let x = 1\n"),
@@ -4653,7 +4773,10 @@ mod tests {
     /// 同一 context の再利用で binding が保持される。
     #[test]
     fn run_reuses_context_bindings() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let first = engine
@@ -4690,7 +4813,10 @@ mod tests {
     /// （コンパイルが通ること自体が確認。ここでは Send/Sync を要求しない用途で使う。）
     #[test]
     fn execution_context_is_usable_single_threaded() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let ctx = ExecutionContext::new(&engine);
         assert_eq!(ctx.engine_id(), engine.id());
     }
@@ -4698,7 +4824,10 @@ mod tests {
     /// EMB-AT-13: root hash / graph hash の golden 値を固定し、1 byte 変更で差が出る。
     #[test]
     fn golden_hashes_are_stable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let script = engine
             .compile(src("golden", "let x = 1\n"), &CompileOptions::default())
             .unwrap();
@@ -4739,7 +4868,10 @@ mod tests {
     /// 副作用は次実行へ残らない（AUD-024・第10節 規則5）。
     #[test]
     fn e4_runtime_error_rolls_back_language_state() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // 変数を代入した直後に未定義参照でエラー化する。rollback されれば committed は残らない。
@@ -4760,7 +4892,10 @@ mod tests {
     /// EMB-AT-08: Completed は全 language-state を commit し、次実行へ binding が残る。
     #[test]
     fn e4_completed_commits_language_state() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let first = compile_link(&engine, "m", "let saved = 41\n");
@@ -4779,7 +4914,10 @@ mod tests {
     /// EMB-AT-08: script 内で catch して正常完了したエラーは commit する（rollback しない）。
     #[test]
     fn e4_caught_error_then_completed_commits() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(
@@ -4802,7 +4940,10 @@ mod tests {
     /// EMB-AT-07: RuntimeError で終わっても context は poison されず、再利用できる。
     #[test]
     fn e4_runtime_error_does_not_poison() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let bad = compile_link(&engine, "m", "let x = undefined_name\n");
@@ -4823,7 +4964,10 @@ mod tests {
     /// EMB-AT-07: InternalFailure は context を poison し、以後の実行を拒否する。
     #[test]
     fn e4_internal_failure_poisons_and_blocks_reuse() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // retain_source=false → 実行入口の前提条件違反で InternalFailure（案 A）。
@@ -4850,7 +4994,10 @@ mod tests {
     /// clear_user_state は user state を捨て、以後の binding 参照を消す。
     #[test]
     fn e4_clear_user_state_discards_bindings() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let seed = compile_link(&engine, "m", "let saved = 9\n");
@@ -4882,7 +5029,10 @@ mod tests {
     /// EMB-AT-09 / EMB-AT-12: pre-run cancel は命令を1つも実行せず Cancelled を返す。
     #[test]
     fn e5_pre_run_cancel_returns_cancelled_without_running() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // pre-cancel。副作用（binding）が起きれば後段の probe で検出できる。
@@ -4901,7 +5051,10 @@ mod tests {
     /// EMB-AT-07: pre-run cancel は context を poison せず、再利用できる。
     #[test]
     fn e5_pre_run_cancel_does_not_poison() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(&engine, "m", "let x = 1\n");
@@ -4922,7 +5075,10 @@ mod tests {
     /// pre-run cancel は poison 済み context では実行前提条件が優先される（InternalFailure）。
     #[test]
     fn e5_pre_run_cancel_respects_poison_precondition() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // retain_source=false で poison させる。
@@ -4982,7 +5138,10 @@ mod tests {
     /// context は poison される（第11節 規則2/4）。
     #[test]
     fn e6_run_panic_maps_to_internal_failure_and_poisons() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // 実行スレッド上で評価器を panic させる注入 hook（test 専用）。
@@ -5292,10 +5451,13 @@ mod tests {
         assert!(ctx.is_poisoned());
     }
 
-    /// no-sink の lifecycle regression: run は実行中 running を立て、戻ると下ろす。再入は弾く。
+    /// lifecycle regression: run は実行中 running を立て、戻ると下ろす。再入は弾く。
     #[test]
-    fn no_sink_run_sets_and_clears_running_flag() {
-        let engine = Engine::builder().build().unwrap();
+    fn run_sets_and_clears_running_flag() {
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         assert!(!ctx.running, "実行前は running=false");
         let linked = compile_link(&engine, "m", "let x = 1\n");
@@ -5330,7 +5492,10 @@ mod tests {
     /// granted な exit(code) は Exited terminal になる（CAP-AT-18 / EMB-AT-11）。
     #[test]
     fn c7_exit_granted_maps_to_exited() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "exit(7)\n");
         let outcome = engine.run(
@@ -5344,7 +5509,10 @@ mod tests {
     /// exit(0) / exit(255) は境界値として Exited（EMB-AT-11）。
     #[test]
     fn c7_exit_boundary_codes_are_exited() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         for (src_text, code) in [("exit(0)\n", 0u8), ("exit(255)\n", 255u8)] {
             let mut ctx = ExecutionContext::new(&engine);
             let linked = compile_link(&engine, "m", src_text);
@@ -5360,7 +5528,10 @@ mod tests {
     /// Exited は Completed と同じく直前までの language-state を commit する（第10節 規則5）。
     #[test]
     fn c7_exit_commits_language_state() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let first = compile_link(&engine, "m", "let saved = 41\nexit(0)\n");
         assert!(matches!(
@@ -5387,7 +5558,10 @@ mod tests {
     /// OS/process は継続する（EMB-AT-11 / CAP-AT-18）。
     #[test]
     fn c7_exit_ungranted_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // 既定 request は deny-by-default（capability なし）。
         let linked = compile_link(&engine, "m", "exit(0)\n");
@@ -5402,7 +5576,10 @@ mod tests {
     /// 未 grant の exit() は script から catch できる（catchable capability error）。
     #[test]
     fn c7_exit_ungranted_is_catchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5419,7 +5596,10 @@ mod tests {
     /// granted でも 0..=255 の範囲外は catch 可能な argument error（EMB-AT-11）。
     #[test]
     fn c7_exit_out_of_range_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         for src_text in ["exit(256)\n", "exit(0 - 1)\n"] {
             let mut ctx = ExecutionContext::new(&engine);
             let linked = compile_link(&engine, "m", src_text);
@@ -5439,7 +5619,10 @@ mod tests {
     /// granted な exit() は script の try/catch で捕捉できない uncatchable terminal（規則4）。
     #[test]
     fn c7_granted_exit_is_uncatchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5460,7 +5643,10 @@ mod tests {
     /// exit terminal 後も context は poison されず再利用できる（規則4）。
     #[test]
     fn c7_exit_does_not_poison_context() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "exit(2)\n");
         engine.run(
@@ -5525,7 +5711,10 @@ mod tests {
     /// 値 "7" を exit code へ写して観測する。
     #[test]
     fn c3_env_granted_reads_snapshot() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "exit(to_int(env(\"CODE\")))\n");
         let outcome = engine.run(
@@ -5539,7 +5728,10 @@ mod tests {
     /// Environment grant 済みでも key が snapshot に無ければ null（error にしない、CAP-AT-05）。
     #[test]
     fn c3_env_granted_missing_key_is_null() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // env("MISSING") == null なら exit(5)、そうでなければ exit(9)。
         let linked = compile_link(
@@ -5559,7 +5751,10 @@ mod tests {
     /// CAP-AT-05）。process env へは触れない。
     #[test]
     fn c3_env_ungranted_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // 既定 request は deny-by-default（Environment なし）。
         let linked = compile_link(&engine, "m", "let x = env(\"CODE\")\n");
@@ -5574,7 +5769,10 @@ mod tests {
     /// 未 grant の env() は script から catch できる（catchable capability error）。
     #[test]
     fn c3_env_ungranted_is_catchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5596,7 +5794,10 @@ mod tests {
         unsafe {
             std::env::set_var("TSG_C3_PROBE", "leak");
         }
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5618,7 +5819,10 @@ mod tests {
     /// Clock grant 済みなら now() は FixedClock の時刻を Unix 秒で返す（CAP-AT-06）。
     #[test]
     fn c3_now_granted_reads_fixed_clock() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // now() を exit code へ写す（0..=255 に収まる固定秒）。
         let linked = compile_link(&engine, "m", "exit(now())\n");
@@ -5633,7 +5837,10 @@ mod tests {
     /// 同じ FixedClock は同じ結果を返す（決定的、CAP-AT-06）。
     #[test]
     fn c3_now_fixed_clock_is_deterministic() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         for _ in 0..3 {
             let mut ctx = ExecutionContext::new(&engine);
             let linked = compile_link(&engine, "m", "exit(now())\n");
@@ -5650,7 +5857,10 @@ mod tests {
     /// CAP-AT-06）。system clock へは触れない。
     #[test]
     fn c3_now_ungranted_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "let t = now()\n");
         match engine.run(&linked, &mut ctx, standard_request()) {
@@ -5664,7 +5874,10 @@ mod tests {
     /// 未 grant の now() は script から catch できる（catchable capability error）。
     #[test]
     fn c3_now_ungranted_is_catchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5764,7 +5977,10 @@ mod tests {
     /// Stdout grant 済みなら print は adapter へ書き出す（CAP-AT-08）。
     #[test]
     fn c4_print_granted_writes_to_adapter() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let sink = Arc::new(Mutex::new(Vec::new()));
         let linked = compile_link(&engine, "m", "print(\"hello\")\n");
@@ -5780,7 +5996,10 @@ mod tests {
     /// Stdout 未 grant の print は catch 可能な capability error（未捕捉→RuntimeError、CAP-AT-08）。
     #[test]
     fn c4_print_ungranted_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // 既定 request は deny-by-default（Stdout なし）。
         let linked = compile_link(&engine, "m", "print(\"x\")\n");
@@ -5795,7 +6014,10 @@ mod tests {
     /// 未 grant の print は script から catch できる（catchable capability error）。
     #[test]
     fn c4_print_ungranted_is_catchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5811,7 +6033,10 @@ mod tests {
     /// print の host adapter 失敗は catch 可能な `host` error で、null へ潰さない（CAP-AT-08）。
     #[test]
     fn c4_print_host_failure_is_host_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let set = crate::capability::CapabilitySet::builder()
             .stdout(Arc::new(FailingOutput(NonZeroU128::new(1).unwrap())))
@@ -5831,7 +6056,10 @@ mod tests {
     /// Stdin grant 済みなら input は adapter の行を返す（CAP-AT-07）。値 "8" を exit code へ写す。
     #[test]
     fn c4_input_granted_reads_from_adapter() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "exit(to_int(input()))\n");
         let outcome = engine.run(
@@ -5845,7 +6073,10 @@ mod tests {
     /// Stdin grant 済みで入力が尽きたら input は null（EOF、CAP-AT-07）。
     #[test]
     fn c4_input_granted_eof_is_null() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         // 入力なし（空 queue）→ EOF → null → exit(3)。
         let linked = compile_link(
@@ -5864,7 +6095,10 @@ mod tests {
     /// Stdin 未 grant の input は catch 可能な capability error（未捕捉→RuntimeError、CAP-AT-07）。
     #[test]
     fn c4_input_ungranted_is_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "let x = input()\n");
         match engine.run(&linked, &mut ctx, standard_request()) {
@@ -5878,7 +6112,10 @@ mod tests {
     /// 未 grant の input は script から catch できる（catchable capability error）。
     #[test]
     fn c4_input_ungranted_is_catchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(
             &engine,
@@ -5904,7 +6141,11 @@ mod tests {
         budget: BudgetConfig,
         clock: Arc<dyn crate::budget::MonotonicClock>,
     ) -> ExecutionRequest {
-        ExecutionRequest::new(budget, clock).expect("budget は clock と同 domain なので検証を通る")
+        ExecutionRequest::new(budget, clock)
+            .expect("budget は clock と同 domain なので検証を通る")
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ))
     }
 
     /// fuel を極小に絞った budget と、その deadline と同 domain の clock を返す helper。
@@ -5926,7 +6167,10 @@ mod tests {
         let clock = Arc::new(FakeClock::new());
         // 30s 先の deadline を持つ既定 budget。
         let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let request = request_with(
@@ -5949,7 +6193,10 @@ mod tests {
     fn e11_deadline_is_uncatchable() {
         let clock = Arc::new(FakeClock::new());
         let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let request = request_with(
@@ -5973,7 +6220,10 @@ mod tests {
     fn e11_deadline_not_reached_completes() {
         let clock = Arc::new(FakeClock::new());
         let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(&engine, "m", "let x = 1\nlet y = x + 2\n");
@@ -6010,7 +6260,10 @@ mod tests {
     /// `cancel_after_install_is_uncatchable_terminal` が担保する）。
     #[test]
     fn e11_runtime_cancel_is_terminal() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let token = CancellationToken::new();
@@ -6038,7 +6291,10 @@ mod tests {
     /// EMB-AT-10: request が所有する cancel 済み token は try/catch で捕捉できない。
     #[test]
     fn e11_runtime_cancel_is_uncatchable() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let token = CancellationToken::new();
         token.cancel();
@@ -6062,7 +6318,10 @@ mod tests {
     fn e11_budget_exceeded_is_terminal_not_runtime_error() {
         // fuel=5 の極小 budget。ループ反復で step 上限に達する。
         let (budget, clock) = small_fuel_budget(5);
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(
@@ -6085,7 +6344,10 @@ mod tests {
     #[test]
     fn e11_budget_exceeded_is_uncatchable() {
         let (budget, clock) = small_fuel_budget(5);
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(
@@ -6106,7 +6368,10 @@ mod tests {
     #[test]
     fn e11_completed_carries_committed_usage() {
         let (budget, clock) = small_fuel_budget(1_000_000);
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(&engine, "m", "let i = 0\nwhile i < 10\n  i = i + 1\nend\n");
@@ -6125,7 +6390,10 @@ mod tests {
     #[test]
     fn e11_budget_exceeded_carries_usage() {
         let (budget, clock) = small_fuel_budget(5);
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(
@@ -6152,7 +6420,10 @@ mod tests {
     /// ことを固定する。
     #[test]
     fn e11_standard_budget_request_completes() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "let a = 1\nlet b = a + 2\n");
         assert!(matches!(
@@ -6185,7 +6456,10 @@ mod tests {
         let clock: Arc<dyn crate::budget::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
         // 同じ clock で deadline（now + 30 s）を計算し、同じ clock を実行へ注入する（同一 domain）。
         let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         let linked = compile_link(&engine, "m", "let x = 1\nlet y = x + 2\n");
@@ -6256,7 +6530,10 @@ mod tests {
     /// counters を 0 に戻す。REV-015 最終形移行 §11.2）。
     #[test]
     fn e11_reset_budget_isolates_fuel_between_runs() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // 1 回目: fuel をある程度消費するループ。
@@ -6290,7 +6567,10 @@ mod tests {
     /// run 前に握った token の `cancel()` が reset をまたいで実行で観測される。
     #[test]
     fn e11_cancellation_token_survives_reset_budget() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // run の前に token を作り、clone を保持しつつ request に載せる。
@@ -6325,7 +6605,10 @@ mod tests {
     /// pre-cancel が返す usage は空（据え直し直後・baseline 課金前。finding 3）。
     #[test]
     fn e11_pre_cancel_usage_is_empty() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "let a = 1\nlet b = a + 2\n");
         match engine.run(&linked, &mut ctx, standard_request_cancelled()) {
@@ -6352,7 +6635,10 @@ mod tests {
             "既定 token は未 cancel"
         );
 
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = compile_link(&engine, "m", "let a = 1\nlet b = a + 2\n");
         assert!(matches!(
@@ -6366,7 +6652,10 @@ mod tests {
     /// `Arc` を共有することを「host 側 clone を cancel すると run が止まる」で固定する（設計 §8.3）。
     #[test]
     fn s2_cancellation_builder_sets_token() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
 
         // host は token を作り、clone を request に載せ、自分の clone を cancel する。
@@ -6496,7 +6785,11 @@ mod tests {
     }
 
     fn engine_with_lookup(registry: HostFunctionRegistry) -> Engine {
-        Engine::builder().host_functions(registry).build().unwrap()
+        Engine::builder()
+            .host_functions(registry)
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap()
     }
 
     /// 登録 + grant された host fn は `Engine::run` から呼べて期待値を返す（Completed/Exited）。
@@ -6639,14 +6932,18 @@ mod tests {
                 audit_slice_fuel: None,
             })
             .allow_experimental_backend(true)
+            .audit_sink(Arc::new(crate::audit::SyncAuditSink::new()))
     }
 
     /// VRR-AT-01: `VmExperimental` の engine の context は VM の状態を持ち、`run`・`run_for_repl`・
-    /// `run_audited`（sink 無し）は VM で実行する。`TreeWalk` の engine は今までどおり tree で実行する。
+    /// `run_audited`（監査付き）は VM で実行する。`TreeWalk` の engine は今までどおり tree で実行する。
     #[test]
     fn vrr_at_01_vm_engine_context_runs_on_vm() {
         let vm_engine = vm_engine_builder().build().unwrap();
-        let tree_engine = Engine::builder().build().unwrap();
+        let tree_engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut tree_ctx = ExecutionContext::new(&tree_engine);
         assert!(
             tree_ctx.vm.is_none(),
@@ -6666,7 +6963,7 @@ mod tests {
             ("run_audited", |e, l, c| {
                 match e.run_audited(l, c, standard_request()) {
                     AuditedOutcome::Outcome(outcome) => *outcome,
-                    other => panic!("sink 無しの run_audited は Outcome を返す: {other:?}"),
+                    other => panic!("監査が成立した run_audited は Outcome を返す: {other:?}"),
                 }
             }),
         ];
@@ -6746,7 +7043,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let tree = observe(&Engine::builder().build().unwrap());
+        let tree = observe(
+            &Engine::builder()
+                .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+                .build()
+                .unwrap(),
+        );
         let vm = observe(&vm_engine_builder().build().unwrap());
         assert_eq!(
             tree.iter().map(|(ok, _)| *ok).collect::<Vec<_>>(),
@@ -6776,6 +7078,7 @@ mod tests {
             .expect("registry 未設定の VmExperimental は build できる");
         Engine::builder()
             .host_functions(lookup_registry())
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
             .build()
             .expect("registry を設定した TreeWalk は build できる");
     }
@@ -6964,7 +7267,10 @@ mod c6c_tests {
     // --- CAP-AT-16: resolver 未 grant + import → resolver call 0 の Denied ---
     #[test]
     fn cap_at_16_import_without_resolver_is_denied_call_0() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::new(&[("@default/a", "let a = 1\n")]);
         // resolver を作るが grant しない（empty capabilities）。
         drop(resolver);
@@ -6986,7 +7292,10 @@ mod c6c_tests {
     // --- CAP-AT-16(b): resolver grant + import → link 成功、解決は link 内のみ ---
     #[test]
     fn cap_at_16_import_with_resolver_resolves_at_link() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::new(&[("@default/a", "let a = 1\n")]);
         let script = compile_root(&engine, "import \"a\"\n");
         let req = LinkRequest::new(op_id(), caps_with(Arc::new(resolver)), budget());
@@ -7002,7 +7311,10 @@ mod c6c_tests {
     // --- 循環: a → b → a（chain は起点を末尾に再掲）---
     #[test]
     fn cycle_a_b_a_reports_chain() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, _calls) = CountingResolver::new(&[
             ("@default/a", "import \"b\"\n"),
             ("@default/b", "import \"a\"\n"),
@@ -7022,7 +7334,10 @@ mod c6c_tests {
     // --- 自己循環: a → a（chain == [@default/a, @default/a]）---
     #[test]
     fn self_cycle_a_a_reports_chain() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, _calls) = CountingResolver::new(&[("@default/a", "import \"a\"\n")]);
         let script = compile_root(&engine, "import \"a\"\n");
         let req = LinkRequest::new(op_id(), caps_with(Arc::new(resolver)), budget());
@@ -7039,7 +7354,10 @@ mod c6c_tests {
     // --- 深度: MAX_IMPORT_DEPTH を超える chain で DepthExceeded ---
     #[test]
     fn depth_exceeded_reports_limit() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         // m0 → m1 → ... と各 module が次を import する深い鎖を作る。
         let depth = crate::limits::MAX_IMPORT_DEPTH + 5;
         let mut sources: Vec<(String, String)> = Vec::new();
@@ -7065,7 +7383,10 @@ mod c6c_tests {
     // --- 未登録 mount → terminal Denied（resolver は呼ばれない）---
     #[test]
     fn unregistered_mount_is_denied() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::new(&[("@default/a", "let a = 1\n")]);
         // CountingResolver は default のみ知る。@none は未登録。
         let script = compile_root(&engine, "import \"@none/a\"\n");
@@ -7082,7 +7403,10 @@ mod c6c_tests {
     // --- malformed specifier → Resolve(invalid_import_specifier)（InvalidModule ではない）---
     #[test]
     fn malformed_specifier_is_resolve_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         for bad in ["../escape", "/abs/mod"] {
             let (resolver, _calls) = CountingResolver::new(&[]);
             let script = compile_root(&engine, &format!("import \"{bad}\"\n"));
@@ -7100,7 +7424,10 @@ mod c6c_tests {
     // --- pre-link cancel → Cancelled、resolver call 0 ---
     #[test]
     fn pre_link_cancel_is_cancelled_call_0() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::new(&[("@default/a", "let a = 1\n")]);
         let script = compile_root(&engine, "import \"a\"\n");
         let token = CancellationToken::new();
@@ -7141,7 +7468,10 @@ mod c6c_tests {
                 })
             }
         }
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let resolver = Arc::new(FlakyResolver {
             counter: AtomicUsize::new(0),
         });
@@ -7158,7 +7488,10 @@ mod c6c_tests {
     // --- 非 UTF-8 module → InvalidModule ---
     #[test]
     fn non_utf8_module_is_invalid_module() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, _calls) =
             CountingResolver::with_bytes(vec![("@default/a", vec![0xff, 0xfe, 0x00])]);
         let script = compile_root(&engine, "import \"a\"\n");
@@ -7175,7 +7508,10 @@ mod c6c_tests {
     // --- resolver_contract_violation: max_bytes 超過 chunk → Resolve ---
     #[test]
     fn resolver_contract_violation_is_resolve_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let resolver = Arc::new(OversizedResolver {
             calls: Arc::clone(&calls),
@@ -7192,7 +7528,10 @@ mod c6c_tests {
     // --- ImportGraph golden: 実 node が入り graph_hash が決定的 ---
     #[test]
     fn import_graph_is_populated_and_hash_deterministic() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let build = || {
             let (resolver, _c) = CountingResolver::new(&[
                 ("@default/a", "import \"b\"\nlet a = 1\n"),
@@ -7225,7 +7564,10 @@ mod c6c_tests {
     // --- EMB-AT-05: run 時 resolver call 0（解決は link で済み、run は resolver を触らない）---
     #[test]
     fn emb_at_05_run_does_not_call_resolver() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         // run するため root を retain=true で compile し、import は default routing で解決する。
         // root 本文は import した名前を使わない（ここでは import 解決を link 層のみで観測し、
         // run は root の素の文だけ実行する）。
@@ -7247,7 +7589,11 @@ mod c6c_tests {
         let clock: Arc<dyn crate::budget::MonotonicClock> =
             Arc::new(crate::budget::SystemMonotonicClock::new());
         let run_budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
-        let run_req = ExecutionRequest::new(run_budget, clock).expect("req");
+        let run_req = ExecutionRequest::new(run_budget, clock)
+            .expect("req")
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ));
         let outcome = engine.run(&linked, &mut context, run_req);
         assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "run 中 resolver call 0");
@@ -7279,7 +7625,11 @@ mod c6c_tests {
         let clock: Arc<dyn crate::budget::MonotonicClock> =
             Arc::new(crate::budget::SystemMonotonicClock::new());
         let run_budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
-        ExecutionRequest::new(run_budget, clock).expect("req")
+        ExecutionRequest::new(run_budget, clock)
+            .expect("req")
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ))
     }
 
     /// context の global binding の整数値（無ければ None）。
@@ -7305,7 +7655,10 @@ mod c6c_tests {
     /// root が import した名前を使えて Completed になり、run の間の resolver call は 0。
     #[test]
     fn ilg_at_02a_run_uses_in_memory_module_without_resolver_calls() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::new(&[("@default/a.tsg", "let a = 5\n")]);
         let linked = ilg_link(
             &engine,
@@ -7345,7 +7698,10 @@ mod c6c_tests {
                 [(MountName::new("default").expect("mount"), Arc::new(handle))],
             )
             .expect("resolver");
-            let engine = Engine::builder().build().unwrap();
+            let engine = Engine::builder()
+                .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+                .build()
+                .unwrap();
             let linked = ilg_link(&engine, "import \"a.tsg\"\nlet y = a\n", Arc::new(resolver));
             if delete {
                 std::fs::remove_file(dir.join("a.tsg")).expect("delete");
@@ -7363,7 +7719,10 @@ mod c6c_tests {
     /// 1 回目が RuntimeError で終わった場合は 2 回目に再び展開する。
     #[test]
     fn ilg_at_03d_reuse_skips_expanded_and_retries_after_runtime_error() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         ilg_completed(
             &engine,
@@ -7394,7 +7753,10 @@ mod c6c_tests {
     /// import を含み graph に module の無い `LinkedScript` は、内部契約違反の `InternalFailure`。
     #[test]
     fn rig_at_04_run_for_repl_reads_only_the_link_graph() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let linked = ilg_link_mem(
             &engine,
@@ -7478,7 +7840,10 @@ mod c6c_tests {
     /// 2 回目は Link フェーズの import error で 1 文も実行しない。context は poison しない。
     #[test]
     fn ilg_at_03e_hash_mismatch_fails_in_link_phase_without_poison() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let root = "print(\"root\")\nimport \"a.tsg\"\n";
         let first = ilg_link_mem(&engine, root, &[("@default/a.tsg", "print(\"a1\")\n")]);
@@ -7527,7 +7892,10 @@ mod c6c_tests {
     /// heap 課金は 96 + ModuleId の byte 長になる。
     #[test]
     fn ilg_at_05_graph_expansion_charges_source_import_and_record() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let root = "import \"a.tsg\"\nimport \"b.tsg\"\n";
         let (a, b) = ("let a1 = 1\n", "let b1 = 22\n");
         let linked = ilg_link_mem(
@@ -7575,7 +7943,10 @@ mod c6c_tests {
         sources: Vec<(&str, Vec<u8>)>,
         edit: impl FnOnce(&mut BudgetConfig),
     ) -> (Result<LinkedScript, LinkError>, usize) {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let (resolver, calls) = CountingResolver::with_bytes(sources);
         let script = compile_root(&engine, root);
         let mut config = budget();
@@ -7662,7 +8033,10 @@ mod c6c_tests {
     #[test]
     fn lrb_at_02_root_charge_and_denied_order() {
         use crate::budget::BudgetResource as R;
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let plain = "let x = 1\n";
 
         // import 0 件・resolver なし。
@@ -7807,7 +8181,10 @@ mod rsb_tests {
         let linked = engine.link(&script, link_request).expect("link");
         let request = ExecutionRequest::new(budget, clock)
             .expect("req")
-            .with_capabilities(caps(&sink));
+            .with_capabilities(caps(&sink))
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ));
         let outcome = engine.run_for_repl(&linked, ctx, request);
         let out = String::from_utf8(sink.lock().unwrap().clone()).expect("utf8");
         (outcome, out)
@@ -7825,7 +8202,10 @@ mod rsb_tests {
     /// 1 回目として実行したときと一致する（live heap と peak heap は除く）。
     #[test]
     fn rsb_at_01_usage_is_counted_per_submission() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let src = "let t = upper(\"abc\") + \"def\"\nprint(t)\nprint(\"x\")\n";
         let (budget, clock) = standard();
 
@@ -7848,7 +8228,10 @@ mod rsb_tests {
     /// RSB-AT-02: 上限は、その submission の request の budget に対して判定される。
     #[test]
     fn rsb_at_02_limit_is_judged_per_submission() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let three = "if true\n  print(1)\n  print(2)\n  print(3)\nend\n";
         let two = "if true\n  print(1)\n  print(2)\nend\n";
@@ -7881,7 +8264,10 @@ mod rsb_tests {
     /// baseline が上限を超えるなら 1 文も実行せず `BudgetExceeded(HeapBytes)`、context は poison しない。
     #[test]
     fn rsb_at_03_live_heap_is_carried_and_judged_as_baseline() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let (loose, clock) = standard();
 
@@ -7959,7 +8345,10 @@ mod rsb_tests {
     /// 一時値の無い submission 1 を使い、peak が artifact で決まるようにしている。
     #[test]
     fn rsb_at_03_previous_artifact_is_not_in_next_peak() {
-        let engine = Engine::builder().build().unwrap();
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
         let mut ctx = ExecutionContext::new(&engine);
         let (loose, clock) = standard();
 
@@ -8069,7 +8458,32 @@ mod lcb_tests {
     }
 
     fn engine() -> Engine {
-        Engine::builder().build().expect("engine")
+        Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .expect("engine")
+    }
+
+    /// 超過した resource を Terminal で確かめる engine と sink（audit-sink-required。公開の `run` は
+    /// 常に監査付きで、超過した resource は context に残らず Terminal の `BudgetExceeded` に載る）。
+    fn engine_with_sink() -> (Engine, Arc<crate::audit::InMemoryAuditSink>) {
+        let sink = Arc::new(crate::audit::InMemoryAuditSink::new());
+        let engine = Engine::builder()
+            .audit_sink(Arc::clone(&sink) as Arc<dyn crate::audit::AuditSink>)
+            .build()
+            .expect("engine");
+        (engine, sink)
+    }
+
+    /// sink に届いた最後の Terminal の `BudgetExceeded` の resource。
+    fn last_exceeded_resource(sink: &crate::audit::InMemoryAuditSink) -> Option<BudgetResource> {
+        match sink.snapshot().last().map(|e| e.event.clone()) {
+            Some(crate::audit::AuditEvent::Terminal {
+                outcome: crate::audit::TerminalOutcome::BudgetExceeded(resource),
+                ..
+            }) => Some(resource),
+            _ => None,
+        }
     }
 
     /// `big` を残した context を作る（1 回目）。
@@ -8083,7 +8497,7 @@ mod lcb_tests {
     /// LCB-AT-01: baseline が上限を超えれば 1 文も実行せず `BudgetExceeded(HeapBytes)`。
     #[test]
     fn lcb_at_01_baseline_over_limit_runs_nothing() {
-        let engine = engine();
+        let (engine, sink) = engine_with_sink();
         let mut ctx = ctx_with(&engine, BIG);
         let (loose, _) = loose();
         let (o, out) = go(
@@ -8098,7 +8512,7 @@ mod lcb_tests {
             "{o:?}"
         );
         assert_eq!(
-            ctx.evaluator.take_pending_budget_resource(),
+            last_exceeded_resource(&sink),
             Some(BudgetResource::HeapBytes)
         );
         assert_eq!(out, "", "1 文も実行しない");
@@ -8155,7 +8569,7 @@ mod lcb_tests {
     /// LCB-AT-01（境界、§15.2）: 上限が Link 直後の live（baseline + AST）ちょうどなら実行し、`-1` なら実行しない。
     #[test]
     fn lcb_at_01_boundary_is_baseline_plus_link() {
-        let engine = engine();
+        let (engine, sink) = engine_with_sink();
         let (loose, _) = loose();
         // 何も割り当てない 1 文。終了時の live は Link 直後の live（baseline + AST）と同じ。
         let src = "len(big)\n";
@@ -8181,7 +8595,7 @@ mod lcb_tests {
             "{o:?}"
         );
         assert_eq!(
-            below.evaluator.take_pending_budget_resource(),
+            last_exceeded_resource(&sink),
             Some(BudgetResource::HeapBytes)
         );
     }
@@ -8242,7 +8656,7 @@ mod lcb_tests {
     /// LCB-AT-03: 手放した値は commit の境界で同じ台帳から release され、次の baseline から外れる。
     #[test]
     fn lcb_at_03_released_value_leaves_baseline_after_commit() {
-        let engine = engine();
+        let (engine, sink) = engine_with_sink();
         let (loose, _) = loose();
         let list = heap_size::list_body(20000);
         assert_eq!(list, 640_024);
@@ -8270,7 +8684,7 @@ mod lcb_tests {
             "{o:?}"
         );
         assert_eq!(
-            kept.evaluator.take_pending_budget_resource(),
+            last_exceeded_resource(&sink),
             Some(BudgetResource::HeapBytes)
         );
     }
@@ -9225,7 +9639,7 @@ let y = 2
     }
 
     /// AVT-AT-12（queue の計上）: VM の計器は、同じ event 列を tree の計器に通した値と同じ byte 数を数え、
-    /// ack（release）で 0 に戻る。計器の無い VM（sink 無し・REPL）は計上も判定もしない。
+    /// ack（release）で 0 に戻る。計器の無い VM（監査を通さない経路・REPL）は計上も判定もしない。
     #[test]
     fn avt_at_12_vm_queue_meter_matches_tree_meter() {
         let overhead = crate::audit::queue_envelope_overhead_bytes("0.21");
@@ -9275,7 +9689,7 @@ let y = 2
 
     /// AVT-AT-12: 監査付きの VM の実行で、各 flush の後に queue が 0 になり（`flush_events` の
     /// `debug_assert!` が VM の計器を読む）、queue の上限の yield が起きても列が tree と一致する。
-    /// sink 無しの VM の run は計器を持たない。
+    /// 監査を通さない VM の run（CLI の `Compiler`・`Vm` の直接呼び出し）は計器を持たない。
     #[test]
     fn avt_at_12_vm_queue_drains_after_each_flush() {
         let source = input(ALLOW_SOURCE, Grant::ReadWrite);
@@ -9644,7 +10058,7 @@ let y = 2
 
     /// AVT-AT-14（audit-vm-triple-c。b の AVT-AT-10 の「公開の build は拒否する」を置き換えた）: 公開の
     /// `EngineBuilder::build` が監査 sink と `VmExperimental` の同時設定を通し、`run_audited` が VM で
-    /// 回る（Started の `backend` が `VmExperimental`）。sink 無しの VM の run も今までどおり回る。
+    /// 回る（Started の `backend` が `VmExperimental`）。記録を残さない `SyncAuditSink` を設定した VM の `run_audited` も完了する。
     #[test]
     fn avt_at_14_public_build_accepts_audit_sink_with_vm() {
         let mut vm = side(Backend::VmExperimental);
@@ -9680,7 +10094,7 @@ let y = 2
             .build()
             .map(|_| ())
             .expect("公開の build が通る");
-        // sink 無しの VM の run は監査に関係なく今までどおり回る。
+        // 記録を残さない `SyncAuditSink` を設定した VM の `run_audited` も完了する。
         let engine = Engine::builder()
             .config(EngineConfig {
                 backend: Backend::VmExperimental,
@@ -9689,6 +10103,7 @@ let y = 2
                 audit_slice_fuel: None,
             })
             .allow_experimental_backend(true)
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
             .build()
             .expect("build");
         let mut ctx = ExecutionContext::new(&engine);
@@ -9716,7 +10131,11 @@ let y = 2
         };
         let clock: Arc<dyn crate::budget::MonotonicClock> = Arc::new(FakeClock::new());
         let budget = BudgetConfig::standard(clock.as_ref()).expect("budget");
-        let request = ExecutionRequest::new(budget, clock).expect("request");
+        let request = ExecutionRequest::new(budget, clock)
+            .expect("request")
+            .with_execution_id(crate::embedding::ExecutionId::new(
+                std::num::NonZeroU128::MIN,
+            ));
         let out = engine.run_audited(&linked, &mut ctx, request);
         assert!(
             matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
@@ -11272,7 +11691,7 @@ let y = 2
 
             /// VSB2B-AT-03: 監査 sink・`audit_slice_fuel`・`VmExperimental` を同時に設定した公開の build が通り、
             /// `run_audited` がトップレベル・関数本体・callback・bulk builtin・上書きを含む source で、tree の同じ
-            /// 設定の engine と同じ列と `AuditedOutcome` を返す。sink の無い build は今までどおり通る。
+            /// 設定の engine と同じ列と `AuditedOutcome` を返す。
             #[test]
             fn vsb2b_at_03_public_build_accepts_slice_fuel_with_vm() {
                 const MIXED_SOURCES: &[&str] = &[
@@ -11284,18 +11703,6 @@ let y = 2
                 ];
                 assert_public_slice_parity("vsb2b-at-03", MIXED_SOURCES, 1804);
                 assert_public_slice_parity("vsb2b-at-03 override", OVERRIDE_SOURCES, 1805);
-                // sink の無い audit_slice_fuel + VmExperimental の build も通る（今までどおり）。
-                Engine::builder()
-                    .config(EngineConfig {
-                        backend: Backend::VmExperimental,
-                        language_revision: LanguageRevision::CURRENT,
-                        audit_sink: None,
-                        audit_slice_fuel: None,
-                    })
-                    .allow_experimental_backend(true)
-                    .audit_slice_fuel(1)
-                    .build()
-                    .expect("sink の無い build は通る");
             }
         }
     }

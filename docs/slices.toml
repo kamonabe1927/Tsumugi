@@ -741,12 +741,13 @@ order      = 55
 [[slice]]
 id         = "audit-sink-required"
 title      = "sink 必須化（§1.1）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-sink-required 実装スライス（sink 必須化。sink 未設定の build を `ConfigError::AuditSinkRequired` で拒否する）" }
 acceptance = ["ASR-AT-01..05"]
 design_pr  = 655
+impl_pr    = 658
 depends_on = ["A-1"]
 order      = 56
 

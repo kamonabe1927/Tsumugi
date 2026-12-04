@@ -86,6 +86,7 @@ fn engine() -> EmbeddingEngine {
         .expect("build registry");
     EmbeddingEngine::builder()
         .host_functions(registry)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("build engine")
 }
@@ -126,7 +127,8 @@ fn run(engine: &EmbeddingEngine, text: &'static str) -> EmbeddingOutcome {
     let budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
     let request = EmbeddingRequest::new(budget, clock)
         .expect("同 domain")
-        .with_capabilities(caps());
+        .with_capabilities(caps())
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
     let mut ctx = EmbeddingContext::new(engine);
     engine.run(&linked, &mut ctx, request)
 }

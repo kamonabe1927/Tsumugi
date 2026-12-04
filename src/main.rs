@@ -15,7 +15,8 @@ use cli_capability::{
 use tsumugi::{
     BudgetConfig, CancellationToken, CapabilitySet, CompileErrors, EmbeddingContext,
     EmbeddingEngine, EmbeddingOutcome, EmbeddingRequest, EmbeddingTraceFrame, ExecutionError,
-    ExecutionId, LinkError, LinkRequest, Source as EmbeddingSource, SourceId, SystemMonotonicClock,
+    ExecutionId, LinkError, LinkRequest, Source as EmbeddingSource, SourceId, SyncAuditSink,
+    SystemMonotonicClock,
     compiler::{Compiler, LimitedCompileError},
     embedding::CompileOptions,
     error::TsumugiError,
@@ -260,6 +261,16 @@ fn read_stdin_source() -> String {
     source
 }
 
+/// CLI が embedding Engine の build に明示に設定する監査 sink（audit-sink-required、PR #652 の Q1=A）。
+///
+/// 公開の build は sink を必須にする（§1.1、`ConfigError::AuditSinkRequired`）。CLI は envelope を
+/// 保持せず `Ack` を返す [`SyncAuditSink`] を host の明示の選択として設定する。CLI の実行は
+/// 監査を通さない shim（`run_for_cli`・`run_for_repl`）か `Compiler`・`Vm` の直接呼び出しで行うので、
+/// この sink に envelope は届かない（issue #654 の Q1=A。逸脱一覧に記録）。
+fn cli_audit_sink() -> Arc<dyn tsumugi::AuditSink> {
+    Arc::new(SyncAuditSink::new())
+}
+
 /// ツリーウォーク版で source を実行する（ファイル / stdin 共通、C6-c = E7-import）。
 ///
 /// import の有無によらず embedding Engine API（[`EmbeddingEngine`]）を通す。import があれば
@@ -274,8 +285,9 @@ fn run_source(
     budget_env: &LegacyBudgetEnv,
 ) {
     let engine = EmbeddingEngine::builder()
+        .audit_sink(cli_audit_sink())
         .build()
-        .expect("既定 backend の Engine build は失敗しない");
+        .expect("既定 backend と sink を設定した Engine build は失敗しない");
 
     // source を保持して compile する。embedding の `run` は実行スレッド上で保持 source を
     // 再 parse して Program を得る（案 A）ため、`retain_source=true` が実行の前提になる。
@@ -301,7 +313,7 @@ fn run_source(
     // 渡す（設計 §4.6。link 開始前 cancel が実 token で機能する）。CLI は別スレッド cancel を
     // 使わないが、link/run で同一計数系を共有する契約に揃える。
     let cancellation = CancellationToken::new();
-    // CLI 固定の operation_id（resolver 相関用、監査 sink 無しなので値は固定で足りる）。
+    // CLI 固定の operation_id（resolver 相関用。CLI は `run_for_cli` で監査を通さないので値は固定で足りる）。
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
 
     // import の有無によらず link を通す。import あり + resolver 未 grant は terminal Denied。
@@ -324,7 +336,8 @@ fn run_source(
         .with_capabilities(frozen)
         .cancellation(cancellation);
 
-    let exit_code = exit_code_for_outcome(engine.run(&linked, &mut context, request));
+    // CLI の実行は監査を通さない shim で行う（audit-sink-required、issue #654 の Q1=A）。
+    let exit_code = exit_code_for_outcome(engine.run_for_cli(&linked, &mut context, request));
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -490,8 +503,9 @@ fn run_repl(frozen: CapabilitySet, budget_env: &LegacyBudgetEnv) {
         env!("CARGO_PKG_VERSION")
     ));
     let engine = EmbeddingEngine::builder()
+        .audit_sink(cli_audit_sink())
         .build()
-        .expect("既定 backend の Engine build は失敗しない");
+        .expect("既定 backend と sink を設定した Engine build は失敗しない");
     // session で 1 つの context を保持して再利用する（state 継続）。REPL は script path を
     // 持たないので set_script_path は呼ばない（相対 import の基準は未設定＝統合前と同じ）。
     let mut context = EmbeddingContext::new(&engine);
@@ -747,8 +761,9 @@ fn run_repl_vm(frozen: CapabilitySet, budget_env: &LegacyBudgetEnv) {
         env!("CARGO_PKG_VERSION")
     ));
     let engine = EmbeddingEngine::builder()
+        .audit_sink(cli_audit_sink())
         .build()
-        .expect("既定 backend の Engine build は失敗しない");
+        .expect("既定 backend と sink を設定した Engine build は失敗しない");
     let mut input = String::new();
     let mut compiler = Compiler::new();
     let mut vm = Vm::new_repl_with_budget(budget_env.vm_budget());
@@ -911,8 +926,9 @@ fn execute_vm_with_path(
     // 通す。gate は import の有無で分岐しない（import 0 件は空 graph で必ず通過）。gate 通過後は
     // link の graph から展開した program を Compiler + Vm で実行する。
     let engine = EmbeddingEngine::builder()
+        .audit_sink(cli_audit_sink())
         .build()
-        .expect("既定 backend の Engine build は失敗しない");
+        .expect("既定 backend と sink を設定した Engine build は失敗しない");
     let source_id = source_id_for(path);
     let options = CompileOptions {
         retain_source: true,

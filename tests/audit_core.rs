@@ -1,7 +1,7 @@
 //! Phase 6 実行時監査（audit）A-1 スライスの end-to-end 統合テスト。
 //!
 //! 設計正本は `docs/determinism-and-audit.md` §7/§8/§10/§11。tree engine のみ。
-//! crate root から re-export される公開型だけを使い、監査の opt-in・emission 順序・
+//! crate root から re-export される公開型だけを使い、公開の入口が常に監査付きであること（audit-sink-required）・emission 順序・
 //! outcome 写像・fail-closed を固定する。
 
 use std::sync::Arc;
@@ -22,7 +22,7 @@ fn request_with_id(id: u128) -> EmbeddingRequest {
         .with_execution_id(ExecutionId::new(id.try_into().expect("nonzero")))
 }
 
-/// execution_id を載せない request（no-sink parity の確認用）。
+/// execution_id を載せない request（§7.1 の fail-closed の確認用）。
 fn request_without_id() -> EmbeddingRequest {
     let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
     let budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
@@ -63,33 +63,102 @@ fn link_source(
         .expect("compile")
 }
 
-// --- (c) opt-in no-sink parity ---
+// --- (c) audit-sink-required（ASR-AT-02）: 公開の入口は常に監査付き ---
 
-#[test]
-fn no_sink_means_no_emission_and_unchanged_outcome() {
-    // sink を設定しない engine。既存挙動と bit-identical（監査なし）。
-    let engine = EmbeddingEngine::builder().build().expect("build");
-    let script = link_source(&engine, "m", "let x = 1\nlet y = x + 2\n");
-    let linked = engine.link(&script, link_request()).expect("link");
-    let mut ctx = EmbeddingContext::new(&engine);
-
-    // 別の in-memory sink を作っても、engine に設定していないので触られない。
-    let observer = InMemoryAuditSink::new();
-
-    let outcome = engine.run(&linked, &mut ctx, request_with_id(1));
-    assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
-    // sink は engine に未設定なので何も記録されない。
-    assert!(observer.is_empty());
+/// ASR-AT-02 用の engine（`backend` を選び、`sink` を設定する）。
+fn asr_engine(backend: tsumugi::Backend, sink: Arc<InMemoryAuditSink>) -> EmbeddingEngine {
+    EmbeddingEngine::builder()
+        .config(tsumugi::EngineConfig {
+            backend,
+            language_revision: tsumugi::LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(sink as Arc<dyn AuditSink>)
+        .build()
+        .expect("sink を設定すれば両 backend で build できる")
 }
 
+/// fuel を `total_fuel` に絞った execution_id 付きの request。
+fn asr_request(id: u128, total_fuel: u64) -> EmbeddingRequest {
+    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+    let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
+    budget.total_fuel = total_fuel;
+    EmbeddingRequest::new(budget, clock)
+        .expect("standard budget は同 domain")
+        .with_execution_id(ExecutionId::new(id.try_into().expect("nonzero")))
+}
+
+/// ASR-AT-02 の 1 件（名前・script・outcome の判定・Terminal の判定）。
+type AsrCase = (
+    &'static str,
+    &'static str,
+    fn(&EmbeddingOutcome) -> bool,
+    fn(&TerminalOutcome) -> bool,
+);
+
+/// ASR-AT-02: sink を設定した engine の `Engine::run` と `Engine::run_audited` は、tree と VM の両方で
+/// `ExecutionStarted` で始まり Terminal で終わる envelope 列を sink へ届ける（Completed・RuntimeError・
+/// BudgetExceeded の 3 つの script）。sink 無しの build は ASR-AT-01（`tests/engine_api.rs`）で拒否される
+/// ので、sink 無しで実行する公開の経路は無い。
 #[test]
-fn no_sink_runtime_error_outcome_is_unchanged() {
-    let engine = EmbeddingEngine::builder().build().expect("build");
-    let script = link_source(&engine, "m", "let x = undefined_name\n");
-    let linked = engine.link(&script, link_request()).expect("link");
-    let mut ctx = EmbeddingContext::new(&engine);
-    let outcome = engine.run(&linked, &mut ctx, request_without_id());
-    assert!(matches!(outcome, EmbeddingOutcome::RuntimeError { .. }));
+fn asr_at_02_public_entries_are_always_audited_on_tree_and_vm() {
+    let cases: [AsrCase; 3] = [
+        (
+            "completed",
+            "let x = 1\nlet y = x + 2\n",
+            |o| matches!(o, EmbeddingOutcome::Completed { .. }),
+            |t| matches!(t, TerminalOutcome::Completed),
+        ),
+        (
+            "runtime_error",
+            "let x = undefined_name\n",
+            |o| matches!(o, EmbeddingOutcome::RuntimeError { .. }),
+            |t| matches!(t, TerminalOutcome::RuntimeError),
+        ),
+        (
+            "budget_exceeded",
+            "let i = 0\nwhile true\n    i = i + 1\nend\n",
+            |o| matches!(o, EmbeddingOutcome::BudgetExceeded { .. }),
+            |t| matches!(t, TerminalOutcome::BudgetExceeded(_)),
+        ),
+    ];
+    let mut id = 700u128;
+    for backend in [tsumugi::Backend::TreeWalk, tsumugi::Backend::VmExperimental] {
+        for (name, text, outcome_ok, terminal_ok) in cases {
+            for use_run_audited in [false, true] {
+                id += 1;
+                let sink = Arc::new(InMemoryAuditSink::new());
+                let engine = asr_engine(backend, Arc::clone(&sink));
+                let script = link_source(&engine, "m", text);
+                let linked = engine.link(&script, link_request()).expect("link");
+                let mut ctx = EmbeddingContext::new(&engine);
+                let request = asr_request(id, 10_000);
+                let outcome = if use_run_audited {
+                    match engine.run_audited(&linked, &mut ctx, request) {
+                        AuditedOutcome::Outcome(o) => *o,
+                        other => panic!("{backend:?} {name}: 監査成立を期待: {other:?}"),
+                    }
+                } else {
+                    engine.run(&linked, &mut ctx, request)
+                };
+                assert!(
+                    outcome_ok(&outcome),
+                    "{backend:?} {name} run_audited={use_run_audited}: {outcome:?}"
+                );
+                let envelopes = sink.snapshot();
+                assert_journal_invariants(&envelopes, ExecutionId::new(id.try_into().unwrap()));
+                match &envelopes.last().expect("Terminal").event {
+                    AuditEvent::Terminal { outcome, .. } => assert!(
+                        terminal_ok(outcome),
+                        "{backend:?} {name} run_audited={use_run_audited}: {outcome:?}"
+                    ),
+                    other => panic!("期待 Terminal, 実際 {other:?}"),
+                }
+            }
+        }
+    }
 }
 
 // --- (d) happy-path emission ---
@@ -430,21 +499,6 @@ fn budget_charged_emitted_between_started_and_terminal() {
             "HeapBytes の peak_after は Terminal usage の peak_heap_bytes と一致するはず（§7.3）"
         );
     }
-}
-
-#[test]
-fn budget_charged_no_sink_emits_nothing_and_unchanged_outcome() {
-    // no-sink: 同じ charge する script を sink なしで走らせても emission ゼロ・outcome 不変。
-    let engine = EmbeddingEngine::builder().build().expect("build");
-    let script = link_source(&engine, "m", "let i = 0\nwhile i < 5\n    i = i + 1\nend\n");
-    let linked = engine.link(&script, link_request()).expect("link");
-    let mut ctx = EmbeddingContext::new(&engine);
-
-    let observer = InMemoryAuditSink::new();
-    let outcome = engine.run(&linked, &mut ctx, request_with_id(51));
-    assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
-    // sink は未設定なので何も記録されない（opt-in、byte-for-byte 不変）。
-    assert!(observer.is_empty());
 }
 
 // --- (e) fail-closed ---

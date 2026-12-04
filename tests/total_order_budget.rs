@@ -23,6 +23,7 @@ fn run_committed_fuel(revision: LanguageRevision, id: &str, source: &'static str
     };
     let engine = EmbeddingEngine::builder()
         .config(config)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("build");
 
@@ -47,7 +48,9 @@ fn run_committed_fuel(revision: LanguageRevision, id: &str, source: &'static str
     let mut ctx = EmbeddingContext::new(&engine);
     let run_clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
     let run_budget = BudgetConfig::standard(run_clock.as_ref()).expect("standard budget");
-    let request = EmbeddingRequest::new(run_budget, run_clock).expect("同 domain");
+    let request = EmbeddingRequest::new(run_budget, run_clock)
+        .expect("同 domain")
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
 
     match engine.run(&linked, &mut ctx, request) {
         EmbeddingOutcome::Completed { usage } => usage.committed.fuel,

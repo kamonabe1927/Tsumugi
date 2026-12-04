@@ -1661,6 +1661,7 @@ fn embedding_standard_budget_request_completes_import_less_script() {
     };
 
     let engine = EmbeddingEngine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("既定 backend の Engine build は失敗しない");
     let source_id = SourceId::new("m").expect("valid source id");
@@ -1692,7 +1693,8 @@ fn embedding_standard_budget_request_completes_import_less_script() {
     let clock: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
     let budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
     let request = EmbeddingRequest::new(budget, Arc::clone(&clock))
-        .expect("standard budget は自身を生成した clock と同 domain なので検証を通る");
+        .expect("standard budget は自身を生成した clock と同 domain なので検証を通る")
+        .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
 
     assert!(matches!(
         engine.run(&linked, &mut context, request),
@@ -1844,9 +1846,13 @@ mod tree_expr_continuation_e1 {
         (observed, yields)
     }
 
-    /// sink 無しの `Engine::run`（run_guarded 経路）で実行し、(outcome, stdout) を返す。
+    /// 記録を残さない sink の `Engine::run` で実行し、(outcome, stdout) を返す（audit-sink-required までは
+    /// sink 無しの run_guarded 経路だった）。
     fn run_plain(text: &str, forced: bool) -> (EmbeddingOutcome, String) {
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let linked = link(&engine, text);
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(forced);
@@ -2013,7 +2019,10 @@ print(d)
     /// terminal でだけ commit / rollback される。
     #[test]
     fn tec_at_05_transaction_spans_yields_inside_function_body() {
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(true);
         let run = |ctx: &mut EmbeddingContext, text: &str| {
@@ -2056,7 +2065,10 @@ print(d)
     /// commit、未捕捉エラーで終わった submission は submission 開始時点へ rollback される。
     #[test]
     fn tec_at_05_repl_transaction_spans_yields_inside_function_body() {
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(true);
         let submit = |ctx: &mut EmbeddingContext, text: &str| {
@@ -2355,7 +2367,10 @@ print(skip)
     /// terminal でだけ commit / rollback される（Engine::run と REPL の両方）。
     #[test]
     fn tec_at_05_e2a_transaction_spans_yields_mid_expression() {
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(true);
         let run = |ctx: &mut EmbeddingContext, text: &str| {
@@ -3267,7 +3282,10 @@ print(a, b)
     /// rollback される。
     #[test]
     fn tec_at_05_e4_transaction_spans_yields_inside_callback() {
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(true);
         let run = |ctx: &mut EmbeddingContext, text: &str| {
@@ -3714,7 +3732,7 @@ end
         }
     }
 
-    /// BCY-AT-03 の比較: 強制 yield（全 chunk 境界）の poll 経路・同期の poll 経路（監査付きと sink 無し）・
+    /// BCY-AT-03 の比較: 強制 yield（全 chunk 境界）の poll 経路・同期の poll 経路（記録する sink と記録を残さない sink）・
     /// `Evaluator::run`・VM が一致する。強制側の Yielded 回数を返す。
     fn bcy_assert_matches(text: &str) -> usize {
         let (forced, yields) = run_audited(text, true);
@@ -3828,6 +3846,7 @@ end
             };
             let engine = EmbeddingEngine::builder()
                 .config(config)
+                .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
                 .build()
                 .expect("build");
             let linked = link(&engine, &text);
@@ -3934,7 +3953,10 @@ end
     #[test]
     fn bcy_at_04_transaction_spans_yields_inside_bulk_builtins() {
         // 予算超過（強制 yield で全 chunk 境界を跨ぐ）。
-        let engine = EmbeddingEngine::builder().build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+            .build()
+            .expect("build");
         let mut ctx = EmbeddingContext::new(&engine);
         ctx.force_yield_at_every_boundary_for_test(true);
         let run = |ctx: &mut EmbeddingContext, text: &str| {
@@ -4166,4 +4188,123 @@ fn hil_at_04_internal_import_loader_is_removed() {
         !src.join("sandbox.rs").exists(),
         "import 用の検査（sandbox.rs）が残っている"
     );
+}
+
+/// audit-sink-required（ASR-AT-01、determinism-and-audit §1.1・embedding-api §3）: 監査 sink を設定しない
+/// `EngineBuilder::build` は、`TreeWalk` と `VmExperimental` の両方で `ConfigError::AuditSinkRequired` になる。
+/// 既存の検査（実験 backend の未許可・空でない host function registry と VM）は従来どおりそれぞれの error を
+/// 先に返す。sink を設定すれば両 backend で build できる。
+mod audit_sink_required {
+    use std::sync::Arc;
+    use tsumugi::{
+        AuditSink, Backend, ConfigError, EmbeddingEngine, EngineBuilder, EngineConfig,
+        LanguageRevision, SyncAuditSink,
+    };
+
+    fn builder(backend: Backend) -> EngineBuilder {
+        EmbeddingEngine::builder().config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+    }
+
+    fn sink() -> Arc<dyn AuditSink> {
+        Arc::new(SyncAuditSink::new())
+    }
+
+    fn one_host_function_registry() -> tsumugi::HostFunctionRegistry {
+        struct H(tsumugi::HostFunctionDescriptor);
+        impl tsumugi::HostFunction for H {
+            fn descriptor(&self) -> &tsumugi::HostFunctionDescriptor {
+                &self.0
+            }
+            fn call(
+                &self,
+                _arguments: &[tsumugi::Value],
+            ) -> Result<tsumugi::Value, tsumugi::HostCallError> {
+                Ok(tsumugi::Value::Int(1))
+            }
+        }
+        tsumugi::HostFunctionRegistry::builder()
+            .register(Arc::new(H(tsumugi::HostFunctionDescriptor {
+                id: tsumugi::HostFunctionId::new(std::num::NonZeroU128::new(1).expect("id")),
+                name: "h".to_string(),
+                arity: tsumugi::HostArity::Exact(1),
+                cost: tsumugi::HostCost::default(),
+                argument_audit: Vec::new(),
+                result_audit: tsumugi::AuditValuePolicy::Omit,
+                may_block: false,
+            })))
+            .expect("register")
+            .build()
+            .expect("build registry")
+    }
+
+    #[test]
+    fn asr_at_01_build_without_sink_is_rejected_on_both_backends() {
+        // sink 未設定は backend によらず AuditSinkRequired。
+        assert_eq!(
+            builder(Backend::TreeWalk).build().err(),
+            Some(ConfigError::AuditSinkRequired)
+        );
+        assert_eq!(
+            EmbeddingEngine::builder().build().err(),
+            Some(ConfigError::AuditSinkRequired),
+            "既定の builder（TreeWalk）も sink 無しは拒否する"
+        );
+        assert_eq!(
+            builder(Backend::VmExperimental)
+                .allow_experimental_backend(true)
+                .build()
+                .err(),
+            Some(ConfigError::AuditSinkRequired)
+        );
+    }
+
+    #[test]
+    fn asr_at_01_existing_checks_keep_their_errors() {
+        // VmExperimental を許可していない: sink の有無によらず従来の error。
+        for with_sink in [false, true] {
+            let mut b = builder(Backend::VmExperimental);
+            if with_sink {
+                b = b.audit_sink(sink());
+            }
+            assert_eq!(
+                b.build().err(),
+                Some(ConfigError::ExperimentalBackendNotEnabled),
+                "with_sink={with_sink}"
+            );
+        }
+        // 空でない host function registry と VmExperimental: sink の有無によらず従来の error。
+        for with_sink in [false, true] {
+            let mut b = builder(Backend::VmExperimental)
+                .allow_experimental_backend(true)
+                .host_functions(one_host_function_registry());
+            if with_sink {
+                b = b.audit_sink(sink());
+            }
+            assert_eq!(
+                b.build().err(),
+                Some(ConfigError::HostFunctionsWithExperimentalBackend),
+                "with_sink={with_sink}"
+            );
+        }
+    }
+
+    #[test]
+    fn asr_at_01_build_with_sink_succeeds_on_both_backends() {
+        let tree = builder(Backend::TreeWalk)
+            .audit_sink(sink())
+            .build()
+            .expect("sink を設定した TreeWalk は build できる");
+        assert_eq!(tree.config().backend, Backend::TreeWalk);
+        let vm = builder(Backend::VmExperimental)
+            .allow_experimental_backend(true)
+            .audit_sink(sink())
+            .build()
+            .expect("sink を設定した VmExperimental は build できる");
+        assert_eq!(vm.config().backend, Backend::VmExperimental);
+    }
 }

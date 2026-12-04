@@ -2,7 +2,7 @@
 //! 埋め込みの同期 `Engine::run` が cooperative host call の `Pending` で ticket を引き取り、
 //! cancel・deadline を確かめながら完了を待って結果を注入する。`start()` を重複して呼ばない。
 //!
-//! 受入基準 SHR-AT-01..05。監査 sink なしの経路と、監査付きの経路（`audit_slice_fuel` つきを含む）の
+//! 受入基準 SHR-AT-01..05。記録を残さない sink の `Engine::run` の経路と、`run_audited` の経路（`audit_slice_fuel` つきを含む）の
 //! 両方で確かめる。`Value` は `!Send` なので completer は作成 thread の thread_local へ stash し、
 //! 同じ thread の clock の `now()` から complete する（thread を使わず決定的に駆動する）。
 
@@ -206,6 +206,10 @@ fn setup(mode: Mode, audited: bool, slice_fuel: Option<u64>) -> Setup {
             builder = builder.audit_slice_fuel(fuel);
         }
         sink = Some(s);
+    } else {
+        // audit-sink-required: 公開の build は sink を必須にする。`Engine::run` の経路は記録を残さない
+        // sink で build する（`run` も常に監査付き）。
+        builder = builder.audit_sink(Arc::new(tsumugi::SyncAuditSink::new()) as Arc<dyn AuditSink>);
     }
     Setup {
         engine: builder.build().expect("build engine"),
@@ -275,7 +279,7 @@ fn run(
     }
 }
 
-/// 各テストを (監査なし, 監査付き, 監査付き + 小さい slice fuel) の 3 経路で回す。
+/// 各テストを (`Engine::run`（記録を残さない sink）, `run_audited`, `run_audited` + 小さい slice fuel) の 3 経路で回す。
 fn paths() -> [(bool, Option<u64>); 3] {
     [(false, None), (true, None), (true, Some(16))]
 }

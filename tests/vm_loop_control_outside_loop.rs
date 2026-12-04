@@ -151,6 +151,7 @@ fn vlc_at_01_library_compile_succeeds() {
     let engine = EmbeddingEngine::builder()
         .config(config)
         .allow_experimental_backend(true)
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
         .build()
         .expect("build engine");
     for source in ["if false\n  break\nend\n", "fn f()\n  continue\nend\n"] {

@@ -1084,8 +1084,9 @@ fn link_graph(
         return Ok(crate::module::GraphModules::default());
     }
 
+    // link だけに使う（run は呼ばない）ので、crate 内専用の link 専用の構築で作る（audit-sink-required）。
     let engine = EmbeddingEngine::builder()
-        .build()
+        .build_for_link()
         .map_err(|_| internal("import の link 用 Engine を作れません"))?;
     let source_id = SourceId::new("<script>").map_err(|_| internal("source 識別子が不正です"))?;
     let options = CompileOptions {

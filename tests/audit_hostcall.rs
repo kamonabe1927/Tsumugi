@@ -4,7 +4,7 @@
 //! §11（監査自体の予算）。filesystem は tree 唯一の host-call 境界なので、`write_file` /
 //! `read_file` を監査 sink 付きで実行し、`HostCallStarted` → `CapabilityDecision` →
 //! `HostCallFinished` の triple が §8 の順序・ID 相関で出ることを固定する。deny 経路と
-//! sink 無し経路の非破壊性も検証する。crate root の公開型だけを使う。
+//! 記録する sink の有無で観測結果が変わらないことも検証する。crate root の公開型だけを使う。
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU128;
@@ -305,58 +305,19 @@ fn denied_fs_call_emits_triple_with_deny_and_denied_none() {
 }
 
 // -----------------------------------------------------------------------------
-// (3) 非破壊性: sink 無し経路は observable 結果・ファイル bytes・stdout が不変
-// -----------------------------------------------------------------------------
-
-#[test]
-fn no_sink_fs_path_is_byte_for_byte_unchanged() {
-    // sink 無し engine で write + read を実行し、
-    //  - outcome が Completed（既存挙動）
-    //  - 書き込まれたファイルの中身が期待どおり
-    //  - engine に紐づかない観測 sink は空のまま（emission ゼロ）
-    // を確認する。drain_host_call_events は no-sink 経路で呼ばれないため、buffer が溜まっても
-    // 観測挙動は変わらない。
-    let base = temp_dir("no_sink");
-    let engine = EmbeddingEngine::builder().build().expect("build");
-
-    let script = link_source(
-        &engine,
-        "m",
-        "write_file(\"@data/out.txt\", \"hello world\")\nlet c = read_file(\"@data/out.txt\")\n",
-    );
-    let linked = engine.link(&script, link_request()).expect("link");
-    let mut ctx = EmbeddingContext::new(&engine);
-
-    // engine に設定していない観測 sink（触られないことを確認する）。
-    let observer = InMemoryAuditSink::new();
-
-    let outcome = engine.run(&linked, &mut ctx, run_request(9, fs_capabilities(&base)));
-    assert!(
-        matches!(outcome, EmbeddingOutcome::Completed { .. }),
-        "sink 無し fs 実行は Completed のはず: {outcome:?}"
-    );
-
-    // 書き込まれたファイルの bytes が期待どおり（host 効果は不変）。
-    let written = std::fs::read(base.join("out.txt")).expect("read written file");
-    assert_eq!(written, b"hello world", "書き込み bytes が不変");
-
-    // engine 未設定の観測 sink は空（emission ゼロ、opt-in）。
-    assert!(observer.is_empty(), "sink 未設定なので emission ゼロ");
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-// -----------------------------------------------------------------------------
-// (4) 非破壊性: sink 有無で observable 結果が同一（parity）
+// (4) 非破壊性: 記録する sink と記録を残さない sink で observable 結果が同一（parity）
 // -----------------------------------------------------------------------------
 
 #[test]
 fn sink_presence_does_not_change_observable_fs_result() {
     let script_text = "write_file(\"@data/p.txt\", \"abc\")\nlet c = read_file(\"@data/p.txt\")\n";
 
-    // --- sink 無し ---
+    // --- 記録を残さない sink（audit-sink-required までは sink 無し）---
     let base_a = temp_dir("parity_nosink");
-    let engine_a = EmbeddingEngine::builder().build().expect("build");
+    let engine_a = EmbeddingEngine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("build");
     let script_a = link_source(&engine_a, "m", script_text);
     let linked_a = engine_a.link(&script_a, link_request()).expect("link");
     let mut ctx_a = EmbeddingContext::new(&engine_a);
@@ -397,7 +358,7 @@ fn sink_presence_does_not_change_observable_fs_result() {
     assert_eq!(bytes_a, bytes_b, "書き込み bytes が sink 有無で一致");
     assert_eq!(bytes_a, b"abc");
 
-    // sink 有りでは triple が出ている（opt-in の裏返しの確認）。
+    // 記録する sink では triple が出ている。
     assert_eq!(
         host_call_events(&sink.snapshot()).len(),
         6,
@@ -544,22 +505,24 @@ fn fbh_at_02_second_host_call_sees_first_calls_charges() {
     }
 }
 
-/// FBH-AT-03: sink 無しの経路は変わらない（outcome（usage を含む）とファイル byte が sink ありと一致）。
+/// FBH-AT-03: `Engine::run` と `Engine::run_audited` で outcome（usage を含む）とファイル byte が一致する。
+///
+/// 元は sink 無しの経路（`run_guarded`）と sink ありの経路の一致を確かめていた。audit-sink-required で
+/// 公開の build は sink を必須にし、`run` も常に監査付きになったので、公開の 2 つの入口の一致に置き換えた。
 #[test]
-fn fbh_at_03_sinkless_path_unchanged() {
+fn fbh_at_03_run_and_run_audited_agree() {
     let text = "let i = 0\nwhile i < 3\n    i = i + 1\nend\nwrite_file(\"@data/out.txt\", \"hello\")\nlet c = read_file(\"@data/out.txt\")\n";
-    let run = |with_sink: bool| {
+    let run = |with_run_audited: bool| {
         let base = temp_dir("fbh3");
-        let mut b = EmbeddingEngine::builder();
-        if with_sink {
-            b = b.audit_sink(Arc::new(InMemoryAuditSink::new()) as Arc<dyn AuditSink>);
-        }
-        let engine = b.build().expect("build");
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(Arc::new(InMemoryAuditSink::new()) as Arc<dyn AuditSink>)
+            .build()
+            .expect("build");
         let script = link_source(&engine, "m", text);
         let linked = engine.link(&script, link_request()).expect("link");
         let mut ctx = EmbeddingContext::new(&engine);
         let request = run_request(3, fs_capabilities(&base));
-        let outcome = if with_sink {
+        let outcome = if with_run_audited {
             let a = engine.run_audited(&linked, &mut ctx, request);
             format!("{:?}", a.outcome().expect("outcome"))
         } else {
@@ -579,7 +542,10 @@ fn fbh_at_03_sinkless_path_unchanged() {
         with.contains("committed: BudgetCounters { fuel: 82,"),
         "fuel が §4.1 の表の値でない: {with}"
     );
-    assert_eq!(with, without, "usage を含む outcome が sink 有無で一致");
+    assert_eq!(
+        with, without,
+        "usage を含む outcome が run と run_audited で一致"
+    );
     assert_eq!(with_bytes, without_bytes);
     assert_eq!(with_bytes, b"hello");
 }

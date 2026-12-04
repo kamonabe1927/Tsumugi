@@ -175,7 +175,10 @@ fn fcb_at_03_dict_for_stops_with_single_string_bytes_in_tree() {
         SystemMonotonicClock,
     };
 
-    let engine = Engine::builder().build().expect("engine");
+    let engine = Engine::builder()
+        .audit_sink(std::sync::Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
     let clock: Arc<dyn MonotonicClock> = Arc::new(SystemMonotonicClock::new());
     let mut context = ExecutionContext::new(&engine);
     let mut run_script = |text: &str, id: u128, max_single: Option<u64>| {
@@ -202,7 +205,9 @@ fn fcb_at_03_dict_for_stops_with_single_string_bytes_in_tree() {
         if let Some(limit) = max_single {
             budget.max_single_string_bytes = limit;
         }
-        let request = ExecutionRequest::new(budget, Arc::clone(&clock)).expect("request");
+        let request = ExecutionRequest::new(budget, Arc::clone(&clock))
+            .expect("request")
+            .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
         engine.run(&linked, &mut context, request)
     };
 
