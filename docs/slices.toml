@@ -764,7 +764,7 @@ order      = 54
 # c3 は c1・c2 が done（#261・#522）になった後の設計 PR で ready にした（spec 小節の「`ready` にする設計 PR の確かめ」。範囲・受入基準は変えず、
 # design_pr をその PR（#651。審査の疑いで閉じた #649 の設計し直し、issue #650）にした。初版の設計 PR は #256）。
 # c4 は c2・c3 が done（#522・#653）になった後の設計 PR で ready にした（週次計画 #587 の P-3。spec 小節の「`ready` にする設計 PR の確かめ」。
-# 範囲・受入基準は変えず、design_pr をその PR にした。初版の設計 PR は #256）。
+# 範囲・受入基準は変えず、design_pr をその PR（#678）にした。初版の設計 PR は #256）。
 # 見積もり（c4）: src/ 約 100〜180 行、触る仕組みは縮退 1 つ（tree と VM に同じ変更）、受入基準 5。
 [[slice]]
 id         = "audit-strict-cbor-c1"
@@ -813,7 +813,7 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cbor-c4 実装スライス（60 KiB 縮退規則と Terminal `Emergency`）" }
 acceptance = ["SC-AT-16..20"]
 depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
-design_pr  = 256
+design_pr  = 678
 order      = 58
 
 # 週次計画 #587 の P-4。設計 PR #652（判断の候補 Q1〜Q4 は判断役が A を選択）は審査の疑いで閉じ、

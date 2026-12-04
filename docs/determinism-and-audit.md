@@ -2089,7 +2089,7 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
 - **想定の変更規模**: `src/audit.rs`・`src/eval.rs`（または event を積む箇所）・`src/embedding.rs` で約 100〜180 行。仕組みは縮退 1 つ。
 
 **`ready` にする設計 PR の確かめ**（2026-12-04。c2 が done（実装 PR #522）、c3 が done（実装 PR #653）になった後の main 09a71b4 で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない。
-判断の候補 Q10〜Q12 を設計 PR（この小節を足した PR）に出した。選ばれた内容はこの下に追記する）:
+判断の候補 Q10〜Q12 を設計 PR #678 に出した。選ばれた内容はこの下に追記する）:
 
 - 縮退の対象になる event と field: 通常 event のうち `AuditField` を持つのは host-call triple（`CapabilityDecision.resource`・`HostCallStarted.request`・
   `HostCallFinished.response` の `AuditPayload`）だけで、組み立ては tree・VM とも `src/builtin_core.rs` の `fs_host_call_triple` である。
