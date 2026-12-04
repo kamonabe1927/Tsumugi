@@ -2241,7 +2241,9 @@ fn fbca_at_02_element_producing_builtins() {
             .join(", ");
         format!("let d = {{{entries}}}\n")
     };
-    for name in ["keys", "values"] {
+    // 版 4（fuel-bulk-charge-b）から、`keys` の結果の各 key（新しい String body、64 byte 未満）は copy の
+    // `ceil(bytes / 64)` = 1 も払うので、要素 1 つあたり 2 になる。`values` の値は Int なので 1 のまま。
+    for (name, per) in [("keys", 2u64), ("values", 1)] {
         let at = |n: usize| {
             fbca_marginal(
                 name,
@@ -2249,7 +2251,7 @@ fn fbca_at_02_element_producing_builtins() {
                 &format!("{}let r = 0\n", dict(n)),
             )
         };
-        assert_eq!(at(9) - at(2), 7, "{name}");
+        assert_eq!(at(9) - at(2), 7 * per, "{name}");
     }
     let at_reverse = |n: usize| {
         fbca_marginal(
@@ -2277,7 +2279,9 @@ fn fbca_at_02_element_producing_builtins() {
             &format!("let s = \"{s}\"\nlet r = 0\n"),
         )
     };
-    assert_eq!(at_split(11) - at_split(4), 7, "split");
+    // 版 4（fuel-bulk-charge-b）から、各要素（新しい String body、64 byte 未満）の copy の `ceil(bytes / 64)` = 1
+    // も払うので要素 1 つあたり 2。入力の走査（64 byte 未満）は両方 1 で差に出ない。
+    assert_eq!(at_split(11) - at_split(4), 14, "split");
 }
 
 /// FBCa-AT-03: 共有中の List / Dict への `push`・`pop`・index 代入と、Dict・Str の `for` で、複製・生成する
@@ -2376,7 +2380,9 @@ fn fbca_at_03_cow_copy_and_for_iteration() {
             &format!("let d = {}\n", dict(n)),
         )
     };
-    assert_eq!(for_dict(30) - for_dict(5), 25, "for の Dict の反復列");
+    // 反復列の各要素（Str の key・1 文字）は新しい String body なので、版 4（fuel-bulk-charge-b）から
+    // 要素 1 に copy の `ceil(bytes / 64)` = 1 を足して 2 ずつ払う。
+    assert_eq!(for_dict(30) - for_dict(5), 50, "for の Dict の反復列");
     let for_str = |n: usize| {
         let s = "a".repeat(n);
         fbca_marginal(
@@ -2385,7 +2391,7 @@ fn fbca_at_03_cow_copy_and_for_iteration() {
             &format!("let s = \"{s}\"\n"),
         )
     };
-    assert_eq!(for_str(30) - for_str(5), 25, "for の Str の反復列");
+    assert_eq!(for_str(30) - for_str(5), 50, "for の Str の反復列");
     let for_list = |n: usize| {
         fbca_marginal(
             "for list",
@@ -2568,4 +2574,432 @@ fn fbca_at_03_repl_first_write_in_input_parity() {
         let vm = min_fuel(&format!("{label} [vm]"), |n| vm_ok(&first, second, n));
         assert_eq!(tree, vm, "[REPL {label}] 2 入力目の N が tree/VM で不一致");
     }
+}
+
+// =============================================================================
+// fuel-bulk-charge-b: UTF-8 payload の copy・scan と I/O・host payload の fuel（版 4）
+// =============================================================================
+
+/// `c` を `n` 個並べた文字列（Tsumugi の文字列 literal の中身）。
+fn fbcb_rep(c: &str, n: usize) -> String {
+    c.repeat(n)
+}
+
+/// `a` と `b` の「成功する最小の上限 N」（両 engine で一致、N − 1 の terminal も一致）の差 `N(b) − N(a)`。
+fn fbcb_diff(label: &str, a: &str, b: &str) -> i64 {
+    let na = assert_fuel_parity(&format!("{label} [a]"), a) as i64;
+    let nb = assert_fuel_parity(&format!("{label} [b]"), b) as i64;
+    nb - na
+}
+
+/// FBCb-AT-01: 新しい String body を作る操作で、結果の byte 長だけが違う 2 本の N の差が、結果の
+/// `ceil(bytes / 64)` の差 k で、両 engine で一致する。0 byte は 0、64 / 65 byte の境界で 1 / 2。
+#[test]
+fn fbcb_at_01_new_string_body_copy() {
+    let s64 = fbcb_rep("a", 64);
+    let pre = format!("let s = \"{s64}\"\nlet e = \"\"\n");
+    // Str の slice: 同じ s（100 byte）から m byte を切り出す。走査は同じで、結果だけが違う。
+    let s100 = fbcb_rep("a", 100);
+    let slice = |m: usize| format!("let s = \"{s100}\"\nlet r = slice(s, 0, {m})\n");
+    assert_eq!(fbcb_diff("slice 0→1", &slice(0), &slice(1)), 1);
+    assert_eq!(fbcb_diff("slice 0→64", &slice(0), &slice(64)), 1);
+    assert_eq!(fbcb_diff("slice 64→65", &slice(64), &slice(65)), 1);
+    assert_eq!(fbcb_diff("slice 65→100", &slice(65), &slice(100)), 0);
+    // replace: 同じ長さの入力（64 byte）で、一致の有無だけを変える（結果 64 byte と 128 byte）。
+    let b64 = fbcb_rep("b", 64);
+    let replace = |x: &str| format!("let s = \"{x}\"\nlet r = replace(s, \"a\", \"aa\")\n");
+    assert_eq!(fbcb_diff("replace", &replace(&b64), &replace(&s64)), 1);
+    // join / 連結 `+` / f-string / to_str: 引数の識別子だけを変える（結果 64 byte と 128 byte）。
+    for (label, a, b) in [
+        (
+            "join",
+            "let xs = [s, e]\nlet r = join(xs, \"\")\n",
+            "let xs = [s, s]\nlet r = join(xs, \"\")\n",
+        ),
+        ("連結 +", "let r = s + e\n", "let r = s + s\n"),
+        ("f-string", "let r = f\"{s}{e}\"\n", "let r = f\"{s}{s}\"\n"),
+        // `["a…a"]`（68 byte）と `[""]`（4 byte）。
+        ("to_str", "let r = to_str([e])\n", "let r = to_str([s])\n"),
+    ] {
+        assert_eq!(
+            fbcb_diff(label, &format!("{pre}{a}"), &format!("{pre}{b}")),
+            1,
+            "{label}"
+        );
+    }
+    // split の各要素: 入力の byte 長（131）と要素数（2）は同じで、要素の byte 長の ceil の和だけが違う
+    // （130 + 0 → 3、65 + 65 → 4）。
+    let split = |x: &str| format!("let s = \"{x}\"\nlet r = split(s, \",\")\n");
+    let one = format!("{},", fbcb_rep("a", 130));
+    let two = format!("{0},{0}", fbcb_rep("a", 65));
+    assert_eq!(fbcb_diff("split", &split(&one), &split(&two)), 1);
+    // for の Str の反復列: 1 文字ごとに要素 1（fuel-bulk-charge-a）と copy 1。
+    let for_str = |n: usize| format!("let s = \"{}\"\nfor c in s\nend\n", fbcb_rep("a", n));
+    let per_char = fbcb_diff("for str", &for_str(10), &for_str(20));
+    // 1 反復の loop の課金（2）と要素 1・copy 1。
+    assert_eq!(per_char, 10 * (2 + 1 + 1), "for の Str の反復列");
+    // 文字列 literal の評価: loop の中の 64 byte と 65 byte の literal（3 回評価する）。
+    let lit = |n: usize| {
+        format!(
+            "let i = 0\nwhile i < 3\n  let t = \"{}\"\n  i = i + 1\nend\n",
+            fbcb_rep("a", n)
+        )
+    };
+    assert_eq!(fbcb_diff("literal 0→64", &lit(0), &lit(64)), 3);
+    assert_eq!(fbcb_diff("literal 64→65", &lit(64), &lit(65)), 3);
+    // List の collection literal の中の Str。
+    let list = |n: usize| format!("let xs = [\"{}\"]\n", fbcb_rep("a", n));
+    assert_eq!(fbcb_diff("list literal", &list(64), &list(65)), 1);
+    // f-string の literal 部分は最終 body の分だけ（literal 部分の 65 byte と 64 byte は最終 body で 1 回）。
+    let flit = |n: usize| format!("let x = 1\nlet r = f\"{}{{x}}\"\n", fbcb_rep("a", n));
+    assert_eq!(fbcb_diff("f-string literal", &flit(62), &flit(63)), 0);
+    assert_eq!(fbcb_diff("f-string literal 境界", &flit(63), &flit(64)), 1);
+}
+
+/// FBCb-AT-02: Str の引数を走査する builtin と Str の index 式で、走査する Str 引数の byte 長だけが違う
+/// 2 本の N の差が走査の `ceil(bytes / 64)` の差で、両 engine で一致する。
+#[test]
+fn fbcb_at_02_str_scan() {
+    // `let s = <n byte>` を前置きにした `stmt` と `let r = 0` の N の差（呼び出しの課金 + 走査 + 結果の copy）。
+    let marginal = |label: &str, c: &str, n: usize, stmt: &str| -> i64 {
+        let pre = format!("let s = \"{}\"\nlet xs = [s]\n", fbcb_rep(c, n));
+        fbcb_diff(label, &format!("{pre}let r = 0\n"), &format!("{pre}{stmt}"))
+    };
+    // 走査だけで結果の body を作らない（または結果が 0 byte・Str でない）もの: 64 → 65 → 128 → 192 byte で
+    // 増分は 1 → 2 → 2 → 3（走査する byte が s の 1 倍）。
+    let scan_1x: &[(&str, &str, &str)] = &[
+        ("len", "a", "let r = len(s)\n"),
+        ("len 式の引数", "a", "let r = len(xs[0])\n"),
+        ("contains", "a", "let r = contains(s, \"z\")\n"),
+        ("starts_with", "a", "let r = starts_with(s, s)\n"),
+        ("ends_with", "a", "let r = ends_with(s, s)\n"),
+        ("to_int", "0", "let r = to_int(s)\n"),
+        ("to_float", "0", "let r = to_float(s)\n"),
+        ("slice 0 byte", "a", "let r = slice(s, 0, 0)\n"),
+        ("trim 空白だけ", " ", "let r = trim(s)\n"),
+        ("join 区切り", "a", "let r = join([], s)\n"),
+        ("index s[0]", "a", "let r = s[0]\n"),
+    ];
+    for (label, c, stmt) in scan_1x {
+        let at = |n: usize| marginal(label, c, n, stmt);
+        let base = at(64);
+        assert_eq!(at(65) - base, 1, "[{label}] 64 → 65");
+        assert_eq!(at(128) - base, 1, "[{label}] 64 → 128");
+        assert_eq!(at(192) - base, 2, "[{label}] 64 → 192");
+    }
+    // 走査する byte が s の 2 倍（第 1・第 2 引数の合計）: 128・130・256 byte で 2・3・4。
+    for (label, stmt) in [
+        ("replace", "let r = replace(s, s, \"\")\n"),
+        ("split", "let r = split(s, s)\n"),
+    ] {
+        let at = |n: usize| marginal(label, "a", n, stmt);
+        let base = at(64);
+        assert_eq!(at(65) - base, 1, "[{label}] 64 → 65");
+        assert_eq!(at(128) - base, 2, "[{label}] 64 → 128");
+    }
+    // 範囲外の index も同じ分を払ってから `str_index_out_of_range` になる（try で捕捉して完了させる）。
+    let oob = |n: usize| {
+        let pre = format!("let s = \"{}\"\n", fbcb_rep("a", n));
+        fbcb_diff(
+            "index 範囲外",
+            &format!("{pre}try\n  let r = 0\ncatch e\nend\n"),
+            &format!("{pre}try\n  let r = s[{n}]\ncatch e\nend\n"),
+        )
+    };
+    let base = oob(64);
+    assert_eq!(oob(65) - base, 1, "index 範囲外 64 → 65");
+    assert_eq!(oob(128) - base, 1, "index 範囲外 64 → 128");
+    assert_eq!(oob(192) - base, 2, "index 範囲外 64 → 192");
+    // 新しい String body を作る builtin は走査と copy を別に払う（入力 = 結果の byte 長の `ceil` が k 違えば 2k）。
+    for (label, c, stmt) in [
+        ("upper", "a", "let r = upper(s)\n"),
+        ("lower", "A", "let r = lower(s)\n"),
+        ("trim", "a", "let r = trim(s)\n"),
+        ("reverse", "a", "let r = reverse(s)\n"),
+        ("path_join", "a", "let r = path_join(s)\n"),
+        ("format_time", "a", "let r = format_time(0, s)\n"),
+    ] {
+        let at = |n: usize| marginal(label, c, n, stmt);
+        let base = at(64);
+        assert_eq!(at(65) - base, 2, "[{label}] 64 → 65");
+        assert_eq!(at(192) - base, 4, "[{label}] 64 → 192");
+    }
+}
+
+/// CLI で `source` を実行する（`args` は capability の引数、`stdin_file` は標準入力にするファイル）。
+/// `(成功, stdout, stderr, exit code)`。
+///
+/// 標準入力は pipe でなくファイルから渡す。子プロセスは `input` の前（fuel の上限など）や `input` を呼ばずに
+/// 終わることがあり、pipe への書き込みはその時機によって `BrokenPipe` になりうる（runner の速さで結果が
+/// 変わる）。ファイルなら子プロセスが読む量にかかわらず、渡す内容と結果が実行ごとに同じになる。
+fn fbcb_run_cli(
+    script: &std::path::Path,
+    use_vm: bool,
+    args: &[&str],
+    stdin_file: &std::path::Path,
+    fuel: u64,
+) -> (bool, String, String, Option<i32>) {
+    let mut command = Command::new(tsumugi_bin());
+    if use_vm {
+        command.arg("--vm");
+    }
+    let stdin = std::fs::File::open(stdin_file).expect("標準入力のファイルを開けない");
+    command
+        .args(args)
+        .arg(script)
+        .env("TSUMUGI_MAX_STEPS", fuel.to_string())
+        .stdin(std::process::Stdio::from(stdin))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = command.output().expect("tsumugi プロセスの起動に失敗");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr_without_vm_warning(&output.stderr),
+        output.status.code(),
+    )
+}
+
+/// CLI の「成功する最小の上限 N」を両 engine で求め、一致を確かめて返す。N では両 engine とも成功、
+/// N − 1 では両 engine とも fuel の上限で失敗し、stdout・stderr・exit code が一致する（FBCb-AT-04）。
+/// `setup` は実行のたびに呼び、filesystem の状態を揃える。
+fn fbcb_min_fuel_cli(
+    label: &str,
+    source: &str,
+    args: &[&str],
+    stdin: &str,
+    setup: &dyn Fn(),
+) -> u64 {
+    let dir = ImportTestDir::new("FBCb CLI");
+    let script = dir.path.join("fbcb.tsg");
+    std::fs::write(&script, source).expect("script の書き込みに失敗");
+    let stdin_file = dir.path.join("fbcb.stdin");
+    std::fs::write(&stdin_file, stdin).expect("標準入力のファイルの書き込みに失敗");
+    let run = |use_vm: bool, fuel: u64| {
+        setup();
+        fbcb_run_cli(&script, use_vm, args, &stdin_file, fuel)
+    };
+    let search = |use_vm: bool| {
+        let (mut lo, mut hi) = (0u64, 4096u64);
+        assert!(run(use_vm, hi).0, "[{label}] 4096 で成功しない");
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if run(use_vm, mid).0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    };
+    let tree = search(false);
+    assert_eq!(tree, search(true), "[{label}] N が tree/VM で違う");
+    let at_n = (run(false, tree), run(true, tree));
+    assert!(at_n.0.0, "[{label}] N で失敗した");
+    assert_eq!(at_n.0, at_n.1, "[{label}] N の出力が tree/VM で違う");
+    let below = (run(false, tree - 1), run(true, tree - 1));
+    assert!(!below.0.0, "[{label}] N − 1 で成功した");
+    assert!(
+        below.0.2.contains("ステップ上限に達しました"),
+        "[{label}] N − 1 が fuel の上限で止まっていない: {}",
+        below.0.2
+    );
+    assert_eq!(
+        below.0, below.1,
+        "[{label}] N − 1 の stdout・stderr・exit code が tree/VM で違う"
+    );
+    tree
+}
+
+/// FBCb-AT-03: `print`・`input`・`write_file`（Str と非 Str の第 2 引数）・`read_file` で、payload の byte 長
+/// だけが違う 2 本の N の差が payload の `ceil(bytes / 64)` の差で、両 engine で一致する。capability を拒否した
+/// `write_file` も request の分を払い、response の分は 0。
+#[test]
+fn fbcb_at_03_io_and_host_payload() {
+    let s64 = fbcb_rep("a", 64);
+    let s65 = fbcb_rep("a", 65);
+    // write_file の request の fuel は内容と path（`@data/w.txt` の 11 byte）の合計の `ceil` なので、内容 53 byte
+    // と 54 byte（合計 64 byte と 65 byte）で境界をまたぐ。
+    let pre = format!(
+        "let s = \"{s64}\"\nlet t = \"{s65}\"\nlet e = \"\"\nlet w = \"{}\"\nlet x = \"{}\"\n",
+        fbcb_rep("a", 53),
+        fbcb_rep("a", 54)
+    );
+    let none: &dyn Fn() = &|| {};
+    let n = |label: &str, body: &str, args: &[&str], stdin: &str, setup: &dyn Fn()| {
+        fbcb_min_fuel_cli(label, &format!("{pre}{body}"), args, stdin, setup) as i64
+    };
+    // print: 出力の payload（改行を含む）64 byte と 65 byte。
+    let u = format!("let u = \"{}\"\n", fbcb_rep("a", 63));
+    assert_eq!(
+        n("print s", &format!("{u}print(s)\n"), &[], "", none)
+            - n("print u", &format!("{u}print(u)\n"), &[], "", none),
+        1,
+        "print"
+    );
+    // input: 受け取った payload（改行を除く）64 byte と 65 byte。
+    let input_args = ["--allow-script-stdin"];
+    assert_eq!(
+        n(
+            "input 65",
+            "let x = input()\n",
+            &input_args,
+            &format!("{s65}\n"),
+            none
+        ) - n(
+            "input 64",
+            "let x = input()\n",
+            &input_args,
+            &format!("{s64}\n"),
+            none
+        ),
+        1,
+        "input"
+    );
+    // filesystem: write_file（Str・非 Str）と read_file。
+    let dir = ImportTestDir::new("FBCb fs");
+    let root = format!("data={}", dir.path.display());
+    let granted = [
+        "--fs-root",
+        root.as_str(),
+        "--fs-op",
+        "data=read,write,create",
+    ];
+    let file = dir.path.join("w.txt");
+    let reset = || {
+        let _ = std::fs::remove_file(&file);
+    };
+    let write = |x: &str| format!("write_file(\"@data/w.txt\", {x})\n");
+    assert_eq!(
+        n("write x", &write("x"), &granted, "", &reset)
+            - n("write w", &write("w"), &granted, "", &reset),
+        1,
+        "write_file Str"
+    );
+    // 非 Str の第 2 引数は描画結果（`["a…a"]` 68 byte と `[""]` 4 byte）が payload（path と合わせて 79 byte と 15 byte）。
+    assert_eq!(
+        n("write [s]", &write("[s]"), &granted, "", &reset)
+            - n("write [e]", &write("[e]"), &granted, "", &reset),
+        1,
+        "write_file 非 Str"
+    );
+    // read_file: 読む内容 64 byte と 65 byte（response 1 と結果の body の copy 1 で 2）。
+    let read = "let c = read_file(\"@data/r.txt\")\n";
+    let r64 = || std::fs::write(dir.path.join("r.txt"), &s64).expect("r.txt");
+    let r65 = || std::fs::write(dir.path.join("r.txt"), &s65).expect("r.txt");
+    assert_eq!(
+        n("read 65", read, &granted, "", &r65) - n("read 64", read, &granted, "", &r64),
+        2,
+        "read_file"
+    );
+    // 拒否した write_file（grant なし）も request の分を払う。response は 0。
+    let denied = |x: &str| format!("try\n  write_file(\"@data/w.txt\", {x})\ncatch err\nend\n");
+    assert_eq!(
+        n("denied x", &denied("x"), &[], "", none) - n("denied w", &denied("w"), &[], "", none),
+        1,
+        "拒否した write_file"
+    );
+}
+
+/// in-process で `source` を `fuel`・`max_single_string_bytes = max_single` の上限で両 engine に流し、
+/// 両方の terminal を返す。
+fn fbcb_run_limits(
+    source: &str,
+    fuel: u64,
+    max_single: u64,
+) -> (Result<(), TsumugiError>, Result<(), TsumugiError>) {
+    let config = || {
+        let mut c = BudgetConfig::for_legacy(fuel, 1_000_000);
+        c.max_single_string_bytes = max_single;
+        c
+    };
+    let program = Parser::new(Lexer::new(source).tokenize())
+        .parse()
+        .expect("parse");
+    let mut ev = Evaluator::with_budget(config());
+    ev.set_capabilities(print_capabilities());
+    let tree = ev.run(&program, source.len() as u64);
+    let chunk = Compiler::new().compile(&program).expect("compile");
+    let mut vm = Vm::with_budget(chunk, config());
+    vm.set_capabilities(print_capabilities());
+    let vm_result = vm
+        .charge_link_graph(source.len() as u64, &[])
+        .map_err(|_| {
+            TsumugiError::runtime_with_kind(0, tsumugi::error::ErrorKind::Internal, "link")
+        })
+        .and_then(|_| vm.run());
+    (tree, vm_result)
+}
+
+/// FBCb-AT-04: `max_single_string_bytes` と fuel の両方を超える新しい String body は、`charge_string` で初めて
+/// 長さを見る経路（連結 `+`・`upper`・f-string）では §7.2 の順で fuel の error、結果を作る前に長さを検査する
+/// 経路（`replace`）では `SingleStringBytes` の error のまま。N / N − 1 の一致は FBCb-AT-01〜03 の
+/// `assert_fuel_parity`・`fbcb_min_fuel_cli` が確かめる。
+#[test]
+fn fbcb_at_04_fuel_and_single_string_priority() {
+    use tsumugi::error::ErrorKind;
+    let s60 = fbcb_rep("a", 60);
+    // 結果は 120 byte（上限 100 を超え、copy の fuel は 2）。
+    for (label, stmt, copy_first) in [
+        ("連結 +", "let r = s + s\n", true),
+        // `ɐ`（2 byte）の大文字 `Ɐ` は 3 byte なので、80 byte の入力が 120 byte の結果になる。
+        (
+            "upper",
+            "let u = \"ɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐɐ\"\nlet r = upper(u)\n",
+            true,
+        ),
+        ("f-string", "let r = f\"{s}{s}\"\n", true),
+        ("replace", "let r = replace(s, \"a\", \"aa\")\n", false),
+    ] {
+        let source = format!("let s = \"{s60}\"\n{stmt}");
+        // 長さの上限で止まる最小の fuel f。f − 1 では fuel の上限で止まる。
+        let kind_at = |fuel: u64| {
+            let (tree, vm) = fbcb_run_limits(&source, fuel, 100);
+            assert_eq!(
+                tree, vm,
+                "[{label}] fuel {fuel} の terminal が tree/VM で違う"
+            );
+            tree.expect_err(&format!("[{label}] 上限 100 を超えるので失敗する"))
+                .kind()
+        };
+        let mut f = 1;
+        while kind_at(f) != Some(ErrorKind::StringLimit) {
+            assert!(f < 200, "[{label}] 長さの上限の error にならない");
+            f += 1;
+        }
+        // f は最小なので、f − 1 では長さの error の位置まで届かない（fuel の上限で止まる）。
+        let below = kind_at(f - 1);
+        assert_ne!(below, Some(ErrorKind::StringLimit), "[{label}]");
+        let (tree, _) = fbcb_run_limits(&source, f - 1, 100);
+        let tree = tree.unwrap_err();
+        assert!(
+            tree.to_string().contains("ステップ上限に達しました"),
+            "[{label}] {tree}"
+        );
+        // `charge_string` で初めて長さを見る経路（copy_first）: f で長さの error なので copy の手前までに f − 2 を
+        // 払っている（f − 1 でも長さの error なら f が最小でない）。f − 1 では copy の fuel 2 のうち 1 しか残らず、
+        // 長さも fuel も超える状態で §7.2 の順の fuel が primary になる（上の assert）。
+        // 結果を作る前に長さを検査する経路（`replace`）: f は走査の fuel を払いきるちょうどの上限で、長さの検査の
+        // 時点で copy の fuel 2 は残っていないが、`SingleStringBytes` のまま（判断 Q4 = A）。f − 1 では走査の位置の
+        // fuel の error（上の assert）。
+        assert_eq!(
+            kind_at(f),
+            Some(ErrorKind::StringLimit),
+            "[{label} copy_first={copy_first}]"
+        );
+    }
+}
+
+/// FBCb-AT-05: `fuel_accounting_revision` の既定は 4 で、3 は execution 作成前に拒否される。
+#[test]
+fn fbcb_at_05_revision_4() {
+    let clock = tsumugi::FakeClock::new();
+    let standard = BudgetConfig::standard(&clock).expect("standard");
+    assert_eq!(standard.fuel_accounting_revision, 4);
+    let mut old = standard;
+    old.fuel_accounting_revision = 3;
+    assert_eq!(
+        old.validate(&clock),
+        Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(3))
+    );
 }

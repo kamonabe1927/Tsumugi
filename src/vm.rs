@@ -1890,6 +1890,12 @@ impl Vm {
         debug_assert!(self.bulk_call.is_none());
         let start = self.stack.len() - arg_count;
         let revision = self.language_revision();
+        // Str の引数の走査の fuel（`join` の区切り・Str の `contains`）は呼び出しの最初の段で 1 回だけ
+        // 払う（fuel-bulk-charge-b。同期経路の `exec_builtin` と同じ共有 helper）。
+        crate::builtin_core::charge_str_scan(name, &self.stack[start..], &mut self.budget)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })?;
         let state = crate::builtin_core::bulk_start(name, &self.stack[start..], revision, line)?;
         self.bulk_call = Some(BulkCall {
             state,
@@ -3340,6 +3346,15 @@ impl Vm {
                 }
             }
             OpCode::LenLocal(slot) => {
+                // Str は文字数の数え上げの前に走査の fuel を払う（fuel-bulk-charge-b。tree の `len(識別子)`
+                // の fast path と同じ位置・同じ共有 helper）。借用の中で byte 長だけを読み、払ってから数える。
+                let scan = self.with_local_ref(slot, line, |value| {
+                    Ok(crate::builtin_core::str_scan_bytes(
+                        "len",
+                        std::slice::from_ref(value),
+                    ))
+                })?;
+                self.charge_str_index_scan(scan, line)?;
                 // 判定とエラーは `len` builtin と共有し、engine間で差が出ないようにする
                 let length = self.with_local_ref(slot, line, |value| {
                     crate::builtin_core::builtin_len(std::slice::from_ref(value), line)
@@ -3349,11 +3364,18 @@ impl Vm {
             OpCode::Index => {
                 let index = self.pop(line)?;
                 let collection = self.pop(line)?;
+                self.charge_str_index_scan(str_index_scan_bytes(&collection, &index), line)?;
                 let result = self.eval_index(&collection, &index, line)?;
                 self.stack.push(result);
             }
             OpCode::IndexLocal(slot) => {
                 let index = self.pop(line)?;
+                // `eval_index` は `&self` なので、先に型と byte 長だけを読んで払い、もう一度借りて走査する
+                // （fuel-bulk-charge-b。走査の後に払うと範囲外の index で tree と食い違う）。
+                let scan = self.with_local_ref(slot, line, |collection| {
+                    Ok(str_index_scan_bytes(collection, &index))
+                })?;
+                self.charge_str_index_scan(scan, line)?;
                 let result = self.with_local_ref(slot, line, |collection| {
                     self.eval_index(collection, &index, line)
                 })?;
@@ -3724,6 +3746,22 @@ impl Vm {
     }
 
     /// インデックスアクセス（コレクションは参照で受け取り複製しない）
+    /// Str の走査の fuel（`ceil(bytes / 64)`）を払う。`None` は払わない（fuel-bulk-charge-b）。
+    fn charge_str_index_scan(
+        &mut self,
+        scan: Option<u64>,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let Some(bytes) = scan else {
+            return Ok(());
+        };
+        self.budget
+            .charge_utf8_scan(bytes, ExecutionPhase::Run)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+            })
+    }
+
     fn eval_index(
         &self,
         collection: &Value,
@@ -3977,7 +4015,11 @@ impl Vm {
             // host call attempt（§4.1、F-2c Q1 = A）は回数の課金の直前。
             self.charge(ChargeKind::HostCallAttempt, line)?;
             self.budget
-                .charge_host_call_request(request_bytes, ExecutionPhase::Run)
+                .charge_host_call_request_with_path(
+                    request_bytes,
+                    crate::builtin_core::host_call_path_bytes(name, &args),
+                    ExecutionPhase::Run,
+                )
                 .map_err(|stop| {
                     Self::control_stop_to_error(
                         &self.budget,
@@ -3990,6 +4032,12 @@ impl Vm {
         } else {
             0
         };
+        // Str の引数を走査する builtin は、arity・型の検査の後、走査の前に、走査しうる Str 引数の
+        // byte 長の合計の `ceil(bytes / 64)` を払う（fuel-bulk-charge-b。tree の `apply_pure_core_builtin`
+        // と同じ位置・同じ共有 helper）。
+        crate::builtin_core::charge_str_scan(name, &args, &mut self.budget).map_err(|stop| {
+            Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
+        })?;
         // まず共通モジュールで処理を試みる
         let max_collection = self.budget.max_collection_elements();
         // C10: filesystem builtin は grant 有無に関わらず常に capability 経路を通す（tree engine
@@ -4490,6 +4538,15 @@ impl Vm {
                 &right,
             )),
         }
+    }
+}
+
+/// Str の index 式 `s[i]` が走査する byte 長（`s` が Str で index が Int のとき `s` の byte 長全体）。
+/// 型が合わない index は `None`（`eval_index` が型の error を返す。fuel-bulk-charge-b）。
+fn str_index_scan_bytes(collection: &Value, index: &Value) -> Option<u64> {
+    match (collection, index) {
+        (Value::Str(s), Value::Int(_)) => Some(s.len() as u64),
+        _ => None,
     }
 }
 

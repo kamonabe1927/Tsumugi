@@ -202,7 +202,7 @@ fn with_sink_emits_started_then_terminal_in_order() {
 
     // Started は sequence 0 に 1 件。
     assert_eq!(envelopes[0].sequence, 0);
-    // F2a-AT-03: schema version 2 と、ExecutionStarted の fuel_accounting_revision（FBCa-AT-05 で 3）。
+    // F2a-AT-03: schema version 2 と、ExecutionStarted の fuel_accounting_revision（FBCa-AT-05 で 3、FBCb-AT-05 で 4）。
     assert_eq!(envelopes[0].schema_version, 2);
     match &envelopes[0].event {
         AuditEvent::ExecutionStarted {
@@ -214,8 +214,8 @@ fn with_sink_emits_started_then_terminal_in_order() {
             // heap の会計版は 3（audit-vm-slice-fuel-a の決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap
             // の issue #633 の Q1=A・Q2=A で 3）。
             assert_eq!(*heap_accounting_revision, 3);
-            assert_eq!(*fuel_accounting_revision, 3);
-            assert_eq!(budget.fuel_accounting_revision, 3);
+            assert_eq!(*fuel_accounting_revision, 4);
+            assert_eq!(budget.fuel_accounting_revision, 4);
         }
         other => panic!("先頭は ExecutionStarted のはず: {other:?}"),
     }

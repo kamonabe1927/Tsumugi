@@ -107,6 +107,7 @@ AI エージェント・人間のどちらも、新しい情報を書く前に�
 | （新規追加）→ ready（issue から、[開発ループ手順書](loop-runbook.md)「issue の仕分け」） | 設計 PR | `slices.toml` へのエントリ追加と、todo → ready と同じもの。ready の条件を満たさなければ todo で追加する |
 | todo → ready | 設計 PR | spec の実装スライス小節の追加・更新、`status` の変更、`spec`・`acceptance`・`design_pr` の記入 |
 | ready → done | 実装 PR | 実装・テスト、spec の逸脱一覧の更新（新しい逸脱・未実装範囲の追加、解消した行の削除）、`status` の変更、`impl_pr` の記入、ロードマップの「ステータス一覧」の該当行の更新（項目の状態が変わる場合）、そのスライスの id が `docs/phase-gates.toml` の `open` にあれば外し、満たすテストを `tests` に足すこと（[検証・リリース運用](verification-release-operations.md) §19.2 の「満たした」と §19.3 の 3） |
+| （新規追加）→ done（fix スライスの設計 PR 自身の CI が、直す対象のテストで赤になるとき。[開発ループ手順書](loop-runbook.md) §6.1 の 6） | 実装 PR（設計 PR のブランチから切り、設計 PR は閉じる） | `slices.toml` へのエントリ追加と、todo → ready と ready → done の両方に含めるもの。`design_pr`・`impl_pr` とも実装 PR の番号にする。レビュー役は ready の条件と done の条件の両方を見る。対象は直す対象のテストで設計 PR 自身の CI が赤になる fix スライスに限り、ふつうのスライスには使わない（PR #664 の判断 Q2=A） |
 | ready → todo（差し戻しの確定） | 設計 PR | spec の修正、`issues` への追記、needs-design issue のクローズ |
 | → blocked | 状態整理 PR | `blocked_reason`・`blocked_at`・`sleep_round` の記入（[開発ループの守り](loop-guard.md) §4.5） |
 | blocked → todo / ready（目覚め・kamonabe の issue） | 設計 PR | `blocked_reason` の削除、`woken_at` の記入（`blocked_at`・`sleep_round` は残す）、ready なら todo → ready と同じもの |

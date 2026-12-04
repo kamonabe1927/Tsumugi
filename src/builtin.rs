@@ -202,6 +202,13 @@ impl Evaluator {
                 // 引数の識別子は読み取らないが expression 1 は払う（VM の `LenLocal` と同じ）。
                 self.charge(crate::budget::ChargeKind::Expression, line)?;
                 let collection = cell.borrow();
+                // Str は文字数の数え上げの前に走査の fuel を払う（fuel-bulk-charge-b。同じ共有 helper）。
+                crate::builtin_core::charge_str_scan(
+                    "len",
+                    std::slice::from_ref(&collection),
+                    &mut self.budget,
+                )
+                .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 crate::builtin_core::builtin_len(std::slice::from_ref(&collection), line).map(Some)
             }
 
@@ -251,12 +258,21 @@ impl Evaluator {
             // host call attempt（§4.1、F-2c Q1 = A）は回数の課金の直前。
             self.charge(crate::budget::ChargeKind::HostCallAttempt, line)?;
             self.budget
-                .charge_host_call_request(request_bytes, ExecutionPhase::Run)
+                .charge_host_call_request_with_path(
+                    request_bytes,
+                    crate::builtin_core::host_call_path_bytes(name, &evaluated),
+                    ExecutionPhase::Run,
+                )
                 .map_err(|stop| self.control_stop_to_error(stop, line))?;
             request_bytes
         } else {
             0
         };
+        // Str の引数を走査する builtin は、arity・型の検査の後、走査の前に、走査しうる Str 引数の
+        // byte 長の合計の `ceil(bytes / 64)` を払う（fuel-bulk-charge-b。VM の `exec_builtin` と同じ位置・
+        // 同じ共有 helper）。
+        crate::builtin_core::charge_str_scan(name, &evaluated, &mut self.budget)
+            .map_err(|stop| self.control_stop_to_error(stop, line))?;
         let max_collection = self.budget.max_collection_elements();
         let language_revision = self.language_revision();
         // REV-001: to_str / join は値を表示して文字列化するため、budget-aware な
