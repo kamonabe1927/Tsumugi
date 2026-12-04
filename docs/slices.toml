@@ -711,7 +711,7 @@ impl_pr    = 675
 # 比較・等価判定と key の検索の走査。網羅ではない）を、走査の形と copy の形の 2 種類以上で探し直し、b の共有の課金関数へ寄せる。
 # 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている番号（done のスライスの order を付け直さないため。
 # c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
-# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ）。
+# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ）。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
@@ -721,7 +721,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 62
+order      = 63
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -738,7 +738,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-c"]
-order      = 63
+order      = 64
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -758,11 +758,14 @@ order      = 54
 # audit-strict-cbor（strict deterministic CBOR、§9.2）は 1 PR の大きさの目安に収まらないため、
 # c1〜c4 の 4 スライスへ分割した（spec「audit-strict-cbor の sub-slice 分割」）。元の id は置き換えて残さない。
 # 「strict CBOR スライス」と書かれた既存の延期先は c1〜c4 全体を指す。
-# c4 は depends_on が done でないため todo。c3・c4 の判断（Q2〜Q4）は kamonabe の選択で決まり、spec 小節に記録済み。
+# c4 は depends_on（c2・c3）が done になるまで todo だった。c3・c4 の判断（Q2〜Q4）は kamonabe の選択で決まり、spec 小節に記録済み。
 # c2 は c1 が done（#261）になった後の設計 PR で ready にした（spec 小節の「`ready` にする設計 PR の確かめ」。範囲・受入基準は変えず、
 # design_pr をその PR（#519）にした。初版の設計 PR は #256）。
 # c3 は c1・c2 が done（#261・#522）になった後の設計 PR で ready にした（spec 小節の「`ready` にする設計 PR の確かめ」。範囲・受入基準は変えず、
 # design_pr をその PR（#651。審査の疑いで閉じた #649 の設計し直し、issue #650）にした。初版の設計 PR は #256）。
+# c4 は c2・c3 が done（#522・#653）になった後の設計 PR で ready にした（週次計画 #587 の P-3。spec 小節の「`ready` にする設計 PR の確かめ」。
+# 範囲・受入基準は変えず、design_pr をその PR（#678）にした。初版の設計 PR は #256）。
+# 見積もり（c4）: src/ 約 100〜180 行、触る仕組みは縮退 1 つ（tree と VM に同じ変更）、受入基準 5。
 [[slice]]
 id         = "audit-strict-cbor-c1"
 title      = "strict deterministic CBOR c1：§9.2 encoder 本体（schema v1 全型・size pass / write pass、crate 内部、未配線）"
@@ -804,14 +807,31 @@ order      = 55
 [[slice]]
 id         = "audit-strict-cbor-c4"
 title      = "strict deterministic CBOR c4：60 KiB 縮退規則と Terminal Emergency（§7.2）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cbor-c4 実装スライス（60 KiB 縮退規則と Terminal `Emergency`）" }
 acceptance = ["SC-AT-16..20"]
 depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
-design_pr  = 256
+design_pr  = 678
 order      = 58
+
+# audit-strict-cbor-c4（設計 PR #678）の審査の引き継ぎ（loop-guard §4.3、PR #678 のコメント。原則 3・9）。src/embedding.rs の audit_error_payload_from が
+# AuditFrame.function（§7.2 の最大 256 UTF-8 bytes）と AuditError.code・message_id（最大 128 UTF-8 bytes）を切り詰めない（trace の 32 frame の上限だけを守る）。
+# main 09a71b4 に前からある穴で、#678 が作った・広げたものではない（c4 小節の Q11=A で c4 には切り詰めを入れない）。逸脱一覧の行は #678 で足した。
+# 切り詰めの規則（UTF-8 の文字境界・切ったことの印の有無）は ready にする設計 PR で決める。order は元のスライスの次（c4 は 58 なので 59。loop-runbook §6.1 の 6・§8）。
+# todo どうしの相対順を変えず付け直した（done の order は変えない）: audit-fs-builtin-scope 59 → 60、audit-host-boundary-scope 60 → 61、
+# audit-yield-emission-engine-poll 61 → 62、fuel-bulk-charge-b2 62 → 63、compile-parse-budget 63 → 64。
+# 見積もり: src/ 約 15〜30 行（c4 小節の Q11 の B の見積もり）、触る仕組みは AuditError の組み立ての切り詰め 1 つ（tree と VM が共有する driver の 1 か所）、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-audit-error-field-truncate"
+title      = "AuditError の組み立て（audit_error_payload_from）で AuditFrame.function を 256、AuditError.code・message_id を 128 UTF-8 bytes 以下に切り詰める（determinism-and-audit §7.2、audit-strict-cbor-c4 の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["audit-strict-cbor-c4"]
+lineage    = "audit-strict-cbor-c4"
+order      = 59
 
 # 週次計画 #587 の P-4。設計 PR #652（判断の候補 Q1〜Q4 は判断役が A を選択）は審査の疑いで閉じ、
 # needs-design #654（判断 Q1=A: CLI の実行は監査を通さない shim で行う）を反映して設計し直した PR #655 で ready にした。
@@ -862,7 +882,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 59
+order      = 60
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
 # order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
@@ -873,7 +893,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 60
+order      = 61
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
@@ -882,7 +902,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 61
+order      = 62
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。

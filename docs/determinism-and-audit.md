@@ -32,6 +32,7 @@
 | Terminal の実 encode 長が `terminal_reserve_bytes` を超えても append する。journal は Terminal の実長を `terminal_bytes` に数えるが上限と比べず、§11 の Terminal reserve（64 KiB）を超える Terminal を拒否・縮退しない（60 KiB 縮退と Terminal の `Emergency` への置き換えは audit-strict-cbor-c4、SC-AT-18）。Terminal が reserve を超えうる状態は c2 の前から同じで、c2 が上限を緩めたものではない | §11 | audit-strict-cbor-c4 |
 | `AuditFrame.module_id` / `AuditError.module_id` が §7.2 の `AuditField`（Identifier/Path policy 適用済み）ではなく plain `String`（`Option<String>`）。現在は常に空文字列 / `None` で埋めており（`src/embedding.rs` の Terminal error 構築）module 情報を記録しない。§9.2 の encoding も `AuditField` ではなく text / `Option` になる | §7.2/§9.1 | A-1 |
 | `AuditError.message_id` が §4.6 の `ErrorMessageId`（canonical message の template ごとの安定 ID）ではなく error code の文字列の流用（`src/embedding.rs` の `audit_error_payload_from` が `code` と同じ `error.code.as_str()` を入れる）。同じ関数は `AuditError.column` も常に `None` で埋め、source 位置の列を記録しない。§9.1 の「安定 `ErrorCode`、`message_id`、source 位置」のうち `message_id` と列が目標と異なる。loop:drift #429 D-126 | §7.2/§9.1 | A-1 |
+| `AuditError` の組み立て（`src/embedding.rs` の `audit_error_payload_from`）が `AuditFrame.function`（§7.2 で最大 256 UTF-8 bytes）と `AuditError.code`・`message_id`（最大 128 UTF-8 bytes）を切り詰めない（trace の 32 frame の上限だけを守る）。関数名の長さは source の大きさでだけ有界で、長い関数名の 32 frame の trace では `Full` が 60 KiB を超えうる。今は `Full` をそのまま append し、Terminal は §11 の reserve を超えうる（上の Terminal の行）。audit-strict-cbor-c4 の後は、超える `Full` は `Emergency` に置き換わり reserve に収まる。audit-strict-cbor-c4 の審査の引き継ぎ（PR #678、c4 小節の Q11=A）。解消は `fix-audit-error-field-truncate` | §7.2 | A-1 |
 | Identifier class の mode を `HmacSha256` にしたとき digest を出さず `Omitted` に畳む（`src/audit.rs` の `fold_audit_field`）。§9.1 の表は Identifier を host が hash/omit へ変更可とするが、hash は実現しない（omit は実現する）。mode を変える公開 setter は無く（未実装範囲の監査設定の公開 setter の行）、今はテスト用 shim からだけ届く。loop:drift #429 D-127 | §9.1 | R-1a |
 | 公開 `ExecutionOutcome`（`src/embedding.rs`、crate root では `EmbeddingOutcome`）は `Completed` / `Exited` / `RuntimeError` / `BudgetExceeded` / `DeadlineExceeded` / `Cancelled` / `InternalFailure` の 7 variant だけで、§7.2 の `TerminalOutcome` と 1 対 1 に対応しない。link 時の拒否と resolver の host 失敗は `Engine::link` の `Result<_, LinkError>`（`LinkError::Denied` / `LinkError::Resolve(HostError)` ほか）で返し、run 中の capability 拒否と host function の失敗は `RuntimeError`（`ErrorKind::Capability` / `ErrorKind::Host`）に含める。監査失敗は監査付き経路だけの別型 `AuditedOutcome::AuditFailed` で返す。`RecordFailure` / `ReplayMismatch` は record/replay が未実装のため無い | §7.2 | A-1（7 variant の構成は [組み込みAPI仕様](embedding-api.md) の E 系スライス由来） |
 | fs 以外の host call（stdout の `print`、stdin の `input`、clock の `now`、`env`、`exit`、登録 host function、import resolver）は host-call triple を出さない。§5 の `HostBoundary` の各 request と §8 規則3（import resolver を含む host request）に対し、triple を出すのは上の行の fs 4 builtin だけ（audit-host-boundary-scope スライスへ延期） | §5/§8 | A-1 |
@@ -2087,6 +2088,89 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   - **SC-AT-19**: 60 KiB 以下の event は縮退されず、c3 時点と byte 単位で一致する（既存テストは無改変で緑）。
   - **SC-AT-20**: 同じ入力では縮退結果と envelope 列が 100 回一致する（§15.1）。
 - **想定の変更規模**: `src/audit.rs`・`src/eval.rs`（または event を積む箇所）・`src/embedding.rs` で約 100〜180 行。仕組みは縮退 1 つ。
+
+**`ready` にする設計 PR の確かめ**（2026-12-04。c2 が done（実装 PR #522）、c3 が done（実装 PR #653）になった後の main 09a71b4 で確かめた。上の実装範囲・範囲外・受入基準・想定の変更規模は変えない。
+判断の候補 Q10〜Q12 を設計 PR #678 に出した。選ばれた内容はこの下に追記する）:
+
+- 縮退の対象になる event と field: 通常 event のうち `AuditField` を持つのは host-call triple（`CapabilityDecision.resource`・`HostCallStarted.request`・
+  `HostCallFinished.response` の `AuditPayload`）だけで、組み立ては tree・VM とも `src/builtin_core.rs` の `fs_host_call_triple` である。
+  `request.fields["arguments"]` は class `Public` の `Revealed` で、値の `AuditValue::Sequence` の要素に Path・Body の `AuditField` を持つ。
+  したがって「event 内の Body をすべて」は、payload の直下の field だけでなく、`Revealed` の値（`Sequence`・`Object`）の中に入れ子になった field も含む
+  （外側が `Public` でも中の Body は縮退する）。縮退した field の子は `Omitted` に含まれて消えるので、それより下は見ない。縮退は `original_bytes`
+  を変えず（入れ子の親の `original_bytes` も変えない）、`class` は元の field の class のままにする。`HmacSha256` の Path も `Omitted { class: Path, .. }` にする。
+  これは上の実装範囲（Q4 = A）から従うもので、判断ではない。
+- 既定の `RedactionPolicy` は `max_revealed_body_bytes = 0` で Body を Reveal しないので、既定の設定の host-call event は 60 KiB に届かない。
+  SC-AT-16 の確かめは、c3 と同じくテスト用 shim `audit_redaction_policy_for_test` で `max_revealed_body_bytes` を 60 KiB より大きくし、
+  60 KiB を超える file を `read_file` で読む実行で行う。Body・Path・Identifier をすべて縮退すると fs の host-call event は数百 byte に収まるので、
+  SC-AT-17 の「全部縮退しても超える event」は公開の入口からは作れない。SC-AT-17 のその部分は、`Public` の大きな `Revealed` field を持つ event を組んで
+  縮退の関数と journal に直接渡す unit test で確かめる（`EventTooLarge` から `AuditFailure` の Terminal に至る経路は c2 の SC-AT-08 で確かめ済みの既存の経路）。
+- 縮退を入れる点: tree は `Evaluator::push_audit_event`（`src/eval.rs`）、VM は `Vm::push_audit_event`（`src/vm.rs`）で、どちらも
+  `audit_queue_admit` の前に event を受け取る。縮退は `src/audit.rs` の 1 つの関数に置き、両方の `push_audit_event` から `audit_queue_admit` の前に呼ぶ
+  （VM の写しを作らない）。上の範囲外の「VM は対象外」は、VM の監査が配線される前（初版の設計 PR #256）の記述で、c3 の確かめの「VM」の項と同じく、
+  今は VM も同じ event を buffer へ積むので c4 の変更は両方の backend に当たる。差分テストの扱いは判断の候補 Q12 にした（手順書 §14.1）。
+  監査 queue の計器が無い（sink を設定しても監査を通さない CLI の shim の）経路では event は drain されないので、測らず縮退もしない
+  （観測できる挙動は変わらず、測る費用だけを省く。判断ではない）。
+- 60 KiB を何の長さと比べるか（push の時点では sequence が決まっておらず envelope の実長が分からない）は判断の候補 Q10 にした。
+  journal の `AuditJournal::append_normal`（`src/audit.rs`）は、今は単一 event を通常枠全体（`max_encoded_bytes − terminal_reserve_bytes`）とだけ比べるので、
+  §7.2・§11 の「通常 event は最大 60 KiB、超えれば `EventTooLarge`」の検査を足す（縮退の後もなお超える event はここで `EventTooLarge` になる。
+  B-2 小節の「event 単体の size 検査は journal 側に任せる」と同じ置き場所）。
+- Terminal: `AuditEvent::Terminal` の組み立ては tree・VM 共通の `src/embedding.rs` の監査付き driver（`audit_error_payload_from` と
+  `journal.append_terminal` の間）にあり、`Emergency` への置き換えはここに 1 か所入れる。sequence が決まった後なので、上の実装範囲どおり Terminal の envelope の
+  実長で判定する。`full_error_bytes` は `AuditError` 単体（`Full` の tag を含まない）の §9.2 encode 長、`full_error_sha256` はその write pass の byte 列の SHA-256
+  （既存の自前実装 `src/embedding.rs` の `sha256`）とする。`Emergency` の `code`・`message_id` は 128 byte 以下の最も長い UTF-8 の文字境界で切る
+  （今の値は `ErrorCode` の ASCII の安定文字列で 128 byte に届かないので、実際には切られない）。どれも上の実装範囲と §7.2 から従うもので、判断ではない。
+  なお `append_terminal` は今も上限と比べず append する（c2 の Q6 = A）。c4 で Terminal は 60 KiB 以下（`Emergency` なら 4 KiB 以下）になるので、
+  §11 の 64 KiB の reserve に必ず収まる。
+- 今の `AuditError` の組み立て（`audit_error_payload_from`）は、§7.2 の `AuditFrame.function` の「最大 256 UTF-8 bytes」と `AuditError.code`・`message_id` の
+  「最大 128 UTF-8 bytes」を切り詰めない（trace の 32 frame の上限だけを守る）。関数名の長さは source の大きさでだけ有界なので、長い関数名の 32 frame の trace で
+  `Full` が 60 KiB を超えうる。設計 PR #678 を出した時点では冒頭の逸脱一覧にこの行が無かった（下の Q11 の記録のとおり、同じ PR で足した）。c4 でこの切り詰めを入れるかどうかは判断の候補 Q11 にした。
+- **c4 の done PR で行う逸脱一覧の更新**（上の項に加える）: c2 の判断 Q6 = A の「残る逸脱」のとおり、逸脱一覧の「Terminal の実 encode 長が
+  `terminal_reserve_bytes` を超えても append する」行（§11、延期先 c4）も削除する。
+- 既存のテストへの影響: main 09a71b4 の `tests/audit_*.rs` と `tests/vm_parity.rs` の監査の軸に、60 KiB を超える event や `Full` を作るケースは無い
+  （c3 の SC-AT-13 の Reveal の境界のケースは数十 byte）。SC-AT-19（60 KiB 以下は縮退せず c3 と byte 単位で一致、既存テストは無改変で緑）はそのまま確かめられる見込みである。
+- **触る trust boundary と脅威**（ドキュメント運用ガイド「ready の条件」の 5）: [脅威モデル](threat-model.md) §6 の B5（audit sink）。
+  TM-010（audit event への path・body の漏えい）: 縮退は `Revealed`・`HmacSha256` を `Omitted` にする向きだけで、新しく値を出さない。`Emergency` は redaction 済みの
+  `AuditError` の長さと SHA-256 だけを持つ（redaction 前の値を hash しない）。SC-AT-16・SC-AT-18 と既存の TM-AT-10・SC-AT-14 で確かめる。
+  TM-011（event の drop・reorder で監査から隠す）: 収まらない event は捨てずに `EventTooLarge` の fail-closed にし（SC-AT-17）、Terminal は `Emergency` で必ず reserve に
+  収める（SC-AT-18）。event の数・順序・sequence は変えない（既存の TM-AT-11）。TM-017（backend 差）: 縮退の関数を tree と VM で共有し、Q12 の差分テストで gate する。
+  原則 1・3 の負荷: 縮退の測り直しは 1 event につき最大 3 回の size pass で、event の大きさに比例する（入力の大きさは I/O の budget で有界、§11 末尾）。B2・B3 は変えない。
+- 規模は手順書 §14.1 の目安に収まる。縮退の関数（入れ子の field の走査と最大 3 段の測り直し）約 60〜90 行、journal の 60 KiB の検査約 10 行、`Emergency` の置き換え約 30〜50 行、
+  tree・VM の呼び出し点で数行で、上の見積もり（約 100〜180 行）の範囲に入る。Q11 を B にすると切り詰めの約 15〜30 行が増える（それでも約 200 行以内）。
+  仕組みは縮退 1 つ（tree と VM に同じ変更）、受入基準は 5 項目のまま。Q12 を A にした場合の差分テストの追加は `tests/vm_parity.rs` のテストで、`src/` の行数に数えない。
+
+**判断 Q10〜Q12 の記録**（判断役が選択（PR #678、Q10=A、Q11=A、Q12=A）。2026-12-04 の設計 PR #678 の追加の commit で反映。
+決定 https://github.com/kamonabe1927/Tsumugi/pull/678#issuecomment-7425028446 。上の実装範囲・範囲外・受入基準の ID・想定の変更規模は変えない）:
+
+- **Q10（通常 event の 60 KiB を、縮退する点で何の長さと比べるか）= A**: 判断役が選択（PR #678、Q10=A）。縮退は、audit drain queue と同じ
+  「envelope 固定部の上限値（sequence を 9 byte とみなす。`queue_envelope_overhead_bytes`）＋ event 本体の実長」を 60 KiB と比べて行う。journal の
+  `append_normal` は envelope の実長が 60 KiB を超えれば `EventTooLarge` とする。上限値は実長以上なので、push で収めた event は journal の検査を必ず通る。
+  実長が 60 KiB 以下でも上限値との差（0〜8 byte）の範囲で縮退する event がありうる。これは §7.2 の「最大 60 KiB」を保守の側に倒す読み方で、上限を外れる event は作らない。
+  **SC-AT-19 の「60 KiB 以下」はこの上限値で読む**（「上限値で 60 KiB 以下の event は縮退されず、c3 時点と byte 単位で一致する」）。
+  理由: push の時点で分かる量のうち envelope の実長以上になるのはこの上限値だけで、c2 の queue の計上規則（audit drain queue は同じ上限値で計上する）と数え方が 1 つになり、
+  上の実装範囲の「縮退は buffer へ積む前に行い、queue と journal は縮退後の長さを使う」とも合う。上限値は execution の中で不変なので結果は入力から決まる（原則 5）。
+  §11 の HostCallStarted の「最大 60 KiB」の reserve が envelope の byte に対して成り立つ（原則 3）。
+  採らなかったもの: B（journal の append 時に envelope の実長で縮退する。上の実装範囲の「縮退は queue 計上の前」と食い違い、queue が縮退前の長さで計上して要らない
+  backpressure を起こしうる（原則 1・4）。tree と VM の push の共有点でなく journal 側に縮退を置く形にもなる）、C（event 本体の encode 長だけを比べる。envelope が
+  60 KiB を固定部の分だけ超え、§11 の reserve が守る上限を外れる。マニフェストに反しうる（原則 3・原則 6））。
+- **Q11（`AuditError` の組み立てが §7.2 の 256・128 byte の上限で切り詰めない点）= A**: 判断役が選択（PR #678、Q11=A）。c4 では切り詰めを入れない。
+  長い関数名の 32 frame の trace で `Full` が 60 KiB を超えても c4 の `Emergency` が受けるので、Terminal は §11 の 64 KiB の reserve に収まり、予算と fail-closed は
+  崩れない（原則 3・6）。SC-AT-18 はこの公開の入口（長い関数名の 32 frame の trace）で確かめる。
+  - **逸脱一覧の行**: 冒頭の逸脱一覧に「`audit_error_payload_from`（`src/embedding.rs`）が `AuditFrame.function`（§7.2 で最大 256 UTF-8 bytes）と
+    `AuditError.code`・`message_id`（最大 128 UTF-8 bytes）を切り詰めない」行（§7.2、発生スライスは `message_id` の安定 ID の行（loop:drift #429 D-126）と同じ A-1）を、
+    はじめ c4 の done PR で足すとしていたが、審査の引き継ぎ（PR #678 のコメント。loop-guard §4.3）を受けてこの設計 PR #678 の追加の commit で足した。
+    切り詰める後続のスライスは `fix-audit-error-field-truncate`（`slices.toml` の `todo`、`lineage = "audit-strict-cbor-c4"`）で、切り詰めの規則（文字境界・切ったことの印の有無）は
+    その設計 PR で決める。c4 の done PR はこの行を削除しない（c4 では切り詰めないため）。残すとき、行の「今は `Full` をそのまま append し…reserve を超えうる」と
+    「audit-strict-cbor-c4 の後は…」の文を、c4 の後の形（超える `Full` は `Emergency` に置き換わり reserve に収まる）に直す。
+  - 理由: c4 の境界（仕組みは縮退 1 つ）を変えない（原則 8）。§7.2 との差は逸脱一覧に見える形で残す（原則 9）。この状態は c4 の前から同じで、A が上限を緩めるものではない。
+  - 採らなかったもの: B（c4 で UTF-8 の文字境界で切り詰める。マニフェストには反しないが、切り詰めの規則（文字境界・切ったことの印の有無）という新しい決定が要り、
+    設計とレビューを経ずに範囲が広がる。`Full` が 60 KiB に届かなくなり `Emergency` を unit test でしか確かめられなくなる）。
+- **Q12（tree と VM の差分テスト）= A**: 判断役が選択（PR #678、Q12=A）。受入基準の ID は増やさず、SC-AT-20 に次の確かめを加える。SC-AT-20 は「同じ入力では
+  縮退結果と envelope 列が 100 回一致する（§15.1）。**加えて、`tests/vm_parity.rs` の監査の軸に、`max_revealed_body_bytes` を 60 KiB より大きくした redaction policy で
+  60 KiB を超える file を `read_file` で読むケース（Body の縮退が起きる）を足し、tree と VM の envelope 列が一致することを既知の差分一覧の gate（`KNOWN_DIFFS`）に載せる**」と読む。
+  理由: 手順書 §14.1 の 2 つの条件（受入基準に差分テストへの追加を含める・受入基準は 5 項目以内）を両方満たすのは A だけで、c3 の Q9 = A と同じ形である。
+  追加はテストだけで `src/` の規模に効かない（原則 5・原則 9）。採らなかったもの: B（SC-AT-21 を足す。受入基準が 6 項目になり §14.1 の上限を超える）、
+  C（差分テストを足さない。縮退の呼び出し点は tree と VM に 1 つずつあり、差が出ても検査にかからない。マニフェストに反しうる（原則 5））。
+- 規模: Q11 = A なので切り詰めの行は増えず、`src/` は上の見積もり（約 100〜180 行）のまま。差分テストは `tests/vm_parity.rs` に足し、`src/` の行数に数えない。
 
 #### fix-audit-sink-reentrancy-guard 実装スライス（sink callback 中の同じ Engine への再入検出）
 
