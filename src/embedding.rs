@@ -2896,7 +2896,7 @@ impl Engine {
 
     /// 監査付きの VM の driver（audit-vm-triple-b）。
     ///
-    /// sink 無しの [`Self::execute_program_vm`] と同じ手順（据え直し → pre-cancel → 注入 → 展開・課金 →
+    /// 監査を通さない [`Self::execute_program_vm`] と同じ手順（据え直し → pre-cancel → 注入 → 展開・課金 →
     /// compile・実行 → 写像 → capability の後始末）で実行し、注入の後・実行の前に audit drain queue の
     /// 上限と engine の redaction policy を VM へ渡す（tree の [`Self::run_audited_driver`] と同じ位置）。
     /// VM はトップレベル境界で queue が上限以上なら `Yielded(AuditBackpressure)` を積んで中断する
@@ -6936,7 +6936,7 @@ mod tests {
     }
 
     /// VRR-AT-01: `VmExperimental` の engine の context は VM の状態を持ち、`run`・`run_for_repl`・
-    /// `run_audited`（sink 無し）は VM で実行する。`TreeWalk` の engine は今までどおり tree で実行する。
+    /// `run_audited`（監査付き）は VM で実行する。`TreeWalk` の engine は今までどおり tree で実行する。
     #[test]
     fn vrr_at_01_vm_engine_context_runs_on_vm() {
         let vm_engine = vm_engine_builder().build().unwrap();
@@ -6963,7 +6963,7 @@ mod tests {
             ("run_audited", |e, l, c| {
                 match e.run_audited(l, c, standard_request()) {
                     AuditedOutcome::Outcome(outcome) => *outcome,
-                    other => panic!("sink 無しの run_audited は Outcome を返す: {other:?}"),
+                    other => panic!("監査が成立した run_audited は Outcome を返す: {other:?}"),
                 }
             }),
         ];
@@ -9639,7 +9639,7 @@ let y = 2
     }
 
     /// AVT-AT-12（queue の計上）: VM の計器は、同じ event 列を tree の計器に通した値と同じ byte 数を数え、
-    /// ack（release）で 0 に戻る。計器の無い VM（sink 無し・REPL）は計上も判定もしない。
+    /// ack（release）で 0 に戻る。計器の無い VM（監査を通さない経路・REPL）は計上も判定もしない。
     #[test]
     fn avt_at_12_vm_queue_meter_matches_tree_meter() {
         let overhead = crate::audit::queue_envelope_overhead_bytes("0.21");
@@ -9689,7 +9689,7 @@ let y = 2
 
     /// AVT-AT-12: 監査付きの VM の実行で、各 flush の後に queue が 0 になり（`flush_events` の
     /// `debug_assert!` が VM の計器を読む）、queue の上限の yield が起きても列が tree と一致する。
-    /// sink 無しの VM の run は計器を持たない。
+    /// 監査を通さない VM の run（CLI の `Compiler`・`Vm` の直接呼び出し）は計器を持たない。
     #[test]
     fn avt_at_12_vm_queue_drains_after_each_flush() {
         let source = input(ALLOW_SOURCE, Grant::ReadWrite);
@@ -10058,7 +10058,7 @@ let y = 2
 
     /// AVT-AT-14（audit-vm-triple-c。b の AVT-AT-10 の「公開の build は拒否する」を置き換えた）: 公開の
     /// `EngineBuilder::build` が監査 sink と `VmExperimental` の同時設定を通し、`run_audited` が VM で
-    /// 回る（Started の `backend` が `VmExperimental`）。sink 無しの VM の run も今までどおり回る。
+    /// 回る（Started の `backend` が `VmExperimental`）。記録を残さない `SyncAuditSink` を設定した VM の `run_audited` も完了する。
     #[test]
     fn avt_at_14_public_build_accepts_audit_sink_with_vm() {
         let mut vm = side(Backend::VmExperimental);
@@ -10094,7 +10094,7 @@ let y = 2
             .build()
             .map(|_| ())
             .expect("公開の build が通る");
-        // sink 無しの VM の run は監査に関係なく今までどおり回る。
+        // 記録を残さない `SyncAuditSink` を設定した VM の `run_audited` も完了する。
         let engine = Engine::builder()
             .config(EngineConfig {
                 backend: Backend::VmExperimental,

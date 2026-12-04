@@ -313,7 +313,7 @@ fn run_source(
     // 渡す（設計 §4.6。link 開始前 cancel が実 token で機能する）。CLI は別スレッド cancel を
     // 使わないが、link/run で同一計数系を共有する契約に揃える。
     let cancellation = CancellationToken::new();
-    // CLI 固定の operation_id（resolver 相関用、監査 sink 無しなので値は固定で足りる）。
+    // CLI 固定の operation_id（resolver 相関用。CLI は `run_for_cli` で監査を通さないので値は固定で足りる）。
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
 
     // import の有無によらず link を通す。import あり + resolver 未 grant は terminal Denied。
