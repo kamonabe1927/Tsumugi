@@ -19,6 +19,8 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "support/asr_at_03.rs"]
+mod asr_at_03_fixture;
 #[path = "support/cli_fixture.rs"]
 mod cli_fixture;
 
@@ -741,19 +743,6 @@ fn legacy_budget_env_applies_to_all_cli_paths_with_one_warning() {
     }
 }
 
-/// ASR-AT-03 の再現の script の形（`while` のあと `print("done")`）。`iterations` 回まわる。
-fn asr_at_03_while_then_done(iterations: u64) -> String {
-    format!(
-        "let i = 0\nlet s = \"\"\nwhile i < {iterations}\n  s = \"ab\" + \"cd\"\n  i = i + 1\nend\nprint(\"done\")\n"
-    )
-}
-
-/// ASR-AT-03 の legacy の上書き（fuel と文字列の生成数を既定より大きくする）。
-const ASR_AT_03_ENVS: &[(&str, &str)] = &[
-    ("TSUMUGI_MAX_STEPS", "100000000"),
-    ("TSUMUGI_MAX_STRING_ALLOCATIONS", "10000000"),
-];
-
 /// ASR-AT-03 の CLI の確かめ: tree と `--vm` の両方で stdout が `done`、exit code が 0、stderr は
 /// legacy の上書きの deprecation warning 1 行だけ（sink 必須化の前と同じ）。
 fn assert_cli_completes_with_legacy_override(script: &Path, envs: &[(&str, &str)], warning: &str) {
@@ -775,83 +764,32 @@ fn assert_cli_completes_with_legacy_override(script: &Path, envs: &[(&str, &str)
 /// audit-sink-required ASR-AT-03（CLI の非破壊。legacy の上書きを含む）: CLI は sink を明示に設定して
 /// build するが、実行は監査を通さない（`run_for_cli`・`run_for_repl`・`Compiler`/`Vm` の直接呼び出し）。
 ///
-/// legacy の上書きで fuel を既定より大きくした script が、CLI の tree と `--vm` の両方で従来どおり
-/// `done`・exit 0 で終わることを測る。同じ script と同じ budget を公開の入口（`Engine::run`、監査付き）で
-/// 流すと監査の予算（`max_events` 100,000、§11）に届いて `Cancelled` になることも同じテストで確かめるので、
-/// CLI の tree が監査付きの経路に入っていれば exit 130 になり、このテストが落ちる。
+/// fix-asr-at-03-cli-timeout で 3 つの観測に作り直した（`docs/determinism-and-audit.md` の同名の小節）。
+/// 3 つは同じ script・同じ legacy の上書き（`tests/support/asr_at_03.rs`）を使う。
 ///
-/// script は PR #652 の審査役の再現（800 万回の `while` のあと `print("done")`）と同じ形だが、debug ビルドの
-/// tree では 800 万回が実行 deadline（30 秒）を越えるため、反復の中で文字列を作って 1 反復あたりの監査 event を
-/// 増やし、150 万回で `max_events` を越える形にした。800 万回そのものは
-/// [`asr_at_03_reviewer_reproduction_script_release`]（release ビルドでだけ走らせる）で測る。
+/// - FAT-AT-01・FAT-AT-02（bin の `#[cfg(test)]`、`src/main.rs` の
+///   `asr_at_03_cli_paths_emit_no_audit_events_while_public_entry_reaches_max_events`）: `max_events` を
+///   下げた engine で、公開の入口は監査の予算に届いて `Cancelled` になり、出荷する CLI の tree・`--vm` と
+///   同じ関数は完了して envelope を 0 件しか出さない。
+/// - FAT-AT-03（このテスト）: 出荷するバイナリの tree と `--vm` が、同じ script・同じ legacy の上書きで
+///   従来どおり `done`・exit 0・stderr は deprecation warning 1 行だけで終わる。
+///
+/// 以前は既定の `max_events`（100,000、§11）に届くまで 150 万回まわし、「CLI が監査付きの経路に入って
+/// いれば止まる」ことを間接に裏付けていたが、debug の CLI の実行が 30 秒の上限の近くにあり runner の
+/// 速さで結果が変わった（issue #663）。届く・届かないは FAT-AT-01・02 の envelope 数で確かめるので、
+/// 反復はそちらで届く数の数倍に留める。FAT-AT-04（変えないもの）: `DEFAULT_TIMEOUT`・`ignore` の有無・
+/// [`assert_cli_completes_with_legacy_override`] の 3 つの assert・
+/// [`asr_at_03_reviewer_reproduction_script_release`] は変えていない。
 /// 既定の `total_fuel` を使い切る無限ループは [`cli_default_budget_is_finite_in_both_engines`] が
 /// 無改変で、tree と VM の stderr・exit code が従来どおりであることを固定している。
 #[test]
 fn asr_at_03_cli_does_not_route_through_audit_with_legacy_override() {
-    use std::sync::Arc;
-    use tsumugi::{
-        AuditSink, CompileOptions, EmbeddingContext, EmbeddingEngine, EmbeddingOutcome,
-        EmbeddingRequest, ExecutionId, FakeClock, InMemoryAuditSink, LinkRequest, MonotonicClock,
-        Source, SourceId,
-    };
+    use asr_at_03_fixture::{ASR_AT_03_ENVS, ASR_AT_03_WARNING, asr_at_03_script};
 
-    let iterations = 1_500_000;
-    let source = asr_at_03_while_then_done(iterations);
-
-    // 前提: 同じ script・同じ budget（standard + 同じ legacy の上書き）を公開の入口で流すと、
-    // 監査の予算に届いて Cancelled になる。実時間の deadline に左右されないよう FakeClock を使う。
-    let sink = Arc::new(InMemoryAuditSink::new());
-    let engine = EmbeddingEngine::builder()
-        .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
-        .build()
-        .expect("sink を設定した build");
-    let script = engine
-        .compile(
-            Source::new(SourceId::new("main").expect("id"), &source),
-            &CompileOptions {
-                retain_source: true,
-            },
-        )
-        .expect("compile");
-    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
-    let mut budget = tsumugi::BudgetConfig::standard(clock.as_ref()).expect("standard budget");
-    let applied = budget.apply_legacy_overrides(|key| {
-        ASR_AT_03_ENVS
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| (*v).to_string())
-    });
-    assert_eq!(applied.len(), ASR_AT_03_ENVS.len(), "legacy の上書きが効く");
-    let linked = engine
-        .link(
-            &script,
-            LinkRequest::new(
-                ExecutionId::new(1u128.try_into().expect("nonzero")),
-                tsumugi::CapabilitySet::empty(),
-                budget,
-            ),
-        )
-        .expect("link");
-    let mut context = EmbeddingContext::new(&engine);
-    let request = EmbeddingRequest::new(budget, Arc::clone(&clock))
-        .expect("request")
-        .with_execution_id(ExecutionId::new(2u128.try_into().expect("nonzero")));
-    let outcome = engine.run(&linked, &mut context, request);
-    assert!(
-        matches!(outcome, EmbeddingOutcome::Cancelled { .. }),
-        "公開の入口では監査の予算に届いて Cancelled になる前提: {outcome:?}（envelope {} 件）",
-        sink.len()
-    );
-
-    // CLI（tree・VM）は監査を通さないので、従来どおり完了する。
     let dir = TestDir::new("asr-at-03-legacy-override");
     let path = dir.path.join("loop.tsg");
-    std::fs::write(&path, &source).expect("スクリプトの作成に失敗");
-    assert_cli_completes_with_legacy_override(
-        &path,
-        ASR_AT_03_ENVS,
-        "警告: 環境変数 TSUMUGI_MAX_STEPS, TSUMUGI_MAX_STRING_ALLOCATIONS による実行予算の上書きは非推奨であり、将来のバージョンで削除されます",
-    );
+    std::fs::write(&path, asr_at_03_script()).expect("スクリプトの作成に失敗");
+    assert_cli_completes_with_legacy_override(&path, ASR_AT_03_ENVS, ASR_AT_03_WARNING);
 }
 
 /// audit-sink-required ASR-AT-03: PR #652 の審査役の再現の script（800 万回の `while` のあと
