@@ -102,6 +102,10 @@ fn vm_usage(source: &str) -> BudgetUsage {
     let program = Parser::new(tokens).parse().expect("parse");
     let chunk = Compiler::new().compile(&program).expect("compile");
     let mut vm = Vm::new(chunk);
+    // tree の `Evaluator::run` と同じく Link フェーズで source・AST node を課金する（版 5）。
+    let _tokens = vm
+        .charge_link_graph(source.len() as u64, &program, &[])
+        .expect("link");
     vm.run().expect("run");
     vm.budget_usage()
 }
@@ -159,15 +163,17 @@ fn vds_at_01_settle_charges_children_read_again() {
 
     // 読み直しの起きない操作は、スカラーを置き換える同じ形の操作と fuel が同じ。F-2c の版 2 では
     // 文・式の課金（§4.1）が式の形で変わるので、その差（値の式の expression の数の差。push は
-    // call 式 1・invocation 5・引数 2 と index 代入の index 1・operation 1 の差も）を足して比べる。
+    // call 式 1・invocation 5・引数 2 と index 代入の index 1・operation 1 の差も）を足して比べる。版 5 からは
+    // 同じ形の差が AST node の差（fuel-bulk-charge-c。値の式の node 数の差）としても Link フェーズで払われるので、
+    // 期待する差は expression の差と node の差の和になる（source は 64 byte 未満で `ceil` は 1 のまま）。
     let n = 6;
     let base = list_with_deep_at(n, 0);
     let control = fuel(&format!("{base}xs[1] = 0\n"));
     for (label, stmt, main_charge_delta) in [
-        ("同じ深度の値を入れる", "xs[0] = [[2]]", 2),
-        ("より深い値を入れる", "xs[0] = [[[2]]]", 3),
-        ("最も深くない子を置き換える", "xs[2] = [1]", 1),
-        ("push", "push(xs, [[3]])", 7),
+        ("同じ深度の値を入れる", "xs[0] = [[2]]", 2 + 2),
+        ("より深い値を入れる", "xs[0] = [[[2]]]", 3 + 3),
+        ("最も深くない子を置き換える", "xs[2] = [1]", 1 + 1),
+        ("push", "push(xs, [[3]])", 7 + 4),
     ] {
         assert_eq!(
             fuel(&format!("{base}{stmt}\n")),
@@ -177,10 +183,11 @@ fn vds_at_01_settle_charges_children_read_again() {
     }
     // 同じ深度の子が残る取り除き（最も深い子が 2 つ）。
     let two = "let xs = [0, [[1]], 0, [[1]]]\n";
-    // `let` の List 式の expression の差（`[[1]]` 3 と `0` 1）の 2 を足して比べる（F-2c）。
+    // `let` の List 式の expression の差（`[[1]]` 3 と `0` 1）の 2 に、同じ数の AST node の差 2 を足して比べる
+    // （F-2c、版 5 の fuel-bulk-charge-c）。
     assert_eq!(
         fuel(&format!("{two}pop(xs)\n")),
-        fuel("let xs = [0, [[1]], 0, 0]\npop(xs)\n") + 2,
+        fuel("let xs = [0, [[1]], 0, 0]\npop(xs)\n") + 2 + 2,
         "同じ深度の子が残る pop"
     );
     assert_eq!(
@@ -196,10 +203,11 @@ fn vds_at_01_settle_charges_children_read_again() {
         "Dict の新しい key"
     );
     // VM だけが内部で読み直す Dict リテラルの重複 key は課金しない（tree と一致し、重複しない形と同じ）。
-    // F-2c の版 2 では値の式 `[[1]]` の expression 3 と `1` の 1 の差 2 を足して比べる（§4.1）。
+    // F-2c の版 2 では値の式 `[[1]]` の expression 3 と `1` の 1 の差 2 に、版 5 では同じ数の AST node の差 2 を
+    // 足して比べる（§4.1、fuel-bulk-charge-c）。
     assert_eq!(
         fuel("let d = {\"a\": [[1]], \"b\": 1, \"a\": 1}\n"),
-        fuel("let d = {\"a\": 1, \"b\": 1, \"c\": 1}\n") + 2,
+        fuel("let d = {\"a\": 1, \"b\": 1, \"c\": 1}\n") + 2 + 2,
         "Dict リテラルの重複 key"
     );
 }
@@ -276,7 +284,12 @@ fn vm_run_with_fuel(source: &str, total_fuel: u64) -> (Option<String>, BudgetUsa
     let chunk = Compiler::new().compile(&program).expect("compile");
     let mut vm = Vm::new(chunk);
     vm.set_max_steps(total_fuel);
-    let ok = vm.run().err().map(|e| e.to_string());
+    // tree の `Evaluator::run` と同じく Link フェーズで source・AST node を課金する（版 5）。
+    let ok = vm
+        .charge_link_graph(source.len() as u64, &program, &[])
+        .and_then(|_tokens| vm.run())
+        .err()
+        .map(|e| e.to_string());
     (ok, vm.budget_usage())
 }
 

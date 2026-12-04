@@ -41,13 +41,16 @@ pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 
 /// fuel 課金表（§4.1）の版。F-2c で §4.1 の主要 charge point へ移行して 2 にし、fuel-bulk-charge-a で
 /// collection element の走査・copy・生成の課金を足して 3 にし、fuel-bulk-charge-b で UTF-8 payload の
-/// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にした。
-pub const FUEL_ACCOUNTING_REVISION: u32 = 4;
+/// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にし、fuel-bulk-charge-c で
+/// source（root・import）の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の課金を足して 5 にした。
+pub const FUEL_ACCOUNTING_REVISION: u32 = 5;
 
 /// 既定の `total_fuel`（§3.1）。版 `2` の課金で代表 script 集合を測って決めた（F-2c。最大は F1-AT-04 の
 /// 2 文ループ 1,000,000 反復の 18,000,029 で、それが通る最小の切りの良い値）。版 `3` で測り直しても
 /// 代表 script 集合は同じ値で通るので変えない（fuel-bulk-charge-a。ループは `while` で要素の課金が無い）。
 /// 版 `4` でも同じ値で通るので変えない（fuel-bulk-charge-b。最大の 2 文ループは文字列を作らない）。
+/// 版 `5` の課金で代表 script 集合を測り直しても 20,000,000 のまま通るので変えない（fuel-bulk-charge-c。
+/// source と AST node の課金は script の大きさに比例する 1 回きりで、反復では増えない。spec §3.1）。
 pub const DEFAULT_TOTAL_FUEL: u64 = 20_000_000;
 
 const MIB: u64 = 1_048_576;
@@ -213,7 +216,7 @@ impl MonotonicClock for SystemMonotonicClock {
 
 /// fuel の課金点の種別（§4.1、F-2b・F-2c）。
 ///
-/// 版 `4` では §4.1 の主要 charge point ごとに 8 種別（値は [`FuelSchedule::cost`]、UTF-8 payload は
+/// 版 `5` では §4.1 の主要 charge point ごとに 9 種別（値は [`FuelSchedule::cost`]、UTF-8 payload は
 /// [`FuelSchedule::utf8_payload`]）。
 /// 登録 host function の呼び出しは [`ChargeKind::Invocation`] と [`ChargeKind::HostCallAttempt`] の
 /// 両方を払う（F-2c Q2 = A）。どの AST ノードをいつ数えるかは execution-control §14「F-2c 実装
@@ -245,6 +248,10 @@ pub enum ChargeKind {
     /// （[`BudgetLedger::charge_utf8_scan`]）・I/O と host payload（`charge_input` / `charge_output` /
     /// `charge_host_call_request` / `charge_host_response_bytes`）が Rust 側で直接課金し、bytecode には出ない。
     Utf8Payload,
+    /// AST node 1 つの生成・複製（1、版 `5` から。fuel-bulk-charge-c）。compile・import link 中の
+    /// 1 つの program の node 数 n を [`BudgetLedger::charge_ast_nodes`] が 1 回で払う。Rust 側が
+    /// 直接課金し、bytecode には出ない（[`ChargeKind::allowed_in_bytecode`]）。
+    AstNode,
 }
 
 impl ChargeKind {
@@ -254,7 +261,10 @@ impl ChargeKind {
     pub const fn allowed_in_bytecode(self) -> bool {
         !matches!(
             self,
-            ChargeKind::HostCallAttempt | ChargeKind::Element | ChargeKind::Utf8Payload
+            ChargeKind::HostCallAttempt
+                | ChargeKind::Element
+                | ChargeKind::Utf8Payload
+                | ChargeKind::AstNode
         )
     }
 }
@@ -294,12 +304,12 @@ impl SliceFuelMeter {
 
 /// fuel の課金値の表（§4.1）。tree と VM が同じ表から課金する共有 API。
 ///
-/// 現在の表は `fuel_accounting_revision = 4`。
+/// 現在の表は `fuel_accounting_revision = 5`。
 #[derive(Debug, Clone, Copy)]
 pub struct FuelSchedule;
 
 impl FuelSchedule {
-    /// 種別 `kind` の課金値（版 `4`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
+    /// 種別 `kind` の課金値（版 `5`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
     /// byte 長からの課金値は [`Self::utf8_payload`] で取る。
     pub const fn cost(kind: ChargeKind) -> u64 {
         match kind {
@@ -307,7 +317,8 @@ impl FuelSchedule {
             | ChargeKind::Expression
             | ChargeKind::Operation
             | ChargeKind::Element
-            | ChargeKind::Utf8Payload => 1,
+            | ChargeKind::Utf8Payload
+            | ChargeKind::AstNode => 1,
             ChargeKind::Invocation => 5,
             ChargeKind::LoopIteration => 2,
             ChargeKind::HostCallAttempt => 10,
@@ -327,7 +338,7 @@ impl FuelSchedule {
 pub enum ConfigError {
     /// `heap_accounting_revision` が受理しない版（現状は 1 以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
-    /// `fuel_accounting_revision` が受理しない版（現状は 4 以外）。値は指定された版。
+    /// `fuel_accounting_revision` が受理しない版（現状は 5 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
     /// deadline が別 clock domain の instant。
     ForeignClock,
@@ -551,7 +562,7 @@ impl BudgetConfig {
     /// config の妥当性を検証する（§3）。execution 作成前に呼ぶ。
     ///
     /// - `heap_accounting_revision` が 1 以外なら拒否（先に検査する）。
-    /// - `fuel_accounting_revision` が 4 以外なら拒否。
+    /// - `fuel_accounting_revision` が 5 以外なら拒否。
     /// - deadline が `clock` と別 domain なら拒否。
     /// - deadline が `clock.now()` 以前なら拒否。
     pub fn validate(&self, clock: &dyn MonotonicClock) -> Result<(), ConfigError> {
@@ -1827,10 +1838,11 @@ impl BudgetLedger {
     ///
     /// 1. per-item `SingleSourceBytes`（§5.1 per-item）: `byte_len > max_single_source_bytes`
     ///    なら `used = reserved = 0`、`requested = byte_len` の [`BudgetExceeded`] を返す。
-    /// 2. cumulative `SourceCount`（+1）と `SourceBytes`（+`byte_len`）を
+    /// 2. cumulative `Fuel`（+`ceil(byte_len / 64)`、source の UTF-8 payload。版 `5` から、
+    ///    fuel-bulk-charge-c）と `SourceCount`（+1）と `SourceBytes`（+`byte_len`）を
     ///    [`Self::reserve_all`] で予約し、成功時に確定 commit する（§5.3）。
     ///
-    /// per-item と cumulative の複数超過は §7.2 の固定優先順位（`SingleSourceBytes` <
+    /// per-item と cumulative の複数超過は §7.2 の固定優先順位（`Fuel` < `SingleSourceBytes` <
     /// `SourceCount` < `SourceBytes`）で先頭 1 件を primary にする。cancel / deadline は
     /// [`Self::reserve_all`] が charge 前に確認する。成功時は `peaks.single_source_bytes`
     /// を `max` 更新する。同一 normalized module ID の cache hit は呼び出し側が除外し、
@@ -1840,10 +1852,21 @@ impl BudgetLedger {
         byte_len: u64,
         phase: ExecutionPhase,
     ) -> Result<(), ControlStop> {
-        // per-item を先に検査する（§7.2 で SingleSourceBytes が cumulative より優先）。
+        // source の UTF-8 payload（`ceil(byte_len / 64)`、版 `5` から。fuel-bulk-charge-c）。
+        let fuel = FuelSchedule::utf8_payload(byte_len);
+        let fuel_req = CumulativeRequest {
+            resource: BudgetResource::Fuel,
+            amount: fuel,
+        };
+        // per-item を cumulative より先に検査する（§7.2 で SingleSourceBytes が SourceCount・
+        // SourceBytes より優先）。fuel も超える場合は §7.2 の順で Fuel を primary にする。
         let single_limit = self.config.max_single_source_bytes;
         if byte_len > single_limit {
             self.check_cancel()?;
+            if let Err(exceeded) = self.reserve_one(fuel_req, phase) {
+                self.check_deadline()?;
+                return Err(ControlStop::BudgetExceeded(exceeded));
+            }
             return Err(ControlStop::BudgetExceeded(BudgetExceeded {
                 resource: BudgetResource::SingleSourceBytes,
                 limit: single_limit,
@@ -1856,6 +1879,7 @@ impl BudgetLedger {
         }
         // cumulative を 1 個の atomic reservation として予約する。
         let requests = [
+            fuel_req,
             CumulativeRequest {
                 resource: BudgetResource::SourceCount,
                 amount: 1,
@@ -1866,12 +1890,27 @@ impl BudgetLedger {
             },
         ];
         self.reserve_all(&requests, phase)?;
+        self.commit(BudgetResource::Fuel, fuel, fuel);
         self.commit(BudgetResource::SourceCount, 1, 1);
         self.commit(BudgetResource::SourceBytes, byte_len, byte_len);
         if byte_len > self.peaks.single_source_bytes {
             self.peaks.single_source_bytes = byte_len;
         }
         Ok(())
+    }
+
+    /// 1 つの program の AST node `count` 個の生成・複製の fuel を 1 回で課金する
+    /// （[`ChargeKind::AstNode`]、版 `5` から。fuel-bulk-charge-c）。`count == 0` は何もしない。
+    pub fn charge_ast_nodes(
+        &mut self,
+        count: u64,
+        phase: ExecutionPhase,
+    ) -> Result<(), ControlStop> {
+        if count == 0 {
+            return Ok(());
+        }
+        let amount = FuelSchedule::cost(ChargeKind::AstNode).saturating_mul(count);
+        self.charge_fuel(amount, phase)
     }
 
     /// 初めて解決した import module 1 本を課金する（§5.3 / §7、REV-015 Slice 2）。
@@ -2913,8 +2952,8 @@ mod tests {
         // AVSF-AT-05: heap の会計版の既定は 3（決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap の
         // issue #633 の Q1=A・Q2=A で 3）。
         assert_eq!(config.heap_accounting_revision, 3);
-        // FBCb-AT-05: fuel の会計版の既定は 4、既定 total_fuel は版 4 で測った値。
-        assert_eq!(config.fuel_accounting_revision, 4);
+        // FBCc-AT-05: fuel の会計版の既定は 5、既定 total_fuel は版 5 で測った値。
+        assert_eq!(config.fuel_accounting_revision, 5);
         assert_eq!(config.total_fuel, 20_000_000);
         assert_eq!(config.max_live_heap_bytes, 64 * 1_048_576);
         assert_eq!(config.max_single_string_bytes, 8 * 1_048_576);
@@ -2959,10 +2998,15 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(3))
         );
-        config.fuel_accounting_revision = 5;
+        config.fuel_accounting_revision = 4;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedFuelAccountingRevision(5))
+            Err(ConfigError::UnsupportedFuelAccountingRevision(4))
+        );
+        config.fuel_accounting_revision = 6;
+        assert_eq!(
+            config.validate(&clock),
+            Err(ConfigError::UnsupportedFuelAccountingRevision(6))
         );
         config.heap_accounting_revision = 4;
         assert_eq!(

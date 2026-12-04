@@ -23,7 +23,10 @@ fn run_backend(source: &str, use_vm: bool, config: BudgetConfig) -> Outcome {
     let (r, usage) = if use_vm {
         let chunk = Compiler::new().compile(&program).expect("compile");
         let mut vm = Vm::with_budget(chunk, config);
-        let r = vm.run();
+        // tree の `Evaluator::run` と同じく Link フェーズで source・AST node を課金する（版 5）。
+        let r = vm
+            .charge_link_graph(source.len() as u64, &program, &[])
+            .and_then(|_tokens| vm.run());
         (r, vm.budget_usage())
     } else {
         let mut evaluator = Evaluator::with_budget(config);
@@ -140,7 +143,9 @@ fn run_in_process(source: &str, use_vm: bool, limit: Duration) -> (String, u64) 
         let (r, usage) = if use_vm {
             let chunk = Compiler::new().compile(&program).expect("compile");
             let mut vm = Vm::with_budget(chunk, check_budget());
-            let r = vm.run();
+            let r = vm
+                .charge_link_graph(source.len() as u64, &program, &[])
+                .and_then(|_tokens| vm.run());
             (r, vm.budget_usage())
         } else {
             let mut evaluator = Evaluator::with_budget(check_budget());

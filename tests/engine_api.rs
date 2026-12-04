@@ -2164,7 +2164,7 @@ print(d)
             let result = handle.poll(PollSlice { max_fuel: 16 }).expect("poll");
             let fuel = handle.usage().committed.fuel;
             assert!(
-                fuel - previous <= 16 + bulk,
+                fuel - previous <= 16 + bulk + first_poll_link_fuel(polls, &text),
                 "1 poll の実行 fuel が上限を超えた: {} > 16 + {bulk}",
                 fuel - previous
             );
@@ -2686,7 +2686,7 @@ end
                 let fuel = handle.usage().committed.fuel;
                 // 式起因の超過は、yield 可能点に挟まれた区間 1 つの課金まで（§4.2、F-2c）。
                 assert!(
-                    fuel - previous <= 16 + INTERVAL_FUEL_MAX,
+                    fuel - previous <= 16 + INTERVAL_FUEL_MAX + first_poll_link_fuel(polls, &text),
                     "1 poll の実行 fuel が上限を超えた: {} > 16 + {INTERVAL_FUEL_MAX}\n{body}",
                     fuel - previous
                 );
@@ -2959,7 +2959,7 @@ print(s)
                 let result = handle.poll(PollSlice { max_fuel: 16 }).expect("poll");
                 let fuel = handle.usage().committed.fuel;
                 assert!(
-                    fuel - previous <= 16 + INTERVAL_FUEL_MAX,
+                    fuel - previous <= 16 + INTERVAL_FUEL_MAX + first_poll_link_fuel(polls, &text),
                     "1 poll の実行 fuel が上限を超えた: {} > 16 + {INTERVAL_FUEL_MAX}\n{body}",
                     fuel - previous
                 );
@@ -3356,7 +3356,7 @@ print(a, b)
                 let result = handle.poll(PollSlice { max_fuel: 16 }).expect("poll");
                 let fuel = handle.usage().committed.fuel;
                 assert!(
-                    fuel - previous <= 16 + INTERVAL_FUEL_MAX,
+                    fuel - previous <= 16 + INTERVAL_FUEL_MAX + first_poll_link_fuel(polls, &text),
                     "1 poll の実行 fuel が上限を超えた: {} > 16 + {INTERVAL_FUEL_MAX}\n{body}",
                     fuel - previous
                 );
@@ -3497,6 +3497,17 @@ print(a, b)
     /// 最も重いもので invocation 5 と host call attempt 10 に式数個を足した程度で、16 を超えない。
     const INTERVAL_FUEL_MAX: u64 = 16;
 
+    /// 最初の poll だけが払う Link フェーズの fuel の上限（版 5 の source の `ceil(bytes / 64)` と AST node、
+    /// fuel-bulk-charge-c。最初の slice に入る）。AST node は 1 つにつき source の 1 byte 以上を使うので、
+    /// node 数は source の byte 長以下である。2 回目以降の poll は 0。
+    fn first_poll_link_fuel(polls: usize, text: &str) -> u64 {
+        if polls == 0 {
+            text.len() as u64 + (text.len() as u64).div_ceil(64)
+        } else {
+            0
+        }
+    }
+
     /// BCY-AT-01: slice の使用量が builtin の fuel を数え、poll ごとの fuel の増分が
     /// `max_fuel + chunk 1 つ分 + sort の比較の段 1 回分` 以内で、`sort` の文の直後に
     /// `Yielded(SliceFuelExhausted)` になる。
@@ -3571,11 +3582,10 @@ end
         );
         // F-2c: 区間 1 つ分の主要 charge point の課金（§4.2）も足す。
         let reread_bound = 16 + children as u64 + 1 + INTERVAL_FUEL_MAX;
-        for (increment, _) in &polls {
-            assert!(
-                *increment <= reread_bound,
-                "1 poll の fuel {increment} > {reread_bound}"
-            );
+        // 最初の poll は Link フェーズの source・AST node の fuel（版 5）も払う。
+        for (index, (increment, _)) in polls.iter().enumerate() {
+            let bound = reread_bound + first_poll_link_fuel(index, &text);
+            assert!(*increment <= bound, "1 poll の fuel {increment} > {bound}");
         }
     }
 
@@ -3694,7 +3704,10 @@ end
                     let mut machine = tsumugi::vm::Vm::with_budget(chunk, config);
                     machine.set_capabilities(caps);
                     machine.set_language_revision(revision);
-                    let result = machine.run();
+                    // tree の `Evaluator::run` と同じく Link フェーズで source・AST node を課金する（版 5）。
+                    let result = machine
+                        .charge_link_graph(text.len() as u64, &program, &[])
+                        .and_then(|_tokens| machine.run());
                     (result, machine.budget_usage().committed.fuel)
                 } else {
                     let mut evaluator = tsumugi::eval::Evaluator::with_budget(config);
@@ -3895,35 +3908,35 @@ end
                 "let s = sort(ys)\n".to_string(),
                 LanguageRevision::CURRENT,
                 1799 - 600,
-                9,
+                9 + 5,
             ),
             (
                 nested.clone(),
                 "let s = sort(ys)\n".to_string(),
                 LanguageRevision::V0_20,
                 1200 - 600,
-                9,
+                9 + 5,
             ),
             (
                 BCY_SCALARS_2000.to_string(),
                 "let s = sort(xs)\n".to_string(),
                 LanguageRevision::CURRENT,
                 4000 - 2000,
-                9,
+                9 + 4,
             ),
             (
                 nested.clone(),
                 "let j = join(ys, \",\")\n".to_string(),
                 LanguageRevision::CURRENT,
                 1200 - 600 + 1 + 1 + 55,
-                10,
+                10 + 6,
             ),
             (
                 nested.clone(),
                 "let c = contains(ys, [599])\nlet d = contains(ys, [7])\n".to_string(),
                 LanguageRevision::CURRENT,
                 1208 - 600,
-                22,
+                22 + 13,
             ),
             (
                 String::new(),
@@ -3933,7 +3946,7 @@ end
                 // `range(0, 600)` の結果の要素数 600（版 3 から、fuel-bulk-charge-a）と、版 4 の `join` の
                 // UTF-8 payload（区切りの literal 1・走査 1・結果の body 36）。
                 600 + 1 + 1 + 36,
-                32,
+                32 + 18,
             ),
         ];
         let mut got = Vec::new();

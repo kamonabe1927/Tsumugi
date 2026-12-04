@@ -903,7 +903,7 @@ fn execute_repl_submission_vm(
             return;
         }
     };
-    let (program, newly) = match linked.expand_for_repl(&imports.expanded) {
+    let (root_program, linked_program, newly) = match linked.expand_for_repl(&imports.expanded) {
         Ok(expanded) => expanded,
         Err(e) => {
             eprintln!("  エラー: {}", e);
@@ -916,7 +916,7 @@ fn execute_repl_submission_vm(
     // submission ごとの budget で使用量を 0 から数える（link の課金より前に据え直す）。
     vm.begin_repl_submission(budget_env.vm_budget());
     // source/import 予算を Link フェーズで課金する。超過なら compile も実行もしない。
-    match vm.charge_link_graph(source.len() as u64, &newly) {
+    match vm.charge_link_graph(source.len() as u64, &root_program, &newly) {
         Ok(tokens) => {
             for (module, token) in newly.iter().zip(tokens) {
                 imports
@@ -932,8 +932,9 @@ fn execute_repl_submission_vm(
     }
     // compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
     let limit_units = vm.side_table_compile_limit();
+    let program = linked_program.as_ref().unwrap_or(&root_program);
     let compiled = compiler
-        .compile_repl_line_limited(&program, limit_units)
+        .compile_repl_line_limited(program, limit_units)
         .map_err(|error| match error {
             LimitedCompileError::Compile(error) => error,
             LimitedCompileError::SideTableExceeded { units } => vm.side_table_exceeded_error(units),
@@ -1017,17 +1018,15 @@ fn execute_vm_with_path(
             std::process::exit(1);
         }
     };
-    let (linked_program, expanded) = linked.expand_for_cli().map_err(|e| vec![e])?;
+    let (root_program, linked_program, expanded) = linked.expand_for_cli().map_err(|e| vec![e])?;
+    let linked_program = linked_program.as_ref().unwrap_or(&root_program);
 
     let compiler = Compiler::new();
     // compile の途中の side table の上限（audit-vm-slice-fuel-a）。ledger を作る前なので、config の
     // `max_live_heap_bytes` を残りとし、`used`・`reserved` を 0 とする。
     let vm_budget = budget_env.vm_budget();
     let chunk = compiler
-        .compile_limited(
-            &linked_program,
-            Vm::side_table_compile_limit_for(&vm_budget),
-        )
+        .compile_limited(linked_program, Vm::side_table_compile_limit_for(&vm_budget))
         .map_err(|error| match error {
             LimitedCompileError::Compile(error) => vec![error],
             LimitedCompileError::SideTableExceeded { units } => {
@@ -1041,7 +1040,7 @@ fn execute_vm_with_path(
     // source/import 予算を Link フェーズで課金する（REV-015 Slice 2）。imported module record
     // token（REV-015 PR-d）はこの実行のあいだ生かしておく（関数終了で drop され release される）。
     let _record_tokens = vm
-        .charge_link_graph(source.len() as u64, &expanded)
+        .charge_link_graph(source.len() as u64, &root_program, &expanded)
         .map_err(|e| vec![e])?;
     match vm.run() {
         Ok(()) => Ok(0),

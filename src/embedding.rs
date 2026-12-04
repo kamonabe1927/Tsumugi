@@ -814,6 +814,9 @@ struct CompiledScriptInner {
     retained_source: Option<String>,
     /// root source の生 UTF-8 byte 長（`retain_source` 非依存。link の課金に使う）。
     source_bytes: u64,
+    /// root の parse 済みの program（import 文を含む）の AST node の数（link の台帳の fuel 課金用。
+    /// fuel-bulk-charge-c）。compile 自体は払わない。
+    ast_nodes: u64,
 }
 
 impl CompiledScript {
@@ -850,6 +853,11 @@ impl CompiledScript {
     /// root source の生 UTF-8 byte 長（link の課金用、crate 内部）。
     pub(crate) fn source_bytes(&self) -> u64 {
         self.0.source_bytes
+    }
+
+    /// root の parse 済みの program（import 文を含む）の AST node の数（link の課金用、crate 内部）。
+    pub(crate) fn ast_nodes(&self) -> u64 {
+        self.0.ast_nodes
     }
 
     /// root source に top-level import 文があるか（link 判定用、crate 内部）。
@@ -967,9 +975,7 @@ impl LinkedScript {
     /// [`Engine::run_for_repl`] と同じく、crate の binary が lib とは別 crate として呼ぶため
     /// `pub` にせざるを得ない CLI 内部専用の shim で、外部 embedder 向けの公開契約ではない。
     #[doc(hidden)]
-    pub fn expand_for_cli(
-        &self,
-    ) -> Result<(Program, Vec<crate::module::ExpandedModule>), TsumugiError> {
+    pub fn expand_for_cli(&self) -> Result<ExpandedForCli, TsumugiError> {
         self.expand_for_repl(&std::collections::HashMap::new())
     }
 
@@ -978,12 +984,13 @@ impl LinkedScript {
     ///
     /// 同じ `ModuleId`・同じ hash は展開せず、hash が違えば `import.hash_mismatch` の error を返す。
     /// 戻り値の `ExpandedModule` はこの submission が新しく展開した module で、呼び出し側が
-    /// 課金に成功してから表へ足す。
+    /// 課金に成功してから表へ足す。戻り値の形は [`ExpandedForCli`]（root の program を
+    /// `Vm::charge_link_graph` へ、linked program を compile へ渡す）。
     #[doc(hidden)]
     pub fn expand_for_repl(
         &self,
         expanded: &std::collections::HashMap<ModuleId, SourceHash>,
-    ) -> Result<(Program, Vec<crate::module::ExpandedModule>), TsumugiError> {
+    ) -> Result<ExpandedForCli, TsumugiError> {
         let Some(source_text) = self.0.root.retained_source() else {
             return Err(TsumugiError::internal(
                 0,
@@ -1004,9 +1011,16 @@ impl LinkedScript {
         )
         .map_err(|detail| TsumugiError::internal(0, detail))?;
         let (linked, newly) = crate::module::expand_from_graph(&program, &graph, expanded)?;
-        Ok((linked.unwrap_or(program), newly))
+        Ok((program, linked, newly))
     }
 }
+
+/// [`LinkedScript::expand_for_cli`]・[`LinkedScript::expand_for_repl`] の戻り値（CLI 内部専用）:
+/// root の parse 済みの program（import 文を含む。fuel の AST node の数え上げの入力）、`import` 文を
+/// module の文で置き換えた linked program（import が無ければ `None`。compile する program）、
+/// この呼び出しで新しく展開した module の記録（fuel-bulk-charge-c）。
+#[doc(hidden)]
+pub type ExpandedForCli = (Program, Option<Program>, Vec<crate::module::ExpandedModule>);
 
 impl LinkedScript {
     /// link が読んだ module source を `root`（この link の root を parse した program）と合わせて
@@ -1207,6 +1221,7 @@ impl Engine {
                 diagnostics: errors.iter().map(compile_diagnostic_from).collect(),
             })?;
 
+        let ast_nodes = crate::ast::count_ast_nodes(&program);
         let source_hash = SourceHash::from_bytes(hash::sha256(source.text.as_bytes()));
         // top-level import specifier を出現順に収集する（設計 §4.3 step 2、再 parse 非依存）。
         let import_specifiers: Vec<(String, usize)> = program
@@ -1228,6 +1243,7 @@ impl Engine {
             import_specifiers,
             retained_source: options.retain_source.then(|| source.text.to_string()),
             source_bytes: source.text.len() as u64,
+            ast_nodes,
         })))
     }
 
@@ -1309,6 +1325,10 @@ impl Engine {
             crate::budget::BudgetLedger::new(request.budget, request.cancellation.clone());
         ledger
             .charge_source(script.source_bytes(), crate::budget::ExecutionPhase::Link)
+            .map_err(control_stop_to_link_error)?;
+        // root の AST node（版 `5`、fuel-bulk-charge-c）。run の `Link` フェーズの root の分と同じ値。
+        ledger
+            .charge_ast_nodes(script.ast_nodes(), crate::budget::ExecutionPhase::Link)
             .map_err(control_stop_to_link_error)?;
 
         // import 0 件（resolver 無し、または resolver があっても import が無い）は空 graph。
@@ -1568,6 +1588,15 @@ impl Engine {
                         },
                     })?
             };
+
+            // module 単体 parse が成功した直後（子の import を解決する前）に、その module の AST node
+            // を払う（版 `5`、fuel-bulk-charge-c）。超えれば子の resolver を呼ばない。
+            ledger
+                .charge_ast_nodes(
+                    crate::ast::count_ast_nodes(&module_program),
+                    crate::budget::ExecutionPhase::Link,
+                )
+                .map_err(control_stop_to_link_error)?;
 
             // この module の import specifier を出現順に収集する。
             let module_specifiers: Vec<(String, usize)> = module_program
@@ -3096,11 +3125,18 @@ impl Engine {
                 Ok(expanded) => expanded,
                 Err(error) => return Ok(terminal(state, error)),
             };
+        // fuel の AST node は root の parse 済みの program（import 文を含む）を数えるので、linked program で
+        // 覆う前の root を渡す（fuel-bulk-charge-c Q4 = A）。
+        let root_program = program;
         let program = expanded_program.as_ref().unwrap_or(program);
-        let module_tokens = match state.vm.charge_link_graph(root_source_bytes, &newly) {
-            Ok(tokens) => tokens,
-            Err(error) => return Ok(terminal(state, error)),
-        };
+        let module_tokens =
+            match state
+                .vm
+                .charge_link_graph(root_source_bytes, root_program, &newly)
+            {
+                Ok(tokens) => tokens,
+                Err(error) => return Ok(terminal(state, error)),
+            };
         // 5. compile して実行する。失敗した実行は compiler の状態も開始時点へ戻す。
         let compiler_checkpoint = state.compiler.clone();
         // compile の途中の side table の上限（audit-vm-slice-fuel-a、決定記録 Q2=A（PR #576））。
@@ -10664,7 +10700,19 @@ let y = 2
                     let (envs, _) = run(&mut side, &input(source, Grant::None), 612, &clock);
                     terminal_fuel(&envs)
                 };
-                let (f_def, f_pad) = (fuel_of(prefix_def), fuel_of(prefix_pad));
+                // 版 `5` から source の UTF-8 payload と AST node の fuel を Link フェーズで先に払う
+                // （fuel-bulk-charge-c）。接頭辞だけの実行はその分が `full` より少ないので、`full` の実行の
+                // fuel の目盛りに揃える（実行の途中の課金は接頭辞と `full` で同じ）。
+                let link_fuel = |source: &str| -> u64 {
+                    let program = Parser::new(Lexer::new(source).tokenize())
+                        .parse()
+                        .expect("parse");
+                    crate::ast::count_ast_nodes(&program)
+                        + crate::budget::FuelSchedule::utf8_payload(source.len() as u64)
+                };
+                let aligned =
+                    |prefix: &'static str| fuel_of(prefix) + link_fuel(full) - link_fuel(prefix);
+                let (f_def, f_pad) = (aligned(prefix_def), aligned(prefix_pad));
                 assert!(f_def < f_pad, "{label}: 詰め物が fuel を使う");
                 // 基準の yield 以降の (live, peak) の、基準の時点の live との差。
                 let heap_trace = |envs: &[AuditEnvelope]| -> Vec<(i128, i128)> {

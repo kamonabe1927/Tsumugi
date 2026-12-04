@@ -28,7 +28,7 @@ fn run(source: &str, use_vm: bool, max_single: Option<u64>) -> Outcome {
     if use_vm {
         let chunk = Compiler::new().compile(&program).expect("compile");
         let mut vm = Vm::with_budget(chunk, config(max_single));
-        vm.charge_link_graph(source.len() as u64, &[])
+        vm.charge_link_graph(source.len() as u64, &program, &[])
             .expect("charge_link");
         let result = vm.run();
         (result, vm.budget_usage())
@@ -269,7 +269,7 @@ fn jrp_at_03_path_join_limit() {
 /// JRP-AT-04: 予算内の結果と課金（fuel・string の累積）が変更前と同じ。値は変更前の main で測った。
 /// fuel は F-2c の版 2 で、builtin 自体の課金（変更前の値）に §4.1 の主要 charge point の課金（`eq_script` の
 /// `let` と `if` の文・式・operation 13 と、引数の expression の数）を足した値に更新した。fuel-bulk-charge-b の
-/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を足した。
+/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を、版 5（fuel-bulk-charge-c）で source の `ceil` 1 と AST node（script 固定の 9 + 式の node）を足した。
 #[cfg(unix)]
 #[test]
 fn jrp_at_04_in_budget_results_and_usage_unchanged() {
@@ -297,52 +297,52 @@ fn jrp_at_04_in_budget_results_and_usage_unchanged() {
 }
 
 const CASES: &[(&str, &str, u64, u64, u64)] = &[
-    ("join([], \",\")", "\"\"", 17, 3, 1),
-    ("join([1, 2, 3], \"\")", "\"123\"", 20, 3, 6),
-    ("join([\"a\"], \",\")", "\"a\"", 21, 4, 4),
+    ("join([], \",\")", "\"\"", 31, 3, 1),
+    ("join([1, 2, 3], \"\")", "\"123\"", 37, 3, 6),
+    ("join([\"a\"], \",\")", "\"a\"", 36, 4, 4),
     (
         "join([1, \"a\", null, true, 1.5], \"-\")",
         "\"1-a-null-true-1.5\"",
-        25,
+        45,
         4,
         36,
     ),
     (
         "join([[1, \"a\"], {\"k\": [2]}], \"|\")",
         "\"[1, \\\"a\\\"]|{\\\"k\\\": [2]}\"",
-        31,
+        53,
         5,
         41,
     ),
     (
         "join([\"あい\", \"う\"], \"、\")",
         "\"あい、う\"",
-        23,
+        40,
         5,
         36,
     ),
-    ("replace(\"abc\", \"\", \"-\")", "\"-a-b-c-\"", 21, 5, 18),
-    ("replace(\"abc\", \"z\", \"y\")", "\"abc\"", 22, 5, 11),
+    ("replace(\"abc\", \"\", \"-\")", "\"-a-b-c-\"", 37, 5, 18),
+    ("replace(\"abc\", \"z\", \"y\")", "\"abc\"", 38, 5, 11),
     (
         "replace(\"あいう\", \"い\", \"XY\")",
         "\"あXYう\"",
-        22,
+        38,
         5,
         30,
     ),
-    ("replace(\"aaa\", \"aa\", \"\")", "\"a\"", 21, 5, 7),
-    ("replace(\"abab\", \"ab\", \"\")", "\"\"", 19, 5, 6),
-    ("path_join()", "\"\"", 13, 2, 0),
-    ("path_join(\"a\")", "\"a\"", 18, 3, 3),
-    ("path_join(\"a\", \"\", \"b\")", "\"a/b\"", 21, 5, 8),
+    ("replace(\"aaa\", \"aa\", \"\")", "\"a\"", 37, 5, 7),
+    ("replace(\"abab\", \"ab\", \"\")", "\"\"", 35, 5, 6),
+    ("path_join()", "\"\"", 25, 2, 0),
+    ("path_join(\"a\")", "\"a\"", 31, 3, 3),
+    ("path_join(\"a\", \"\", \"b\")", "\"a/b\"", 37, 5, 8),
     (
         "path_join(\"a\", \"b\", \"c\", \"d\")",
         "\"a/b/c/d\"",
-        24,
+        41,
         6,
         18,
     ),
-    ("path_join(\"a\", \"/b\", \"c\")", "\"/b/c\"", 22, 5, 12),
+    ("path_join(\"a\", \"/b\", \"c\")", "\"/b/c\"", 38, 5, 12),
 ];
 
 /// JRP-AT-05: `replace` の結果の長さの計算は wrap せず、overflow は `None`（§7.1）。

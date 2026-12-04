@@ -2005,7 +2005,7 @@ run_frames dispatch loop:
 push_call_frame(...):      # frame を積む唯一の経路（Call / callback。root frame は数えない）
   watchdog_tick(line)?     # (W2) frame の追加
 
-fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 4 の表）:
+fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 5 の表）:
   (F1) ループの反復の開始 : body の先頭の `Charge(LoopIteration)`（`while` は条件の `JumpIfFalse` の後、
                              `for` は次の要素の判定の後。`Loop` は back-edge 専用で、`Loop` 自体は課金しない。
                              `for` の `continue` は前方 `Jump` で increment へ飛ばす）
@@ -2021,6 +2021,11 @@ fuel の論理課金点（tree の課金点と同じ。値は実行予算・協�
                              `Index` / `IndexLocal` の Str の枝が走査の前に共有 helper で、stdio・filesystem builtin の
                              request / response の payload は I/O の課金（`charge_output` など）が byte の counter と同じ
                              reservation で払う
+  (F6) source・AST node（版 5）: Link フェーズで、source の `ceil(bytes / 64)` を `charge_source` が
+                             SourceCount・SourceBytes と同じ reservation で、root の parse 済みの program（import 文を
+                             含む）と新しく展開した各 module の parse 済みの program の AST node 数の和（1 / node）を
+                             `Vm::charge_link_graph` が 1 回で、Rust 側が直接課金する（bytecode に出ない。fuel-bulk-charge-c。
+                             bytecode の生成は課金しない）
   ほか statement・expression・operation の `Charge`（compiler が文・式・演算の境界に出す）と、builtin の
   実行が直接課金する host call attempt。どれも dispatch 自体は課金しない
 ```

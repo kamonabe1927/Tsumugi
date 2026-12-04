@@ -59,7 +59,7 @@ impl Repl {
             }
             Repl::Vm(vm, compiler) => {
                 vm.begin_repl_submission(config);
-                vm.charge_link_graph(src.len() as u64, &[])?;
+                vm.charge_link_graph(src.len() as u64, &program, &[])?;
                 let checkpoint = compiler.clone();
                 let chunk = compiler.compile_repl_line(&program)?;
                 let result = vm.run_repl_chunk(chunk);

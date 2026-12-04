@@ -683,9 +683,15 @@ impl Vm {
     /// source として課金し、`expanded` の各 module について、保持 source の byte 長で `charge_source`・`charge_import` を行い、imported module record を
     /// 96 + `ModuleId` の UTF-8 byte 長で heap に課金する。token は呼び出し側（main.rs）が実行の
     /// 寿命で持つ。
+    ///
+    /// `root_program` は root の parse 済みの program（`import` 文を含む。linked program ではない）で、
+    /// AST node の fuel（版 `5`、fuel-bulk-charge-c）の入力である。root の node 数を中で数え、
+    /// `expanded` の各 module の node 数（[`crate::module::ExpandedModule::ast_nodes`]）との和を
+    /// `charge_source`・`charge_import`・record の heap の後に 1 回で払う。
     pub fn charge_link_graph(
         &mut self,
         root_source_bytes: u64,
+        root_program: &crate::ast::Program,
         expanded: &[crate::module::ExpandedModule],
     ) -> Result<Vec<Rc<crate::value::HeapToken>>, TsumugiError> {
         let mut record_tokens = Vec::with_capacity(expanded.len());
@@ -730,6 +736,16 @@ impl Vm {
             })?;
             record_tokens.push(token);
         }
+        let ast_nodes = expanded
+            .iter()
+            .fold(crate::ast::count_ast_nodes(root_program), |sum, module| {
+                sum.saturating_add(module.ast_nodes)
+            });
+        self.budget
+            .charge_ast_nodes(ast_nodes, ExecutionPhase::Link)
+            .map_err(|stop| {
+                Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, 0)
+            })?;
         Ok(record_tokens)
     }
 
@@ -5448,7 +5464,7 @@ mod audit_triple_parity {
         vm.set_capabilities(capabilities(grant, &dir));
         // tree の `run()` は root source を link で課金する。VM 単発の入口は通らないため、tree と同じ
         // 課金を先に行って比較を揃える（tests/differential.rs の run_vm_single と同じ対称化）。
-        vm.charge_link_graph(source.len() as u64, &[])
+        vm.charge_link_graph(source.len() as u64, &program, &[])
             .expect("link 課金");
         let result = vm.run();
         vm.flush_charges_into_audit_events();
@@ -5771,9 +5787,9 @@ mod audit_triple_parity {
         let mut observed = Vec::new();
         for input in inputs {
             vm.begin_repl_submission(budget());
-            vm.charge_link_graph(input.len() as u64, &[])
-                .expect("link 課金");
             let program = parse(input);
+            vm.charge_link_graph(input.len() as u64, &program, &[])
+                .expect("link 課金");
             let chunk = compiler.compile_repl_line(&program).expect("compile");
             let result = vm.run_repl_chunk(chunk);
             vm.flush_charges_into_audit_events();
@@ -6601,9 +6617,10 @@ mod repl_error_fuel_tests {
         for input in inputs {
             let compiler_checkpoint = compiler.clone();
             vm.begin_repl_submission(budget());
-            vm.charge_link_graph(input.len() as u64, &[])
+            let program = parse(input);
+            vm.charge_link_graph(input.len() as u64, &program, &[])
                 .expect("link 課金");
-            let chunk = compiler.compile_repl_line(&parse(input)).expect("compile");
+            let chunk = compiler.compile_repl_line(&program).expect("compile");
             let result = vm.run_repl_chunk(chunk);
             if result.is_err() {
                 compiler = compiler_checkpoint;
@@ -6949,7 +6966,7 @@ mod binding_slot_heap_repl_stop_tests {
                 let (result, usage) = if vm_backend {
                     vm.begin_execution(config, clock, token);
                     let result = vm
-                        .charge_link_graph(source.len() as u64, &[])
+                        .charge_link_graph(source.len() as u64, &program, &[])
                         .map(|_| ())
                         .and_then(|()| {
                             let checkpoint = compiler.clone();

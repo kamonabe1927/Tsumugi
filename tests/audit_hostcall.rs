@@ -540,8 +540,10 @@ fn fbh_at_03_run_and_run_audited_agree() {
     // `let c = read_file(..)` 19（文 1・call 式 1・invocation 5・引数 1・host call attempt 10・代入 1）。
     // 版 4 の UTF-8 payload（fuel-bulk-charge-b、`ceil(bytes / 64)`）7: 文字列 literal 3（path 2・内容 1）、
     // write の request（内容 5 + path 13）1、read の request（path 13）1、read の response 1、結果の body 1。
+    // 版 5 の source・AST node（fuel-bulk-charge-c）21: source 112 byte の `ceil(112 / 64)` 2 と、AST node 19
+    // （`let` 2・`while` 条件 3 と本体の代入 4・`write_file` の文 4・`let c = read_file(..)` 4 に子の式を含む）。
     assert!(
-        with.contains("committed: BudgetCounters { fuel: 89,"),
+        with.contains("committed: BudgetCounters { fuel: 110,"),
         "fuel が §4.1 の表の値でない: {with}"
     );
     assert_eq!(

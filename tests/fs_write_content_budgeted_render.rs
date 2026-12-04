@@ -203,7 +203,7 @@ fn run_vm(source: &str, base: &Path) -> (Result<(), TsumugiError>, BudgetUsage) 
     let chunk = Compiler::new().compile(&program).expect("compile");
     let mut vm = Vm::with_budget(chunk, BudgetConfig::for_legacy(1_000_000, 1_000_000));
     vm.set_capabilities(capabilities(base));
-    vm.charge_link_graph(source.len() as u64, &[])
+    vm.charge_link_graph(source.len() as u64, &program, &[])
         .expect("charge_link");
     let result = vm.run();
     (result, vm.budget_usage())
@@ -272,8 +272,9 @@ const CONTENT_CASES: &[(&str, &str)] = &[
 
 /// `write_file("@data/w.txt", "hello")` 1 回だけの script の fuel（tree, VM）。描画は Str なので 0 で、
 /// F-2c の版 2 の課金（文 1・call 式 1・invocation 5・引数の expression 2・host call attempt 10）と、版 4 の
-/// UTF-8 payload（fuel-bulk-charge-b）の 3（文字列 literal の copy 2・request（内容 5 + path 10 byte）1）。
-const STR_WRITE_FUEL: (u64, u64) = (22, 22);
+/// UTF-8 payload（fuel-bulk-charge-b）の 3（文字列 literal の copy 2・request（内容 5 + path 10 byte）1）と、
+/// 版 5 の source の `ceil(bytes / 64)` 1 と AST node 5（文・call・`write_file`・引数 2。fuel-bulk-charge-c）。
+const STR_WRITE_FUEL: (u64, u64) = (28, 28);
 
 /// FWR-AT-03: 予算内の内容の書き込み結果と committed の `host_request_bytes` は、変更前の
 /// `Display` の描画と同じ。`Str` の第 2 引数の fuel も変わらない。tree-walk 版と VM 版で同じ。
@@ -471,11 +472,12 @@ fn fwr_at_04_audit_body_and_render_fuel_position() {
     let base_envelopes = run_audited(baseline, &base_dir.path, reveal_policy());
     let (before, after) = fuel_split_at_started(&envelopes);
     let (base_before, base_after) = fuel_split_at_started(&base_envelopes);
-    // host call より前の差は、引数のリテラルの expression の数の差（8 − 1、F-2c の §4.1）だけで、
+    // host call より前の差は、引数のリテラルの expression の数の差（8 − 1、F-2c の §4.1）と、同じ数の
+    // AST node の差（7、版 5 の fuel-bulk-charge-c。Link フェーズで払う。source は両方 1）だけで、
     // 描画の fuel を含まない。
     assert_eq!(
         before - base_before,
-        7,
+        14,
         "host call より前の消費が描画の fuel を含む"
     );
     assert_eq!(
