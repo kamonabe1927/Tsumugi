@@ -1802,9 +1802,11 @@ pub struct ExecutionRequest {
     cancellation: crate::budget::CancellationToken,
     /// host 供給の実行 ID（Phase 6 A-1、監査 envelope の `execution_id`、§7.1）。
     ///
-    /// 監査 sink を設定した engine で実行する場合に必須（`.with_execution_id(..)` で設定）。
-    /// engine は ambient random source へ触れないため、未設定で sink がある場合は script work
-    /// 前に fail-closed にする（§7.1 / §10.1）。sink 未設定なら無視する。
+    /// 公開の入口（[`Engine::run`] / [`Engine::run_audited`]）で実行する場合に必須
+    /// （`.with_execution_id(..)` で設定）。公開の build は sink を必須にし、公開の入口は常に監査付きなので
+    /// （audit-sink-required）、engine は ambient random source へ触れず、未設定なら script work 前に
+    /// fail-closed にする（`InternalFailure`、context は poison。§7.1 / §10.1）。監査を通さない CLI の
+    /// shim（`run_for_cli` / `run_for_repl`）では使わない。
     execution_id: Option<ExecutionId>,
 }
 
@@ -1883,8 +1885,9 @@ impl ExecutionRequest {
 
     /// host 供給の実行 ID を設定する（Phase 6 A-1、監査 envelope の `execution_id`、§7.1）。
     ///
-    /// 監査 sink を設定した engine で実行する場合に必須。engine は ambient random source へ
-    /// 触れないため、host が一意な ID を生成して渡す。sink 未設定の engine では無視される。
+    /// 公開の入口（[`Engine::run`] / [`Engine::run_audited`]）で実行する場合に必須（未設定なら
+    /// `InternalFailure`）。engine は ambient random source へ触れないため、host が一意な ID を生成して
+    /// 渡す。監査を通さない CLI の shim（`run_for_cli` / `run_for_repl`）では使わない。
     pub fn with_execution_id(mut self, id: ExecutionId) -> Self {
         self.execution_id = Some(id);
         self
@@ -4314,14 +4317,6 @@ mod tests {
             .build()
             .expect("audit_sink + audit_slice_fuel + VmExperimental は build できる");
         assert_eq!(engine.config().audit_slice_fuel, Some(10));
-        // sink の無い audit_slice_fuel + VmExperimental は通る。
-        Engine::builder()
-            .config(config)
-            .allow_experimental_backend(true)
-            .audit_slice_fuel(10)
-            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
-            .build()
-            .expect("sink の無い audit_slice_fuel + VmExperimental は build できる");
         // 監査 sink + audit_slice_fuel + TreeWalk は通る。
         Engine::builder()
             .audit_sink(sink as Arc<dyn crate::audit::AuditSink>)
@@ -11696,7 +11691,7 @@ let y = 2
 
             /// VSB2B-AT-03: 監査 sink・`audit_slice_fuel`・`VmExperimental` を同時に設定した公開の build が通り、
             /// `run_audited` がトップレベル・関数本体・callback・bulk builtin・上書きを含む source で、tree の同じ
-            /// 設定の engine と同じ列と `AuditedOutcome` を返す。sink の無い build は今までどおり通る。
+            /// 設定の engine と同じ列と `AuditedOutcome` を返す。
             #[test]
             fn vsb2b_at_03_public_build_accepts_slice_fuel_with_vm() {
                 const MIXED_SOURCES: &[&str] = &[
@@ -11708,19 +11703,6 @@ let y = 2
                 ];
                 assert_public_slice_parity("vsb2b-at-03", MIXED_SOURCES, 1804);
                 assert_public_slice_parity("vsb2b-at-03 override", OVERRIDE_SOURCES, 1805);
-                // sink の無い audit_slice_fuel + VmExperimental の build も通る（今までどおり）。
-                Engine::builder()
-                    .config(EngineConfig {
-                        backend: Backend::VmExperimental,
-                        language_revision: LanguageRevision::CURRENT,
-                        audit_sink: None,
-                        audit_slice_fuel: None,
-                    })
-                    .allow_experimental_backend(true)
-                    .audit_slice_fuel(1)
-                    .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
-                    .build()
-                    .expect("sink の無い build は通る");
             }
         }
     }
