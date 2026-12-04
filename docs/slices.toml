@@ -677,6 +677,7 @@ order      = 53
 sleep_round = 1
 woken_at   = "2026-12-04T03:30:43Z"
 issues     = [643, 645, 647]
+impl_pr    = 667
 
 # 見積もり: src/ 約 200〜350 行、触る仕組みは compile・link の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # compile・link の fuel の払い手（execution の台帳か LinkRequest の budget か）は、ready にする設計 PR で決める。
