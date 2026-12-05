@@ -330,6 +330,7 @@ impl Evaluator {
             );
             // Phase 6 R-1: dispatch_fs が返す canonical label（Deny は None）を triple へ渡す。
             let fs_label = dispatched_fs.label;
+            let fs_destination_label = dispatched_fs.destination_label;
             let fs_result = dispatched_fs.outcome;
             // Phase 6（§7.2/§8）: filesystem は唯一の tree host-call 境界なので、ここで
             // host-call lifecycle triple（HostCallStarted → CapabilityDecision →
@@ -347,6 +348,7 @@ impl Evaluator {
                     request_bytes_for_audit,
                     self.redaction_policy(),
                     fs_label.as_deref(),
+                    fs_destination_label.as_deref(),
                 );
                 self.push_host_call_events(triple);
             }
