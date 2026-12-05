@@ -2730,10 +2730,10 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **実装範囲に足すもの**:
     - 上の「triple を出さない場合」に、host-call 回数の課金（fix-context-host-call-charge が足す count。`print` は `charge_output`）で止まった呼び出しを足す。その呼び出しは `resolve_*` に届いておらず、triple を出さない。
     - PR #693 の差分（685d662）は、課金の位置が fix-context-host-call-charge の後の main の形になること以外はそのまま載せ直してよい。
-    - fuel-bulk-charge-b2 が先に main に入っていれば、`input` の triple の結果に b2 の結果の copy の fuel を含める（b2 の小節の判断 Q4 = A。`input` の byte の側の課金の次の課金で、どちらで尽きても outcome `HostError`、`error_code` は budget の kind）。b2 が後に入るなら、b2 の側の FBCb2-AT-04 で確かめる。
+    - fuel-bulk-charge-b2 は先に main に入った（done、PR #696）ので、`input` の triple の結果に b2 の結果の copy の fuel を含める（b2 の小節の判断 Q4 = A。`input` の byte の側の課金の次の課金で、どちらで尽きても outcome `HostError`、`error_code` は budget の kind）。
   - **受入基準に足すもの**（ID は変えない）:
     - AHB-AT-02 に読み足す: 監査付きの実行（`run_audited`）で、authority をどれも grant せず、関数本体の中で `try` / `catch` で囲んだ `now()` を `max_host_calls`（テストでは小さくしてよい）を超えてまわす script と、Clock を grant して関数本体の中で `now()` をまわす script が、tree と VM とも `BudgetExceeded(HostCalls)` で止まり、配送された envelope の `HostCallStarted` の件数が `max_host_calls` 以下である。host-call 回数の課金で止まった最後の呼び出しは triple を出さない。確かめ方: `tests/audit_hostcall.rs` に足すテスト（tree と VM の両方）。
-    - AHB-AT-03 に読み足す（fuel-bulk-charge-b2 が先に main に入っているときだけ）: `input` の結果の copy の fuel で尽きた呼び出しが Allow / `HostError` / `error_code` が fuel の kind の文字列になる。
+    - AHB-AT-03 に読み足す（fuel-bulk-charge-b2 は PR #696 で先に main に入った）: `input` の結果の copy の fuel で尽きた呼び出しが Allow / `HostError` / `error_code` が fuel の kind の文字列になる。
     - 計測（受入基準ではなく PR 本文に書くもの）: 審査の script（`fn work()` の中で未 grant の `try now() catch` を 30 万回）の最大 RSS を、base と HEAD で tree・VM とも測る（release build、`run_audited`、`BudgetConfig::standard`）。
   - **done PR で行う逸脱一覧の更新に足すもの**: B-2 の行の不変条件の文（この設計 PR で足した）は、5 つの triple が入った後も成り立つので残す。
   - **範囲外に足すもの**:
