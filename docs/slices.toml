@@ -1029,14 +1029,38 @@ spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
 order      = 84
 
+# 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
+# main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
+# 3 つの事由は handle の経路だけで生じ、その経路は Started・Terminal を含め監査の event を 1 つも出さない。facade には admission・run-turn・pause が無い。
+# ready にせず、前提のスライス audit-handle-path-sink を depends_on に足した（設計 PR #688 の判断の候補 Q1）。B-1 だけでは
+# 次の設計の回もこのスライスが選ばれて同じ結論になるため。
+# 見積もり（前提の後）: src/ 約 80〜200 行（src/engine.rs の poll の step 3・5 と pause・resume）、触る仕組みは yield の emission 1 つ、受入基準 5 以内。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
-depends_on = ["B-1"]
+depends_on = ["B-1", "audit-handle-path-sink"]
 order      = 67
+
+# audit-yield-emission-engine-poll の前提（同スライスの設計の回、2026-12-05。spec「audit-yield-emission-engine-poll の設計」小節）。未設計。
+# scheduler の handle の経路（src/engine.rs の Engine・ExecutionHandle）に audit sink を配線し、ExecutionStarted・Terminal と既存の event
+# （host-call triple・BudgetCharged・slice fuel と host call の pending の Yielded/Resumed）を出す（§1.1・§8・§10。E10 統合の監査の部分）。
+# sink の置き場所（公開 API。2 つの Engine の統合か、scheduler の Engine に sink を持たせるか）・drop と cancel の監査（D-113 の行、
+# execution-control §9.1 の orphan-audit queue）・VM の扱いは設計で決める（判断の候補になりうる）。
+# lineage は付けない（設計の判断から生まれたスライスで、前提の見直し・審査の引き継ぎのどちらでもない。先例 compile-parse-budget）。
+# order は今の todo どうしの相対順を変えずに済む空きの 85（付け直しをしない。先例 audit-host-function-scope の 83）。
+# 見積もり: src/ 約 400〜900 行（src/engine.rs の poll・drop と src/embedding.rs の AuditDelivery の共有）、触る仕組みは handle の経路の
+# 監査の駆動 1 つ、受入基準は設計で決める（5 以内）。§14.1 に収まらなければ設計で分ける。
+[[slice]]
+id         = "audit-handle-path-sink"
+title      = "scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す（determinism-and-audit §1.1・§8・§10。E10 統合の監査の部分）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["B-1"]
+order      = 85
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
