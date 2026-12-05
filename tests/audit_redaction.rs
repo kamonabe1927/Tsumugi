@@ -1178,3 +1178,364 @@ fn afs_at_04_list_dir_and_is_file_response_body_follow_allow_list() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// -----------------------------------------------------------------------------
+// audit-host-boundary-scope（AHB-AT-04）: print / input / env / now / exit の payload の形と secret の非露出
+// （spec の確かめ方どおり本ファイルに置く。AHB-AT-01..03 は tests/audit_hostcall.rs、AHB-AT-05 は tests/vm_parity.rs）。
+// -----------------------------------------------------------------------------
+
+mod ahb_at_04 {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+    use tsumugi::capability::{FixedClock, InputLine};
+    use tsumugi::{
+        AdapterError, AuditEnvelope, AuditPayload, Backend, DataClassification, EngineConfig,
+        EnvironmentSnapshot, EnvironmentValue, Input, LanguageRevision, Output, ProcessExit,
+    };
+
+    const NOW_SECS: u64 = 1_700_000_000;
+    const BACKENDS: [Backend; 2] = [Backend::TreeWalk, Backend::VmExperimental];
+
+    fn pid() -> NonZeroU128 {
+        NonZeroU128::new(5).expect("non-zero")
+    }
+
+    struct Capture(Mutex<Vec<u8>>);
+    impl Output for Capture {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    /// 決まった行を返し、尽きたら EOF を返す。
+    struct Lines(Mutex<Vec<String>>);
+    impl Input for Lines {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn read_line(&self) -> Result<InputLine, AdapterError> {
+            let mut lines = self.0.lock().expect("lock");
+            if lines.is_empty() {
+                Ok(InputLine::Eof)
+            } else {
+                Ok(InputLine::Line(lines.remove(0)))
+            }
+        }
+    }
+
+    /// stdout・stdin・env（PUB は Public、SEC は Secret）・clock・exit の 5 つをすべて grant する。
+    fn caps() -> CapabilitySet {
+        let snapshot = EnvironmentSnapshot::from_entries([
+            (
+                "PUB".to_string(),
+                EnvironmentValue::new("pub-value", DataClassification::Public).expect("v"),
+            ),
+            (
+                "SEC".to_string(),
+                EnvironmentValue::new("s3cr3t-token", DataClassification::Secret).expect("v"),
+            ),
+        ])
+        .expect("snapshot");
+        let clock = FixedClock::new(
+            pid(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(NOW_SECS),
+        );
+        CapabilitySet::builder()
+            .stdout(Arc::new(Capture(Mutex::new(Vec::new()))) as Arc<dyn Output>)
+            .expect("stdout")
+            .stdin(Arc::new(Lines(Mutex::new(vec!["abcdef".to_string()]))) as Arc<dyn Input>)
+            .expect("stdin")
+            .environment(snapshot)
+            .expect("env")
+            .clock(Arc::new(clock))
+            .expect("clock")
+            .process_exit(ProcessExit::new(pid()))
+            .expect("exit")
+            .build()
+    }
+
+    struct Run {
+        envelopes: Vec<AuditEnvelope>,
+    }
+
+    fn run(backend: Backend, text: &'static str, policy: Option<RedactionPolicy>) -> Run {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let mut builder = EmbeddingEngine::builder()
+            .config(EngineConfig {
+                backend,
+                language_revision: LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>);
+        if let Some(policy) = policy {
+            builder = builder.audit_redaction_policy_for_test(policy);
+        }
+        let engine = builder.build().expect("build");
+        let script = link_source(&engine, "m", text);
+        let linked = engine.link(&script, link_request()).expect("link");
+        let mut ctx = EmbeddingContext::new(&engine);
+        let _ = engine.run_audited(&linked, &mut ctx, run_request(9, caps()));
+        Run {
+            envelopes: sink.snapshot(),
+        }
+    }
+
+    fn id(backend: Backend, text: &'static str) -> Run {
+        run(backend, text, None)
+    }
+
+    /// host-call triple（3 event ずつ）の列。
+    fn triples(envelopes: &[AuditEnvelope]) -> Vec<[&AuditEvent; 3]> {
+        let events = host_call_events(envelopes);
+        assert_eq!(events.len() % 3, 0, "triple は 3 event ずつ");
+        events.chunks(3).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    fn started<'a>(t: &[&'a AuditEvent; 3]) -> (&'static str, &'a AuditPayload, u64) {
+        match t[0] {
+            AuditEvent::HostCallStarted {
+                function,
+                request,
+                request_bytes,
+                ..
+            } => (
+                Box::leak(function.clone().into_boxed_str()),
+                request,
+                *request_bytes,
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn field<'a>(payload: &'a AuditPayload, name: &str) -> &'a AuditField {
+        payload.fields.get(name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    fn arguments(request: &AuditPayload) -> (&Vec<AuditField>, u64) {
+        match field(request, "arguments") {
+            AuditField::Revealed {
+                class,
+                value: AuditValue::Sequence(items),
+                original_bytes,
+            } => {
+                assert_eq!(*class, AuditFieldClass::Public);
+                (items, *original_bytes)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn body_class(f: &AuditField) -> AuditFieldClass {
+        match f {
+            AuditField::Revealed { class, .. } | AuditField::Omitted { class, .. } => *class,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn reveal_policy(keys: &[(&str, AuditDirection, &str)], max: u64) -> RedactionPolicy {
+        RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: keys
+                .iter()
+                .map(|(op, direction, f)| AuditFieldKey {
+                    operation: op.to_string(),
+                    direction: *direction,
+                    field: f.to_string(),
+                })
+                .collect(),
+            max_revealed_body_bytes: max,
+            ..RedactionPolicy::default()
+        }
+    }
+
+    fn body(payload: &AuditPayload) -> &AuditField {
+        field(payload, "body")
+    }
+
+    fn response_of<'a>(t: &[&'a AuditEvent; 3]) -> &'a AuditPayload {
+        match t[2] {
+            AuditEvent::HostCallFinished { response, .. } => response,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn field_bytes(f: &AuditField) -> u64 {
+        match f {
+            AuditField::Revealed { original_bytes, .. }
+            | AuditField::HmacSha256 { original_bytes, .. }
+            | AuditField::Omitted { original_bytes, .. } => *original_bytes,
+        }
+    }
+
+    /// CBOR の非負整数 `n` の byte 長（最短幅）。
+    fn uint_len(n: u64) -> u64 {
+        match n {
+            0..=23 => 1,
+            24..=0xff => 2,
+            0x100..=0xffff => 3,
+            _ => 5,
+        }
+    }
+
+    /// 子をすべて Revealed とした arguments の Sequence の encode 長。
+    /// 値 `[0|1, ...]` の header 2 + 要素数の array header + 各要素
+    /// （`[0, [class], value, original_bytes]` = array 1 + tag 1 + class 2 + value + uint）。
+    fn seq_len(values: &[u64]) -> u64 {
+        2 + uint_len(values.len() as u64)
+            + values
+                .iter()
+                .map(|v| 1 + 1 + 2 + v + uint_len(*v))
+                .sum::<u64>()
+    }
+
+    /// AHB-AT-04: payload の形と secret の非露出。
+    #[test]
+    fn ahb_at_04_payload_shape_and_secret() {
+        let text = "print(\"hi\")\nlet l = input()\nlet n = now()\nlet k = env(\"PUB\")\n";
+        for backend in BACKENDS {
+            // 既定 policy: 4 つの body はすべて Omitted { class: Body }。original_bytes は値の encoding の長さ。
+            let r = id(backend, text);
+            let ts = triples(&r.envelopes);
+            assert_eq!(ts.len(), 4);
+            let (_, print_request, _) = started(&ts[0]);
+            assert_eq!(
+                body(print_request),
+                &AuditField::Omitted {
+                    class: AuditFieldClass::Body,
+                    // Scalar(Utf8) の encoding: tag 4 byte + text header 1 byte + 本文（audit-strict-cbor-c3）。
+                    original_bytes: 4 + 1 + 2
+                }
+            );
+            // arguments: 外側 Sequence と要素の original_bytes を期待値で照合する。
+            let (items, seq_bytes) = arguments(print_request);
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                (body_class(&items[0]), field_bytes(&items[0])),
+                (AuditFieldClass::Body, 7)
+            );
+            assert_eq!(seq_bytes, seq_len(&[7]), "{backend:?}");
+            let (_, env_request, _) = started(&ts[3]);
+            let (items, seq_bytes) = arguments(env_request);
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                (body_class(&items[0]), field_bytes(&items[0])),
+                (AuditFieldClass::Identifier, 4 + 1 + 3)
+            );
+            assert_eq!(seq_bytes, seq_len(&[4 + 1 + 3]), "{backend:?}");
+            // exit(3): Body 1 要素（Int 3 = 4 + 1 byte）。引数なしは 0 要素。
+            for (src, elements) in [("exit(3)\n", vec![5u64]), ("exit()\n", vec![])] {
+                let r = id(backend, src);
+                let ts = triples(&r.envelopes);
+                assert_eq!(ts.len(), 1, "{src}");
+                let (_, exit_request, _) = started(&ts[0]);
+                let (items, seq_bytes) = arguments(exit_request);
+                assert_eq!(items.len(), elements.len(), "{src}");
+                for (item, n) in items.iter().zip(&elements) {
+                    assert_eq!(
+                        (body_class(item), field_bytes(item)),
+                        (AuditFieldClass::Body, *n),
+                        "{src}"
+                    );
+                }
+                assert_eq!(seq_bytes, seq_len(&elements), "{src} {backend:?}");
+            }
+            for (t, expected) in [
+                (&ts[1], 4 + 1 + 6),
+                // now の response は Int(NOW_SECS)（1_700_000_000 は CBOR で 5 byte）= 4 + 5。
+                (&ts[2], 4 + 5),
+                (&ts[3], 4 + 1 + 9),
+            ] {
+                match body(response_of(t)) {
+                    AuditField::Omitted {
+                        class,
+                        original_bytes,
+                    } => {
+                        assert_eq!(*class, AuditFieldClass::Body);
+                        assert_eq!(*original_bytes, expected, "{backend:?}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            // 許可した policy: now の response と print の request が Revealed。
+            let keys = [
+                ("now", AuditDirection::Response, "body"),
+                ("print", AuditDirection::Request, "body"),
+                ("env", AuditDirection::Response, "body"),
+            ];
+            let r = run(backend, text, Some(reveal_policy(&keys, 256)));
+            let ts = triples(&r.envelopes);
+            let (_, print_request, _) = started(&ts[0]);
+            let AuditField::Revealed {
+                value,
+                original_bytes: print_bytes,
+                ..
+            } = body(print_request)
+            else {
+                panic!("print の request body は Revealed のはず");
+            };
+            assert_eq!(
+                value,
+                &AuditValue::Scalar(AuditScalar::Utf8("hi".to_string()))
+            );
+            let AuditField::Revealed {
+                value,
+                original_bytes: now_bytes,
+                ..
+            } = body(response_of(&ts[2]))
+            else {
+                panic!("now の response body は Revealed のはず");
+            };
+            assert_eq!(
+                value,
+                &AuditValue::Scalar(AuditScalar::Int(NOW_SECS as i64))
+            );
+            let AuditField::Revealed { value, .. } = body(response_of(&ts[3])) else {
+                panic!("Public の env の値は Body の規則で Revealed のはず");
+            };
+            assert_eq!(
+                value,
+                &AuditValue::Scalar(AuditScalar::Utf8("pub-value".to_string()))
+            );
+            assert_eq!((*print_bytes, *now_bytes), (7, 9), "{backend:?}");
+            // 上限を original_bytes より 1 小さくすると Omitted。print と now をそれぞれ境界で回す。
+            let r = run(backend, text, Some(reveal_policy(&keys, *print_bytes - 1)));
+            let ts = triples(&r.envelopes);
+            let (_, print_request, _) = started(&ts[0]);
+            assert!(matches!(body(print_request), AuditField::Omitted { .. }));
+            let r = run(backend, text, Some(reveal_policy(&keys, *now_bytes - 1)));
+            let ts = triples(&r.envelopes);
+            assert!(matches!(
+                body(response_of(&ts[2])),
+                AuditField::Omitted { .. }
+            ));
+            // Secret の env の値は allow-list に入れても Omitted { class: Secret }、byte 列に現れない。
+            let r = run(
+                backend,
+                "let k = env(\"SEC\")\n",
+                Some(reveal_policy(&keys, 256)),
+            );
+            let ts = triples(&r.envelopes);
+            match body(response_of(&ts[0])) {
+                AuditField::Omitted {
+                    class,
+                    original_bytes,
+                } => {
+                    assert_eq!(*class, AuditFieldClass::Secret);
+                    assert!(*original_bytes > 0);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(!format!("{:?}", r.envelopes).contains("s3cr3t-token"));
+        }
+    }
+}

@@ -7054,8 +7054,13 @@ mod tests {
         fn exceeded_requires_progress_in_slice() {
             // 前進保証: 上限 0 でも、この slice で 1 文も進めていなければ yield しない。
             let mut eval = Evaluator::new();
+            eval.enable_audit_emission();
             eval.set_audit_queue(0, queue_envelope_overhead_bytes("0.21"));
             eval.push_host_call_events([started(0)]);
+            assert!(
+                eval.audit_queue_bytes().expect("queue 有効") > 0,
+                "event が実際に積まれている"
+            );
             assert!(!eval.audit_queue_exceeded(), "進捗なしでは判定しない");
             eval.audit_queue_progress = true;
             assert!(eval.audit_queue_exceeded(), "進捗ありで上限以上なら yield");
