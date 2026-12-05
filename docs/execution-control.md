@@ -4419,7 +4419,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     stdout・stderr・exit code が `charge_input` で尽きる上限（payload の byte 長の課金が最後になる上限）と同じ形になる。
     audit-host-boundary-scope の triple が main に入っていれば、copy の fuel で尽きるケースと `charge_input` で尽きるケースの
     `HostCallFinished` が両 engine とも同じ形（outcome `HostError`、`error_code` は budget の kind）で、terminal も同じになることを
-    監査の event 列で確かめる（判断 Q4 = A。入っていなければ、この確かめは triple が入る側の受入基準に当たる）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
+    監査の event 列で確かめる（判断 Q4 = A）。triple が main に入っていなければ（audit-host-boundary-scope は issue #694 で設計し直しを待つ）、この確かめは audit-host-boundary-scope の側へ送る: 設計し直すときに、`input` の triple の結果に copy の fuel を含め、AHB 側の受入基準で copy の fuel で尽きた `input` の `HostError`（`error_code` は budget の kind）を確かめる。送り先は `docs/slices.toml` の audit-host-boundary-scope のエントリ直前のコメントに書いた（そのスライスの設計し直しで読まれる場所。`docs/determinism-and-audit.md` の小節はこの PR では変えない）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
     copy・検索、`env`・`input`・`args()`・Str の index の結果のケースを足し、`KNOWN_DIFFS` は 0 件のままである。
   - **FBCb2-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `6` で、`5` は execution 作成前に
     `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
