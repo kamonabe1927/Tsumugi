@@ -892,6 +892,7 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-fs-builtin-scope 実装スライス（filesystem builtin の 14 個すべてで host-call triple を出す）" }
 acceptance = ["AFS-AT-01..05"]
 depends_on = ["R-1a"]
+design_pr  = 684
 order      = 60
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
