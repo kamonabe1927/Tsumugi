@@ -2172,6 +2172,60 @@ c1 は byte 計測にも redaction にも配線しないため、c1 だけでは
   C（差分テストを足さない。縮退の呼び出し点は tree と VM に 1 つずつあり、差が出ても検査にかからない。マニフェストに反しうる（原則 5））。
 - 規模: Q11 = A なので切り詰めの行は増えず、`src/` は上の見積もり（約 100〜180 行）のまま。差分テストは `tests/vm_parity.rs` に足し、`src/` の行数に数えない。
 
+**審査の疑いによる設計し直し（issue #682、判断 Q1=A）**（2026-12-05、main 161a5fd。上の実装範囲・範囲外・受入基準の ID は変えず、
+Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗した場合の扱いをここで決める。上の記述と決定記録は書き換えない）:
+
+- 経緯: 実装 PR #681 の審査が原則 7・6 で疑いとした（https://github.com/kamonabe1927/Tsumugi/pull/681#issuecomment-7427657806 ）。
+  #681 の `fit_terminal_envelope`（`src/audit.rs`）は、`AuditError` の write pass（`cbor::encode_to_vec`）が失敗したとき
+  `full_error_bytes = u64::MAX`・`full_error_sha256` が全 0 の `Emergency` を作って Terminal として append し、配送が通れば監査成立として outcome を返していた。
+  §11 は「write passの長さが一致しなければinternal audit failureとする」と定めており、この扱いはこの小節にも逸脱一覧にも無く、test も無かった。
+  loop-guard §4.3 により #681 は閉じ、判断の候補を issue #682 に出した。
+- **Q1（超える Terminal を `Emergency` に置き換えるとき、`AuditError` の encoding（write pass）が失敗した場合の扱い）= A**: 判断役が選択（issue #682、Q1=A）。
+  決定 https://github.com/kamonabe1927/Tsumugi/issues/682#issuecomment-7427692330 。§11 のとおり internal audit failure にし、実体の無い長さ・SHA-256 を持つ
+  `Emergency` は作らない。理由: §11 の字義どおりで、c2 の journal の扱い（不一致は `AuditFailure::InvariantViolation`、fail-closed）と同じ形になる。
+  監査記録に実際の encoding に対応しない値を載せず（[マニフェスト](manifesto.md) 原則 7）、不変条件の破れを既存の `AuditFailed` の outcome として表に出す
+  （原則 6、優先順位の表「構造化された停止・失敗 ＞ best-effort での実行継続」、§10.1 の fail-closed）。上の「`full_error_sha256` はその write pass の byte 列の SHA-256」
+  という決定を変えず、足すのは失敗の伝え方と test の差し込み口・受入の確かめだけで変更が最も小さい（原則 8）。この経路の test が無い点も差し込み口での確かめで消える（原則 9）。
+  採らなかったもの: B（`full_error_bytes` と SHA-256 を write pass でなく size pass の長さと hasher への streaming で求め、長さが一致しなければ A と同じく internal
+  audit failure にする。マニフェストには反せず失敗の扱いは A と同じだが、疑いを消すのに要らない変更（encoder の書き込み先の追加）を足し、上の
+  「write pass の byte 列の SHA-256」の決定も変える。一時 buffer は審査が原則 3 で適合とした範囲（保持済みの `AuditError` と同じ大きさ、入力は budget で有界）で利得が小さい）、
+  C（今の形の番兵の `Emergency` を決定として書き、逸脱一覧に §11 との差を足す。審査が悪化とした形のままで疑いが消えず（loop-guard §4.3）、監査記録に実体の無い値を載せ
+  §11 の internal audit failure を表に出さないので、マニフェストに反しうる（原則 7・6））。
+- **実装範囲への具体化**（上の実装範囲の Terminal の項と §10.1・§8 から従うもので、新しい判断ではない）:
+  - `Emergency` への置き換えの関数（#681 の `fit_terminal_envelope` に当たるもの。名前は問わない）は、`AuditError` の §9.2 encoding の size pass か write pass が
+    失敗したら（`CborError::LengthOverflow`・`CborError::LengthMismatch`）、置き換えた envelope でなく失敗を返す。`full_error_bytes`・`full_error_sha256` に
+    番兵の値（`u64::MAX`・全 0 の hash など）を入れた `Emergency` は、どの経路でも作らない。
+  - 呼び出し側（`src/embedding.rs` の監査付き driver で、Terminal の組み立てと `journal.append_terminal` の間。tree・VM の共通の 1 か所）は、その失敗を受けたら、
+    §10.1（「emergency slotへ`Terminal(AuditFailure)`をappend」「callerにはTerminalがjournalへappendされた後でのみ`AuditFailed`を返す」）と
+    §8 規則 10（Started のある execution には journal 上の Terminal が必ず 1 件ある）のとおり、元の Terminal の代わりに
+    `Terminal { outcome: TerminalOutcome::AuditFailure, error: None, .. }` を予約 slot へ append して配送し、
+    `AuditedOutcome::AuditFailed { withheld: <元の Terminal の outcome>, failure: AuditFailure::InvariantViolation }` を返す。
+    Started の ack 失敗の経路（`Terminal(AuditFailure)` を emergency slot へ append して `AuditFailed` を返す）と同じ形である。
+    `error` を `None` にするのは、`Full` は 60 KiB を超え、`Emergency` は求められない値を要するためで、この Terminal は 4 KiB 以下になり §11 の reserve に収まる。
+    `usage`・`import_graph_hash`・`context_committed`・`host_effects_may_remain` は、元の Terminal のために求めた値をそのまま使う（どう終わったかの事実で、
+    encode の失敗で変わらない。§7.2）。`withheld` は既存の `append_terminal` の失敗の分岐と同じく元の Terminal の outcome にする。
+    この Terminal の配送が失敗しても `failure` は原因の `InvariantViolation` のままにする（Started の ack 失敗の経路が原因の `Sink` を返すのと同じ）。
+    `append_terminal` 自身が失敗したらその失敗を返す（既存の分岐のまま）。
+  - この経路に入るのは `RuntimeError`・`BudgetExceeded` の Terminal だけである（`Full(AuditError)` を持つのはこの 2 つだけで、`audit_error_payload_from` は
+    Completed・Exited などには `None` を返す）。この 2 つの language-state は Terminal の組み立ての前に rollback 済み（`context_committed = false`。tree の
+    `terminal_from_run_error`・VM の commit の分岐）なので、この `AuditFailed` で language-state について新しく扱うことは無い。冒頭の逸脱一覧の
+    「Terminal 配送失敗後に完了済み script の language-state を rollback しない」行は Completed・Exited の配送失敗の行で、この経路は当たらないため、c4 の done PR は
+    その行を変えず、新しい逸脱の行も足さない。host は `AuditFailed` を受けた context を再利用してはならない（既存の制約のまま）。
+  - **test の差し込み口**: encode の失敗は通常の入力からは起きない（size pass の `u64` 超えは入力が budget で有界なので起きず、write pass の長さの不一致は encoder の
+    不変条件の破れ）。そこで `#[cfg(test)]` の差し込み口（既存の `ExecutionContext` の `panic_in_run_for_test` と同じ形の test 専用の flag など）で、
+    `Emergency` への置き換えの中の `AuditError` の encode を `CborError::LengthMismatch` にできるようにする。差し込み口は crate の外（`tests/` と公開 API）から見えず、
+    公開 API・言語の挙動は変えない。
+- **SC-AT-18 の読み足し**（受入基準の ID は増やさない。手順書 §14.1 の 5 項目以内、判断 Q1=A の指示で Q12=A と同じ形）: SC-AT-18 は「Terminal の `Full` が 60 KiB を超える場合に
+  `Emergency` になり、`full_error_bytes`・`full_error_sha256` が `AuditError` の encoding と一致し、Terminal 全体が 4 KiB 以下になる。**加えて、crate 内の `#[cfg(test)]` の
+  test で、上の差し込み口で `AuditError` の write pass を失敗させ、`Full` が 60 KiB を超える実行（長い関数名の 32 frame の trace）を tree と VM の監査付き経路で流すと、
+  `Emergency` は作られず、sink が受け取る最後の envelope が `Terminal { outcome: AuditFailure, error: None, .. }`（journal 上の唯一の Terminal、4 KiB 以下）で、
+  `run_audited` は `AuditFailed { withheld: <元の outcome>, failure: InvariantViolation }` を返す。置き換えの関数の unit test で、encode の失敗が失敗として返り
+  `Emergency` を作らないことも確かめる**」と読む。差し込み口を使わない実行では SC-AT-18 の本体（値が encoding と一致する `Emergency`）のとおりである。
+- **触る trust boundary と脅威**（上の項に加える）: B5。TM-011: encode の失敗でも Terminal を捨てず `Terminal(AuditFailure)` で §8 規則 10 を保ち、失敗を `AuditFailed` で表に出す。
+  TM-010: 足す Terminal は `error: None` で、新しく値を出さない。TM-017: 置き換えと失敗の分岐は tree・VM の共通の 1 か所で、SC-AT-18 の読み足しを両方の backend で確かめる。
+- **想定の変更規模**: 上の見積もり（約 100〜180 行）に、失敗を返す形と呼び出し側の `Terminal(AuditFailure)` の分岐で約 15〜30 行、差し込み口（`#[cfg(test)]`、数えない）を足し、
+  `src/` は約 115〜210 行とする。触る仕組みは縮退 1 つ（tree と VM に同じ変更）、受入基準は 5 項目のまま。
+
 #### fix-audit-sink-reentrancy-guard 実装スライス（sink callback 中の同じ Engine への再入検出）
 
 > 状態: **未実装**（設計のみ）。loop:drift #263 D-9（issue #263 の Q2=A、返信なしのため推奨案で確定）で足した `fix` スライス。§10 の「sink callback中に同じEngineの…を呼んではならない。thread-local reentrancy guardで検出し`AuditSinkError::Reentrant`にする」と §15.3 の「sink callbackのEngine再入を拒否し、deadlockしない」を満たす。この設計 PR（#281）の判断待ち 2 つ、PR #281 の Q1（再入した呼び出しへ何を返すか・どの入口を対象にするか）と PR #281 の Q2（入れ子の callback で再入の印をどの実行に付けるか。レビュー指摘 2）は、返信なしのため推奨案で確定した（[開発ループ手順書](loop-runbook.md) §7.5）: Q1=A・Q2=A。以下の実装範囲と受入基準はこの選択で書いており、選んだ内容は下の「本文への反映」のとおり目標の章へ書いた。
