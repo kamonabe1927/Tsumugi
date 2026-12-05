@@ -983,9 +983,9 @@ order      = 64
 # （spec「audit-host-boundary-scope のスライス分割」小節に理由。判断の候補 Q1）、この id は print / input / env / now / exit の 5 つに狭めて ready にした。
 # 登録 host function は audit-host-function-scope、import resolver は audit-import-resolver-scope（どちらも todo）。
 # 対象の 5 つは resolve_print / resolve_input / resolve_env / resolve_now / resolve_exit の呼び出し元を src/ で grep して数えた（tree と VM の各 5 箇所）。
-# audit-fs-builtin-scope（ready、実装中）とは src/builtin_core.rs の fs の triple の関数を共有せず別の組み立て関数にするので depends_on には入れない。
+# audit-fs-builtin-scope（done、PR #687）とは src/builtin_core.rs の fs の triple の関数を共有せず別の組み立て関数にするので depends_on には入れない。
 # 同じファイルと tests/audit_hostcall.rs・tests/vm_parity.rs を触るが、loop:impl は同時に 1 本（loop-runbook §4）で order もこちらが後なので、
-# 実装は audit-fs-builtin-scope のマージ後の main で始まる。判断の候補 Q2〜Q5 は設計 PR に書いた。
+# 実装は audit-fs-builtin-scope のマージ（PR #687）後の main で始まる。判断の候補 Q2〜Q5 は設計 PR に書いた。
 # 見積もり: src/ 約 250〜450 行（src/builtin_core.rs の共有の組み立て関数と、src/builtin.rs・src/vm.rs の各 5 箇所）、
 # 触る仕組みは fs 以外の context builtin の host-call triple の組み立て 1 つ（tree と VM が同じ共有関数を通る）、受入基準 5。
 [[slice]]
