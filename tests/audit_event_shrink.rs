@@ -264,22 +264,17 @@ fn sc_at_19_small_terminal_stays_full() {
 fn sc_at_20_shrink_is_deterministic_over_100_runs() {
     let base = temp_dir("at20");
     std::fs::write(base.join("big.txt"), "a".repeat(70 * KIB)).expect("write");
+    // SC-AT-20: envelope 列全体で比べる。ExecutionStarted は FakeClock の
+    // clock_id が run ごとに動くので除く（R1b-AT-07 と同じ扱い）。
     let semantic = |envelopes: &[AuditEnvelope]| -> Vec<(u64, String)> {
         envelopes
             .iter()
-            .filter(|e| {
-                matches!(
-                    e.event,
-                    AuditEvent::HostCallStarted { .. }
-                        | AuditEvent::CapabilityDecision { .. }
-                        | AuditEvent::HostCallFinished { .. }
-                )
-            })
+            .filter(|e| !matches!(e.event, AuditEvent::ExecutionStarted { .. }))
             .map(|e| (e.sequence, format!("{:?}", e.event)))
             .collect()
     };
     let first = semantic(&run(READ_SOURCE, Some(reveal_policy(1 << 20)), &base, 21));
-    assert!(!first.is_empty());
+    assert!(first.iter().any(|(_, e)| e.starts_with("HostCallFinished")));
     for _ in 0..100 {
         let again = semantic(&run(READ_SOURCE, Some(reveal_policy(1 << 20)), &base, 21));
         assert_eq!(first, again);
