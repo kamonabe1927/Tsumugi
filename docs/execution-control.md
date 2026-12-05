@@ -4345,7 +4345,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   `StringAllocations`・`StringBytes` と heap は変えない）**: 実際に起きる copy が fuel-bulk-charge-b の規則（body ごとに `ceil`、scan と
   copy は別）のまま fuel に現れ（原則 3）、`input` は `read_file` の 2k（#667-Q1 = A）と同じ増分になり、両 engine が同じ
   `FuelSchedule::utf8_payload` の値を払う（原則 5）。観測値の変更は fuel だけで、触る仕組みは 1 つのまま（原則 8）。heap に数えられて
-  いない読みは、実装 PR で確かめて逸脱一覧に行を足すと範囲外に書いてあり、記録として残る（原則 9）。採らなかった案: B（heap と
+  いない読みは、実装 PR で確かめて逸脱一覧に行を足すと範囲外に書いてあり、記録として残る（原則 9）。設計 PR #692 の審査で引き継ぎになり、逸脱一覧に行を足し、後続の fix-str-result-heap-track（`todo`）を足した。採らなかった案: B（heap と
   counter も同時に数える）は、heap の追跡の穴も同時にふさがる利点はあるが、§5 の heap accounting という別の仕組みと
   `StringAllocations`・`StringBytes`・`peak_heap_bytes` の観測値を同じスライスで変え、§14.1 を超える。#667-Q1 が B を退けた理由（小節に
   無い観測値の変更、箇所の追加で課金点を広げる形）と同じ広がりになる（原則 8・9）。マニフェストに反するとは見ていない。C（払わない）は、
