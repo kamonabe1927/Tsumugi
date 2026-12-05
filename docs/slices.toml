@@ -1049,6 +1049,7 @@ order      = 67
 # （host-call triple・BudgetCharged・slice fuel と host call の pending の Yielded/Resumed）を出す（§1.1・§8・§10。E10 統合の監査の部分）。
 # sink の置き場所（公開 API。2 つの Engine の統合か、scheduler の Engine に sink を持たせるか）・drop と cancel の監査（D-113 の行、
 # execution-control §9.1 の orphan-audit queue）・VM の扱いは設計で決める（判断の候補になりうる）。
+# lineage は付けない（設計の判断から生まれたスライスで、前提の見直し・審査の引き継ぎのどちらでもない。先例 compile-parse-budget）。
 # order は今の todo どうしの相対順を変えずに済む空きの 85（付け直しをしない。先例 audit-host-function-scope の 83）。
 # 見積もり: src/ 約 400〜900 行（src/engine.rs の poll・drop と src/embedding.rs の AuditDelivery の共有）、触る仕組みは handle の経路の
 # 監査の駆動 1 つ、受入基準は設計で決める（5 以内）。§14.1 に収まらなければ設計で分ける。
