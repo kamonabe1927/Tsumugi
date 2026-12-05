@@ -2647,7 +2647,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 | スライス | 範囲 | 依存 | 状態 |
 |---|---|---|---|
-| audit-host-boundary-scope | `print` / `input` / `env` / `now` / `exit` の 5 つで host-call triple を出す（tree と VM）。id は元のまま、範囲をこの 5 つに狭める | R-1a | ready（下の小節） |
+| audit-host-boundary-scope | `print` / `input` / `env` / `now` / `exit` の 5 つで host-call triple を出す（tree と VM）。id は元のまま、範囲をこの 5 つに狭める | R-1a、fix-context-host-call-charge | todo（下の小節） |
 | audit-host-function-scope | 登録 host function（同期と cooperative）の呼び出しで host-call triple を出す。host function の redaction metadata（[脅威モデル](threat-model.md) TM-AT-10 の metadata 部分の `Omit` / `TypeOnly` / `LengthOnly`）と §9.1 の Body の畳み方の対応、cooperative の `HostCallPending` と triple の順序を決める。VM は host function を build で拒否するので tree だけ（VM が host function を持つスライスで VM に広げる）。前提（needs-design issue #694 の判断 Q3=A で追記）: triple を出す前に `max_host_calls` に数えること（[実行予算・協調実行仕様](execution-control.md) §6.1）。登録 host function は今 `HostCalls` を数えず（その逸脱一覧の行、解消先 fix-host-function-call-charge）、数えずに triple を足すと #694 と同じ疑いになる。今の `order` では fix-host-function-call-charge が後にあるので、設計でどちらを先に入れるかを決める | audit-host-boundary-scope | todo |
 | audit-import-resolver-scope | import resolver の呼び出し（module ごと）で host-call triple を出す。link が execution の外にあるので、resolver の event をどの execution の journal に置くか（link を監査付きの execution の中へ移すか、link の結果に event を持たせて Started の後に出すか、など）を設計で決める | audit-host-boundary-scope | todo |
 
