@@ -311,7 +311,7 @@ impl SliceFuelMeter {
 pub struct FuelSchedule;
 
 impl FuelSchedule {
-    /// 種別 `kind` の課金値（版 `5`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
+    /// 種別 `kind` の課金値（版 `6`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
     /// byte 長からの課金値は [`Self::utf8_payload`] で取る。
     pub const fn cost(kind: ChargeKind) -> u64 {
         match kind {
@@ -340,7 +340,7 @@ impl FuelSchedule {
 pub enum ConfigError {
     /// `heap_accounting_revision` が受理しない版（現状は 1 以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
-    /// `fuel_accounting_revision` が受理しない版（現状は 5 以外）。値は指定された版。
+    /// `fuel_accounting_revision` が受理しない版（現状は 6 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
     /// deadline が別 clock domain の instant。
     ForeignClock,
