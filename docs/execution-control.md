@@ -4168,7 +4168,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 > [`slices.toml`](slices.toml) の `fuel-bulk-charge-b2` を正とする。fuel-bulk-charge-b の目覚めの前提の見直し（判断 #661-Q1 = A・
 > #661-Q2 = A）で切り出した後続（`lineage = "fuel-bulk-charge-b"`）で、#667-Q1 = A で `input` の結果の copy もここへ回した。
 > 範囲の分け方（判断の候補 Q1）、`track_result` を通らない結果の copy の払い方（Q2）、Dict literal の key の課金の位置（Q3）は
-> 設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q3 = A）で書いてあり、判断役の選択が違えば設計 PR の中で書き直す。
+> 設計 PR の判断の候補に書き、判断役が選択（PR #692）、Q1〜Q3 = A。本小節はその選択（推奨案）のとおりに書いてある（小節末尾の「判断の記録」）。
 
 §6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
@@ -4211,7 +4211,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   filesystem builtin の結果（`read_file`・`read_lines`・`list_dir`）、`split` の各要素など builtin の結果。`list_dir` の entry 名の検査
   （`is_valid_entry_name`）は b の I/O の response の課金に入る。
 
-- **範囲**（Q1〜Q3 = A の場合）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
+- **範囲**（判断役が選択（PR #692）、Q1〜Q3 = A）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
   - **Dict の key の copy**: key の String body を新しく作る copy 1 つごとに、その byte 長の `ceil(bytes / 64)` を払う（b の「body ごとに
     `ceil`」。key をまとめた byte 長に 1 回の `ceil` を取らない）。
     - `Value::detach_dict`: 共有 Dict の複製で、各 key の `ceil(bytes / 64)` の和を、今の `charge_elements(entry 数)` の後・`clone` の前に
@@ -4320,7 +4320,36 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - `env` は tree（`src/builtin.rs:452` の前）と VM（`src/vm.rs:4244` の前）で `HostCallAttempt` の後に `resolve_env` を呼ぶ。key の fuel は
   その間に払う（`resolve_env` は budget を受け取らない）。
 
-**判断の記録**: 設計 PR #692 の判断の候補 Q1〜Q3 は判断役の選択を待っている。選ばれたら、ここに選んだ内容と理由、「判断役が選択（PR #N）」を書く。
+**判断の記録**（設計 PR #692 の判断の候補。判断役が選択（PR #692）、Q1〜Q3 = A）:
+
+- **Q1 = A（Dict の key の検索と `env` の key は本スライスで払い、値どうしの比較・等価判定と `list_dir` の旧整列キーは今の課金のまま
+  §4.1 の行の既知の例に残す）**: key の長さに比例する走査が fuel に現れ（[マニフェスト](manifesto.md)原則 3、優先順位の表「制御可能な
+  最悪時負荷」）、fuel-bulk-charge-b の Str の index 式・Str の `contains` と同じ境界・同じ共有 helper（`str_index_scan_bytes`・
+  `str_scan_bytes`）を両 engine が通るので値が揃う（原則 5、§4.1「同じ共有 `FuelSchedule` API」）。触る仕組みは budget の byte の課金
+  1 つのまま（原則 8、loop-runbook §14.1）。比較・等価判定の未課金は main に前からある取り残しで、本スライスが作りも広げもせず、
+  operation 1・per-element と `max_single_string_bytes` で有界で、§4.1 の行（正の一覧。#661-Q1）に名前で残るので記録から消えない
+  （原則 9。fuel-bulk-charge-b の判断 Q1 = A と同じ線引き）。残す比較・等価判定に後続のスライスを置くかどうかは候補に無く、この判断では
+  決めていない（審査で引き継ぎになれば loop-guard §4.3 の扱いになる）。採らなかった案: B（比較・等価判定も本スライスで払う）は、
+  `TotalOrder`・`compare_budgeted`・`values_equal`・`sort` という別の仕組みを足して §14.1 を超え、`lineage` を持つ本スライスをさらに
+  分ける必要がある（原則 8・9）。C（key の検索も払わず版 6 を固定する）は、入力に比例する key の走査を fuel に現さないまま残し、
+  fuel-bulk-charge-b の Str の index 式（#645-Q1）と扱いが分かれる。原則 3 に反しうるので選ばない。
+- **Q2 = A（`input` の結果・`args()` の各要素・Str の index 式の結果の 1 文字は、body ごとの `ceil(bytes / 64)` の fuel だけを払い、
+  `StringAllocations`・`StringBytes` と heap は変えない）**: 実際に起きる copy が fuel-bulk-charge-b の規則（body ごとに `ceil`、scan と
+  copy は別）のまま fuel に現れ（原則 3）、`input` は `read_file` の 2k（#667-Q1 = A）と同じ増分になり、両 engine が同じ
+  `FuelSchedule::utf8_payload` の値を払う（原則 5）。観測値の変更は fuel だけで、触る仕組みは 1 つのまま（原則 8）。heap に数えられて
+  いない読みは、実装 PR で確かめて逸脱一覧に行を足すと範囲外に書いてあり、記録として残る（原則 9）。採らなかった案: B（heap と
+  counter も同時に数える）は、heap の追跡の穴も同時にふさがる利点はあるが、§5 の heap accounting という別の仕組みと
+  `StringAllocations`・`StringBytes`・`peak_heap_bytes` の観測値を同じスライスで変え、§14.1 を超える。#667-Q1 が B を退けた理由（小節に
+  無い観測値の変更、箇所の追加で課金点を広げる形）と同じ広がりになる（原則 8・9）。マニフェストに反するとは見ていない。C（払わない）は、
+  実際に起きる copy（`input`・`args()` の payload）を fuel に現さないまま残す。原則 3 に反しうるので選ばない。
+- **Q3 = A（Dict literal の key の検索と copy の fuel は、両 engine とも value の評価の後・挿入の直前で払う）**: 両 engine の挿入の位置は
+  同じなので、N − 1 の失敗（value の副作用の有無を含む）まで tree と VM が一致し（原則 5、§4.1「lowering 差を fuel 差にしない」）、冒頭の
+  逸脱一覧の「key の型検査の位置」の差を広げない。検索の fuel は検索の前に払う fuel-bulk-charge-b の規則も保つ。
+  fix-vm-dict-key-check-order（`todo`、order 116）を待たず、触る仕組みは 1 つのまま（原則 8、§14.1）で、FBCb2-AT-04 の
+  `{k: print("side")}` で直接確かめられる（原則 9）。採らなかった案: B（VM の型検査の位置も本スライスで揃える）は、評価順という別の
+  仕組みを取り込んで §14.1 を超え、PM が切ったスライスの境界（fix-vm-dict-key-check-order）を変える。C（fix-vm-dict-key-check-order の
+  後に回す）は、order 116 の `todo` を待つあいだ本スライスが入れる key の copy・検索の課金が main に入らず、未課金の期間が延びる
+  （原則 3 の方向に逆。原則 8）。B・C ともマニフェストに反するとは見ていない。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
