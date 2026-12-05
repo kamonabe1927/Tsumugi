@@ -707,3 +707,501 @@ fn hem_flag_is_reset_between_executions() {
         .collect();
     assert_eq!(flags, vec![true, false]);
 }
+
+// -----------------------------------------------------------------------------
+// audit-fs-builtin-scope（AFS-AT-01..03）: filesystem builtin の 14 個すべてが host-call triple を出す。
+// tree と VM の両方で同じ観測になる。
+// -----------------------------------------------------------------------------
+
+use tsumugi::{AuditEnvelope, AuditField, AuditPayload, Backend, EngineConfig, LanguageRevision};
+
+/// 1 mount の定義（名前・一時 dir・grant する operation）。
+struct Mount<'a> {
+    name: &'a str,
+    base: &'a std::path::Path,
+    ops: Vec<FsOperation>,
+}
+
+/// 一時 dir の中身: `f`（"hello"）、`sub/{aa,bbb}`、空の `empty`。
+fn afs_dir(tag: &str) -> std::path::PathBuf {
+    let base = temp_dir(tag);
+    std::fs::write(base.join("f"), "hello").expect("write f");
+    std::fs::create_dir_all(base.join("sub")).expect("mkdir sub");
+    std::fs::write(base.join("sub/aa"), "1").expect("write aa");
+    std::fs::write(base.join("sub/bbb"), "2").expect("write bbb");
+    std::fs::create_dir_all(base.join("empty")).expect("mkdir empty");
+    base
+}
+
+fn full_ops() -> Vec<FsOperation> {
+    vec![
+        FsOperation::Read,
+        FsOperation::Write,
+        FsOperation::Create,
+        FsOperation::Delete,
+        FsOperation::Metadata,
+        FsOperation::List,
+        FsOperation::RecursiveDelete,
+    ]
+}
+
+fn mounts_caps(mounts: &[Mount<'_>]) -> CapabilitySet {
+    if mounts.is_empty() {
+        return CapabilitySet::empty();
+    }
+    let pid = NonZeroU128::new(1).expect("non-zero");
+    let roots: Vec<FilesystemRoot> = mounts
+        .iter()
+        .map(|m| {
+            let handle = OsDirectoryHandle::new(m.base.to_path_buf(), pid, SymlinkPolicy::DenyAll);
+            FilesystemRoot::new(
+                MountName::new(m.name).expect("mount"),
+                pid,
+                m.ops.iter().copied().collect(),
+                SymlinkPolicy::DenyAll,
+                Arc::new(handle),
+            )
+            .expect("root")
+        })
+        .collect();
+    CapabilitySet::builder()
+        .filesystem(FilesystemCapability::new(roots).expect("fs"))
+        .expect("grant filesystem")
+        .build()
+}
+
+/// `text` を `backend` で監査付きに走らせた envelope 列。`max_collection` があれば budget へ入れる。
+fn run_backend(
+    backend: Backend,
+    text: &'static str,
+    caps: CapabilitySet,
+    max_collection: Option<u64>,
+) -> Vec<AuditEnvelope> {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+        .build()
+        .expect("build");
+    let script = link_source(&engine, "m", text);
+    let linked = engine.link(&script, link_request()).expect("link");
+    let mut ctx = EmbeddingContext::new(&engine);
+    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+    let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
+    if let Some(limit) = max_collection {
+        budget.max_collection_elements = limit;
+    }
+    let request = EmbeddingRequest::new(budget, clock)
+        .expect("same domain")
+        .with_execution_id(ExecutionId::new(9u128.try_into().expect("nonzero")))
+        .with_capabilities(caps);
+    let _ = engine.run_audited(&linked, &mut ctx, request);
+    sink.snapshot()
+}
+
+const BACKENDS: [Backend; 2] = [Backend::TreeWalk, Backend::VmExperimental];
+
+/// host-call triple（3 event ずつ）の列。
+fn triples(envelopes: &[AuditEnvelope]) -> Vec<[&AuditEvent; 3]> {
+    let events = host_call_events(envelopes);
+    assert_eq!(events.len() % 3, 0, "triple は 3 event ずつ");
+    events
+        .chunks(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect::<Vec<_>>()
+}
+
+fn started<'a>(t: &[&'a AuditEvent; 3]) -> (&'static str, &'a AuditPayload, u64) {
+    match t[0] {
+        AuditEvent::HostCallStarted {
+            function,
+            request,
+            request_bytes,
+            ..
+        } => (
+            Box::leak(function.clone().into_boxed_str()),
+            request,
+            *request_bytes,
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn decision<'a>(t: &[&'a AuditEvent; 3]) -> (CapabilityDecisionKind, &'a AuditPayload) {
+    match t[1] {
+        AuditEvent::CapabilityDecision {
+            decision, resource, ..
+        } => (*decision, resource),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn finished(t: &[&AuditEvent; 3]) -> (HostCallOutcome, EffectStatus, Option<String>, u64) {
+    match t[2] {
+        AuditEvent::HostCallFinished {
+            outcome,
+            effect_status,
+            error_code,
+            response_bytes,
+            ..
+        } => (
+            *outcome,
+            *effect_status,
+            error_code.clone(),
+            *response_bytes,
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn terminal_may_remain(envelopes: &[AuditEnvelope]) -> bool {
+    match &envelopes.last().expect("non-empty").event {
+        AuditEvent::Terminal {
+            host_effects_may_remain,
+            ..
+        } => *host_effects_may_remain,
+        other => panic!("{other:?}"),
+    }
+}
+
+const AFS_ALLOW_SOURCE: &str = "let a = path_exists(\"@data/f\")\n\
+let b = is_file(\"@data/f\")\n\
+let c = is_dir(\"@data/sub\")\n\
+let d = file_size(\"@data/f\")\n\
+let e = list_dir(\"@data/sub\")\n\
+mkdir(\"@data/nd\")\n\
+rename(\"@data/f\", \"@data/g\")\n\
+remove(\"@data/g\")\n\
+remove_dir(\"@data/nd\")\n\
+mkdir(\"@data/tr\")\n\
+remove_tree(\"@data/tr\")\n";
+
+/// AFS-AT-01: 10 個の Allow の triple。
+#[test]
+fn afs_at_01_ten_builtins_emit_allow_triples() {
+    for backend in BACKENDS {
+        let base = afs_dir("afs01");
+        let caps = mounts_caps(&[Mount {
+            name: "data",
+            base: &base,
+            ops: full_ops(),
+        }]);
+        let envelopes = run_backend(backend, AFS_ALLOW_SOURCE, caps, None);
+        let ts = triples(&envelopes);
+        let names = [
+            "path_exists",
+            "is_file",
+            "is_dir",
+            "file_size",
+            "list_dir",
+            "mkdir",
+            "rename",
+            "remove",
+            "remove_dir",
+            "mkdir",
+            "remove_tree",
+        ];
+        assert_eq!(ts.len(), names.len(), "{backend:?}");
+        let mutating = ["mkdir", "rename", "remove", "remove_dir", "remove_tree"];
+        for (i, (t, name)) in ts.iter().zip(names).enumerate() {
+            let (function, request, request_bytes) = started(t);
+            assert_eq!(function, name);
+            assert_eq!(request_bytes, 0);
+            // operation_id は 0 から単調、triple 内で同じ。
+            for event in t {
+                let (op, call) = match event {
+                    AuditEvent::HostCallStarted {
+                        operation_id,
+                        call_id,
+                        ..
+                    } => (*operation_id, Some(*call_id)),
+                    AuditEvent::CapabilityDecision {
+                        operation_id,
+                        call_id,
+                        ..
+                    } => (*operation_id, *call_id),
+                    AuditEvent::HostCallFinished {
+                        operation_id,
+                        call_id,
+                        ..
+                    } => (*operation_id, Some(*call_id)),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(op, i as u64);
+                assert_eq!(call, Some(i as u64));
+            }
+            let (dec, resource) = decision(t);
+            assert_eq!(dec, CapabilityDecisionKind::Allow, "{name}");
+            assert!(matches!(
+                resource.fields["rule_id"],
+                AuditField::Revealed { .. }
+            ));
+            let (outcome, effect, code, response_bytes) = finished(t);
+            assert_eq!(outcome, HostCallOutcome::Success, "{name}");
+            assert_eq!(code, None);
+            assert_eq!(
+                effect,
+                if mutating.contains(&name) {
+                    EffectStatus::Committed
+                } else {
+                    EffectStatus::None
+                },
+                "{name}"
+            );
+            assert_eq!(response_bytes, if name == "list_dir" { 5 } else { 0 });
+            let digest = |key: &str| match &resource.fields[key] {
+                AuditField::HmacSha256 { digest, .. } => *digest,
+                other => panic!("{key}: {other:?}"),
+            };
+            if name == "rename" {
+                assert!(!resource.fields.contains_key("path"));
+                assert_ne!(digest("source_path"), digest("destination_path"));
+            } else {
+                assert!(!resource.fields.contains_key("source_path"));
+                digest("path");
+            }
+            let AuditField::Revealed {
+                value: tsumugi::AuditValue::Sequence(args),
+                ..
+            } = &request.fields["arguments"]
+            else {
+                panic!("arguments");
+            };
+            assert_eq!(args.len(), if name == "rename" { 2 } else { 1 });
+            // 直前の event は §7.3 の flush の BudgetCharged。
+            let pos = envelopes
+                .iter()
+                .position(|e| std::ptr::eq(&e.event, t[0]))
+                .expect("position");
+            assert!(
+                matches!(envelopes[pos - 1].event, AuditEvent::BudgetCharged { .. }),
+                "{backend:?} {name}: Started の直前は BudgetCharged"
+            );
+        }
+        assert!(terminal_may_remain(&envelopes));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// 10 個の呼び出し（`try` で囲み、拒否されても続ける）。path は `{p}`、rename の移動先は `{q}`。
+fn ten_caught(p: &str, q: &str) -> &'static str {
+    let calls = [
+        format!("path_exists(\"{p}\")"),
+        format!("is_file(\"{p}\")"),
+        format!("is_dir(\"{p}\")"),
+        format!("file_size(\"{p}\")"),
+        format!("list_dir(\"{p}\")"),
+        format!("mkdir(\"{p}\")"),
+        format!("rename(\"{p}\", \"{q}\")"),
+        format!("remove(\"{p}\")"),
+        format!("remove_dir(\"{p}\")"),
+        format!("remove_tree(\"{p}\")"),
+    ];
+    let text: String = calls
+        .iter()
+        .map(|c| format!("try\n    {c}\ncatch e\n    let n = 1\nend\n"))
+        .collect();
+    Box::leak(text.into_boxed_str())
+}
+
+fn assert_all_denied(envelopes: &[AuditEnvelope], count: usize, what: &str) {
+    let ts = triples(envelopes);
+    assert_eq!(ts.len(), count, "{what}");
+    for t in &ts {
+        let (function, request, _) = started(t);
+        let (dec, resource) = decision(t);
+        assert_eq!(dec, CapabilityDecisionKind::Deny, "{what} {function}");
+        let (outcome, effect, _, _) = finished(t);
+        assert_eq!(outcome, HostCallOutcome::Denied);
+        assert_eq!(effect, EffectStatus::None);
+        for key in ["path", "source_path", "destination_path"] {
+            if let Some(field) = resource.fields.get(key) {
+                assert!(
+                    matches!(field, AuditField::Omitted { .. }),
+                    "{what} {function} {key}: {field:?}"
+                );
+            }
+        }
+        assert_eq!(
+            resource.fields.contains_key("source_path"),
+            function == "rename"
+        );
+        let AuditField::Revealed {
+            value: tsumugi::AuditValue::Sequence(args),
+            ..
+        } = &request.fields["arguments"]
+        else {
+            panic!("arguments");
+        };
+        assert!(args.iter().all(|a| matches!(a, AuditField::Omitted { .. })));
+    }
+    let rendered = format!("{envelopes:?}");
+    assert!(
+        !rendered.contains("CANARY"),
+        "{what}: requested path が現れる"
+    );
+}
+
+/// AFS-AT-02: Deny（未 grant・operation 未 grant・lexical error）と raw の非露出。
+#[test]
+fn afs_at_02_denied_triples_hide_paths() {
+    for backend in BACKENDS {
+        let base = afs_dir("afs02");
+        // 未 grant。
+        let envelopes = run_backend(
+            backend,
+            ten_caught("@data/CANARY", "@data/CANARY2"),
+            mounts_caps(&[]),
+            None,
+        );
+        assert_all_denied(&envelopes, 10, "ungranted");
+        assert!(!terminal_may_remain(&envelopes));
+        // operation 未 grant（Read だけ）。
+        let read_only = || {
+            mounts_caps(&[Mount {
+                name: "data",
+                base: &base,
+                ops: vec![FsOperation::Read],
+            }])
+        };
+        let envelopes = run_backend(
+            backend,
+            ten_caught("@data/CANARY", "@data/CANARY2"),
+            read_only(),
+            None,
+        );
+        // Read だけでも `path_exists` などは Metadata が要るので 10 個すべて Deny。
+        assert_all_denied(&envelopes, 10, "operation");
+        // 存在する path と存在しない path で triple が同じ（同じ長さの名前）。
+        let exists = run_backend(backend, ten_caught("@data/f", "@data/g"), read_only(), None);
+        let missing = run_backend(backend, ten_caught("@data/m", "@data/g"), read_only(), None);
+        let shape = |envelopes: &[AuditEnvelope]| {
+            let mut s = String::new();
+            for t in triples(envelopes) {
+                let (_, dec) = decision(&t);
+                s.push_str(&format!("{:?}{:?}", finished(&t), dec));
+            }
+            s
+        };
+        assert_eq!(shape(&exists), shape(&missing));
+        // lexical error（絶対 path）。
+        let envelopes = run_backend(
+            backend,
+            ten_caught("/CANARY", "/CANARY2"),
+            read_only(),
+            None,
+        );
+        assert_all_denied(&envelopes, 10, "lexical");
+        for t in triples(&envelopes) {
+            assert_eq!(finished(&t).2.as_deref(), Some("argument"));
+        }
+        // rename: 移動元だけ通り移動先が拒否される / 移動先の Delete が無い。
+        let other = afs_dir("afs02b");
+        let two = |dest_ops: Vec<FsOperation>| {
+            mounts_caps(&[
+                Mount {
+                    name: "data",
+                    base: &base,
+                    ops: full_ops(),
+                },
+                Mount {
+                    name: "dst",
+                    base: &other,
+                    ops: dest_ops,
+                },
+            ])
+        };
+        for dest_ops in [vec![FsOperation::Metadata], vec![FsOperation::Create]] {
+            let envelopes = run_backend(
+                backend,
+                "try\n    rename(\"@data/f\", \"@dst/CANARY\")\ncatch e\n    let n = 1\nend\n",
+                two(dest_ops),
+                None,
+            );
+            assert_all_denied(&envelopes, 1, "rename dest");
+            assert!(base.join("f").exists(), "拒否では何も動かない");
+        }
+        // list_dir で Metadata が無い。
+        let list_only = mounts_caps(&[Mount {
+            name: "data",
+            base: &base,
+            ops: vec![FsOperation::List],
+        }]);
+        let envelopes = run_backend(
+            backend,
+            "try\n    list_dir(\"@data/sub\")\ncatch e\n    let n = 1\nend\n",
+            list_only,
+            None,
+        );
+        assert_all_denied(&envelopes, 1, "list_dir metadata");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+}
+
+/// AFS-AT-03: 失敗の分類と外部効果の flag。
+#[test]
+fn afs_at_03_failure_classification_and_effect_flag() {
+    for backend in BACKENDS {
+        let base = afs_dir("afs03");
+        let caps = || {
+            mounts_caps(&[Mount {
+                name: "data",
+                base: &base,
+                ops: full_ops(),
+            }])
+        };
+        let text = "try\n    mkdir(\"@data/sub\")\ncatch e\n    let n = 1\nend\n\
+try\n    remove_dir(\"@data/sub\")\ncatch e\n    let n = 1\nend\n\
+try\n    remove(\"@data/missing\")\ncatch e\n    let n = 1\nend\n";
+        let envelopes = run_backend(backend, text, caps(), None);
+        let ts = triples(&envelopes);
+        assert_eq!(ts.len(), 3);
+        for t in &ts {
+            let (dec, _) = decision(t);
+            assert_eq!(dec, CapabilityDecisionKind::Allow);
+            let (outcome, effect, code, _) = finished(t);
+            assert_eq!(outcome, HostCallOutcome::HostError);
+            assert_eq!(effect, EffectStatus::Unknown);
+            assert_eq!(code.as_deref(), Some("host"));
+        }
+        assert!(terminal_may_remain(&envelopes));
+        // 読むだけの builtin の host error は effect None。
+        let envelopes = run_backend(
+            backend,
+            "try\n    file_size(\"@data/missing\")\ncatch e\n    let n = 1\nend\n",
+            caps(),
+            None,
+        );
+        let ts = triples(&envelopes);
+        assert_eq!(ts.len(), 1);
+        let (outcome, effect, code, _) = finished(&ts[0]);
+        assert_eq!(
+            (outcome, effect, code.as_deref()),
+            (HostCallOutcome::HostError, EffectStatus::None, Some("host"))
+        );
+        assert!(!terminal_may_remain(&envelopes));
+        // collection limit（budget の停止。catch できないので 1 回ずつ別の run にする）:
+        // list_dir（2 件の directory）と read_lines（2 行の file）。
+        std::fs::write(base.join("two"), "a\nb\n").expect("write");
+        for text in ["list_dir(\"@data/sub\")\n", "read_lines(\"@data/two\")\n"] {
+            let envelopes = run_backend(backend, text, caps(), Some(1));
+            let ts = triples(&envelopes);
+            assert_eq!(ts.len(), 1, "{text}");
+            let (dec, _) = decision(&ts[0]);
+            assert_eq!(dec, CapabilityDecisionKind::Allow);
+            let (outcome, effect, code, _) = finished(&ts[0]);
+            assert_eq!(outcome, HostCallOutcome::HostError);
+            assert_eq!(effect, EffectStatus::None);
+            assert_eq!(code.as_deref(), Some("collection_limit"));
+            assert!(!terminal_may_remain(&envelopes));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

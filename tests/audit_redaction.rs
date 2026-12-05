@@ -1071,3 +1071,110 @@ fn r1b_at_07_determinism_100_runs_identical_with_reveal() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// -----------------------------------------------------------------------------
+// audit-fs-builtin-scope（AFS-AT-04）: list_dir と metadata 系の response body の Reveal の境界
+// -----------------------------------------------------------------------------
+
+#[test]
+fn afs_at_04_list_dir_and_is_file_response_body_follow_allow_list() {
+    let base = temp_dir("afs04");
+    std::fs::write(base.join("aa"), "1").expect("write");
+    std::fs::write(base.join("bbb"), "2").expect("write");
+    let run = |limit: u64, id: u128| -> Vec<(String, AuditField)> {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let key = |op: &str| AuditFieldKey {
+            operation: op.to_string(),
+            direction: AuditDirection::Response,
+            field: "body".to_string(),
+        };
+        let policy = RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: [key("list_dir"), key("is_file")].into_iter().collect(),
+            max_revealed_body_bytes: limit,
+            ..RedactionPolicy::default()
+        };
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+            .audit_redaction_policy_for_test(policy)
+            .build()
+            .expect("build");
+        let script = link_source(
+            &engine,
+            "m",
+            "let l = list_dir(\"@data\")\nlet f = is_file(\"@data/aa\")\n",
+        );
+        let linked = engine.link(&script, link_request()).expect("link");
+        let mut ctx = EmbeddingContext::new(&engine);
+        let caps = fs_capabilities(fs_with_ops(
+            &base,
+            &[FsOperation::Metadata, FsOperation::List],
+        ));
+        let _ = engine.run_audited(&linked, &mut ctx, run_request(id, caps));
+        let envelopes = sink.snapshot();
+        envelopes
+            .iter()
+            .filter_map(|e| match &e.event {
+                AuditEvent::HostCallFinished { response, .. } => {
+                    Some(("finished".to_string(), response.fields["body"].clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // 十分な上限: どちらも Revealed。list_dir は Sequence、is_file は Bool の scalar。
+    let roomy = run(1000, 501);
+    assert_eq!(roomy.len(), 2);
+    let (list_len, bool_len) = match (&roomy[0].1, &roomy[1].1) {
+        (
+            AuditField::Revealed {
+                value: AuditValue::Sequence(items),
+                original_bytes: l,
+                ..
+            },
+            AuditField::Revealed {
+                value: AuditValue::Scalar(AuditScalar::Bool(true)),
+                original_bytes: b,
+                ..
+            },
+        ) => {
+            assert_eq!(items.len(), 2);
+            (*l, *b)
+        }
+        other => panic!("{other:?}"),
+    };
+    // 上限が original_bytes と等しければ Revealed、1 小さければ Omitted。
+    let at_list = run(list_len.max(bool_len), 502);
+    assert!(matches!(at_list[0].1, AuditField::Revealed { .. }));
+    let below = run(bool_len - 1, 503);
+    for (_, field) in &below {
+        assert!(matches!(field, AuditField::Omitted { .. }), "{field:?}");
+    }
+    assert!(matches!(
+        below[1].1,
+        AuditField::Omitted {
+            original_bytes, ..
+        } if original_bytes == bool_len
+    ));
+    // 既定 policy では Omitted（original_bytes は同じ）。
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = default_engine(&sink);
+    let script = link_source(&engine, "m", "let f = is_file(\"@data/aa\")\n");
+    let linked = engine.link(&script, link_request()).expect("link");
+    let mut ctx = EmbeddingContext::new(&engine);
+    let caps = fs_capabilities(fs_with_ops(&base, &[FsOperation::Metadata]));
+    let _ = engine.run_audited(&linked, &mut ctx, run_request(504, caps));
+    let envelopes = sink.snapshot();
+    let omitted = envelopes.iter().find_map(|e| match &e.event {
+        AuditEvent::HostCallFinished { response, .. } => Some(response.fields["body"].clone()),
+        _ => None,
+    });
+    assert_eq!(
+        omitted,
+        Some(AuditField::Omitted {
+            class: AuditFieldClass::Body,
+            original_bytes: bool_len
+        })
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -4093,6 +4093,7 @@ impl Vm {
                     request_bytes_for_audit,
                     &self.redaction_policy,
                     dispatched_fs.label.as_deref(),
+                    dispatched_fs.destination_label.as_deref(),
                 );
                 for event in triple {
                     self.push_audit_event(event);

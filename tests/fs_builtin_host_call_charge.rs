@@ -367,10 +367,11 @@ fn fhc_at_04_charge_precedes_external_effect() {
     }
 }
 
-/// FHC-AT-05: 監査付きの実行で、10 個は host-call triple を出さず、`read_file` の triple は 1 組のまま。
+/// FHC-AT-05（audit-fs-builtin-scope で期待を直した）: 監査付きの実行で、10 個と `read_file` の 11 組の
+/// host-call triple が出る（以前は 10 個は triple を出さず `read_file` の 1 組だけだった）。
 /// 課金は `BudgetCharged`（HostCalls）に現れる。
 #[test]
-fn fhc_at_05_no_triple_for_the_ten_and_read_file_unchanged() {
+fn fhc_at_05_triple_for_the_ten_and_read_file() {
     let dir = TestDir::new();
     // rename 後の g を読むため、read_file は try で囲む（成功・失敗のどちらでも 1 回課金される）。
     let text: &'static str = Box::leak(guarded("read_file(\"@d/g\")").into_boxed_str());
@@ -424,16 +425,16 @@ fn fhc_at_05_no_triple_for_the_ten_and_read_file_unchanged() {
     let count = |pred: fn(&AuditEvent) -> bool| envelopes.iter().filter(|e| pred(&e.event)).count();
     assert_eq!(
         count(|e| matches!(e, AuditEvent::HostCallStarted { .. })),
-        1,
-        "triple は read_file の 1 組だけ"
+        11,
+        "triple は 10 個 + read_file の 11 組"
     );
     assert_eq!(
         count(|e| matches!(e, AuditEvent::CapabilityDecision { .. })),
-        1
+        11
     );
     assert_eq!(
         count(|e| matches!(e, AuditEvent::HostCallFinished { .. })),
-        1
+        11
     );
     let host_calls_charged: u64 = envelopes
         .iter()

@@ -1252,13 +1252,18 @@ pub fn is_host_call_builtin(name: &str) -> bool {
 /// 実行時監査の host-call triple（`HostCallStarted` → `CapabilityDecision` →
 /// `HostCallFinished`）と、その前の `BudgetCharged` の flush を出す builtin かどうか。
 ///
-/// 課金（[`is_host_call_builtin`]）とは別の述語で、今は読み書きの payload byte が明確な
-/// `read_file` / `read_lines` / `write_file` / `append_file` の 4 つだけが真。残りの
-/// filesystem builtin への拡張は `audit-fs-builtin-scope` の範囲。
+/// 課金（[`is_host_call_builtin`]）とは別の述語だが、集合は同じ（`audit-fs-builtin-scope`）で、
+/// filesystem builtin の 14 個すべて（[`is_filesystem_builtin`]）が真。
 pub fn emits_host_call_triple(name: &str) -> bool {
+    is_filesystem_builtin(name)
+}
+
+/// 外部の状態を変える filesystem builtin か（`effect_status` が `Committed` / `Unknown` になりうる
+/// 向き。`audit-fs-builtin-scope` Q4 = A）。読むだけの builtin と Deny は `None`。
+fn is_mutating_fs_builtin(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "read_lines" | "write_file" | "append_file"
+        "write_file" | "append_file" | "mkdir" | "remove" | "remove_dir" | "remove_tree" | "rename"
     )
 }
 
@@ -1378,14 +1383,31 @@ fn request_original_bytes(name: &str, args: &[Value]) -> u64 {
     request_text(name, args).map_or(0, crate::audit::cbor::utf8_len)
 }
 
-/// response body の `original_bytes`。`read_file` は文字列、`read_lines` は各行を `Revealed` の
-/// Body 要素とした `Sequence` の encode 長（借用のまま測る）。それ以外・失敗は 0。
+/// response body の `original_bytes`。`read_file` は文字列、`read_lines` / `list_dir` は各要素を
+/// `Revealed` の Body 要素とした `Sequence` の encode 長（借用のまま測る）、`file_size` /
+/// `is_file` / `is_dir` / `path_exists` は返した `Int` / `Bool` の scalar の encode 長。
+/// それ以外（状態を変える builtin の `true` を含む）・失敗は 0。
 fn response_original_bytes(name: &str, result: &Result<Value, TsumugiError>) -> u64 {
     use crate::audit::cbor::{StrLinesRef, measure, utf8_len};
     match (name, result) {
         ("read_file", Ok(Value::Str(s))) => utf8_len(s.as_str()),
-        ("read_lines", Ok(Value::List(items))) => measure(&StrLinesRef(items.as_slice())),
+        ("read_lines" | "list_dir", Ok(Value::List(items))) => {
+            measure(&StrLinesRef(items.as_slice()))
+        }
+        ("file_size" | "is_file" | "is_dir" | "path_exists", Ok(value)) => {
+            fs_scalar_body(value).map_or(0, |v| measure(&v))
+        }
         _ => 0,
+    }
+}
+
+/// metadata 系 builtin の返り値（`Int` / `Bool`）を response body の scalar へ写す。
+fn fs_scalar_body(value: &Value) -> Option<crate::audit::AuditValue> {
+    use crate::audit::{AuditScalar, AuditValue};
+    match value {
+        Value::Int(n) => Some(AuditValue::Scalar(AuditScalar::Int(*n))),
+        Value::Bool(b) => Some(AuditValue::Scalar(AuditScalar::Bool(*b))),
+        _ => None,
     }
 }
 
@@ -1426,7 +1448,7 @@ pub(crate) fn host_call_body_values(
         bodies.response = match (name, result) {
             ("read_file", Ok(Value::Str(s))) => Some(utf8(s.as_str())),
             // read_lines は各行を独立の Body 要素として並びを保つ（行の結合で内容を変えない）。
-            ("read_lines", Ok(Value::List(items))) => Some(AuditValue::Sequence(
+            ("read_lines" | "list_dir", Ok(Value::List(items))) => Some(AuditValue::Sequence(
                 items
                     .iter()
                     .filter_map(|v| match v {
@@ -1439,6 +1461,9 @@ pub(crate) fn host_call_body_values(
                     })
                     .collect(),
             )),
+            ("file_size" | "is_file" | "is_dir" | "path_exists", Ok(value)) => {
+                fs_scalar_body(value)
+            }
             _ => None,
         };
     }
@@ -1495,6 +1520,7 @@ pub(crate) fn host_call_triple_with_bodies(
     response_bytes: u64,
     policy: &crate::audit::RedactionPolicy,
     label: Option<&str>,
+    destination_label: Option<&str>,
     bodies: HostCallBodies,
 ) -> [crate::audit::AuditEvent; 3] {
     use crate::audit::{
@@ -1506,10 +1532,19 @@ pub(crate) fn host_call_triple_with_bodies(
     use std::collections::BTreeMap;
 
     let is_write = matches!(name, "write_file" | "append_file");
+    let is_mutating = is_mutating_fs_builtin(name);
+    let is_rename = name == "rename";
     // `original_bytes` は redaction 前の値の §9.2 encoding の長さ（audit-strict-cbor-c3）。
     // 借用した値のまま size pass で測り、本文・path を複製しない。
     let requested_path = requested_path(args);
     let request_text = request_text(name, args);
+    // path 引数の個数（rename だけ 2 つ、他は 1 つ）。index ごとの requested path の encode 長。
+    let path_arg_count = if is_rename { 2 } else { 1 };
+    let path_arg_text = |index: usize| match args.get(index) {
+        Some(Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let path_arg_len = |index: usize| path_arg_text(index).map_or(0, crate::audit::cbor::utf8_len);
     let path_original_bytes = requested_path.map_or(0, crate::audit::cbor::utf8_len);
     let HostCallBodies {
         request: request_body,
@@ -1518,12 +1553,17 @@ pub(crate) fn host_call_triple_with_bodies(
         response_original_bytes,
     } = bodies;
 
-    // decision / outcome / effect_status / error_code / rule_id を result から分類する。
+    // decision / outcome / effect_status / error_code / rule_id を分類する（audit-fs-builtin-scope
+    // Q3 = A・Q4 = A）。decision は error kind でなく label の有無（`fs_route` が通り、追加の operation
+    // 検査でも Deny に戻していない）で決める。Allow の `Err` は kind によらず `HostError`、
+    // `error_code` はその kind の文字列。`effect_status` は状態を変える builtin だけが
+    // Success で `Committed`・HostError で `Unknown`、読むだけの builtin と Deny は `None`。
+    let allow = label.is_some() || result.is_ok();
     let (decision, outcome, effect_status, error_code, rule_id) = match result {
         Ok(_) => (
             CapabilityDecisionKind::Allow,
             HostCallOutcome::Success,
-            if is_write {
+            if is_mutating {
                 EffectStatus::Committed
             } else {
                 EffectStatus::None
@@ -1531,19 +1571,18 @@ pub(crate) fn host_call_triple_with_bodies(
             None,
             "mount-granted".to_string(),
         ),
+        Err(error) if allow => (
+            CapabilityDecisionKind::Allow,
+            HostCallOutcome::HostError,
+            if is_mutating {
+                EffectStatus::Unknown
+            } else {
+                EffectStatus::None
+            },
+            error.kind().map(|kind| kind.as_str().to_string()),
+            "mount-granted".to_string(),
+        ),
         Err(error) => match error.kind() {
-            // adapter/OS 失敗。認可は通っており（Allow）、外部効果が write 系では残り得る。
-            Some(ErrorKind::Host) => (
-                CapabilityDecisionKind::Allow,
-                HostCallOutcome::HostError,
-                if is_write {
-                    EffectStatus::Unknown
-                } else {
-                    EffectStatus::None
-                },
-                Some(ErrorKind::Host.as_str().to_string()),
-                "mount-granted".to_string(),
-            ),
             // path lexical error（capability lookup 前）。外部効果なし＝Deny 扱い。
             Some(kind @ ErrorKind::Argument) => (
                 CapabilityDecisionKind::Deny,
@@ -1591,7 +1630,7 @@ pub(crate) fn host_call_triple_with_bodies(
     // decision が Allow のとき Path を HMAC、Deny のとき Omitted に畳む helper。label の有無・
     // original_bytes を渡し、HMAC 入力・raw 非露出は `fold_audit_field` が一元管理する
     // （§9.1 / R-AT-01・R-AT-02）。
-    let path_field = |label: Option<&str>| -> AuditField {
+    let path_field = |label: Option<&str>, path_original_bytes: u64| -> AuditField {
         match decision {
             // Allow は label 確定済み（Success/HostError 両方）。label を値とする `Scalar(Utf8)` の
             // §9.2 encoding の長さを original_bytes にする。label 不在の異常時は requested path
@@ -1631,15 +1670,17 @@ pub(crate) fn host_call_triple_with_bodies(
     // 持ち arguments 側では HMAC しない（各要素 Path は label を渡さず Omitted）。各要素の
     // original_bytes はその引数の redaction 前の値の §9.2 encoding の長さ（§9.1）。
     let mut argument_elements: Vec<AuditField> = Vec::new();
-    // 第 1 引数は常に path（read/write/append/read_lines すべて arg[0] が path）。要素側は
-    // label を渡さず Omitted{class:Path} に畳む（HMAC は resource 側だけ）。
-    argument_elements.push(fold_audit_field(
-        policy,
-        AuditFieldClass::Path,
-        path_original_bytes,
-        None,
-        None,
-    ));
+    // path 引数（rename は第 1・第 2 引数の 2 つ、他は第 1 引数）。要素側は label を渡さず
+    // Omitted{class:Path} に畳む（HMAC は resource 側だけ）。
+    for index in 0..path_arg_count {
+        argument_elements.push(fold_audit_field(
+            policy,
+            AuditFieldClass::Path,
+            path_arg_len(index),
+            None,
+            None,
+        ));
+    }
     // write/append は第 2 引数が書き込み内容（自由文）＝ Body。original_bytes は内容の §9.2 encoding の長さ
     // （event の request_bytes とは別の量）。read 系は第 2 引数を持たない。
     if is_write {
@@ -1654,10 +1695,12 @@ pub(crate) fn host_call_triple_with_bodies(
     // `AuditValue` へ写せない子は Omitted{class, 0}（§9.1、Q2・Q3b）。
     let arguments_original_bytes = {
         use crate::audit::cbor::{ChildRef, SeqRef, measure};
-        let mut children = vec![match requested_path {
-            Some(path) => ChildRef::Text(AuditFieldClass::Path, path),
-            None => ChildRef::Unmapped(AuditFieldClass::Path),
-        }];
+        let mut children: Vec<ChildRef<'_>> = (0..path_arg_count)
+            .map(|index| match path_arg_text(index) {
+                Some(path) => ChildRef::Text(AuditFieldClass::Path, path),
+                None => ChildRef::Unmapped(AuditFieldClass::Path),
+            })
+            .collect();
         if is_write {
             children.push(match request_text {
                 Some(text) => ChildRef::Text(AuditFieldClass::Body, text),
@@ -1682,7 +1725,19 @@ pub(crate) fn host_call_triple_with_bodies(
     // resource payload: path field。decision が Allow なら canonical label を HMAC、Deny なら
     // label が手元にあっても Omitted{class:Path}（§9.1 / R-AT-01・R-AT-02）。
     let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
-    resource_fields.insert("path".to_string(), path_field(label));
+    if is_rename {
+        // rename は source_path / destination_path の 2 field（`path` field は置かない。PR #238）。
+        resource_fields.insert(
+            "source_path".to_string(),
+            path_field(label, path_arg_len(0)),
+        );
+        resource_fields.insert(
+            "destination_path".to_string(),
+            path_field(destination_label, path_arg_len(1)),
+        );
+    } else {
+        resource_fields.insert("path".to_string(), path_field(label, path_original_bytes));
+    }
     // capability 名・rule ID は Identifier class（既定 Reveal）で payload にも載せる（§9.1 /
     // ユーザー判断 A＝(イ)）。これにより slice 文面の「既定 Reveal」と実装が一致する。
     resource_fields.insert(
@@ -1767,12 +1822,13 @@ pub(crate) fn audit_event_marks_host_effect(event: &crate::audit::AuditEvent) ->
     )
 }
 
-/// fs host call（[`emits_host_call_triple`] の 4 builtin）の lifecycle triple を、評価済みの引数と
+/// fs host call（[`emits_host_call_triple`] の 14 builtin）の lifecycle triple を、評価済みの引数と
 /// [`dispatch_fs`] の結果から組む（Phase 6 §7.2/§8・R-1 §9.1）。tree の `apply_pure_core_builtin`
 /// と VM の `exec_builtin` が同じ位置で呼ぶ共有関数（audit-vm-triple-a、VM 専用の写しを作らない）。
 ///
 /// response bytes は成功時の [`host_call_response_bytes`]、失敗時 0（event の field。
 /// `AuditField` の `original_bytes` は別に、借用した値の §9.2 encoding の長さで測る）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fs_host_call_triple(
     operation_id: u64,
     name: &str,
@@ -1781,6 +1837,7 @@ pub(crate) fn fs_host_call_triple(
     request_bytes: u64,
     policy: &crate::audit::RedactionPolicy,
     label: Option<&str>,
+    destination_label: Option<&str>,
 ) -> [crate::audit::AuditEvent; 3] {
     let response_bytes = match result {
         Ok(value) => host_call_response_bytes(name, value),
@@ -1796,6 +1853,7 @@ pub(crate) fn fs_host_call_triple(
         response_bytes,
         policy,
         label,
+        destination_label,
         bodies,
     )
 }
@@ -1990,8 +2048,9 @@ pub fn dispatch_fs(
     line: usize,
 ) -> FsDispatch {
     let mut label: Option<String> = None;
+    let mut destination_label: Option<String> = None;
     let outcome = match filesystem {
-        Some(fs) => dispatch_filesystem_capability(
+        Some(fs) => dispatch_filesystem_capability_labeled(
             name,
             args,
             fs,
@@ -1999,13 +2058,18 @@ pub fn dispatch_fs(
             revision,
             line,
             &mut label,
+            &mut destination_label,
         ),
         // 未 grant（Deny、label 確定前）。label は None のまま。
         // arity・型・path の形式は grant がある場合と同じ順に先に検査する（§8.5、D-38）。
         None => fs_syntax_before_grant(name, args, legacy_fs_syntax, line)
             .and_then(|()| Err(TsumugiError::filesystem_denied(line))),
     };
-    FsDispatch { outcome, label }
+    FsDispatch {
+        outcome,
+        label,
+        destination_label,
+    }
 }
 
 /// 未 grant のときの arity・型・path 形式の検査（adapter/OS を呼ばない、§8.5）。
@@ -2067,6 +2131,9 @@ pub struct FsDispatch {
     pub outcome: Result<Value, TsumugiError>,
     /// 認可に使った canonical resource label（`@<mount>/<component>/...`）。Allow のとき `Some`。
     pub label: Option<String>,
+    /// `rename` の移動先の canonical resource label。`rename` が Allow のときだけ `Some`
+    /// （移動元は `label`）。他の builtin と Deny では常に `None`。
+    pub destination_label: Option<String>,
 }
 
 /// routing 後の [`FilesystemTarget`] を canonical resource label 文字列へ組む（§9.1 / R-1 スライス）。
@@ -2107,6 +2174,32 @@ pub fn dispatch_filesystem_capability(
     revision: crate::embedding::LanguageRevision,
     line: usize,
     label: &mut Option<String>,
+) -> Result<Value, TsumugiError> {
+    let mut destination_label = None;
+    dispatch_filesystem_capability_labeled(
+        name,
+        args,
+        filesystem,
+        max_collection,
+        revision,
+        line,
+        label,
+        &mut destination_label,
+    )
+}
+
+/// [`dispatch_filesystem_capability`] の本体。`rename` の移動先の label を `destination_label` へ
+/// 運ぶ（移動元は `label`。どちらも Allow のときだけ `Some`）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_filesystem_capability_labeled(
+    name: &str,
+    args: &[Value],
+    filesystem: &crate::capability::FilesystemCapability,
+    max_collection: u64,
+    revision: crate::embedding::LanguageRevision,
+    line: usize,
+    label: &mut Option<String>,
+    destination_label: &mut Option<String>,
 ) -> Result<Value, TsumugiError> {
     use crate::capability::{FsOperation, OpenFileRequest, RemoveKind, WriteMode};
 
@@ -2246,13 +2339,21 @@ pub fn dispatch_filesystem_capability(
             // rename は source `Delete` と destination `Create` を要求する（第8.4節）。
             let (from_root, from_target) =
                 fs_route(name, filesystem, from, FsOperation::Delete, line, label)?;
-            let (to_root, to_target) =
-                fs_route(name, filesystem, to, FsOperation::Create, line, label)?;
+            let (to_root, to_target) = fs_route(
+                name,
+                filesystem,
+                to,
+                FsOperation::Create,
+                line,
+                destination_label,
+            )
+            .inspect_err(|_| *label = None)?;
             // rename は上書き版（replace=true）なので移動先の `Delete` も要求する（第8.4節、
             // D-39）。移動先の存在は調べない（§8.5）。Deny なので Upsert の Create 不足と同じく
-            // label を戻す。
+            // 2 つの label を戻す（移動元の route だけ通った Deny も両方 None）。
             if !to_root.operations.contains(&FsOperation::Delete) {
                 *label = None;
+                *destination_label = None;
                 return Err(TsumugiError::filesystem_denied(line));
             }
             from_root
@@ -2842,6 +2943,7 @@ mod host_call_triple_tests {
             response_bytes,
             &RedactionPolicy::default(),
             label,
+            None,
             HostCallBodies {
                 request: None,
                 response: None,
@@ -2887,6 +2989,7 @@ mod host_call_triple_tests {
                 0,
                 policy,
                 Some("@data/a"),
+                None,
                 bodies,
             )
         };
@@ -2994,8 +3097,9 @@ mod host_call_triple_tests {
                           result: &Result<Value, TsumugiError>,
                           label: Option<&str>| {
             let bodies = host_call_body_values(name, &args, result, policy);
-            let events =
-                host_call_triple_with_bodies(1, name, &args, result, 10, 10, policy, label, bodies);
+            let events = host_call_triple_with_bodies(
+                1, name, &args, result, 10, 10, policy, label, None, bodies,
+            );
             events
                 .iter()
                 .flat_map(|e| encode_to_vec(e).expect("encode できる"))
@@ -3506,6 +3610,183 @@ mod host_call_triple_tests {
         assert_payload_has_no_substring(request, raw_body);
         assert_payload_has_no_substring(resource, raw_path);
         assert_payload_has_no_substring(resource, raw_body);
+    }
+
+    /// AFS-AT-04: `rename` の resource は `source_path` / `destination_path` の 2 field で、`arguments` の
+    /// Path は 2 要素。`original_bytes` は Allow ではそれぞれの label、Deny ではそれぞれの requested path
+    /// の §9.2 encoding の長さ（Q1 = A）。
+    #[test]
+    fn afs_at_04_rename_has_two_path_fields_with_per_field_original_bytes() {
+        let args = strs(&["@a/from-long-name", "@b/to"]);
+        let ok: Result<Value, TsumugiError> = Ok(Value::Bool(true));
+        let policy = RedactionPolicy::default();
+        let build = |result: &Result<Value, TsumugiError>, l: Option<&str>, d: Option<&str>| {
+            host_call_triple_with_bodies(
+                1,
+                "rename",
+                &args,
+                result,
+                0,
+                0,
+                &policy,
+                l,
+                d,
+                HostCallBodies {
+                    request: None,
+                    response: None,
+                    request_original_bytes: 0,
+                    response_original_bytes: 0,
+                },
+            )
+        };
+        let allow = build(&ok, Some("@a/x"), Some("@b/yy"));
+        let resource = resource_payload(&allow);
+        assert!(!resource.fields.contains_key("path"));
+        for (key, label) in [("source_path", "@a/x"), ("destination_path", "@b/yy")] {
+            match &resource.fields[key] {
+                AuditField::HmacSha256 { original_bytes, .. } => {
+                    assert_eq!(*original_bytes, owned_len(label), "{key}");
+                }
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+        let (_, _, _, decision, outcome, effect, _) = parts(&allow);
+        assert_eq!(decision, CapabilityDecisionKind::Allow);
+        assert_eq!(outcome, HostCallOutcome::Success);
+        assert_eq!(effect, EffectStatus::Committed);
+        // Deny は両方 Omitted。original_bytes はそれぞれの requested path。
+        let denied: Result<Value, TsumugiError> = Err(TsumugiError::filesystem_denied(1));
+        let deny = build(&denied, None, None);
+        let resource = resource_payload(&deny);
+        for (key, raw) in [
+            ("source_path", "@a/from-long-name"),
+            ("destination_path", "@b/to"),
+        ] {
+            assert_eq!(
+                resource.fields[key],
+                AuditField::Omitted {
+                    class: AuditFieldClass::Path,
+                    original_bytes: owned_len(raw)
+                },
+                "{key}"
+            );
+        }
+        match request_payload(&deny).fields.get("arguments") {
+            Some(AuditField::Revealed {
+                value: AuditValue::Sequence(elements),
+                original_bytes,
+                ..
+            }) => {
+                assert_eq!(elements.len(), 2);
+                assert_eq!(
+                    *original_bytes,
+                    owned_arguments_len(&[
+                        (AuditFieldClass::Path, Some("@a/from-long-name")),
+                        (AuditFieldClass::Path, Some("@b/to")),
+                    ])
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// AFS-AT-04: `list_dir` と metadata 系の response body の `original_bytes` と Reveal の境界。
+    /// 状態を変える builtin の戻り値は 0・Reveal なし。
+    #[test]
+    fn afs_at_04_response_body_for_list_dir_and_metadata_builtins() {
+        let names = ["aa", "b"];
+        let list = Value::List(Tracked::constant(
+            names
+                .iter()
+                .map(|n| Value::str_constant((*n).to_string()))
+                .collect(),
+        ));
+        let list_dir: Result<Value, TsumugiError> = Ok(list);
+        let is_file: Result<Value, TsumugiError> = Ok(Value::Bool(false));
+        let file_size: Result<Value, TsumugiError> = Ok(Value::Int(5));
+        let expected_list = crate::audit::cbor::encoded_len(&AuditValue::Sequence(
+            names
+                .iter()
+                .map(|n| AuditField::Revealed {
+                    class: AuditFieldClass::Body,
+                    value: AuditValue::Scalar(AuditScalar::Utf8((*n).to_string())),
+                    original_bytes: owned_len(n),
+                })
+                .collect(),
+        ))
+        .expect("encode できる");
+        let scalar_len = |v: AuditScalar| {
+            crate::audit::cbor::encoded_len(&AuditValue::Scalar(v)).expect("encode できる")
+        };
+        assert_eq!(
+            super::response_original_bytes("list_dir", &list_dir),
+            expected_list
+        );
+        assert_eq!(
+            super::response_original_bytes("is_file", &is_file),
+            scalar_len(AuditScalar::Bool(false))
+        );
+        assert_eq!(
+            super::response_original_bytes("file_size", &file_size),
+            scalar_len(AuditScalar::Int(5))
+        );
+        for name in ["mkdir", "remove", "remove_dir", "remove_tree", "rename"] {
+            let ok: Result<Value, TsumugiError> = Ok(Value::Bool(true));
+            assert_eq!(super::response_original_bytes(name, &ok), 0, "{name}");
+            let bodies = host_call_body_values(name, &strs(&["p"]), &ok, &permissive(name, 1000));
+            assert!(bodies.response.is_none(), "{name}");
+        }
+        // 上限とちょうど等しければ Reveal、1 byte 少なければ複製しない。
+        let policy = permissive;
+        let args = strs(&["p"]);
+        for (name, result, len) in [
+            ("list_dir", &list_dir, expected_list),
+            ("is_file", &is_file, scalar_len(AuditScalar::Bool(false))),
+        ] {
+            let at = host_call_body_values(name, &args, result, &policy(name, len));
+            assert!(at.response.is_some(), "{name}: 上限と等しければ Reveal");
+            let below = host_call_body_values(name, &args, result, &policy(name, len - 1));
+            assert!(below.response.is_none(), "{name}: 1 byte 超えると Omitted");
+            let default = host_call_body_values(name, &args, result, &RedactionPolicy::default());
+            assert!(default.response.is_none(), "{name}: 既定 policy は Omitted");
+        }
+        // triple の response body は既定で Omitted（original_bytes は測った長さ）。
+        let t = triple(
+            0,
+            "list_dir",
+            0,
+            &list_dir,
+            3,
+            Some("@d/x"),
+            &strs(&["@d/x"]),
+        );
+        match &t[2] {
+            AuditEvent::HostCallFinished { response, .. } => assert_eq!(
+                response.fields["body"],
+                AuditField::Omitted {
+                    class: AuditFieldClass::Body,
+                    original_bytes: expected_list
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `name` の response body だけを allow-list に入れた Reveal policy。
+    fn permissive(name: &str, limit: u64) -> RedactionPolicy {
+        use crate::audit::{AuditDirection, AuditFieldKey, RedactionMode};
+        RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: [AuditFieldKey {
+                operation: name.to_string(),
+                direction: AuditDirection::Response,
+                field: "body".to_string(),
+            }]
+            .into_iter()
+            .collect(),
+            max_revealed_body_bytes: limit,
+            ..RedactionPolicy::default()
+        }
     }
 }
 
