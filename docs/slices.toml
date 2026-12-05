@@ -810,13 +810,14 @@ order      = 55
 [[slice]]
 id         = "audit-strict-cbor-c4"
 title      = "strict deterministic CBOR c4：60 KiB 縮退規則と Terminal Emergency（§7.2）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-strict-cbor-c4 実装スライス（60 KiB 縮退規則と Terminal `Emergency`）" }
 acceptance = ["SC-AT-16..20"]
 depends_on = ["audit-strict-cbor-c2", "audit-strict-cbor-c3"]
 design_pr  = 683
+impl_pr    = 685
 order      = 58
 
 # audit-strict-cbor-c4（設計 PR #678）の審査の引き継ぎ（loop-guard §4.3、PR #678 のコメント。原則 3・9）。src/embedding.rs の audit_error_payload_from が

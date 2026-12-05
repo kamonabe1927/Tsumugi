@@ -708,13 +708,13 @@ pub struct AuditError {
 
 /// Terminal event の error payload（§7.2 `AuditErrorPayload`）。
 ///
-/// A-1 の error terminal では secret-free な [`AuditErrorPayload::Full`] を使う。`Emergency`
-/// 置換（60 KiB 超過時）は strict CBOR が入る後続スライスで実配線する（型は用意する）。
+/// error terminal は secret-free な [`AuditErrorPayload::Full`] を使い、Terminal の実長が 60 KiB を
+/// 超えるときだけ `Emergency` に置き換える（[`fit_terminal_envelope`]）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuditErrorPayload {
     /// 完全な構造化 error。
     Full(AuditError),
-    /// 60 KiB 超過時の縮退形（§7.2）。A-1 では構築しない。
+    /// 60 KiB 超過時の縮退形（§7.2）。Terminal の実長が 60 KiB を超えるときに `Full` から置き換える。
     Emergency {
         /// 安定 error code（最大 128 UTF-8 bytes）。
         code: String,
@@ -1431,6 +1431,138 @@ pub(crate) fn queue_envelope_overhead_bytes(language_revision: &str) -> u64 {
     cbor::envelope_fixed_len_upper_bound(language_revision).unwrap_or(u64::MAX)
 }
 
+/// 通常 event 1 件の envelope の最大 encode 長（§7.2・§11 の 60 KiB）。
+pub(crate) const NORMAL_EVENT_MAX_BYTES: u64 = 60 * 1024;
+
+/// `Emergency` の `code`・`message_id` の最大 byte 数（§7.2）。
+const EMERGENCY_TEXT_MAX_BYTES: usize = 128;
+
+/// `field` のうち `class` の field を `Omitted` へ縮退する（`original_bytes` と class は変えない）。
+///
+/// `Revealed` の値（`Sequence`・`Object`）に入れ子になった field も走査する（外側が別 class でも中の
+/// `class` の field は縮退する）。縮退した field の子は `Omitted` に含まれて消える。
+fn omit_class_in_field(field: &mut AuditField, class: AuditFieldClass) {
+    match field {
+        AuditField::Revealed {
+            class: c,
+            original_bytes,
+            ..
+        }
+        | AuditField::HmacSha256 {
+            class: c,
+            original_bytes,
+            ..
+        } if *c == class => {
+            *field = AuditField::Omitted {
+                class,
+                original_bytes: *original_bytes,
+            };
+        }
+        AuditField::Revealed { value, .. } => match value {
+            AuditValue::Scalar(_) => {}
+            AuditValue::Sequence(items) => {
+                for item in items {
+                    omit_class_in_field(item, class);
+                }
+            }
+            AuditValue::Object(map) => {
+                for item in map.values_mut() {
+                    omit_class_in_field(item, class);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// host-call event の payload（`AuditField` を持つ唯一の event 群）へ class の縮退を当てる。
+fn omit_class_in_event(event: &mut AuditEvent, class: AuditFieldClass) {
+    let payload = match event {
+        AuditEvent::CapabilityDecision { resource, .. } => resource,
+        AuditEvent::HostCallStarted { request, .. } => request,
+        AuditEvent::HostCallFinished { response, .. } => response,
+        _ => return,
+    };
+    for field in payload.fields.values_mut() {
+        omit_class_in_field(field, class);
+    }
+}
+
+/// 通常 event を 60 KiB に収める（§7.2、audit-strict-cbor-c4）。
+///
+/// `envelope_overhead`（[`queue_envelope_overhead_bytes`]）＋ event 本体の実 encode 長が
+/// [`NORMAL_EVENT_MAX_BYTES`] を超えるとき、Body・Path・Identifier の順に class ごとにまとめて
+/// `Omitted` へ縮退し、各段のあとに測り直す。収まった段で止まる。全部縮退しても超える event は
+/// そのまま返し、journal の `append_normal` が `EventTooLarge` にする。
+pub(crate) fn shrink_event_to_fit(event: &mut AuditEvent, envelope_overhead: u64) {
+    let fits = |event: &AuditEvent| {
+        envelope_overhead.saturating_add(queued_event_bytes(event)) <= NORMAL_EVENT_MAX_BYTES
+    };
+    if fits(event) {
+        return;
+    }
+    for class in [
+        AuditFieldClass::Body,
+        AuditFieldClass::Path,
+        AuditFieldClass::Identifier,
+    ] {
+        omit_class_in_event(event, class);
+        if fits(event) {
+            return;
+        }
+    }
+}
+
+/// `text` を 128 byte 以下の最も長い UTF-8 の文字境界で切る。
+fn truncate_emergency_text(text: &str) -> String {
+    let mut end = text.len().min(EMERGENCY_TEXT_MAX_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Terminal の envelope の実長が 60 KiB を超えるとき、`Full` を `Emergency` に置き換える（§7.2、
+/// audit-strict-cbor-c4）。`Emergency` は redaction 済み `AuditError` 単体の §9.2 encoding の長さと
+/// SHA-256 だけを持つ。Terminal 全体は 4 KiB 以下になる。
+///
+/// envelope か `AuditError` の encode（size pass・write pass）が失敗したら、`Emergency` を作らず
+/// envelope を変えずに失敗を返す（§11 の internal audit failure。issue #682 の判断 Q1=A）。
+/// 呼び出し側は Terminal を `Terminal(AuditFailure)` に替えて `AuditFailed` を返す。
+pub(crate) fn fit_terminal_envelope(envelope: &mut AuditEnvelope) -> Result<(), cbor::CborError> {
+    fit_terminal_envelope_with(envelope, cbor::encode_to_vec)
+}
+
+/// [`fit_terminal_envelope`] の本体。`encode_error` は `AuditError` の write pass（test では失敗を
+/// 差し込める）。
+pub(crate) fn fit_terminal_envelope_with(
+    envelope: &mut AuditEnvelope,
+    encode_error: impl FnOnce(&AuditError) -> Result<Vec<u8>, cbor::CborError>,
+) -> Result<(), cbor::CborError> {
+    if cbor::encoded_len(envelope)? <= NORMAL_EVENT_MAX_BYTES {
+        return Ok(());
+    }
+    let AuditEvent::Terminal {
+        error: Some(error), ..
+    } = &mut envelope.event
+    else {
+        return Ok(());
+    };
+    let AuditErrorPayload::Full(full) = &*error else {
+        return Ok(());
+    };
+    let bytes = encode_error(full)?;
+    let full_error_bytes =
+        u64::try_from(bytes.len()).map_err(|_| cbor::CborError::LengthOverflow)?;
+    *error = AuditErrorPayload::Emergency {
+        code: truncate_emergency_text(&full.code),
+        message_id: truncate_emergency_text(&full.message_id),
+        full_error_bytes,
+        full_error_sha256: crate::embedding::hash::sha256(&bytes),
+    };
+    Ok(())
+}
+
 /// audit drain queue の byte 計器（Phase 6 B-2、§10.2。audit-vm-triple-c で tree と VM の共有へ移した）。
 ///
 /// queue は「生成済みだが sink の ack をまだ得ていない通常 event」の推定 encoded byte 合計。
@@ -1463,6 +1595,11 @@ impl AuditQueueMeter {
     fn event_bytes(&self, event: &AuditEvent) -> u64 {
         self.envelope_overhead
             .saturating_add(queued_event_bytes(event))
+    }
+
+    /// event を 60 KiB に収める縮退を当てる（[`shrink_event_to_fit`]）。queue へ計上する前に呼ぶ。
+    pub(crate) fn shrink_to_fit(&self, event: &mut AuditEvent) {
+        shrink_event_to_fit(event, self.envelope_overhead);
     }
 
     /// event 1 件を queue へ計上する（journal の append の増分以上で数える）。
@@ -1635,7 +1772,7 @@ pub struct AuditJournal {
     /// commit 済み通常 encoded byte 合計（Terminal を含まない）。各 envelope の実 encode 長の和。
     committed_bytes: u64,
     /// append 済み Terminal の実 encode 長（未 append は 0）。上限とは比べず、`committed_bytes` とは
-    /// 別に持つ（Terminal は専用 reserve 側、§11。60 KiB 縮退と `Emergency` は c4）。
+    /// 別に持つ（Terminal は専用 reserve 側、§11）。
     terminal_bytes: u64,
     /// Started を append したか（Terminal 予約が有効か）。
     started: bool,
@@ -1741,8 +1878,9 @@ impl AuditJournal {
             .max_encoded_bytes
             .saturating_sub(self.budget.terminal_reserve_bytes);
 
-        // 単一 event が通常 byte 上限そのものを超える場合は EventTooLarge。
-        if event_bytes > normal_byte_limit {
+        // 通常 event は envelope 実長で最大 60 KiB（§7.2・§11）。超える event は EventTooLarge。
+        // 単一 event が通常 byte 上限そのものを超える場合も EventTooLarge。
+        if event_bytes > NORMAL_EVENT_MAX_BYTES || event_bytes > normal_byte_limit {
             return Err(AuditFailure::EventTooLarge);
         }
 
@@ -2500,7 +2638,6 @@ pub(crate) mod cbor {
         /// size pass の長さが `u64` を超えた。
         LengthOverflow,
         /// write pass の byte 長が size pass の長さと一致しない（internal audit failure）。
-        #[cfg_attr(not(test), expect(dead_code))]
         LengthMismatch,
     }
 
@@ -3136,7 +3273,6 @@ pub(crate) mod cbor {
 
     /// write pass: `value` の canonical bytes を返す。先に size pass で長さを求め、write pass の
     /// byte 長と一致しなければ [`CborError::LengthMismatch`] とする（§11）。
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn encode_to_vec<T: Encode>(value: &T) -> Result<Vec<u8>, CborError> {
         let len = encoded_len(value)?;
         let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
@@ -4822,6 +4958,255 @@ mod tests {
             AuditSubmit::Ack(_)
         ));
         assert_eq!(stack_len(), 0);
+    }
+
+    // ---- audit-strict-cbor-c4（SC-AT-17・18） ----
+
+    fn utf8_field(class: AuditFieldClass, len: usize) -> AuditField {
+        AuditField::Revealed {
+            class,
+            value: AuditValue::Scalar(AuditScalar::Utf8("a".repeat(len))),
+            original_bytes: len as u64,
+        }
+    }
+
+    fn started_request(fields: Vec<(&str, AuditField)>) -> AuditEvent {
+        AuditEvent::HostCallStarted {
+            operation_id: 1,
+            call_id: 1,
+            function: "read_file".to_string(),
+            request: AuditPayload {
+                fields: fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            },
+            request_bytes: 0,
+        }
+    }
+
+    fn started_fields(event: &AuditEvent) -> &BTreeMap<String, AuditField> {
+        match event {
+            AuditEvent::HostCallStarted { request, .. } => &request.fields,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn is_omitted(field: &AuditField, class: AuditFieldClass) -> bool {
+        matches!(field, AuditField::Omitted { class: c, .. } if *c == class)
+    }
+
+    /// SC-AT-17: Body だけで収まれば Path・Identifier は残る。Body を縮退しても超えれば Path、
+    /// それでも超えれば Identifier を縮退する（class ごと、入れ子の中の field も）。
+    #[test]
+    fn sc_at_17_shrinks_body_then_path_then_identifier() {
+        let overhead = queue_envelope_overhead_bytes("0.20");
+        let kib = 1024;
+        // Body 40 KiB + Path 30 KiB: Body の縮退で収まる。
+        let mut event = started_request(vec![
+            ("b", utf8_field(AuditFieldClass::Body, 40 * kib)),
+            ("p", utf8_field(AuditFieldClass::Path, 30 * kib)),
+        ]);
+        shrink_event_to_fit(&mut event, overhead);
+        let f = started_fields(&event);
+        assert!(is_omitted(&f["b"], AuditFieldClass::Body));
+        assert!(matches!(f["p"], AuditField::Revealed { .. }));
+        // original_bytes は保持される。
+        assert!(matches!(
+            f["b"],
+            AuditField::Omitted { original_bytes, .. } if original_bytes == (40 * kib) as u64
+        ));
+
+        // Body 40 KiB + Path 70 KiB: Path まで縮退する（Identifier は残る）。
+        let mut event = started_request(vec![
+            ("b", utf8_field(AuditFieldClass::Body, 40 * kib)),
+            ("p", utf8_field(AuditFieldClass::Path, 70 * kib)),
+            ("i", utf8_field(AuditFieldClass::Identifier, 10)),
+        ]);
+        shrink_event_to_fit(&mut event, overhead);
+        let f = started_fields(&event);
+        assert!(is_omitted(&f["b"], AuditFieldClass::Body));
+        assert!(is_omitted(&f["p"], AuditFieldClass::Path));
+        assert!(matches!(f["i"], AuditField::Revealed { .. }));
+
+        // Body 10 + Path 10 + Identifier 70 KiB: Identifier の段まで縮退し、original_bytes を保つ。
+        let mut event = started_request(vec![
+            ("b", utf8_field(AuditFieldClass::Body, 10)),
+            ("p", utf8_field(AuditFieldClass::Path, 10)),
+            ("i", utf8_field(AuditFieldClass::Identifier, 70 * kib)),
+        ]);
+        shrink_event_to_fit(&mut event, overhead);
+        let f = started_fields(&event);
+        assert!(is_omitted(&f["b"], AuditFieldClass::Body));
+        assert!(is_omitted(&f["p"], AuditFieldClass::Path));
+        assert!(is_omitted(&f["i"], AuditFieldClass::Identifier));
+        assert!(matches!(
+            f["i"],
+            AuditField::Omitted { original_bytes, .. } if original_bytes == (70 * kib) as u64
+        ));
+        let id = exec_id(8);
+        let mut journal = AuditJournal::open(AuditBudget::default());
+        journal
+            .append_normal(&started_envelope(id, 0))
+            .expect("started");
+        let envelope = AuditEnvelope {
+            event,
+            sequence: journal.next_sequence(),
+            ..started_envelope(id, 0)
+        };
+        journal.append_normal(&envelope).expect("shrunk event fits");
+
+        // 入れ子（外側は Public）の Body・Path・Identifier も class ごとに縮退する。
+        let nested = AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value: AuditValue::Sequence(vec![
+                utf8_field(AuditFieldClass::Body, 70 * kib),
+                utf8_field(AuditFieldClass::Identifier, 10),
+            ]),
+            original_bytes: 0,
+        };
+        let mut event = started_request(vec![("a", nested)]);
+        shrink_event_to_fit(&mut event, overhead);
+        match &started_fields(&event)["a"] {
+            AuditField::Revealed {
+                value: AuditValue::Sequence(items),
+                ..
+            } => {
+                assert!(is_omitted(&items[0], AuditFieldClass::Body));
+                assert!(matches!(items[1], AuditField::Revealed { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 60 KiB 以下の event は変えない。
+        let mut event = started_request(vec![("b", utf8_field(AuditFieldClass::Body, 1000))]);
+        let before = event.clone();
+        shrink_event_to_fit(&mut event, overhead);
+        assert_eq!(event, before);
+
+        // 全部縮退しても超える event（Public の大きな field）はそのまま残り、journal が EventTooLarge にする。
+        let mut event = started_request(vec![("x", utf8_field(AuditFieldClass::Public, 70 * kib))]);
+        let before = event.clone();
+        shrink_event_to_fit(&mut event, overhead);
+        assert_eq!(event, before);
+        let id = exec_id(9);
+        let mut journal = AuditJournal::open(AuditBudget::default());
+        journal
+            .append_normal(&started_envelope(id, 0))
+            .expect("started");
+        let envelope = AuditEnvelope {
+            event,
+            sequence: journal.next_sequence(),
+            ..started_envelope(id, 0)
+        };
+        assert_eq!(
+            journal.append_normal(&envelope),
+            Err(AuditFailure::EventTooLarge)
+        );
+    }
+
+    /// SC-AT-18: 60 KiB を超える Terminal の `Full` は `Emergency` になり、長さ・SHA-256 は
+    /// `AuditError` の encoding と一致し、Terminal 全体は 4 KiB 以下になる。
+    #[test]
+    fn sc_at_18_emergency_matches_full_error_encoding() {
+        let error = AuditError {
+            code: "c".repeat(300),
+            message_id: "m".repeat(5),
+            module_id: None,
+            line: Some(1),
+            column: None,
+            trace: (0..32)
+                .map(|i| AuditFrame {
+                    function: format!("{i}{}", "f".repeat(2500)),
+                    module_id: String::new(),
+                    line: 1,
+                })
+                .collect(),
+            omitted_trace_frames: 0,
+        };
+        let expected = cbor::encode_to_vec(&error).expect("bytes");
+        let mut envelope = AuditEnvelope {
+            event: AuditEvent::Terminal {
+                outcome: TerminalOutcome::RuntimeError,
+                error: Some(AuditErrorPayload::Full(error)),
+                usage: BudgetUsage::default(),
+                import_graph_hash: None,
+                context_committed: false,
+                host_effects_may_remain: false,
+            },
+            ..started_envelope(exec_id(1), 3)
+        };
+        assert!(cbor::encoded_len(&envelope).expect("len") > NORMAL_EVENT_MAX_BYTES);
+        fit_terminal_envelope(&mut envelope).expect("fit");
+        assert!(cbor::encoded_len(&envelope).expect("len") <= 4 * 1024);
+        match &envelope.event {
+            AuditEvent::Terminal {
+                error:
+                    Some(AuditErrorPayload::Emergency {
+                        code,
+                        message_id,
+                        full_error_bytes,
+                        full_error_sha256,
+                    }),
+                ..
+            } => {
+                assert_eq!(code.len(), 128);
+                assert_eq!(message_id, "mmmmm");
+                assert_eq!(*full_error_bytes, expected.len() as u64);
+                assert_eq!(
+                    *full_error_sha256,
+                    crate::embedding::hash::sha256(&expected)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // 収まる Terminal は変えない。
+        let mut small = terminal_envelope(exec_id(1), 3, TerminalOutcome::Completed);
+        let before = small.clone();
+        fit_terminal_envelope(&mut small).expect("fit");
+        assert_eq!(small, before);
+    }
+
+    /// SC-AT-18（issue #682 の判断 Q1=A）: `Emergency` への置き換えの中で `AuditError` の write pass が
+    /// 失敗したら、失敗を返し、`Emergency` を作らない（envelope は変えない）。
+    #[test]
+    fn sc_at_18_emergency_encode_failure_is_returned_without_emergency() {
+        let error = AuditError {
+            code: "RuntimeError".to_string(),
+            message_id: "RuntimeError".to_string(),
+            module_id: None,
+            line: Some(1),
+            column: None,
+            trace: (0..32)
+                .map(|i| AuditFrame {
+                    function: format!("{i}{}", "f".repeat(2500)),
+                    module_id: String::new(),
+                    line: 1,
+                })
+                .collect(),
+            omitted_trace_frames: 0,
+        };
+        let mut envelope = AuditEnvelope {
+            event: AuditEvent::Terminal {
+                outcome: TerminalOutcome::RuntimeError,
+                error: Some(AuditErrorPayload::Full(error)),
+                usage: BudgetUsage::default(),
+                import_graph_hash: None,
+                context_committed: false,
+                host_effects_may_remain: false,
+            },
+            ..started_envelope(exec_id(1), 3)
+        };
+        let before = envelope.clone();
+        assert_eq!(
+            fit_terminal_envelope_with(&mut envelope, |_| Err(cbor::CborError::LengthMismatch)),
+            Err(cbor::CborError::LengthMismatch)
+        );
+        assert_eq!(envelope, before, "Emergency を作らず envelope を変えない");
+        let AuditEvent::Terminal { error, .. } = &envelope.event else {
+            panic!("terminal");
+        };
+        assert!(matches!(error, Some(AuditErrorPayload::Full(_))));
     }
 }
 

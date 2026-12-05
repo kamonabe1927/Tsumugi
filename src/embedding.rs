@@ -1971,6 +1971,10 @@ pub struct ExecutionContext {
     /// test 専用: 次の run で評価器境界を panic させる注入フラグ（E6 の panic 隔離検証用）。
     #[cfg(test)]
     panic_in_run_for_test: bool,
+    /// test 専用: Terminal の `Emergency` への置き換えの中の `AuditError` の encode を
+    /// `CborError::LengthMismatch` にする差し込み口（audit-strict-cbor-c4、issue #682 の判断 Q1=A）。
+    #[cfg(test)]
+    fail_emergency_encode_for_test: bool,
     /// `!Send + !Sync` を保証する（第9.1節）。
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -1997,6 +2001,8 @@ impl ExecutionContext {
             running: false,
             #[cfg(test)]
             panic_in_run_for_test: false,
+            #[cfg(test)]
+            fail_emergency_encode_for_test: false,
             _not_send: std::marker::PhantomData,
         }
     }
@@ -2035,6 +2041,27 @@ impl ExecutionContext {
     #[cfg(test)]
     fn inject_run_panic_for_test(&mut self) {
         self.panic_in_run_for_test = true;
+    }
+
+    /// test 専用: Terminal の `Emergency` への置き換えで `AuditError` の encode を失敗させる。
+    #[cfg(test)]
+    fn inject_emergency_encode_failure_for_test(&mut self) {
+        self.fail_emergency_encode_for_test = true;
+    }
+
+    /// Terminal の envelope を 60 KiB に収める（[`crate::audit::fit_terminal_envelope`]）。test の
+    /// 差し込み口が立っていれば `AuditError` の encode を失敗させる。
+    fn fit_terminal_envelope(
+        &self,
+        envelope: &mut crate::audit::AuditEnvelope,
+    ) -> Result<(), crate::audit::cbor::CborError> {
+        #[cfg(test)]
+        if self.fail_emergency_encode_for_test {
+            return crate::audit::fit_terminal_envelope_with(envelope, |_| {
+                Err(crate::audit::cbor::CborError::LengthMismatch)
+            });
+        }
+        crate::audit::fit_terminal_envelope(envelope)
     }
 
     /// このコンテキストを作った engine の ID。
@@ -2761,15 +2788,55 @@ impl Engine {
             outcome,
             ExecutionOutcome::Completed { .. } | ExecutionOutcome::Exited { .. }
         );
+        let terminal_usage = outcome_usage(&outcome);
+        let host_effects_may_remain = context.host_effects_may_remain();
         let terminal_event = AuditEvent::Terminal {
             outcome: terminal_outcome.clone(),
             error: audit_error_payload_from(&outcome),
-            usage: outcome_usage(&outcome),
+            usage: terminal_usage,
             import_graph_hash: Some(import_graph_hash),
             context_committed,
-            host_effects_may_remain: context.host_effects_may_remain(),
+            host_effects_may_remain,
         };
-        let terminal_envelope = delivery.envelope(journal.next_sequence(), terminal_event);
+        let mut terminal_envelope = delivery.envelope(journal.next_sequence(), terminal_event);
+        // Terminal の実長が 60 KiB を超えるときは `Full` を `Emergency` に置き換える（§7.2）。
+        // `AuditError` の encode が失敗したら `Emergency` は作らず、Terminal(AuditFailure) を予約
+        // slot へ append して AuditFailed を返す（§11 の internal audit failure・§10.1・§8 規則10。
+        // issue #682 の判断 Q1=A）。
+        if context
+            .fit_terminal_envelope(&mut terminal_envelope)
+            .is_err()
+        {
+            // usage などは元の Terminal のために求めた値をそのまま使う（どう終わったかの事実）。
+            let failed_event = AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                error: None,
+                usage: terminal_usage,
+                import_graph_hash: Some(import_graph_hash),
+                context_committed,
+                host_effects_may_remain,
+            };
+            let failed_envelope = delivery.envelope(journal.next_sequence(), failed_event);
+            let failure = match journal.append_terminal(&failed_envelope) {
+                Ok(terminal_seq) => {
+                    // 配送が失敗しても failure は原因の InvariantViolation のままにする。
+                    let batch: Arc<[AuditEnvelope]> = Arc::from(vec![failed_envelope]);
+                    let _ = delivery.deliver(context, &batch, terminal_seq);
+                    AuditFailure::InvariantViolation
+                }
+                Err(failure) => failure,
+            };
+            #[cfg(test)]
+            if let Some(out) = poll_trace
+                && let Some(trace) = delivery.poll_trace.as_ref()
+            {
+                out.extend(trace.iter().cloned());
+            }
+            return AuditedOutcome::AuditFailed {
+                withheld: terminal_outcome,
+                failure,
+            };
+        }
         let audited = match journal.append_terminal(&terminal_envelope) {
             Ok(terminal_seq) => {
                 // Terminal の配送結果を評価する（§10.1）。配送が成立し（Ack / backpressure 後の
@@ -11752,6 +11819,76 @@ let y = 2
                 assert_public_slice_parity("vsb2b-at-03", MIXED_SOURCES, 1804);
                 assert_public_slice_parity("vsb2b-at-03 override", OVERRIDE_SOURCES, 1805);
             }
+        }
+    }
+
+    /// 長い関数名の連鎖で最後に runtime error を起こす source（`Full` が 60 KiB を超える 32 frame の trace）。
+    fn long_trace_source(name_len: usize, depth: usize) -> &'static str {
+        let name = |i: usize| format!("f{i:02}{}", "x".repeat(name_len - 3));
+        let mut s = format!("fn {}()\n    return undefined_name\nend\n", name(depth));
+        for i in (0..depth).rev() {
+            s.push_str(&format!(
+                "fn {}()\n    return {}()\nend\n",
+                name(i),
+                name(i + 1)
+            ));
+        }
+        s.push_str(&format!("let r = {}()\n", name(0)));
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// SC-AT-18（issue #682 の判断 Q1=A）: 差し込み口で `Emergency` への置き換えの中の `AuditError` の
+    /// write pass を失敗させ、`Full` が 60 KiB を超える実行を tree と VM の監査付き経路で流すと、
+    /// `Emergency` は作られず、sink が受け取る最後の envelope が `Terminal { outcome: AuditFailure,
+    /// error: None, .. }`（journal 上の唯一の Terminal、4 KiB 以下）で、`run_audited` は
+    /// `AuditFailed { withheld: RuntimeError, failure: InvariantViolation }` を返す。
+    #[test]
+    fn sc_at_18_emergency_encode_failure_appends_audit_failure_terminal() {
+        let source = input(long_trace_source(2500, 33), Grant::None);
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let mut side = side(backend);
+            side.ctx.inject_emergency_encode_failure_for_test();
+            let (envs, out) = run(&mut side, &source, 1901, &Arc::new(FakeClock::new()));
+            match &out {
+                AuditedOutcome::AuditFailed { withheld, failure } => {
+                    assert_eq!(*withheld, TerminalOutcome::RuntimeError, "{backend:?}");
+                    assert_eq!(*failure, AuditFailure::InvariantViolation, "{backend:?}");
+                }
+                other => panic!("{backend:?}: {other:?}"),
+            }
+            let terminals: Vec<&AuditEnvelope> = envs
+                .iter()
+                .filter(|e| matches!(e.event, AuditEvent::Terminal { .. }))
+                .collect();
+            assert_eq!(terminals.len(), 1, "{backend:?}: Terminal は 1 件");
+            let last = envs.last().expect("envelope");
+            match &last.event {
+                AuditEvent::Terminal {
+                    outcome: TerminalOutcome::AuditFailure,
+                    error: None,
+                    context_committed: false,
+                    ..
+                } => {}
+                other => panic!("{backend:?}: {other:?}"),
+            }
+            assert!(
+                crate::audit::cbor::encoded_len(last).expect("len") <= 4 * 1024,
+                "{backend:?}: Terminal は 4 KiB 以下"
+            );
+            // 差し込み口を使わない同じ実行では Emergency になる（SC-AT-18 の本体）。
+            let mut plain = side_with(backend, None, None);
+            let (envs, out) = run(&mut plain, &source, 1902, &Arc::new(FakeClock::new()));
+            assert!(
+                matches!(out, AuditedOutcome::Outcome(_)),
+                "{backend:?}: {out:?}"
+            );
+            assert!(matches!(
+                envs.last().map(|e| &e.event),
+                Some(AuditEvent::Terminal {
+                    error: Some(crate::audit::AuditErrorPayload::Emergency { .. }),
+                    ..
+                })
+            ));
         }
     }
 }
