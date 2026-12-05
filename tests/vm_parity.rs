@@ -134,6 +134,9 @@ enum ContextSetup {
     NoCapability { input: usize },
     /// `input` 番目の入力に引数 `["alpha", "beta"]` を渡す。
     Arguments { input: usize },
+    /// 標準入力の capability を grant する。`input()` は 65 byte の行、128 byte の行、EOF の順に返す
+    /// （fuel-bulk-charge-b2 の `input` のケース）。
+    Stdin,
     /// fixtures ディレクトリを `default` mount にした resolver を grant する（`linked/` と同じ組み立て）。
     Import,
     /// どの入力も実行の heap の上限（`max_live_heap_bytes`）を `heap` にする（vm-parity-binding-journal-heap の
@@ -145,6 +148,26 @@ enum ContextSetup {
         both: bool,
         names: &'static [&'static str],
     },
+}
+
+/// 決まった行を順に返し、尽きたら EOF を返す `Input`（`ContextSetup::Stdin`）。
+struct LinesInput {
+    policy: NonZeroU128,
+    lines: Mutex<Vec<String>>,
+}
+
+impl tsumugi::capability::Input for LinesInput {
+    fn policy_id(&self) -> NonZeroU128 {
+        self.policy
+    }
+    fn read_line(
+        &self,
+    ) -> Result<tsumugi::capability::InputLine, tsumugi::capability::AdapterError> {
+        Ok(match self.lines.lock().expect("lock").pop() {
+            Some(line) => tsumugi::capability::InputLine::Line(line),
+            None => tsumugi::capability::InputLine::Eof,
+        })
+    }
 }
 
 /// `list` が決まった名前を返す `DirectoryHandle`（LMG-AT-05）。他の操作は使わない。
@@ -411,6 +434,14 @@ fn run_context(
                 .expect("stdout grant")
                 .process_exit(tsumugi::capability::ProcessExit::new(policy(3)))
                 .expect("exit grant");
+        }
+        if setup == ContextSetup::Stdin && granted {
+            builder = builder
+                .stdin(Arc::new(LinesInput {
+                    policy: policy(5),
+                    lines: Mutex::new(vec!["n".repeat(128), "m".repeat(65)]),
+                }))
+                .expect("stdin grant");
         }
         if setup == ContextSetup::Import {
             use tsumugi::{FilesystemModuleResolver, MountName, OsDirectoryHandle, SymlinkPolicy};
@@ -2869,6 +2900,23 @@ fn fuel_bulk_charge_b2_cases() -> Vec<Case> {
             "let s = \"あいう\"\nprint(s[0])\nprint(s[-1])\ntry\n  print(s[3])\ncatch e\n  print(e[\"type\"])\nend\n"
                 .to_string(),
         ),
+        // `input()`（65 byte・128 byte の行と EOF）の結果の copy。
+        Case {
+            name: "fbcb2/input".to_string(),
+            mode: Mode::Context(ContextSetup::Stdin),
+            inputs: vec![
+                "let a = input()\nlet b = input()\nlet c = input()\nprint(len(a))\nprint(len(b))\nprint(c)\n"
+                    .to_string(),
+            ],
+            baseline: None,
+        },
+        // `args()`（2 要素）の結果の copy。
+        Case {
+            name: "fbcb2/args".to_string(),
+            mode: Mode::Context(ContextSetup::Arguments { input: 0 }),
+            inputs: vec!["let a = args()\nprint(len(a))\nprint(a[1])\n".to_string()],
+            baseline: None,
+        },
         Case {
             name: "fbcb2/env".to_string(),
             mode: Mode::Linked(LinkedSetup {
@@ -2894,10 +2942,38 @@ fn fbcb2_at_04_dict_key_fuel_matches_known_diffs() {
         "fbcb2/dict_key_lookup",
         "fbcb2/dict_key_type_error",
         "fbcb2/str_index_result",
+        "fbcb2/input",
+        "fbcb2/args",
         "fbcb2/env",
     ] {
         assert!(cases.iter().any(|c| c.name == name), "{name}");
     }
+    // input・args() のケースは error で揃っているのではなく、どちらの engine でも成功して期待の出力を出す。
+    with_stack(|| {
+        for (name, expected) in [
+            ("fbcb2/input", "65\n128\nnull\n"),
+            ("fbcb2/args", "2\nbeta\n"),
+        ] {
+            let case = fuel_bulk_charge_b2_cases()
+                .into_iter()
+                .find(|c| c.name == name)
+                .expect(name);
+            for run in [
+                run_tree(case.mode, &case.inputs),
+                run_vm(case.mode, &case.inputs),
+            ] {
+                let Run::Steps(steps) = run else {
+                    panic!("{name}: 経路が無い")
+                };
+                assert!(steps[0].result.is_ok(), "{name}: {:?}", steps[0].result);
+                assert_eq!(
+                    String::from_utf8_lossy(&steps[0].output),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+    });
     assert_gate("fbcb2/", fuel_bulk_charge_b2_cases);
 }
 

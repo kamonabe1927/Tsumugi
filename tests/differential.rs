@@ -2760,6 +2760,7 @@ fn fbcb_run_cli(
     args: &[&str],
     script_args: &[&str],
     stdin_file: &std::path::Path,
+    envs: &[(&str, &str)],
     fuel: u64,
 ) -> (bool, String, String, Option<i32>) {
     let mut command = Command::new(tsumugi_bin());
@@ -2771,6 +2772,7 @@ fn fbcb_run_cli(
         .args(args)
         .arg(script)
         .args(script_args)
+        .envs(envs.iter().copied())
         .env("TSUMUGI_MAX_STEPS", fuel.to_string())
         .stdin(std::process::Stdio::from(stdin))
         .stdout(std::process::Stdio::piped())
@@ -2794,7 +2796,7 @@ fn fbcb_min_fuel_cli(
     stdin: &str,
     setup: &dyn Fn(),
 ) -> u64 {
-    fbcb_min_fuel_cli_args(label, source, args, &[], stdin, setup)
+    fbcb_min_fuel_cli_args(label, source, args, &[], &[], stdin, setup)
 }
 
 /// [`fbcb_min_fuel_cli`] に script の引数（`args()` が返す値）を渡せる版（fuel-bulk-charge-b2）。
@@ -2803,6 +2805,7 @@ fn fbcb_min_fuel_cli_args(
     source: &str,
     args: &[&str],
     script_args: &[&str],
+    envs: &[(&str, &str)],
     stdin: &str,
     setup: &dyn Fn(),
 ) -> u64 {
@@ -2813,7 +2816,7 @@ fn fbcb_min_fuel_cli_args(
     std::fs::write(&stdin_file, stdin).expect("標準入力のファイルの書き込みに失敗");
     let run = |use_vm: bool, fuel: u64| {
         setup();
-        fbcb_run_cli(&script, use_vm, args, script_args, &stdin_file, fuel)
+        fbcb_run_cli(&script, use_vm, args, script_args, &stdin_file, envs, fuel)
     };
     let search = |use_vm: bool| {
         let (mut lo, mut hi) = (0u64, 4096u64);
@@ -3171,7 +3174,7 @@ fn fbcb2_at_02_dict_key_lookup() {
 #[test]
 fn fbcb2_at_02_env_key() {
     let none: &dyn Fn() = &|| {};
-    let n = |label: &str, key_len: usize, args: &[&str]| {
+    let n = |label: &str, key_len: usize, args: &[&str], envs: &[(&str, &str)]| {
         let src = format!(
             "let k = \"{}\"\ntry\n  let r = env(k)\ncatch e\nend\n",
             fbcb_rep("k", key_len)
@@ -3179,16 +3182,48 @@ fn fbcb2_at_02_env_key() {
         // key の literal の `ceil(bytes / 64)`（copy と source の分）は env の差から除く。
         let literal = (key_len as i64 + 63) / 64;
         let source = (src.len() as i64 + 63) / 64;
-        fbcb_min_fuel_cli(label, &src, args, "", none) as i64 - literal - source
+        fbcb_min_fuel_cli_args(label, &src, args, &[], envs, "", none) as i64 - literal - source
     };
     for (label, args) in [
         ("env 拒否", &[][..]),
         ("env grant・key なし", &["--allow-env", "B2_UNSET_KEY"][..]),
     ] {
-        let base = n(label, 64, args);
-        assert_eq!(n(label, 65, args) - base, 1, "[{label}] 64 → 65");
-        assert_eq!(n(label, 128, args) - base, 1, "[{label}] 64 → 128");
-        assert_eq!(n(label, 192, args) - base, 2, "[{label}] 64 → 192");
+        let base = n(label, 64, args, &[]);
+        assert_eq!(n(label, 65, args, &[]) - base, 1, "[{label}] 64 → 65");
+        assert_eq!(n(label, 128, args, &[]) - base, 1, "[{label}] 64 → 128");
+        assert_eq!(n(label, 192, args, &[]) - base, 2, "[{label}] 64 → 192");
+    }
+    // grant して key があり、値を返す場合: key と同じ名前の環境変数を子 process に渡し、その key を allow する。
+    let label = "env grant・key あり";
+    let with_key = |key_len: usize| {
+        let key = fbcb_rep("k", key_len);
+        let allow = ["--allow-env", key.as_str()];
+        n(label, key_len, &allow, &[(key.as_str(), "v")])
+    };
+    let base = with_key(64);
+    assert_eq!(with_key(65) - base, 1, "[{label}] 64 → 65");
+    assert_eq!(with_key(128) - base, 1, "[{label}] 64 → 128");
+    assert_eq!(with_key(192) - base, 2, "[{label}] 64 → 192");
+    // 値を返したことを確かめる（key が無いときの null と区別できる）。
+    let dir = ImportTestDir::new("FBCb2 env value");
+    let script = dir.path.join("env.tsg");
+    let key = fbcb_rep("k", 65);
+    std::fs::write(&script, format!("print(env(\"{key}\"))\n")).expect("script");
+    let stdin_file = dir.path.join("env.stdin");
+    std::fs::write(&stdin_file, "").expect("stdin");
+    for vm in [false, true] {
+        let allow = ["--allow-env", key.as_str()];
+        let out = fbcb_run_cli(
+            &script,
+            vm,
+            &allow,
+            &[],
+            &stdin_file,
+            &[(key.as_str(), "v")],
+            100_000,
+        );
+        assert!(out.0, "[vm={vm}] {}", out.2);
+        assert_eq!(out.1, "v\n", "[vm={vm}] env が値を返す");
     }
 }
 
@@ -3221,7 +3256,7 @@ fn fbcb2_at_03_untracked_result_copy() {
     let args_n = |lens: &[usize]| {
         let owned: Vec<String> = lens.iter().map(|l| fbcb_rep("a", *l)).collect();
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        fbcb_min_fuel_cli_args("args", "let a = args()\n", &[], &refs, "", none) as i64
+        fbcb_min_fuel_cli_args("args", "let a = args()\n", &[], &refs, &[], "", none) as i64
     };
     let base = args_n(&[64]);
     assert_eq!(args_n(&[65]) - base, 1, "args 64 → 65");
@@ -3249,6 +3284,23 @@ fn fbcb2_at_03_untracked_result_copy() {
         with_copy + 2,
         "走査は s の byte 長に比例し、結果の copy は 1 で一定"
     );
+    // 範囲外の index（`s[64]`、64 byte の `s`）は結果の copy の 1 を払わない: `try` の中の `s[i]` の marginal
+    // （`let r = 0` との N の差）は、範囲内の `s[0]`・`s[-1]` が版 5 の 6・9 より 1 大きい 7・10、範囲外は版 5 の 5 のまま。
+    let pre64 = format!("let s = \"{}\"\n", fbcb_rep("a", 64));
+    let probe = |index: &str| {
+        fbcb_diff(
+            "s[i] in try",
+            &format!("{pre64}try\n  let r = 0\ncatch e\nend\n"),
+            &format!("{pre64}try\n  let r = s[{index}]\ncatch e\nend\n"),
+        )
+    };
+    assert_eq!(probe("0"), 7, "s[0]（範囲内）");
+    assert_eq!(probe("-1"), 10, "s[-1]（範囲内）");
+    assert_eq!(
+        probe("64"),
+        5,
+        "s[64]（範囲外）は結果の copy を払わない（版 5 の値）"
+    );
     for vm in [false, true] {
         let src = "let s = \"abc\"\ntry\n  let r = s[3]\ncatch e\n  print(e[\"type\"])\nend\n";
         let (_, result) = if vm {
@@ -3257,6 +3309,39 @@ fn fbcb2_at_03_untracked_result_copy() {
             run_tree_single(src, Limits::Fuel(10_000))
         };
         assert!(result.is_ok(), "[vm={vm}] 範囲外は catch できる");
+    }
+}
+
+/// FBCb2-AT-03（heap の軸）: Str の index 式の結果の copy は fuel だけを払い、`StringAllocations`・`StringBytes`・
+/// `peak_heap_bytes` は版 5 の main の値のまま（版 5 の src で同じ script を流して得た値を固定する）。tree・VM の両方。
+#[test]
+fn fbcb2_at_03_untracked_copy_leaves_heap_axes() {
+    let pre = format!("let s = \"{}\"\n", fbcb_rep("a", 64));
+    // (stmt, tree の peak_heap_bytes, VM の peak_heap_bytes)
+    for (stmt, tree_peak, vm_peak) in [
+        ("let r = s[0]", 828, 872),
+        ("let r = s[-1]", 892, 920),
+        ("let r = s[64]", 860, 904),
+    ] {
+        let src = format!("{pre}try\n  {stmt}\ncatch e\nend\n");
+        for (engine, run, peak) in [
+            (
+                "tree",
+                run_tree_single as fn(&str, Limits) -> (BudgetUsage, Result<(), TsumugiError>),
+                tree_peak,
+            ),
+            ("vm", run_vm_single, vm_peak),
+        ] {
+            let (usage, result) = run(&src, Limits::Default);
+            assert!(result.is_ok(), "[{engine}] {stmt}");
+            assert_eq!(usage.committed.string_allocations, 1, "[{engine}] {stmt}");
+            assert_eq!(usage.committed.string_bytes, 64, "[{engine}] {stmt}");
+            assert_eq!(usage.peaks.single_string_bytes, 64, "[{engine}] {stmt}");
+            assert_eq!(
+                usage.peak_heap_bytes, peak,
+                "[{engine}] {stmt}: peak_heap_bytes"
+            );
+        }
     }
 }
 
@@ -3305,7 +3390,8 @@ fn fbcb2_at_04_boundaries_and_side_effect_order() {
     std::fs::write(&script, &src).expect("script");
     let stdin_file = dir.path.join("side.stdin");
     std::fs::write(&stdin_file, "").expect("stdin");
-    let run = |use_vm: bool, fuel: u64| fbcb_run_cli(&script, use_vm, &[], &[], &stdin_file, fuel);
+    let run =
+        |use_vm: bool, fuel: u64| fbcb_run_cli(&script, use_vm, &[], &[], &stdin_file, &[], fuel);
     let min = |use_vm: bool| {
         (1u64..4096)
             .find(|f| run(use_vm, *f).0)
