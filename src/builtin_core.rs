@@ -4326,3 +4326,75 @@ mod bulk_chunk_tests {
         assert_same("sort", &[Value::Int(1)], LanguageRevision::CURRENT, 10);
     }
 }
+
+/// AHB-AT-04 の単体: Secret の env の値が、strict CBOR で encode した event の byte 列に現れない。
+#[cfg(test)]
+mod ahb_at_04_secret_bytes_tests {
+    use super::*;
+    use crate::audit::cbor::encode_to_vec;
+    use crate::audit::{AuditDirection, AuditFieldKey, RedactionMode, RedactionPolicy};
+    use crate::capability::DataClassification;
+
+    const NEEDLE: &str = "s3cr3t-token-0123456789";
+
+    fn reveal_env_body(limit: u64) -> RedactionPolicy {
+        RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: [AuditFieldKey {
+                operation: "env".to_string(),
+                direction: AuditDirection::Response,
+                field: "body".to_string(),
+            }]
+            .into_iter()
+            .collect(),
+            max_revealed_body_bytes: limit,
+            ..RedactionPolicy::default()
+        }
+    }
+
+    /// 3 つの event を strict CBOR で encode して連結した byte 列。
+    fn encoded_triple(classification: DataClassification, policy: &RedactionPolicy) -> Vec<u8> {
+        let call = ContextHostCall {
+            name: "env",
+            granted: true,
+            print_payload: None,
+            env_key: Some("SEC"),
+            exit_code: None,
+            env_classification: Some(classification),
+            request_bytes: 0,
+        };
+        let result = Ok(Value::str_constant(NEEDLE.to_string()));
+        context_host_call_triple(1, &call, &result, policy)
+            .iter()
+            .flat_map(|event| encode_to_vec(event).expect("strict CBOR で encode できる"))
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn secret_env_value_is_absent_from_encoded_bytes() {
+        let bytes = encoded_triple(DataClassification::Secret, &reveal_env_body(4096));
+        assert!(
+            !contains(&bytes, NEEDLE.as_bytes()),
+            "Secret の値が encode した byte 列に現れた"
+        );
+        // 既定 policy でも現れない。
+        let bytes = encoded_triple(DataClassification::Secret, &RedactionPolicy::default());
+        assert!(!contains(&bytes, NEEDLE.as_bytes()));
+    }
+
+    #[test]
+    fn public_env_value_appears_only_when_revealed() {
+        // 対照: Public の値は allow-list と上限が揃えば byte 列に現れる（Body の規則のまま）。
+        let bytes = encoded_triple(DataClassification::Public, &reveal_env_body(4096));
+        assert!(contains(&bytes, NEEDLE.as_bytes()));
+        // 既定 policy・上限不足では現れない。
+        let bytes = encoded_triple(DataClassification::Public, &RedactionPolicy::default());
+        assert!(!contains(&bytes, NEEDLE.as_bytes()));
+        let bytes = encoded_triple(DataClassification::Public, &reveal_env_body(1));
+        assert!(!contains(&bytes, NEEDLE.as_bytes()));
+    }
+}
