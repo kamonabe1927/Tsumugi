@@ -2555,7 +2555,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）
 
-> 状態: **未設計のまま `todo`**。設計の回（[開発ループ手順書](loop-runbook.md) §6.2 の 6、2026-12-05）で、このスライスの前提（sink を持つ scheduler の handle の経路）が main に無いことを確かめた。`ready` にせず、前提を作るスライス `audit-handle-path-sink`（`todo`、未設計）を足して `depends_on` に入れた（判断の候補 Q1。判断待ち）。この小節は設計の回の記録で、実装範囲・受入基準は前提のスライスが done になった後の設計で書く。
+> 状態: **未設計のまま `todo`**。設計の回（[開発ループ手順書](loop-runbook.md) §6.2 の 6、2026-12-05）で、このスライスの前提（sink を持つ scheduler の handle の経路）が main に無いことを確かめた。`ready` にせず、前提を作るスライス `audit-handle-path-sink`（`todo`、未設計）を足して `depends_on` に入れた（設計 PR #688 の判断の候補 Q1。判断待ち）。この小節は設計の回の記録で、実装範囲・受入基準は前提のスライスが done になった後の設計で書く。
 
 設計時点（main `a25847e`）の事実（`src/` を `AdmissionQueued`・`SchedulerPreempted`・`HostPaused`・`audit_yield_reason`・`admit`・`SchedulerShared`・`audit` の語で grep して確かめた）:
 

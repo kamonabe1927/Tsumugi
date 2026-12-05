@@ -1032,7 +1032,7 @@ order      = 84
 # 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
 # main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
 # 3 つの事由は handle の経路だけで生じ、その経路は Started・Terminal を含め監査の event を 1 つも出さない。facade には admission・run-turn・pause が無い。
-# ready にせず、前提のスライス audit-handle-path-sink を depends_on に足した（判断の候補 Q1、設計 PR に書いた）。B-1 だけでは
+# ready にせず、前提のスライス audit-handle-path-sink を depends_on に足した（設計 PR #688 の判断の候補 Q1）。B-1 だけでは
 # 次の設計の回もこのスライスが選ばれて同じ結論になるため。
 # 見積もり（前提の後）: src/ 約 80〜200 行（src/engine.rs の poll の step 3・5 と pause・resume）、触る仕組みは yield の emission 1 つ、受入基準 5 以内。
 [[slice]]
