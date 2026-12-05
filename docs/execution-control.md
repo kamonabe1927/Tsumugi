@@ -4164,7 +4164,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 
 ##### fuel-bulk-charge-b2 実装スライス（fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の copy と Dict・env の key の検索の fuel、版 5 → 6）
 
-> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR（`slices.toml` の `design_pr`）、main `e6e6b32` で確かめた）。進捗は
+> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR #692、main `e6e6b32` で確かめた）。進捗は
 > [`slices.toml`](slices.toml) の `fuel-bulk-charge-b2` を正とする。fuel-bulk-charge-b の目覚めの前提の見直し（判断 #661-Q1 = A・
 > #661-Q2 = A）で切り出した後続（`lineage = "fuel-bulk-charge-b"`）で、#667-Q1 = A で `input` の結果の copy もここへ回した。
 > 範囲の分け方（判断の候補 Q1）、`track_result` を通らない結果の copy の払い方（Q2）、Dict literal の key の課金の位置（Q3）は
@@ -4320,7 +4320,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - `env` は tree（`src/builtin.rs:452` の前）と VM（`src/vm.rs:4244` の前）で `HostCallAttempt` の後に `resolve_env` を呼ぶ。key の fuel は
   その間に払う（`resolve_env` は budget を受け取らない）。
 
-**判断の記録**: 設計 PR の判断の候補 Q1〜Q3 は判断役の選択を待っている。選ばれたら、ここに選んだ内容と理由、「判断役が選択（PR #N）」を書く。
+**判断の記録**: 設計 PR #692 の判断の候補 Q1〜Q3 は判断役の選択を待っている。選ばれたら、ここに選んだ内容と理由、「判断役が選択（PR #N）」を書く。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
