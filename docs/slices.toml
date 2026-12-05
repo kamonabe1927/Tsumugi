@@ -1003,7 +1003,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boun
 acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a"]
 design_pr  = 691
-impl_pr    = 0
+impl_pr    = 693
 order      = 66
 
 # audit-host-boundary-scope の分割の 2 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
