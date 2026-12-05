@@ -6003,3 +6003,44 @@ fn fbcc_at_04_import_graph_fuel_matches() {
     assert_eq!(fuel_of(&vm), expected, "vm");
     assert!(compare("fbcc_at_04", &tree, &vm, None).is_empty());
 }
+
+/// FBCb2-AT-03: `input()`・`args()` の結果の copy は heap の軸に載らない。`string_allocations`・`string_bytes`・`peak_heap_bytes` は
+/// 版 5（10c606b）で同じ script を流して測った値のまま（tree・VM の順）。
+#[test]
+fn fbcb2_at_03_untracked_copy_leaves_heap_axes_input_args() {
+    let cases: [(&str, Mode, &str, u64, u64); 2] = [
+        (
+            "input",
+            Mode::Context(ContextSetup::Stdin),
+            "let a = input()\nlet b = input()\nlet c = input()\nprint(len(a))\nprint(len(b))\nprint(c)\n",
+            1946,
+            2336,
+        ),
+        (
+            "args",
+            Mode::Context(ContextSetup::Arguments { input: 0 }),
+            "let a = args()\nprint(len(a))\nprint(a[1])\n",
+            1212,
+            1288,
+        ),
+    ];
+    for (name, mode, src, tree_peak, vm_peak) in cases {
+        let inputs = vec![src.to_string()];
+        for (engine, run, peak) in [
+            ("tree", run_tree(mode, &inputs), tree_peak),
+            ("vm", run_vm(mode, &inputs), vm_peak),
+        ] {
+            let Run::Steps(steps) = run else {
+                panic!("[{engine}] {name}: no route");
+            };
+            assert!(steps[0].result.is_ok(), "[{engine}] {name}");
+            let usage = &steps[0].usage;
+            assert_eq!(usage.committed.string_allocations, 0, "[{engine}] {name}");
+            assert_eq!(usage.committed.string_bytes, 0, "[{engine}] {name}");
+            assert_eq!(
+                usage.peak_heap_bytes, peak,
+                "[{engine}] {name}: peak_heap_bytes"
+            );
+        }
+    }
+}
