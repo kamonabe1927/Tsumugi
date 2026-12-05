@@ -862,16 +862,22 @@ order      = 84
 # このスライスでまとめて直す。fix-value-owned-string-clone（値の持ち方）・fix-closure-creation-walk（closure の生成時の走査）に足さなかったのは、
 # 直す所が Value ではなく Env の名前の持ち方で、closure に限らないため。fix-journal-created-cells-heap-charge（journal の created_cells の
 # heap の課金）に足さなかったのは、そちらは cell の番地の集合の保持で、名前の body の copy・保持とは数え方（名前の長さ）も直す所も違うため。
-# 直し方（名前を Rc<str> などで共有するか、copy を課金・heap へ追跡するか）と VM の globals の key・local の名前の持ち方を含めるかは、
-# ready にする設計 PR で決める（tree と VM を同じスライスで扱う。loop-runbook §14.1）。
+# 同じ PR の審査（head 5e1970e）の引き継ぎ（loop-guard §4.3）で、VM の同じ形の穴を範囲に足した: VM の charge_scope_entry（src/vm.rs:2305-2323。
+# journal（repl_stack_checkpoint）を張っている間に charge_heap_binding（:2355）・register_global（:2848）などが binding のたびに呼ぶ）は、
+# 呼ばれるたびに :2309 の name.to_string() で検索用の key を作り、新しい（scope, 名前）の組では scope_entry_keys の key（:2319）として
+# commit / rollback まで保持する（heap は rollback_journal_entry(0) の 48 byte だけ）。同じ register_global が名前を globals の key として
+# 保持する分（:2859。CAPTURED_CELL の 32 byte だけ）も名前の body を数えない。main e6e6b32 に前からある穴（コードで確かめた。実行での再現は
+# していない）。tree と同じ穴なので同じスライスで扱う（loop-runbook §14.1）。
+# 直し方（名前を Rc<str> などで共有するか、copy を課金・heap へ追跡するか）と VM の local の名前の持ち方を含めるかは、
+# ready にする設計 PR で決める。
 # order は fix-closure-creation-walk（84）の次の 85（loop-runbook §6.1 の 6）。後ろの todo を相対順を保って付け直した（done の order は変えない）:
 # compile-parse-budget 85 → 86、audit-record-replay 86 → 87、audit-host-function-scope 87 → 88、audit-import-resolver-scope 88 → 89、
 # audit-handle-path-sink 89 → 91（90 は done の fix-repl-import-gate なので飛ばした。done の order は変えない）。
-# 見積もり: src/ 約 40〜200 行（src/env.rs の set・set_shared・journal_scope_entry と UndoEntry、budget の数え方。手段で変わる）、触る仕組みは
+# 見積もり: src/ 約 60〜250 行（src/env.rs の set・set_shared・journal_scope_entry と UndoEntry、src/vm.rs の charge_scope_entry・register_global、budget の数え方。手段で変わる）、触る仕組みは
 # 環境の binding の名前の保持の課金・追跡 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fix-env-binding-name-copy"
-title      = "tree の Env が binding の名前の String を copy して保持する分（scope の HashMap の key、journal の seen_scope_entries の key と UndoEntry::ScopeEntry の name）を、fuel・heap の外で copy・保持しない（§4.1・§5.1・§10、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
+title      = "環境が binding の名前の String を copy して保持する分（tree の Env の scope の HashMap の key・journal の seen_scope_entries の key と UndoEntry::ScopeEntry の name、VM の journal の scope_entry_keys の key と globals の key）を、fuel・heap の外で copy・保持しない（§4.1・§5.1・§10、fuel-bulk-charge-b2 の再審査・審査の引き継ぎ）"
 status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
