@@ -1726,9 +1726,12 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
                 (outcome, status),
                 (HostCallOutcome::HostError, EffectStatus::None)
             );
-            let code = code.expect("error_code");
-            assert_ne!(code, "host");
-            assert_ne!(code, "capability");
+            // 入力の byte の上限超過は IoLimit で止まる。error_code はその kind の文字列。
+            assert_eq!(
+                code.as_deref(),
+                Some(tsumugi::error::ErrorKind::IoLimit.as_str()),
+                "{backend:?}"
+            );
         }
     }
 
@@ -1759,6 +1762,35 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
         }
     }
 
+    fn field_bytes(f: &AuditField) -> u64 {
+        match f {
+            AuditField::Revealed { original_bytes, .. }
+            | AuditField::HmacSha256 { original_bytes, .. }
+            | AuditField::Omitted { original_bytes, .. } => *original_bytes,
+        }
+    }
+
+    /// CBOR の非負整数 `n` の byte 長（最短幅）。
+    fn uint_len(n: u64) -> u64 {
+        match n {
+            0..=23 => 1,
+            24..=0xff => 2,
+            0x100..=0xffff => 3,
+            _ => 5,
+        }
+    }
+
+    /// 子をすべて Revealed とした arguments の Sequence の encode 長。
+    /// 値 `[0|1, ...]` の header 2 + 要素数の array header + 各要素
+    /// （`[0, [class], value, original_bytes]` = array 1 + tag 1 + class 2 + value + uint）。
+    fn seq_len(values: &[u64]) -> u64 {
+        2 + uint_len(values.len() as u64)
+            + values
+                .iter()
+                .map(|v| 1 + 1 + 2 + v + uint_len(*v))
+                .sum::<u64>()
+    }
+
     /// AHB-AT-04: payload の形と secret の非露出。
     #[test]
     fn ahb_at_04_payload_shape_and_secret() {
@@ -1777,13 +1809,44 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
                     original_bytes: 4 + 1 + 2
                 }
             );
+            // arguments: 外側 Sequence と要素の original_bytes を期待値で照合する。
             let (items, seq_bytes) = arguments(print_request);
             assert_eq!(items.len(), 1);
-            assert!(seq_bytes > 0);
+            assert_eq!(
+                (body_class(&items[0]), field_bytes(&items[0])),
+                (AuditFieldClass::Body, 7)
+            );
+            assert_eq!(seq_bytes, seq_len(&[7]), "{backend:?}");
+            let (_, env_request, _) = started(&ts[3]);
+            let (items, seq_bytes) = arguments(env_request);
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                (body_class(&items[0]), field_bytes(&items[0])),
+                (AuditFieldClass::Identifier, 4 + 1 + 3)
+            );
+            assert_eq!(seq_bytes, seq_len(&[4 + 1 + 3]), "{backend:?}");
+            // exit(3): Body 1 要素（Int 3 = 4 + 1 byte）。引数なしは 0 要素。
+            for (src, elements) in [("exit(3)\n", vec![5u64]), ("exit()\n", vec![])] {
+                let r = id(ALL, backend, src);
+                let ts = triples(&r.envelopes);
+                assert_eq!(ts.len(), 1, "{src}");
+                let (_, exit_request, _) = started(&ts[0]);
+                let (items, seq_bytes) = arguments(exit_request);
+                assert_eq!(items.len(), elements.len(), "{src}");
+                for (item, n) in items.iter().zip(&elements) {
+                    assert_eq!(
+                        (body_class(item), field_bytes(item)),
+                        (AuditFieldClass::Body, *n),
+                        "{src}"
+                    );
+                }
+                assert_eq!(seq_bytes, seq_len(&elements), "{src} {backend:?}");
+            }
             for (t, expected) in [
-                (&ts[1], Some(4 + 1 + 6)),
-                (&ts[2], None),
-                (&ts[3], Some(4 + 1 + 9)),
+                (&ts[1], 4 + 1 + 6),
+                // now の response は Int(NOW_SECS)（1_700_000_000 は CBOR で 5 byte）= 4 + 5。
+                (&ts[2], 4 + 5),
+                (&ts[3], 4 + 1 + 9),
             ] {
                 match body(response_of(t)) {
                     AuditField::Omitted {
@@ -1791,10 +1854,7 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
                         original_bytes,
                     } => {
                         assert_eq!(*class, AuditFieldClass::Body);
-                        match expected {
-                            Some(n) => assert_eq!(*original_bytes, n),
-                            None => assert!(*original_bytes > 0),
-                        }
+                        assert_eq!(*original_bytes, expected, "{backend:?}");
                     }
                     other => panic!("{other:?}"),
                 }
@@ -1839,18 +1899,26 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
                 value,
                 &AuditValue::Scalar(AuditScalar::Utf8("pub-value".to_string()))
             );
-            // 上限を original_bytes より 1 小さくすると Omitted。
-            let limit = (*print_bytes).min(*now_bytes) - 1;
+            assert_eq!((*print_bytes, *now_bytes), (7, 9), "{backend:?}");
+            // 上限を original_bytes より 1 小さくすると Omitted。print と now をそれぞれ境界で回す。
             let r = run(
                 backend,
                 text,
                 ALL,
-                Some(reveal_policy(&keys, limit)),
+                Some(reveal_policy(&keys, *print_bytes - 1)),
                 |_| {},
             );
             let ts = triples(&r.envelopes);
             let (_, print_request, _) = started(&ts[0]);
             assert!(matches!(body(print_request), AuditField::Omitted { .. }));
+            let r = run(
+                backend,
+                text,
+                ALL,
+                Some(reveal_policy(&keys, *now_bytes - 1)),
+                |_| {},
+            );
+            let ts = triples(&r.envelopes);
             assert!(matches!(
                 body(response_of(&ts[2])),
                 AuditField::Omitted { .. }
