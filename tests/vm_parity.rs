@@ -134,6 +134,9 @@ enum ContextSetup {
     NoCapability { input: usize },
     /// `input` 番目の入力に引数 `["alpha", "beta"]` を渡す。
     Arguments { input: usize },
+    /// 標準入力の capability を grant する。`input()` は 65 byte の行、128 byte の行、EOF の順に返す
+    /// （fuel-bulk-charge-b2 の `input` のケース）。
+    Stdin,
     /// fixtures ディレクトリを `default` mount にした resolver を grant する（`linked/` と同じ組み立て）。
     Import,
     /// どの入力も実行の heap の上限（`max_live_heap_bytes`）を `heap` にする（vm-parity-binding-journal-heap の
@@ -145,6 +148,26 @@ enum ContextSetup {
         both: bool,
         names: &'static [&'static str],
     },
+}
+
+/// 決まった行を順に返し、尽きたら EOF を返す `Input`（`ContextSetup::Stdin`）。
+struct LinesInput {
+    policy: NonZeroU128,
+    lines: Mutex<Vec<String>>,
+}
+
+impl tsumugi::capability::Input for LinesInput {
+    fn policy_id(&self) -> NonZeroU128 {
+        self.policy
+    }
+    fn read_line(
+        &self,
+    ) -> Result<tsumugi::capability::InputLine, tsumugi::capability::AdapterError> {
+        Ok(match self.lines.lock().expect("lock").pop() {
+            Some(line) => tsumugi::capability::InputLine::Line(line),
+            None => tsumugi::capability::InputLine::Eof,
+        })
+    }
 }
 
 /// `list` が決まった名前を返す `DirectoryHandle`（LMG-AT-05）。他の操作は使わない。
@@ -411,6 +434,14 @@ fn run_context(
                 .expect("stdout grant")
                 .process_exit(tsumugi::capability::ProcessExit::new(policy(3)))
                 .expect("exit grant");
+        }
+        if setup == ContextSetup::Stdin && granted {
+            builder = builder
+                .stdin(Arc::new(LinesInput {
+                    policy: policy(5),
+                    lines: Mutex::new(vec!["n".repeat(128), "m".repeat(65)]),
+                }))
+                .expect("stdin grant");
         }
         if setup == ContextSetup::Import {
             use tsumugi::{FilesystemModuleResolver, MountName, OsDirectoryHandle, SymlinkPolicy};
@@ -2827,6 +2858,123 @@ fn fbcb_at_04_utf8_payload_matches_known_diffs() {
         assert!(cases.iter().any(|c| c.name == name), "{name}");
     }
     assert_gate("fbcb/", fuel_bulk_charge_b_cases);
+}
+
+// -----------------------------------------------------------------------------
+// Dict の key の copy・検索と env の key の fuel（fuel-bulk-charge-b2、FBCb2-AT-04）
+// -----------------------------------------------------------------------------
+
+fn fuel_bulk_charge_b2_cases() -> Vec<Case> {
+    let k64 = "k".repeat(64);
+    let k65 = "m".repeat(65);
+    let single = |name: &str, source: String| Case {
+        name: format!("fbcb2/{name}"),
+        mode: Mode::Single,
+        inputs: vec![source],
+        baseline: None,
+    };
+    vec![
+        // Dict literal の key（変数・literal）、index 代入（新しい key・既にある key）、共有 Dict の最初の書き込み（detach）。
+        single(
+            "dict_key_copy",
+            format!(
+                "let k = \"{k64}\"\nlet j = \"{k65}\"\nlet d = {{k: 1, j: 2, \"x\": 3}}\nlet e = d\ne[\"y\"] = 4\nd[k] = 5\nd[\"{k64}z\"] = 6\nprint(len(keys(d)))\nprint(len(keys(e)))\nprint(d[j])\n"
+            ),
+        ),
+        // Dict の key の検索（index・`has_key`・`contains`。key があるときと無いとき）。
+        single(
+            "dict_key_lookup",
+            format!(
+                "let k = \"{k65}\"\nlet d = {{\"a\": 1}}\nd[k] = 2\nprint(d[k])\nprint(d[\"zz\"])\nprint(has_key(d, k))\nprint(has_key(d, \"{k64}\"))\nprint(contains(d, k))\nprint(contains(d, \"q\"))\nfn at(key)\n  let local = d\n  return local[key]\nend\nprint(at(k))\n"
+            ),
+        ),
+        // key が Str でない Dict の index・`has_key` は検索の fuel を払わずに今の error。
+        single(
+            "dict_key_type_error",
+            "let d = {\"a\": 1}\ntry\n  print(d[1])\ncatch e\n  print(e[\"type\"])\nend\ntry\n  print(has_key(d, 1))\ncatch e\n  print(e[\"type\"])\nend\n"
+                .to_string(),
+        ),
+        // `s[i]` の結果の 1 文字（範囲外を含む）。
+        single(
+            "str_index_result",
+            "let s = \"あいう\"\nprint(s[0])\nprint(s[-1])\ntry\n  print(s[3])\ncatch e\n  print(e[\"type\"])\nend\n"
+                .to_string(),
+        ),
+        // `input()`（65 byte・128 byte の行と EOF）の結果の copy。
+        Case {
+            name: "fbcb2/input".to_string(),
+            mode: Mode::Context(ContextSetup::Stdin),
+            inputs: vec![
+                "let a = input()\nlet b = input()\nlet c = input()\nprint(len(a))\nprint(len(b))\nprint(c)\n"
+                    .to_string(),
+            ],
+            baseline: None,
+        },
+        // `args()`（2 要素）の結果の copy。
+        Case {
+            name: "fbcb2/args".to_string(),
+            mode: Mode::Context(ContextSetup::Arguments { input: 0 }),
+            inputs: vec!["let a = args()\nprint(len(a))\nprint(a[1])\n".to_string()],
+            baseline: None,
+        },
+        Case {
+            name: "fbcb2/env".to_string(),
+            mode: Mode::Linked(LinkedSetup {
+                stem: "fbcb2_env",
+                profile: Profile::Legacy,
+            }),
+            inputs: vec![format!(
+                "let dir = env(\"TSG_TEST_DIR\")\nlet missing = env(\"{k65}\")\nprint(len(dir) > 0)\nprint(missing)\n"
+            )],
+            baseline: None,
+        },
+    ]
+}
+
+/// FBCb2-AT-04: Dict の key の copy・検索、`env` の key、Str の index 式の結果のケースで、値・出力・fuel・budget の各カウンタ・
+/// heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn fbcb2_at_04_dict_key_fuel_matches_known_diffs() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = fuel_bulk_charge_b2_cases();
+    for name in [
+        "fbcb2/dict_key_copy",
+        "fbcb2/dict_key_lookup",
+        "fbcb2/dict_key_type_error",
+        "fbcb2/str_index_result",
+        "fbcb2/input",
+        "fbcb2/args",
+        "fbcb2/env",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    // input・args() のケースは error で揃っているのではなく、どちらの engine でも成功して期待の出力を出す。
+    with_stack(|| {
+        for (name, expected) in [
+            ("fbcb2/input", "65\n128\nnull\n"),
+            ("fbcb2/args", "2\nbeta\n"),
+        ] {
+            let case = fuel_bulk_charge_b2_cases()
+                .into_iter()
+                .find(|c| c.name == name)
+                .expect(name);
+            for run in [
+                run_tree(case.mode, &case.inputs),
+                run_vm(case.mode, &case.inputs),
+            ] {
+                let Run::Steps(steps) = run else {
+                    panic!("{name}: 経路が無い")
+                };
+                assert!(steps[0].result.is_ok(), "{name}: {:?}", steps[0].result);
+                assert_eq!(
+                    String::from_utf8_lossy(&steps[0].output),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+    });
+    assert_gate("fbcb2/", fuel_bulk_charge_b2_cases);
 }
 
 /// DRK-AT-04: index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラルで、
@@ -5854,4 +6002,45 @@ fn fbcc_at_04_import_graph_fuel_matches() {
     assert_eq!(fuel_of(&tree), expected, "tree");
     assert_eq!(fuel_of(&vm), expected, "vm");
     assert!(compare("fbcc_at_04", &tree, &vm, None).is_empty());
+}
+
+/// FBCb2-AT-03: `input()`・`args()` の結果の copy は heap の軸に載らない。`string_allocations`・`string_bytes`・`peak_heap_bytes` は
+/// 版 5（10c606b）で同じ script を流して測った値のまま（tree・VM の順）。
+#[test]
+fn fbcb2_at_03_untracked_copy_leaves_heap_axes_input_args() {
+    let cases: [(&str, Mode, &str, u64, u64); 2] = [
+        (
+            "input",
+            Mode::Context(ContextSetup::Stdin),
+            "let a = input()\nlet b = input()\nlet c = input()\nprint(len(a))\nprint(len(b))\nprint(c)\n",
+            1946,
+            2336,
+        ),
+        (
+            "args",
+            Mode::Context(ContextSetup::Arguments { input: 0 }),
+            "let a = args()\nprint(len(a))\nprint(a[1])\n",
+            1212,
+            1288,
+        ),
+    ];
+    for (name, mode, src, tree_peak, vm_peak) in cases {
+        let inputs = vec![src.to_string()];
+        for (engine, run, peak) in [
+            ("tree", run_tree(mode, &inputs), tree_peak),
+            ("vm", run_vm(mode, &inputs), vm_peak),
+        ] {
+            let Run::Steps(steps) = run else {
+                panic!("[{engine}] {name}: no route");
+            };
+            assert!(steps[0].result.is_ok(), "[{engine}] {name}");
+            let usage = &steps[0].usage;
+            assert_eq!(usage.committed.string_allocations, 0, "[{engine}] {name}");
+            assert_eq!(usage.committed.string_bytes, 0, "[{engine}] {name}");
+            assert_eq!(
+                usage.peak_heap_bytes, peak,
+                "[{engine}] {name}: peak_heap_bytes"
+            );
+        }
+    }
 }

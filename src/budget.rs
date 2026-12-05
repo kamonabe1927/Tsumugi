@@ -42,8 +42,10 @@ pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 /// fuel 課金表（§4.1）の版。F-2c で §4.1 の主要 charge point へ移行して 2 にし、fuel-bulk-charge-a で
 /// collection element の走査・copy・生成の課金を足して 3 にし、fuel-bulk-charge-b で UTF-8 payload の
 /// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にし、fuel-bulk-charge-c で
-/// source（root・import）の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の課金を足して 5 にした。
-pub const FUEL_ACCOUNTING_REVISION: u32 = 5;
+/// source（root・import）の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の課金を足して 5 にし、
+/// fuel-bulk-charge-b2 で Dict の key の copy・検索・`env` の key・`input`・`args()`・Str の index 式の結果の copy の
+/// UTF-8 payload を足して 6 にした。
+pub const FUEL_ACCOUNTING_REVISION: u32 = 6;
 
 /// 既定の `total_fuel`（§3.1）。版 `2` の課金で代表 script 集合を測って決めた（F-2c。最大は F1-AT-04 の
 /// 2 文ループ 1,000,000 反復の 18,000,029 で、それが通る最小の切りの良い値）。版 `3` で測り直しても
@@ -304,12 +306,12 @@ impl SliceFuelMeter {
 
 /// fuel の課金値の表（§4.1）。tree と VM が同じ表から課金する共有 API。
 ///
-/// 現在の表は `fuel_accounting_revision = 5`。
+/// 現在の表は `fuel_accounting_revision = 6`。
 #[derive(Debug, Clone, Copy)]
 pub struct FuelSchedule;
 
 impl FuelSchedule {
-    /// 種別 `kind` の課金値（版 `5`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
+    /// 種別 `kind` の課金値（版 `6`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
     /// byte 長からの課金値は [`Self::utf8_payload`] で取る。
     pub const fn cost(kind: ChargeKind) -> u64 {
         match kind {
@@ -338,7 +340,7 @@ impl FuelSchedule {
 pub enum ConfigError {
     /// `heap_accounting_revision` が受理しない版（現状は 1 以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
-    /// `fuel_accounting_revision` が受理しない版（現状は 5 以外）。値は指定された版。
+    /// `fuel_accounting_revision` が受理しない版（現状は 6 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
     /// deadline が別 clock domain の instant。
     ForeignClock,
@@ -562,7 +564,7 @@ impl BudgetConfig {
     /// config の妥当性を検証する（§3）。execution 作成前に呼ぶ。
     ///
     /// - `heap_accounting_revision` が 1 以外なら拒否（先に検査する）。
-    /// - `fuel_accounting_revision` が 5 以外なら拒否。
+    /// - `fuel_accounting_revision` が 6 以外なら拒否。
     /// - deadline が `clock` と別 domain なら拒否。
     /// - deadline が `clock.now()` 以前なら拒否。
     pub fn validate(&self, clock: &dyn MonotonicClock) -> Result<(), ConfigError> {
@@ -1714,6 +1716,19 @@ impl BudgetLedger {
         phase: ExecutionPhase,
     ) -> Result<(), ControlStop> {
         let amount = FuelSchedule::utf8_payload(bytes);
+        if amount == 0 {
+            return Ok(());
+        }
+        self.charge_fuel(amount, phase)
+    }
+
+    /// 複数の body の UTF-8 payload の fuel（body ごとの `ceil(bytes / 64)` の和。呼び出し側が
+    /// [`FuelSchedule::utf8_payload`] で求める）を 1 回で払う（版 `6` から。fuel-bulk-charge-b2）。0 は何もしない。
+    pub fn charge_fuel_amount(
+        &mut self,
+        amount: u64,
+        phase: ExecutionPhase,
+    ) -> Result<(), ControlStop> {
         if amount == 0 {
             return Ok(());
         }
@@ -2952,8 +2967,8 @@ mod tests {
         // AVSF-AT-05: heap の会計版の既定は 3（決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap の
         // issue #633 の Q1=A・Q2=A で 3）。
         assert_eq!(config.heap_accounting_revision, 3);
-        // FBCc-AT-05: fuel の会計版の既定は 5、既定 total_fuel は版 5 で測った値。
-        assert_eq!(config.fuel_accounting_revision, 5);
+        // FBCb2-AT-05: fuel の会計版の既定は 6、既定 total_fuel は版 6 で測った値。
+        assert_eq!(config.fuel_accounting_revision, 6);
         assert_eq!(config.total_fuel, 20_000_000);
         assert_eq!(config.max_live_heap_bytes, 64 * 1_048_576);
         assert_eq!(config.max_single_string_bytes, 8 * 1_048_576);
@@ -2981,7 +2996,7 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedHeapAccountingRevision(2))
         );
-        // F2c-AT-04 / FBCa-AT-05 / FBCb-AT-05: 旧版 1・2・3 は旧課金で動くのではなく拒否される。未来の版 5 も拒否される。
+        // F2c-AT-04 / FBCa-AT-05 / FBCb-AT-05: 旧版 1・2・3 は旧課金で動くのではなく拒否される。旧版 5 と未来の版 7 も拒否される。
         let mut config = BudgetConfig::standard(&clock).unwrap();
         config.fuel_accounting_revision = 1;
         assert_eq!(
@@ -3003,10 +3018,15 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(4))
         );
-        config.fuel_accounting_revision = 6;
+        config.fuel_accounting_revision = 5;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedFuelAccountingRevision(6))
+            Err(ConfigError::UnsupportedFuelAccountingRevision(5))
+        );
+        config.fuel_accounting_revision = 7;
+        assert_eq!(
+            config.validate(&clock),
+            Err(ConfigError::UnsupportedFuelAccountingRevision(7))
         );
         config.heap_accounting_revision = 4;
         assert_eq!(

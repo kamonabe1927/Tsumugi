@@ -425,7 +425,9 @@ fn vnd_at_05_usage_unchanged_within_limit() {
 // `ceil(bytes / 64)` で fuel が 21 増えた。heap は変わらない。tree と VM で同じ増分（FBCb-AT-01）。
 // fuel-bulk-charge-c（版 5）: Link フェーズで払う source の `ceil(bytes / 64)` と AST node で fuel が 77 増えた。
 // heap は変わらない。tree と VM で同じ増分（FBCc-AT-04）。
-const TREE_EXPECTED: (u64, u64, u64) = (4094, 25204, 25204);
+// fuel-bulk-charge-b2（版 6）: Dict literal の key（`"k"` × 20・`"a"` × 1）の検索と copy（各 `ceil(bytes / 64)` = 1 を 2 回）で
+// fuel が 42 増えた。heap は変わらない。tree と VM で同じ増分（FBCb2-AT-01）。
+const TREE_EXPECTED: (u64, u64, u64) = (4136, 25204, 25204);
 // fix-vm-builtin-call-lowering で、builtin 名の呼び出しの引数の bytecode を 2 経路で共有したため、
 // VM の bytecode_chunk の課金（64 + 16 × 命令数 + 32 × 定数数）が 640 byte 減った。fuel と tree の値、
 // bytecode 以外の heap は変わらない。
@@ -469,4 +471,4 @@ const TREE_EXPECTED: (u64, u64, u64) = (4094, 25204, 25204);
 // 変わらない。tree との差（live・peak とも 640）は code artifact（§15.5）。
 // fuel-bulk-charge-b（版 4）で fuel が tree と同じく 21 増えた（上の TREE_EXPECTED の注記）。
 // fuel-bulk-charge-c（版 5）で fuel が tree と同じく 77 増えた（上の TREE_EXPECTED の注記）。
-const VM_EXPECTED: (u64, u64, u64) = (4094, 25844, 25844);
+const VM_EXPECTED: (u64, u64, u64) = (4136, 25844, 25844);

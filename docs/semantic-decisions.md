@@ -2007,7 +2007,7 @@ run_frames dispatch loop:
 push_call_frame(...):      # frame を積む唯一の経路（Call / callback。root frame は数えない）
   watchdog_tick(line)?     # (W2) frame の追加
 
-fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 5 の表）:
+fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 6 の表）:
   (F1) ループの反復の開始 : body の先頭の `Charge(LoopIteration)`（`while` は条件の `JumpIfFalse` の後、
                              `for` は次の要素の判定の後。`Loop` は back-edge 専用で、`Loop` 自体は課金しない。
                              `for` の `continue` は前方 `Jump` で increment へ飛ばす）
@@ -2028,6 +2028,11 @@ fuel の論理課金点（tree の課金点と同じ。値は実行予算・協�
                              含む）と新しく展開した各 module の parse 済みの program の AST node 数の和（1 / node）を
                              `Vm::charge_link_graph` が 1 回で、Rust 側が直接課金する（bytecode に出ない。fuel-bulk-charge-c。
                              bytecode の生成は課金しない）
+  (F7) Dict の key・env・結果の copy（版 6）: Dict の key の copy（`detach_dict` の各 key の和、`assign_index`・Dict literal
+                             の key の copy と検索）、Dict の index・`has_key`・Dict の `contains` の key の検索、`env` の key、
+                             `input`・`args()`・Str の index 式の結果の String body の copy を、byte 長の `ceil(bytes / 64)` で
+                             Rust 側が直接課金する（bytecode に出ない。Str の index 式・Dict の index は `Index` / `IndexLocal`
+                             の共有 helper、Dict literal は `DictInsert`。fuel-bulk-charge-b2）
   ほか statement・expression・operation の `Charge`（compiler が文・式・演算の境界に出す）と、builtin の
   実行が直接課金する host call attempt。どれも dispatch 自体は課金しない
 ```
