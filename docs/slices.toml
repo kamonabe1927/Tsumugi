@@ -878,12 +878,19 @@ impl_pr    = 665
 issues     = [663]
 order      = 51
 
+# R-1a の逸脱（fs builtin 全体の監査範囲）の延期先。PM が loop-runbook §6.2 の 6・§6.3 の組 2 で order 最小の todo として選び、設計して ready にした。
+# 対象の 14 個は is_filesystem_builtin の名前の列と dispatch_filesystem_capability の match の腕の突き合わせで数えた（import resolver は拾わないので
+# audit-host-boundary-scope に残す）。判断の候補 Q1〜Q4（rename の original_bytes・list_dir と metadata の response body・Allow の後の Host 以外の error の
+# 分類・状態を変える builtin の effect_status）は設計 PR に書き、小節は推奨 A で書いた。
+# 見積もり: src/ 約 120〜220 行（ほぼ src/builtin_core.rs）、触る仕組みは fs の host-call triple の組み立て 1 つ（tree と VM が同じ共有関数を通る）、受入基準 5。
 [[slice]]
 id         = "audit-fs-builtin-scope"
 title      = "fs builtin 全体の監査範囲（rename ほか triple を出さない fs builtin への監査 triple 拡張）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-fs-builtin-scope 実装スライス（filesystem builtin の 14 個すべてで host-call triple を出す）" }
+acceptance = ["AFS-AT-01..05"]
 depends_on = ["R-1a"]
 order      = 60
 
