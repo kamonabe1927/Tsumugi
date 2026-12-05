@@ -4173,7 +4173,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 > [`slices.toml`](slices.toml) の `fuel-bulk-charge-b2` を正とする。fuel-bulk-charge-b の目覚めの前提の見直し（判断 #661-Q1 = A・
 > #661-Q2 = A）で切り出した後続（`lineage = "fuel-bulk-charge-b"`）で、#667-Q1 = A で `input` の結果の copy もここへ回した。
 > 範囲の分け方（判断の候補 Q1）、`track_result` を通らない結果の copy の払い方（Q2）、Dict literal の key の課金の位置（Q3）は
-> 設計 PR の判断の候補に書き、判断役が選択（PR #692）、Q1〜Q3 = A。本小節はその選択（推奨案）のとおりに書いてある（小節末尾の「判断の記録」）。
+> 設計 PR の判断の候補に書き、判断役が選択（PR #692）、Q1〜Q3 = A。`input` の結果の copy の fuel を host-call triple の結果の内に置くか
+> 外に置くか（Q4。設計 PR の審査の後に足した候補）も判断役が選択（PR #692）、Q4 = A。本小節はその選択（推奨案）のとおりに書いてある
+> （小節末尾の「判断の記録」）。
 
 §6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
 （tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
@@ -4294,7 +4296,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   `src/vm.rs:2935`）。`list_dir` の entry 名の検査（`is_valid_entry_name`）は b の I/O の response の課金に入る。**この列挙は例で、網羅ではない**
   （`track_result` か `charge_string` を通ると確かめた当たりの一部だけを挙げる）。
 
-- **範囲**（判断役が選択（PR #692）、Q1〜Q3 = A）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
+- **範囲**（判断役が選択（PR #692）、Q1〜Q4 = A）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
   - **Dict の key の copy**: key の String body を新しく作る copy 1 つごとに、その byte 長の `ceil(bytes / 64)` を払う（b の「body ごとに
     `ceil`」。key をまとめた byte 長に 1 回の `ceil` を取らない）。
     - `Value::detach_dict`: 共有 Dict の複製で、各 key の `ceil(bytes / 64)` の和を、今の `charge_elements(entry 数)` の後・`clone` の前に
@@ -4321,8 +4323,15 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
       回数・byte の counter に数えない差（冒頭の逸脱一覧の `env`・`now`・`exit` の行）は変えない。
   - **`track_result` を通らない結果の String body の copy**（判断 Q2 = A）: `input` の結果・`args()` の各要素・Str の index 式の結果の 1 文字は、
     body ごとの `ceil(bytes / 64)` の fuel だけを払う（`charge_utf8_scan` と同じ `FuelSchedule::utf8_payload` の値。`StringAllocations`・
-    `StringBytes` と heap は変えない）。位置は、`input` は今の `charge_input` の後（受け取った後。`read_file` が response と結果の copy を
-    別に払う #667-Q1 の 2k と同じ形になる）、`args()` は `check_collection` の後・`Value::new_list` の前に要素ごとの和を 1 回、Str の index
+    `StringBytes` と heap は変えない）。位置は、`input` は今の `charge_input` の直後（受け取った後。`read_file` が response と結果の copy を
+    別に払う #667-Q1 の 2k と同じ形になる）で、copy の fuel は `input` の結果の内に置く（判断 Q4 = A。判断役が選択（PR #692））。
+    main の今の形（`resolve_input` → `charge_input` を `?` で順に呼ぶ）では `charge_input` の次の `?` の課金として足し、
+    audit-host-boundary-scope（[決定性・監査仕様](determinism-and-audit.md)の同名の小節）が `input` の triple の結果を「入力の byte の
+    課金までを含めた結果」とする形（課金を `and_then` でつないだ 1 つの `Result`）が先に入っていれば、その中の `charge_input` の直後に
+    足す。どちらの形でも、copy の fuel は `charge_input` と同じ「`input` の受け取りに伴う課金」の側に入り、triple を出す実装では
+    triple の結果に含まれる（copy の fuel で尽きた呼び出しは `charge_input` で尽きた呼び出しと同じく `HostError`・`error_code` は budget
+    の kind。triple の外で払って `Success` の後に terminal にする形は採らない）。triple が未実装のあいだの止まり方は今の `charge_input`
+    の超過と同じである。`args()` は `check_collection` の後・`Value::new_list` の前に要素ごとの和を 1 回、Str の index
     式は範囲の検査の後・結果の `str_constant` の前（範囲外の error では払わない）。EOF の `input`（`null`）は 0。
   - **版**: `fuel_accounting_revision` を 5 → 6 にし（受理する版を `6` だけにする。§3.1 の「課金表を変える変更は 1 つ上げる」）、
     `BudgetConfig::standard` を `6` にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」小節）を版 `6` で測り、通る最小の
@@ -4406,7 +4415,11 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     期待値（版 `5` の main の値）から変わらない（`tests/differential.rs`）。
   - **FBCb2-AT-04**: FBCb2-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
     （line・trace を含む）・exit code が一致する。value が副作用を持つ Dict literal（`{k: print("side")}`）で key の fuel が最後の課金になる
-    上限では、両 engine とも `side` を出力してから fuel の error になる（判断 Q3 = A）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
+    上限では、両 engine とも `side` を出力してから fuel の error になる（判断 Q3 = A）。`input` の N − 1 では copy の fuel で尽き、
+    stdout・stderr・exit code が `charge_input` で尽きる上限（payload の byte 長の課金が最後になる上限）と同じ形になる。
+    audit-host-boundary-scope の triple が main に入っていれば、copy の fuel で尽きるケースと `charge_input` で尽きるケースの
+    `HostCallFinished` が両 engine とも同じ形（outcome `HostError`、`error_code` は budget の kind）で、terminal も同じになることを
+    監査の event 列で確かめる（判断 Q4 = A。入っていなければ、この確かめは triple が入る側の受入基準に当たる）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
     copy・検索、`env`・`input`・`args()`・Str の index の結果のケースを足し、`KNOWN_DIFFS` は 0 件のままである。
   - **FBCb2-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `6` で、`5` は execution 作成前に
     `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
@@ -4452,7 +4465,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - `env` は tree（`src/builtin.rs:452` の前）と VM（`src/vm.rs:4244` の前）で `HostCallAttempt` の後に `resolve_env` を呼ぶ。key の fuel は
   その間に払う（`resolve_env` は budget を受け取らない）。
 
-**判断の記録**（設計 PR #692 の判断の候補。判断役が選択（PR #692）、Q1〜Q3 = A）:
+**判断の記録**（設計 PR #692 の判断の候補。判断役が選択（PR #692）、Q1〜Q4 = A）:
 
 - **Q1 = A（Dict の key の検索と `env` の key は本スライスで払い、値どうしの比較・等価判定と `list_dir` の旧整列キーは今の課金のまま
   §4.1 の行の既知の例に残す）**: key の長さに比例する走査が fuel に現れ（[マニフェスト](manifesto.md)原則 3、優先順位の表「制御可能な
@@ -4482,6 +4495,20 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   仕組みを取り込んで §14.1 を超え、PM が切ったスライスの境界（fix-vm-dict-key-check-order）を変える。C（fix-vm-dict-key-check-order の
   後に回す）は、order 116 の `todo` を待つあいだ本スライスが入れる key の copy・検索の課金が main に入らず、未課金の期間が延びる
   （原則 3 の方向に逆。原則 8）。B・C ともマニフェストに反するとは見ていない。
+- **Q4 = A（`input` の結果の copy の fuel は `charge_input` の直後で払い、host-call triple の結果の内に入れる）**: 判断役が選択（PR #692）。
+  audit-host-boundary-scope の小節（[決定性・監査仕様](determinism-and-audit.md)）は triple の結果を「`input` は入力の byte の課金まで、
+  `env` は `track_result` までを含めた結果」と決めており、`env` の `track_result` は結果の String body の copy の課金なので、`input` に
+  足す copy の fuel はその同じ種類の課金にあたる。同じ `input` の受け取りに伴う 2 つの課金（`charge_input` と copy）が同じ側に入り、
+  止まり方はその小節の決め方（`Err` なら kind によらず `HostError`、`error_code` は budget の kind）にそのまま当たるので、監査の側に
+  新しい規則を足さずに済む（spec の既存の決定との一貫性、原則 8）。fuel がちょうど尽きる呼び出しで、どの課金で止まっても同じ triple
+  と terminal になり、両 engine が同じ論理位置で払う（原則 5）。止まった呼び出しが triple の上でも止まったと読める（原則 7）。
+  audit-host-boundary-scope の実装（PR #693）は main に入っていない（issue #694）ので、位置は main の今の形を基準に書き、どちらが先に
+  入っても同じ側に置かれる書き方にした（範囲の小見出し「`track_result` を通らない結果の String body の copy」）。採らなかった案: B
+  （copy の fuel を triple の後で払う）は、同じ `input` の中で `charge_input` は triple の内、copy は外と分かれ、fuel の残りが 1 違う
+  だけで同じ呼び出しの `HostCallFinished` が `HostError` になったり `Success`（＋ terminal の `BudgetExceeded`）になったりし、`env`
+  とも食い違う。B が揃えようとする fs builtin の形（triple の後で response と `track_result` を払う）は fs の triple の決め方で、context
+  builtin 5 つには audit-host-boundary-scope の小節が別の形を決めている。#667-Q1 の「2k と同じ形」は払う量の話で、triple の内か外かを
+  決めていない。A・B ともマニフェストに反するとは見ていない。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
