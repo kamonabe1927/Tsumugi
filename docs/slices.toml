@@ -711,7 +711,7 @@ impl_pr    = 675
 # 比較・等価判定と key の検索の走査。網羅ではない）を、走査の形と copy の形の 2 種類以上で探し直し、b の共有の課金関数へ寄せる。
 # 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている番号（done のスライスの order を付け直さないため。
 # c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
-# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ）。
+# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ、audit-fs-builtin-scope の審査の引き継ぎ 2 本の差し込みで 66 へ、3 本目の差し込みで 67 へ、4 本目の差し込みで 68 へ）。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
@@ -721,7 +721,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 63
+order      = 68
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -731,6 +731,7 @@ order      = 63
 # 同じ原因なので含め、run の cache hit の module の parse し直しは含めない（compile ではなく別の問題）。lineage は付けない（設計の判断から
 # 生まれたスライスで、前提の見直し・審査の引き継ぎのどちらでもない）。order は c（56）の次で空いている最小の番号。
 # 見積もり: 設計で決める（手段による。公開 API を変えるなら embedding-api §4 の目標の変更を含む）。
+# order の付け直し: audit-fs-builtin-scope の審査の引き継ぎ（PR #684）の差し込みで 67 → 68、4 本目（fix-list-dir-bounded-entries）で 68 → 80（69〜79 は done で空きが無く、audit-record-replay を 82 へ送った）。
 [[slice]]
 id         = "compile-parse-budget"
 title      = "Engine::compile（facade・scheduler）の root source の lex・parse の仕事を予算で止める（§4.1 compile 中、threat-model の「実行」）"
@@ -738,7 +739,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-c"]
-order      = 64
+order      = 80
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -879,17 +880,104 @@ impl_pr    = 665
 issues     = [663]
 order      = 51
 
+# R-1a の逸脱（fs builtin 全体の監査範囲）の延期先。PM が loop-runbook §6.2 の 6・§6.3 の組 2 で order 最小の todo として選び、設計して ready にした。
+# 対象の 14 個は is_filesystem_builtin の名前の列と dispatch_filesystem_capability の match の腕の突き合わせで数えた（import resolver は拾わないので
+# audit-host-boundary-scope に残す）。判断の候補 Q1〜Q4（rename の original_bytes・list_dir と metadata の response body・Allow の後の Host 以外の error の
+# 分類・状態を変える builtin の effect_status）は判断役が選択（PR #684）Q1=A・Q2=A・Q3=A・Q4=A（小節の決定記録）。
+# 見積もり: src/ 約 120〜220 行（ほぼ src/builtin_core.rs）、触る仕組みは fs の host-call triple の組み立て 1 つ（tree と VM が同じ共有関数を通る）、受入基準 5。
 [[slice]]
 id         = "audit-fs-builtin-scope"
 title      = "fs builtin 全体の監査範囲（rename ほか triple を出さない fs builtin への監査 triple 拡張）"
+status     = "ready"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-fs-builtin-scope 実装スライス（filesystem builtin の 14 個すべてで host-call triple を出す）" }
+acceptance = ["AFS-AT-01..05"]
+depends_on = ["R-1a"]
+design_pr  = 684
+order      = 60
+
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ (2)（loop-guard §4.3、PR #684 のコメント。原則 1・3・4）。remove_tree は RemoveKind::Tree の adapter
+# （src/capability.rs）が fs::remove_dir_all を 1 回呼ぶだけで、semantic-decisions §17.6.1・§17.6.3 の「walk しながら entry 件数 / depth / bytes / fuel /
+# deadline / cancel を消費」の点が無い。#684 の前の main からある穴で、#684 が作った・広げたものではない。spec は semantic-decisions の逸脱一覧の
+# 「remove_tree は walk せず …」の行。walk の形（中間・final symlink を辿らない規則を保つ）と、execution-control（REV-015）のどの台帳・checkpoint に
+# 接続するかは ready にする設計 PR で決める。order は元のスライス（60）の次の 61（loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した
+# （done の order は変えない。65 は done）: audit-host-boundary-scope 61 → 63、audit-yield-emission-engine-poll 62 → 64、fuel-bulk-charge-b2 63 → 66、
+# compile-parse-budget 64 → 67。parent は execution-control の予算の不具合の先例（fix-fs-builtin-host-call-charge など）と同じく REV-015 で、spec_slice は無い。
+# 見積もり: src/ 約 100〜250 行（src/capability.rs の adapter の walk と src/builtin_core.rs の予算・cancel の接続。tree と VM は同じ dispatch を通る）、
+# 触る仕組みは remove_tree の削除の walk 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-remove-tree-walk-budget"
+title      = "remove_tree を walk にして entry 件数 / depth / bytes / fuel / deadline / cancel を消費させる（semantic-decisions §17.6.1・§17.6.3、audit-fs-builtin-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+depends_on = ["audit-fs-builtin-scope"]
+lineage    = "audit-fs-builtin-scope"
+order      = 61
+
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ (1)（loop-guard §4.3、PR #684 のコメント。原則 7）。remove_tree の監査に削除対象数と partial effect が
+# 残らない（semantic-decisions §17.6.3・§17.6.7）。#684 の前は R-1a の行だけが記録で、#684 の done で R-1a の行を消すため、semantic-decisions の逸脱一覧に
+# 「remove_tree の監査に削除対象数と partial effect が残らない」の行を置いた。削除した entry を数えるのは walk（fix-remove-tree-walk-budget）の上なので
+# それに依存させた。数と partial effect を triple のどの field（response body の値か、audit schema を変えずに載せられるか）に置くかは ready にする設計 PR で決める。
+# order は fix-remove-tree-walk-budget（61）の次の 62。
+# 見積もり: src/ 約 50〜150 行（src/builtin_core.rs の triple の組み立て）、触る仕組みは fs の host-call triple の response 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "audit-remove-tree-count"
+title      = "remove_tree の監査に削除対象数と partial effect を記録する（semantic-decisions §17.6.3・§17.6.7、audit-fs-builtin-scope の審査の引き継ぎ）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
-depends_on = ["R-1a"]
-order      = 60
+depends_on = ["audit-fs-builtin-scope", "fix-remove-tree-walk-budget"]
+lineage    = "audit-fs-builtin-scope"
+order      = 62
+
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ（5d3f71b の審査、loop-guard §4.3、PR #684 のコメント。原則 6・7）。path_exists / is_file / is_dir が
+# 共有する fs_metadata_kind（src/builtin_core.rs）は adapter の metadata の失敗を not-found 以外（AdapterError::Host の I/O 失敗・SecureResolutionUnsupported、
+# のちの Control）もすべて Ok(None)（戻り値 false）に畳み、capability-model §4（AdapterError::Host は null/false へ潰さない）・§8.3 契約3・roadmap REV-022 と
+# 食い違う。#684 の前の main からある穴で、#684 が作った・広げたものではない。spec は capability-model の逸脱一覧の「path_exists / is_file / is_dir が
+# adapter の metadata の失敗をすべて false に畳む」の行。OS の adapter（os_secure::metadata）は not-found も AdapterError::Host で返すので、not-found を
+# どう見分けるか（adapter の戻り値の形を変えるか、builtin 側で判定するか）と、false のまま残す失敗があるかは ready にする設計 PR で決める。
+# 直すと audit-fs-builtin-scope の triple はこの失敗を Allow / Success / false でなく Allow / HostError で残す（decision の決め方は変えずに済む）。
+# order は fix-remove-tree-walk-budget（61）・audit-remove-tree-count（62）の次の 63（loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した
+# （done の order は変えない。65 は done）: audit-host-boundary-scope 63 → 64、audit-yield-emission-engine-poll 64 → 66、fuel-bulk-charge-b2 66 → 67、
+# compile-parse-budget 67 → 68。parent は roadmap の REV-022（safe profile で denial と OS 失敗を区別）で、spec_slice は無い（先例 fix-remove-tree-walk-budget）。
+# 見積もり: src/ 約 30〜100 行（src/builtin_core.rs の fs_metadata_kind と、not-found を見分けるなら src/capability.rs の os_secure::metadata。tree と VM は
+# 同じ dispatch を通る）、触る仕組みは metadata 系 builtin の失敗の写像 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-fs-metadata-host-error"
+title      = "path_exists / is_file / is_dir が not-found 以外の adapter の失敗を false に畳まず host error にする（capability-model §4・§8.3 契約3、REV-022、audit-fs-builtin-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-022"
+depends_on = ["audit-fs-builtin-scope"]
+lineage    = "audit-fs-builtin-scope"
+order      = 63
+
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ（2b5a07d の審査、loop-guard §4.3、PR #684 のコメント。原則 3・原則 1）。list_dir は件数・byte の上限を
+# 見る前に directory の全 entry を溜める: dispatch_filesystem_capability の "list_dir"（src/builtin_core.rs）は root.adapter.list(&target.path, None) と
+# max_entries 無しで呼び、OS の adapter（src/capability.rs の os_secure::list）は read_dir の全 entry の名前と entry ごとの symlink_metadata を Vec に溜める。
+# check_collection_size（max_collection）と response bytes の課金はその後で、溜める間に予算・deadline・cancel の点は無い。#684 の前の main からある穴で、
+# #684 が作った・広げたものではない。spec は capability-model の逸脱一覧の「list_dir が件数・byte の上限を見る前に directory の全 entry を溜める」の行
+# （目標は §8.3 の DirectoryHandle::list の max_entries と §4 の check_control / reserve）。max_entries に何を渡すか（max_collection + 1 で止めるか、
+# 残りの host_response_bytes も見るか）、OS の adapter の entry ごとの symlink_metadata の前に control の点を置くか、上限で止まったときの error の種類
+# （collection_limit のままか予算超過か）は ready にする設計 PR で決める。fix-remove-tree-walk-budget（walk の予算・キャンセルの点）と同じ種類の点を
+# 使えるかもそこで見る。
+# order は fix-fs-metadata-host-error（63）の次の 64（loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した（done の order は変えない。
+# 65・69〜79・81 は done）: audit-host-boundary-scope 64 → 66、audit-yield-emission-engine-poll 66 → 67、fuel-bulk-charge-b2 67 → 68、
+# compile-parse-budget 68 → 80、audit-record-replay 80 → 82（68 の次に空きが無いため。82 は空き）。parent は REV-015（実行予算）で、spec_slice は無い
+# （先例 fix-remove-tree-walk-budget）。
+# 見積もり: src/ 約 40〜120 行（src/builtin_core.rs の "list_dir" と src/capability.rs の os_secure::list。tree と VM は同じ dispatch を通る）、
+# 触る仕組みは list_dir の列挙の上限 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-list-dir-bounded-entries"
+title      = "list_dir が件数・byte の上限を見る前に全 entry を溜めず、adapter の max_entries と予算・キャンセルの点で止める（capability-model §4・§8.3、原則 3、audit-fs-builtin-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+depends_on = ["audit-fs-builtin-scope"]
+lineage    = "audit-fs-builtin-scope"
+order      = 64
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
-# order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
+# order は fs builtin の監査範囲（audit-fs-builtin-scope）の後に置いた（同じ監査の host-call 範囲の拡張のため。audit-fs-builtin-scope の審査の引き継ぎ 4 本が間に入った）。
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "fs 以外の host call（stdout・stdin・clock・env・exit・登録 host function・import resolver）へ監査 triple を広げる（determinism-and-audit §5・§8 規則3）"
@@ -897,7 +985,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 61
+order      = 66
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
@@ -906,7 +994,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 62
+order      = 67
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
@@ -1315,13 +1403,14 @@ impl_pr    = 594
 depends_on = ["audit-vm-triple-c", "audit-vm-slice-fuel-a"]
 order      = 75
 
+# order の付け直し: 80 → 82（audit-fs-builtin-scope の審査の引き継ぎ fix-list-dir-bounded-entries の差し込みで compile-parse-budget を 80 へ送ったため。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay（大きいため設計時に複数スライスへ分割する想定）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
-order      = 80
+order      = 82
 
 # 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
 #   止まった原因（blocked_reason「E10 統合後」。複数 execution 共有の queue 会計と wake 経路が scheduler と不可分）は main 69d4d0f にも残る
