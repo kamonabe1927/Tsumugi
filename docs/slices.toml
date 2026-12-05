@@ -760,10 +760,18 @@ order      = 80
 # track_result（charge_string）へ通すか、heap だけを課金するか、input の行の長さを読む前に抑えるか、heap と counter の観測値の変化の扱いは、ready にする
 # 設計 PR で決める。b2 と同じ 3 つの箇所を触るので b2 の後にする。
 # order は b3（80）の次で、81 は done なので 82（loop-runbook §6.1 の 6）。
-# 見積もり: src/ 約 30〜100 行（3 箇所 × tree と VM）、触る仕組みは結果の String body の heap の追跡 1 つ、受入基準は設計で決める（5 以内）。
+# 範囲の追加: fuel-bulk-charge-b2 の設計 PR #692 の再審査（manifesto-gate、head 70e4bf2）の引き継ぎ（loop-guard §4.3、PR #692 のコメント。原則 3）。catch で束縛する
+# error 値の type・message の String body の copy（tree src/eval.rs:3344、VM src/vm.rs:1709 の to_string()）と、index 式 e["type"]・e["message"] の結果（tree
+# src/eval.rs:4176-4177、VM src/vm.rs:3837-3838 の Value::str_constant(….clone())）は track_result を通らず、fuel の ceil(bytes / 64) も heap・
+# StringAllocations・StringBytes・max_single_string_bytes の検査も通らない（main に前からある穴で、#692 は作っても広げてもいない。コードで確かめた。
+# 実行での再現はしていない）。spec は execution-control の逸脱一覧の「catch で束縛する error 値」の行と、未実装範囲の §4.1 の行の既知の例。新しいスライスに
+# せずこのスライスへ足したのは、同じ「track_result を通らない結果の String body」の穴で、Str の index 式と同じ eval_index の枝と同じ Value::str_constant を
+# 触り、このスライスの設計の候補（track_result へ通す）が fuel と heap を一緒に直すため。error 値の分は fuel も払っていないので、このスライスは error 値に
+# ついて fuel も払う（b2 で fuel を払う 3 箇所と二重に払わない形は ready にする設計 PR で決める）。title を合わせて直した。
+# 見積もり: src/ 約 50〜140 行（3 箇所と error 値の 2 箇所 × tree と VM）、触る仕組みは track_result を通らない結果の String body の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fix-str-result-heap-track"
-title      = "input の結果・args() の各要素・Str の index 式の結果の String body を heap と String counter に数える（§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の審査の引き継ぎ）"
+title      = "input の結果・args() の各要素・Str の index 式の結果の String body を heap と String counter に数え、catch で束縛する error 値の type・message の String body とその index 式の結果を fuel・heap・String counter に数える（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の審査の引き継ぎ）"
 status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
