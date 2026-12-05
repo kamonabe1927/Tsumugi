@@ -4162,6 +4162,166 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - CLI は link と run に同じ budget を渡す（`src/main.rs` の 4 か所）ので、版 `5` では同じ source と AST node の fuel を link の台帳と
   execution の台帳でそれぞれ払う。台帳は別々なので、1 つの台帳が同じ分を 2 度数えることは無い。
 
+##### fuel-bulk-charge-b2 実装スライス（fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の copy と Dict・env の key の検索の fuel、版 5 → 6）
+
+> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR（`slices.toml` の `design_pr`）、main `e6e6b32` で確かめた）。進捗は
+> [`slices.toml`](slices.toml) の `fuel-bulk-charge-b2` を正とする。fuel-bulk-charge-b の目覚めの前提の見直し（判断 #661-Q1 = A・
+> #661-Q2 = A）で切り出した後続（`lineage = "fuel-bulk-charge-b"`）で、#667-Q1 = A で `input` の結果の copy もここへ回した。
+> 範囲の分け方（判断の候補 Q1）、`track_result` を通らない結果の copy の払い方（Q2）、Dict literal の key の課金の位置（Q3）は
+> 設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q3 = A）で書いてあり、判断役の選択が違えば設計 PR の中で書き直す。
+
+§6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
+（tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
+`tests/vm_parity.rs` への追加を含める）。fuel-bulk-charge-b の規則（Str を走査する操作は走査の前に走査しうる byte 長の
+`ceil(bytes / 64)` を払う。新しい body の copy は body ごとに `ceil(bytes / 64)` を払う。scan と copy はそれぞれ数える。1 つの操作の中の
+走査の回数は数えない）をそのまま当て、課金関数は b の共有のもの（`FuelSchedule::utf8_payload`・`BudgetLedger::charge_utf8_scan`・
+`builtin_core::str_scan_bytes`）を使う。新しい課金の規則は作らない。
+
+- **探し方**（#661-Q1 の「走査の形と copy の形の 2 種類以上」）: main `e6e6b32` の `src/value.rs`・`src/builtin_core.rs`・`src/builtin.rs`・
+  `src/eval.rs`・`src/vm.rs`・`src/env.rs`・`src/budget.rs` の、`#[cfg(test)]` のテストモジュールより前の行を、次の 2 つの形で grep した。
+  - 走査の形: `.chars()`・`char_indices`・`.matches(`・`.split(`・`.trim`・`to_uppercase`・`to_lowercase`・`.contains(`・`.parse`・
+    `starts_with`・`ends_with`・`.find(`・`.cmp(`・`partial_cmp`・`==`（`Value` の `PartialEq`）・`.bytes()`、それに Dict（`BTreeMap<String, _>`）の
+    key の検索（`.get(`・`contains_key`・`.insert(`）。
+  - copy の形: `.to_string()`・`to_owned()`・`String::from`・`.clone()`（`String` を持つ値・map の複製）・`format!`・`collect::<String>`・
+    `.into_owned`・`Value::str_constant(`・`Value::str_from(`。
+  当たった行から、エラーの文言・監査の値・識別子（変数名・global 名。source の一部で fuel-bulk-charge-c の source の課金に入る）・
+  数値の描画を除き、script の値の UTF-8 を走査・copy する行を残した。探していないファイル: `src/lexer.rs`・`src/parser.rs`・
+  `src/compiler.rs`・`src/module.rs`（source。fuel-bulk-charge-c）、`src/audit.rs`・`src/determinism.rs`（監査の serialize。範囲外）、
+  `src/capability.rs`・`src/cli_capability.rs`（filesystem の path の検査。b の I/O の課金）、`src/embedding.rs`・`src/host_function.rs`・
+  `src/engine.rs`・`src/scheduler.rs`（登録 host function の変換と handle 経路。範囲外）。grep の 2 つの形に当たらない書き方
+  （例: trait の既定の実装の中の走査、`std` の関数の内部の copy）は探していないので、**この一覧も全数ではない**。冒頭の未実装範囲の
+  §4.1 の行は正の一覧の形のまま保つ（#661-Q1）。
+- **見つけたもの**（`charge_string` も Str の走査の helper も通らないもの。行番号は main `e6e6b32`）:
+
+  | 形 | 箇所 | 扱い |
+  |---|---|---|
+  | copy | Dict の COW の複製 `Value::detach_dict`（`src/value.rs:1185` の `(**dict).clone()`。key の body を全部 copy する。issue #647） | 範囲（Dict の key の copy） |
+  | copy | index 代入 `d[k] = v` の key（`builtin_core::assign_index`、`src/builtin_core.rs:214` の `s.to_string()`。両 engine が通る） | 範囲（Dict の key の copy） |
+  | copy | Dict literal の key（tree `src/eval.rs:2878`（式 frame の経路）・`:3998`（再帰の経路）、VM `OpCode::DictInsert` の `src/vm.rs:3445`） | 範囲（Dict の key の copy） |
+  | copy | `input` の結果（`builtin_core::resolve_input`、`src/builtin_core.rs:1962` の `Value::str_constant(text)`。`track_result` を通らない。#667-Q1） | 範囲（結果の copy。Q2） |
+  | copy | `args()` の各要素（tree `src/builtin.rs:579`、VM `src/vm.rs:4296` の `Value::str_constant(arg.clone())`。`Value::new_list` へ直接渡し `track_result` を通らない） | 範囲（結果の copy。Q2） |
+  | copy | Str の index 式 `s[i]` の結果の 1 文字（tree `src/eval.rs:4159`、VM `src/vm.rs:3819` の `Value::str_constant(c.to_string())`。`track_result` を通らない） | 範囲（結果の copy。Q2） |
+  | 走査 | Dict の key の検索: Dict の index `d[k]`（tree `src/eval.rs:4165`、VM `src/vm.rs:3826`）・`has_key`（`src/builtin_core.rs:328`）・Dict の `contains`（`:417`）・index 代入の key（`:219` の `contains_key`、`src/value.rs:1416` の `get`・`:1426` の `insert`）・Dict literal の key の挿入（tree `src/eval.rs:2895`・`:4004`、VM `src/vm.rs:3451`） | 範囲（key の検索。Q1） |
+  | 走査・copy | `env(k)` の key（`builtin_core::resolve_env` の `normalize_ambient_env_key`（`src/builtin_core.rs:1882-1890`。Windows は `to_uppercase`、他は `to_string`）と snapshot の `get`、VM の `src/vm.rs:4236` の `to_string`） | 範囲（key の検索。Q1） |
+  | 走査 | 値どうしの比較・等価判定: `TotalOrder::compare` の Str（`src/value.rs:571`）・`compare_budgeted` の Dict の key（`:641`・`:739`）・`Value` の `PartialEq` の Str（`:865`）・`BudgetLedger::values_equal` の Dict の key（`src/budget.rs` の `ka != kb`）。`==` / `<`・`sort` の比較・List の `contains`・Dict どうしの等価判定が通る | 範囲外（Q1） |
+  | copy | `list_dir` の revision 0.20 以下の整列キー（`src/builtin_core.rs:2409` の `names.sort_by_key(\|v\| v.to_string())`。比較 1 回ごとに `Display` で描画する） | 範囲外（比較の一部。Q1） |
+
+  `charge_string` を通るので b で払っているもの（当たったが一覧に入れなかったもの）: `keys` の各 key（`src/builtin_core.rs:299`、結果の
+  List が `track_result` で要素ごとに `charge_string` を通る）、`env` の結果の値（`resolve_env` の結果を両 engine が `track_result` に通す）、
+  filesystem builtin の結果（`read_file`・`read_lines`・`list_dir`）、`split` の各要素など builtin の結果。`list_dir` の entry 名の検査
+  （`is_valid_entry_name`）は b の I/O の response の課金に入る。
+
+- **範囲**（Q1〜Q3 = A の場合）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
+  - **Dict の key の copy**: key の String body を新しく作る copy 1 つごとに、その byte 長の `ceil(bytes / 64)` を払う（b の「body ごとに
+    `ceil`」。key をまとめた byte 長に 1 回の `ceil` を取らない）。
+    - `Value::detach_dict`: 共有 Dict の複製で、各 key の `ceil(bytes / 64)` の和を、今の `charge_elements(entry 数)` の後・`clone` の前に
+      1 回で払う。`detach_dict` を通るすべての経路（index 代入の最初の書き込みなど）で同じ。一意所有で複製しないときは払わない。
+    - `assign_index` の key（Dict のとき）: key の型の検査の後・`contains_key` の前に、key の検索（下）と key の copy の 2 つを払う
+      （`ceil(key の byte 長 / 64)` を 2 回。b の `upper` の「走査と copy を別に払う」と同じ）。key がすでにあって上書きになる場合も、
+      今の実装は key を copy するので払う。順は「key の型の検査 → 検索と copy の fuel → `max_collection_elements` の検査 → 複製
+      （`detach_dict` の fuel を含む）→ 挿入」。
+    - Dict literal の key: 1 組の key と value を挿入するたびに、key の検索と copy の 2 つを払う。位置は両 engine とも **value の評価の後、
+      挿入の直前**（tree は式 frame の経路の挿入（`src/eval.rs:2895` の前）と再帰の経路の挿入（`:4004` の前）、VM は `DictInsert` の key の
+      型の検査（`:3445`）の後・`contains_key`（`:3451`）の前）にする（判断 Q3 = A。下の「範囲外」の key の型検査の位置の行）。
+  - **Dict・env の key の検索**（判断 Q1 = A）: Dict の key を検索する操作は、検索の前に key の byte 長の `ceil(bytes / 64)` を 1 回払う
+    （`BTreeMap` の比較の回数（entry 数の対数）は数えない。b の「走査の回数は数えない」と同じで、課金は key の長さに比例する）。
+    - Dict の index `d[k]`: b の Str の index 式と同じ位置（operation 1 と index の型の検査の後、検索の前）。VM は `str_index_scan_bytes`
+      （`src/vm.rs:4569`）に Dict と Str の key の組を足し、`Index`・`IndexLocal` の今の `charge_str_index_scan` で払う。tree は
+      `eval_index` の `Value::Dict` の枝で同じ値を払う。key が無く `null` を返す場合も払う。key が Str でなければ払わずに今の error。
+    - `has_key(d, k)`・Dict の `contains(d, k)`: `builtin_core::str_scan_bytes` の表に `("has_key", [Value::Dict(_), Value::Str(k)])` と
+      `("contains", [Value::Dict(_), Value::Str(k)])` を足す（key の byte 長）。b の Str の `contains` と同じ境界・同じ helper で払う。
+    - index 代入と Dict literal の挿入の検索は、上の「Dict の key の copy」の 2 つのうちの 1 つとして払う。
+    - `env(k)`: key は host へ渡す request の payload なので、b の filesystem builtin の path（`host_call_path_bytes`。`host_request_bytes` の
+      counter には数えず、request の fuel には数える）と同じ扱いで、`HostCallAttempt` の後・Environment の authority の検査の前に、key の
+      byte 長の `ceil(bytes / 64)` を 1 回払う（`charge_utf8_scan`）。拒否・key が無い場合も払う。正規化の copy（`normalize_ambient_env_key`）と
+      VM の `to_string` は同じ 1 回に含める（1 つの操作の中の走査・copy の回数は数えない。b の `replace` と同じ読み）。`env` を host call の
+      回数・byte の counter に数えない差（冒頭の逸脱一覧の `env`・`now`・`exit` の行）は変えない。
+  - **`track_result` を通らない結果の String body の copy**（判断 Q2 = A）: `input` の結果・`args()` の各要素・Str の index 式の結果の 1 文字は、
+    body ごとの `ceil(bytes / 64)` の fuel だけを払う（`charge_utf8_scan` と同じ `FuelSchedule::utf8_payload` の値。`StringAllocations`・
+    `StringBytes` と heap は変えない）。位置は、`input` は今の `charge_input` の後（受け取った後。`read_file` が response と結果の copy を
+    別に払う #667-Q1 の 2k と同じ形になる）、`args()` は `check_collection` の後・`Value::new_list` の前に要素ごとの和を 1 回、Str の index
+    式は範囲の検査の後・結果の `str_constant` の前（範囲外の error では払わない）。EOF の `input`（`null`）は 0。
+  - **版**: `fuel_accounting_revision` を 5 → 6 にし（受理する版を `6` だけにする。§3.1 の「課金表を変える変更は 1 つ上げる」）、
+    `BudgetConfig::standard` を `6` にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」小節）を版 `6` で測り、通る最小の
+    切りの良い値にする（今の 20,000,000 で通るなら変えない）。`language_revision` は変えない。
+- **範囲外**:
+  - **値どうしの比較・等価判定の走査**（判断 Q1 = A）: `==` / `<`・`sort` の比較・List の `contains`・Dict どうしの等価判定の中の Str・
+    Dict の key の比較（上の表の「範囲外」の行）。fuel-bulk-charge-b の判断 Q1 = A と同じく、`src/value.rs` の比較（`TotalOrder`・
+    `compare_budgeted`）・`BudgetLedger::values_equal`・`sort` という別の仕組みを触り、loop-runbook §14.1「触る仕組みは 1 つまで」を超える。
+    今の課金（operation 1・per-element、`max_single_string_bytes` で有界）のまま、冒頭の未実装範囲の §4.1 の行に既知の例として残す
+    （後続のスライスは足さない。未設計）。`list_dir` の revision 0.20 以下の整列キーの描画も同じ行に残す。
+  - **結果の String body の heap の追跡**: `input` の結果・`args()` の各要素・Str の index 式の結果は `track_result` を通らないので、
+    `StringAllocations`・`StringBytes` と live heap に数えられていない読みになる（コードの読みだけで、実行では確かめていない）。本スライスは
+    fuel だけを払い（判断 Q2 = A）、heap と counter は変えない。実装 PR で事実を確かめ、数えられていなければ冒頭の逸脱一覧に行を足す
+    （§5 の heap accounting の仕組みで、本スライスの仕組みと別）。
+  - **Dict literal の key の型検査の位置**: VM は key の型を value の評価の後に検査する（冒頭の逸脱一覧の行、fix-vm-dict-key-check-order
+    （todo））。本スライスは key の検索と copy の fuel を両 engine とも挿入の直前に置くので、その差を広げない（判断 Q3 = A）。型検査の
+    位置は fix-vm-dict-key-check-order で直す。
+  - 探し方の 2 つの形に当たらない箇所、探していないファイル（上の「探し方」）。登録 host function の引数・結果の変換と監査の値の
+    serialize、`join` の要素の描画、`Engine::compile` の lex・parse（今の §4.1 の行のとおり、それぞれの後続）。
+  - chunk 境界（16 KiB）での slice yield。1 回の課金が slice の残量を超える場合は §4.2 の超過として扱う（`max_single_string_bytes`・
+    `max_collection_elements` で有界）。`detach_dict` の key の和は entry 数と key の長さで決まる 1 回の課金で、冒頭の未実装範囲の chunk 境界の
+    行の (1) と同じ扱いになる。
+- **受入基準**:
+  - **FBCb2-AT-01**: Dict の key の copy。key の byte 長だけが違う 2 本の script（key は変数から渡し、literal の評価の `charge_string` を
+    混ぜない）の「成功する最小の上限 N」の差が、index 代入 `d[k] = v`（key が新しいときと既にあるときの両方）と Dict literal `{k: 1}` では
+    key の byte 長 64・65・`64 × j` で 2・4・2j（検索と copy）、共有した Dict への最初の書き込み（`e = d` の後の `e["x"] = 1`）の
+    `detach_dict` では `d` の key の `ceil(bytes / 64)` の和の差（例: 64 byte と 65 byte の key を 1 つずつ持つ Dict と、64 byte の key を
+    2 つ持つ Dict で 1）で、両 engine で一致する（`tests/differential.rs`）。
+  - **FBCb2-AT-02**: Dict・env の key の検索。Dict の index `d[k]`（key があるときと無いとき）・`has_key(d, k)`・Dict の `contains(d, k)`・
+    `env(k)`（Environment を grant したとき・拒否したとき・key が無いとき）で、`k` の byte 長を 64・65・`64 × j` と変えると N が 1・2・j 増え、
+    両 engine で一致する。key が Str でない Dict の index・`has_key` は検索の fuel を払わずに今の error になる（`tests/differential.rs`）。
+  - **FBCb2-AT-03**: `track_result` を通らない結果の copy。`input` で受け取る行の byte 長だけが違い `ceil(bytes / 64)` が k 違う 2 本の N の差が
+    2k（受け取った payload と結果の copy）、`args()` は各引数の byte 長 64・65・`64 × j` で要素ごとに 1・2・j 増える。Str の index 式 `s[0]` の N は、FBCb-AT-02 の既存テストの
+    期待値より `s` の byte 長によらず 1 大きく（結果の 1 文字の copy）、範囲外の `s[len(s)]` は既存の期待値のまま
+    `str_index_out_of_range` になる。両 engine で一致し、これらの script の `StringAllocations`・`StringBytes` と `peak_heap_bytes` は既存の
+    期待値（版 `5` の main の値）から変わらない（`tests/differential.rs`）。
+  - **FBCb2-AT-04**: FBCb2-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
+    （line・trace を含む）・exit code が一致する。value が副作用を持つ Dict literal（`{k: print("side")}`）で key の fuel が最後の課金になる
+    上限では、両 engine とも `side` を出力してから fuel の error になる（判断 Q3 = A）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
+    copy・検索、`env`・`input`・`args()`・Str の index の結果のケースを足し、`KNOWN_DIFFS` は 0 件のままである。
+  - **FBCb2-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `6` で、`5` は execution 作成前に
+    `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
+    実装 PR 本文に記録する。fuel の期待値を持つ既存テスト（fuel-bulk-charge-b の FBCb-AT-02 の Str の index 式を含む）を新しい課金へ更新して
+    両 engine で緑で、watchdog の停止性ケースは fuel 上限が先に来る。`language_revision` は変わらない。
+- **文書**（実装 PR）: §3.1 の本文の現在版（`6` と本スライスの課金）と §3.1 の表の値、[次期意味論・実装決定](semantic-decisions.md)
+  §17.7.3 の fuel の論理課金点、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `FuelSchedule`・
+  `fuel_accounting_revision` の doc を合わせる。冒頭の未実装範囲の §4.1 の行は正の一覧の形のまま、入った課金点に本スライスの分
+  （Dict の key の copy と検索、`env` の key、`input`・`args()`・Str の index 式の結果の copy、版 `6`）を足し、既知の例から入ったもの
+  （Dict の key の検索・`env` の key の lookup・`input` の結果の copy・Dict の key の copy）を消し、残る既知の例（比較・等価判定、`list_dir` の
+  revision 0.20 以下の整列キー）は「網羅ではない」と添えて残す。後続の列の「一覧の外の UTF-8 の走査・copy は fuel-bulk-charge-b2」は、
+  比較・等価判定を「未設計」と書き直す。「全数」「残りは〜だけ」のような、表の外に未課金が無いと読める文は書かない。
+  [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
+- **想定の変更規模**: `src/` 約 170〜270 行（`detach_dict` の key の和 約 15、`assign_index` の検索と copy 約 15〜25、Dict literal の挿入の
+  2 か所（tree の式 frame・再帰の経路、VM の `DictInsert`） 約 25〜40、Dict の index（tree の `eval_index`、VM の `str_index_scan_bytes`）
+  約 15〜25、`has_key`・Dict の `contains` の表 約 5、`env` の key（両 engine） 約 15〜20、`input`・`args()`・Str の index の結果の copy
+  （両 engine） 約 30〜45、版と既定値 約 10、doc 約 40〜70）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の
+  byte の課金 1 つ（b の共有の課金関数を両 engine の境界・共有の関数から呼ぶ。比較・等価判定と heap の追跡は触らない）、受入基準 5。
+  §14.1 の tree と VM の両方に当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
+- **触る trust boundary と脅威**: B2（capability dispatcher。`env` の key の fuel を Environment の authority の検査の前に、`input` の結果の
+  copy の fuel を受け取った後に足す。authority の判定そのものと拒否の error は変えない）と B4（host adapter と OS の間。stdin から受け取った
+  payload の copy の課金）。脅威は TM-005（loop・host call の連打で CPU を占有する）で、Dict の key の copy・検索と host から受け取った文字列の
+  copy が fuel に現れ、TM-AT-05 の「fuel N−1/N は完了、N+1 は `BudgetExceeded`」が本スライスの範囲で成り立つことを FBCb2-AT-01〜04 で
+  確かめる。B1（parser・linker）は source の課金を触らない。B3（host function registry）は登録 host function の変換を範囲外にしたので
+  触らない。B5（audit sink）は監査の serialize を範囲外にしたので触らない。
+
+**設計時の注記**（main `e6e6b32` で確かめた。実装で読み違えやすい点）:
+
+- `assign_index`（`src/builtin_core.rs:186`）は tree（`src/eval.rs:2520`）と VM（`src/vm.rs:3864`・`:3881`）の両方が通り、`budget` を受け取る。
+  key の検索と copy の fuel はこの関数の中で払えば両 engine が同じ位置になる。
+- Dict literal は tree に 2 つの経路（式 frame の `pending_key`（`src/eval.rs:2878`）と再帰の `Expr::Dict`（`:3998`））がある。どちらも
+  挿入の直前で払う（片方だけに入れると、式 frame で評価する場合と再帰で評価する場合で fuel が変わる）。
+- VM の `IndexLocal` は `with_local_ref` の中で `eval_index`（`&self`）を呼ぶ。Dict の key の検索の fuel は b の Str の index 式と同じく、
+  先に `str_index_scan_bytes` で byte 長を読んで払い、もう一度借りて検索する。Str の index 式の結果の copy の fuel は範囲の検査の後に
+  払うので、`eval_index` の中で払えない VM では、範囲の検査と結果の作成を分けるか、結果が Str の 1 文字であることを返り値で知って
+  払う（範囲外の error で払わない順を tree と揃える。FBCb2-AT-04 で確かめる）。
+- `detach_dict` の key の和は、複製の前の map（`dict.data`）の key を数える。`Tracked::new` の heap の課金（`dict_body` の key の byte 長）とは
+  別で、fuel だけを足す。
+- `env` は tree（`src/builtin.rs:452` の前）と VM（`src/vm.rs:4244` の前）で `HostCallAttempt` の後に `resolve_env` を呼ぶ。key の fuel は
+  その間に払う（`resolve_env` は budget を受け取らない）。
+
+**判断の記録**: 設計 PR の判断の候補 Q1〜Q3 は判断役の選択を待っている。選ばれたら、ここに選んだ内容と理由、「判断役が選択（PR #N）」を書く。
+
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
 issue #290 から作ったスライス（不具合の修正、`slices.toml` の `fix-contains-budgeted-equality`）。issue の仕分けで「受け入れ」とし、判断は要らないとした部分である（[言語仕様](language-spec.md)「等価比較」の「この規則は`contains`のように等価判定を使う組み込み関数でも共有する」で直し方が決まる）。
