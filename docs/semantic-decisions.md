@@ -1,6 +1,6 @@
 # Tsumugi — 次期意味論・実装決定
 
-最終更新: 2026-11-24
+最終更新: 2026-12-05
 
 設計ステータス: **次期仕様確定（本文）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -24,6 +24,8 @@ Q2=A。当時の[開発ループ手順書](loop-runbook.md) §7.5）。理由: �
 |---|---|---|
 | user call の評価順が目標と違う。目標（§5.1・§17.5.2）は「動的 callee を先に一度だけ評価・分類し、user callable の場合だけ step と深度を検査する」（callee 先行）だが、実装は現行の [言語仕様](language-spec.md)「ユーザー定義関数の呼び出し順序」のとおり「step と深度を検査してから callee を評価する」。tree（`src/eval.rs` の user call の準備で `begin_user_call` が callee の評価より前）と VM で同じで、深度 128 の内側で `[print("x"), g][1](…)` を呼ぶと、両 backend とも `x` を出さずに `overflow` になる。深度の境界値（128 user frame、§5.1）は両 backend で目標どおり。callee 先行への切り替えは `LanguageRevision` を上げる破壊的変更で、まだスライスが無い（ロードマップの REV-012 の `callee-precedence`） | §5.1・§17.5 | —（本ガイド導入前からの実装） |
 | scheduler の handle 経路（`Engine::create_execution` / `start`）では、link 時の深度拒否（`LinkError::DepthExceeded { limit: 128 }`）が alpha の `ExecutionOutcome` に `LinkError::DepthExceeded` の形で出ず、kind `import` の `TsumugiError`（`import に失敗しました: import のネストが深すぎます (上限: 128)`、`IMPORT_DEPTH`）を載せた terminal の `LinkError` になる。目標（§3.4 の「import chain深度上限」の行）は runtime error にしない拒否である。1 文も実行しない点は同じ。alpha が `LinkError` を構造化して返す形は [組み込みAPI仕様](embedding-api.md) E10 の統合で解消する。link 由来の他の失敗（解決の失敗は `{code}` を入れる形、循環は `import.cycle`）の写像は下の §3.4 の写像の段落に記録した | §3.4 | fix-handle-import-from-link |
+| `remove_tree` は walk せず、`RemoveKind::Tree` の adapter（`src/capability.rs`）が `fs::remove_dir_all` を 1 回呼ぶ（呼び出し元は `src/builtin_core.rs` の `dispatch_filesystem_capability` の `remove_tree` の腕）。目標（§17.6.1・§17.6.3）の「walk しながら entry 件数 / depth / bytes / fuel / deadline / cancel を消費」に対し、消費は呼び出し前の host call の課金 1 回（fix-fs-builtin-host-call-charge）だけで、削除中の entry 件数・depth・bytes・fuel の上限も deadline・cancel の点も無い。大きな tree の削除は 1 回の同期の呼び出しの中で予算・キャンセルに関係なく最後まで進む（[実行予算・協調実行仕様](execution-control.md) の REV-015 側への接続も無い）。§17.6.5 の予算超過・deadline・cancel の写像は起こらない。audit-fs-builtin-scope の審査の引き継ぎ（PR #684）。解消は `fix-remove-tree-walk-budget` | §17.6.1/§17.6.3/§17.6.5 | REV-021 |
+| `remove_tree` の監査に削除対象数と partial effect が残らない。目標（§17.6.3・§17.6.7）は「audit に削除対象数と partial effect を記録」。audit-fs-builtin-scope の前は `remove_tree` の host-call triple 自体が無く（[決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧の R-1a の行）、audit-fs-builtin-scope の後も triple の response は `original_bytes` 0・Reveal なしで（同仕様の audit-fs-builtin-scope 小節の Q2=A）、削除した entry の数も途中で失敗したときにどこまで消えたかも記録しない（`effect_status` は失敗で `Unknown` になるだけ）。audit-fs-builtin-scope の審査の引き継ぎ（PR #684）。解消は `audit-remove-tree-count` | §17.6.3/§17.6.7 | REV-021 |
 | 未実装範囲: VM dispatch の分割。`src/vm.rs` の `Vm::dispatch` は今も 1 つの match で、カテゴリ別の private handler に分けていない | §14.1 | —（未着手） |
 | 未実装範囲: tree `exec_stmt` の分割。`src/eval.rs` の `exec_stmt` は今も Stmt の各種を 1 つの関数で扱い、private helper に分けていない | §14.2 | —（未着手） |
 | 未実装範囲: cargo-fuzz。`fuzz/` workspace と fuzz target が無い | §14.4 | —（未着手） |

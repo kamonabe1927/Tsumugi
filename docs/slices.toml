@@ -711,7 +711,7 @@ impl_pr    = 675
 # 比較・等価判定と key の検索の走査。網羅ではない）を、走査の形と copy の形の 2 種類以上で探し直し、b の共有の課金関数へ寄せる。
 # 範囲・受入基準・版の扱いは ready にする設計 PR で決める。order は空いている番号（done のスライスの order を付け直さないため。
 # c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
-# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ）。
+# audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ、audit-fs-builtin-scope の審査の引き継ぎ 2 本の差し込みで 66 へ）。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
@@ -721,7 +721,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 63
+order      = 66
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -738,7 +738,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-c"]
-order      = 64
+order      = 67
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -895,6 +895,41 @@ depends_on = ["R-1a"]
 design_pr  = 684
 order      = 60
 
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ (2)（loop-guard §4.3、PR #684 のコメント。原則 1・3・4）。remove_tree は RemoveKind::Tree の adapter
+# （src/capability.rs）が fs::remove_dir_all を 1 回呼ぶだけで、semantic-decisions §17.6.1・§17.6.3 の「walk しながら entry 件数 / depth / bytes / fuel /
+# deadline / cancel を消費」の点が無い。#684 の前の main からある穴で、#684 が作った・広げたものではない。spec は semantic-decisions の逸脱一覧の
+# 「remove_tree は walk せず …」の行。walk の形（中間・final symlink を辿らない規則を保つ）と、execution-control（REV-015）のどの台帳・checkpoint に
+# 接続するかは ready にする設計 PR で決める。order は元のスライス（60）の次の 61（loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した
+# （done の order は変えない。65 は done）: audit-host-boundary-scope 61 → 63、audit-yield-emission-engine-poll 62 → 64、fuel-bulk-charge-b2 63 → 66、
+# compile-parse-budget 64 → 67。
+# 見積もり: src/ 約 100〜250 行（src/capability.rs の adapter の walk と src/builtin_core.rs の予算・cancel の接続。tree と VM は同じ dispatch を通る）、
+# 触る仕組みは remove_tree の削除の walk 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-remove-tree-walk-budget"
+title      = "remove_tree を walk にして entry 件数 / depth / bytes / fuel / deadline / cancel を消費させる（semantic-decisions §17.6.1・§17.6.3、audit-fs-builtin-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["audit-fs-builtin-scope"]
+lineage    = "audit-fs-builtin-scope"
+order      = 61
+
+# audit-fs-builtin-scope（PR #684）の審査の引き継ぎ (1)（loop-guard §4.3、PR #684 のコメント。原則 7）。remove_tree の監査に削除対象数と partial effect が
+# 残らない（semantic-decisions §17.6.3・§17.6.7）。#684 の前は R-1a の行だけが記録で、#684 の done で R-1a の行を消すため、semantic-decisions の逸脱一覧に
+# 「remove_tree の監査に削除対象数と partial effect が残らない」の行を置いた。削除した entry を数えるのは walk（fix-remove-tree-walk-budget）の上なので
+# それに依存させた。数と partial effect を triple のどの field（response body の値か、audit schema を変えずに載せられるか）に置くかは ready にする設計 PR で決める。
+# order は fix-remove-tree-walk-budget（61）の次の 62。
+# 見積もり: src/ 約 50〜150 行（src/builtin_core.rs の triple の組み立て）、触る仕組みは fs の host-call triple の response 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "audit-remove-tree-count"
+title      = "remove_tree の監査に削除対象数と partial effect を記録する（semantic-decisions §17.6.3・§17.6.7、audit-fs-builtin-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["audit-fs-builtin-scope", "fix-remove-tree-walk-budget"]
+lineage    = "audit-fs-builtin-scope"
+order      = 62
+
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
 # order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
 [[slice]]
@@ -904,7 +939,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["R-1a"]
-order      = 61
+order      = 63
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
@@ -913,7 +948,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 62
+order      = 64
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
