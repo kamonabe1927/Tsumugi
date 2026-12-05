@@ -901,15 +901,14 @@ order      = 60
 # 「remove_tree は walk せず …」の行。walk の形（中間・final symlink を辿らない規則を保つ）と、execution-control（REV-015）のどの台帳・checkpoint に
 # 接続するかは ready にする設計 PR で決める。order は元のスライス（60）の次の 61（loop-runbook §6.1 の 6・§8）。todo どうしの相対順を変えず付け直した
 # （done の order は変えない。65 は done）: audit-host-boundary-scope 61 → 63、audit-yield-emission-engine-poll 62 → 64、fuel-bulk-charge-b2 63 → 66、
-# compile-parse-budget 64 → 67。
+# compile-parse-budget 64 → 67。parent は execution-control の予算の不具合の先例（fix-fs-builtin-host-call-charge など）と同じく REV-015 で、spec_slice は無い。
 # 見積もり: src/ 約 100〜250 行（src/capability.rs の adapter の walk と src/builtin_core.rs の予算・cancel の接続。tree と VM は同じ dispatch を通る）、
 # 触る仕組みは remove_tree の削除の walk 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fix-remove-tree-walk-budget"
 title      = "remove_tree を walk にして entry 件数 / depth / bytes / fuel / deadline / cancel を消費させる（semantic-decisions §17.6.1・§17.6.3、audit-fs-builtin-scope の審査の引き継ぎ）"
 status     = "todo"
-parent     = "Phase 6 残"
-spec_slice = "determinism Slice 5"
+parent     = "REV-015"
 depends_on = ["audit-fs-builtin-scope"]
 lineage    = "audit-fs-builtin-scope"
 order      = 61
@@ -931,7 +930,7 @@ lineage    = "audit-fs-builtin-scope"
 order      = 62
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
-# order は fs builtin の監査範囲（audit-fs-builtin-scope）の次に置いた（同じ監査の host-call 範囲の拡張のため）。
+# order は fs builtin の監査範囲（audit-fs-builtin-scope）の後に置いた（同じ監査の host-call 範囲の拡張のため。audit-fs-builtin-scope の審査の引き継ぎ 2 本が間に入った）。
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "fs 以外の host call（stdout・stdin・clock・env・exit・登録 host function・import resolver）へ監査 triple を広げる（determinism-and-audit §5・§8 規則3）"
