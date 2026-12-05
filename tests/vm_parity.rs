@@ -4029,6 +4029,8 @@ enum AuditGrant {
     None,
     ReadOnly,
     ReadWrite,
+    /// Read・Write・Create・Delete・Metadata・List・RecursiveDelete（audit-fs-builtin-scope）。
+    Full,
 }
 
 /// 監査の軸の 1 ケース。
@@ -4190,6 +4192,15 @@ fn run_audited_case(
                 FsOperation::Write,
                 FsOperation::Create,
             ]),
+            AuditGrant::Full => Some(vec![
+                FsOperation::Read,
+                FsOperation::Write,
+                FsOperation::Create,
+                FsOperation::Delete,
+                FsOperation::Metadata,
+                FsOperation::List,
+                FsOperation::RecursiveDelete,
+            ]),
         };
         if let Some(ops) = ops {
             let pid = policy(11);
@@ -4308,6 +4319,43 @@ try\n    read_file(\"@data/missing.txt\")\ncatch e\n    n = n + 1\nend\n\
 try\n    read_lines(\"@data/missing.txt\")\ncatch e\n    n = n + 1\nend\n\
 try\n    write_file(\"@data/w.txt\", \"x\")\ncatch e\n    n = n + 1\nend\n\
 try\n    append_file(\"@data/w.txt\", [1, 2])\ncatch e\n    n = n + 1\nend\n";
+
+/// audit-fs-builtin-scope（AFS-AT-05）: 10 個の fs builtin を Allow で呼ぶ。
+const AUDIT_FS_TEN_SOURCE: &str = "write_file(\"@data/seed\", \"hello\")\n\
+let a = path_exists(\"@data/seed\")\n\
+let b = is_file(\"@data/seed\")\n\
+let c = is_dir(\"@data\")\n\
+let d = file_size(\"@data/seed\")\n\
+let e = list_dir(\"@data\")\n\
+mkdir(\"@data/nd\")\n\
+rename(\"@data/seed\", \"@data/seed2\")\n\
+remove(\"@data/seed2\")\n\
+remove_dir(\"@data/nd\")\n\
+mkdir(\"@data/tr\")\n\
+remove_tree(\"@data/tr\")\n";
+
+/// audit-fs-builtin-scope（AFS-AT-05）: 10 個すべてを catch して続ける（Deny・host error のケース用）。
+const AUDIT_FS_TEN_CAUGHT_SOURCE: &str = "let n = 0\n\
+try\n    path_exists(\"@data/x\")\ncatch e\n    n = n + 1\nend\n\
+try\n    is_file(\"@data/x\")\ncatch e\n    n = n + 1\nend\n\
+try\n    is_dir(\"@data/x\")\ncatch e\n    n = n + 1\nend\n\
+try\n    file_size(\"@data/x\")\ncatch e\n    n = n + 1\nend\n\
+try\n    list_dir(\"@data\")\ncatch e\n    n = n + 1\nend\n\
+try\n    mkdir(\"@data/nd\")\ncatch e\n    n = n + 1\nend\n\
+try\n    rename(\"@data/x\", \"@data/y\")\ncatch e\n    n = n + 1\nend\n\
+try\n    remove(\"@data/x\")\ncatch e\n    n = n + 1\nend\n\
+try\n    remove_dir(\"@data/nd\")\ncatch e\n    n = n + 1\nend\n\
+try\n    remove_tree(\"@data/nd\")\ncatch e\n    n = n + 1\nend\n";
+
+/// audit-fs-builtin-scope（AFS-AT-05）: host error（既にある path・無い file・空でない directory）。
+const AUDIT_FS_TEN_HOST_ERROR_SOURCE: &str = "mkdir(\"@data/d\")\n\
+write_file(\"@data/d/f\", \"x\")\n\
+let n = 0\n\
+try\n    mkdir(\"@data/d\")\ncatch e\n    n = n + 1\nend\n\
+try\n    remove_dir(\"@data/d\")\ncatch e\n    n = n + 1\nend\n\
+try\n    remove(\"@data/missing\")\ncatch e\n    n = n + 1\nend\n\
+try\n    file_size(\"@data/missing\")\ncatch e\n    n = n + 1\nend\n\
+try\n    rename(\"@data/missing\", \"@data/z\")\ncatch e\n    n = n + 1\nend\n";
 
 const AUDIT_LOOP_SOURCE: &str = "let i = 0\nwhile i < 6\n    append_file(\"@data/a.txt\", \"x\")\n    i = i + 1\nend\n\
 for x in [1, 2, 3]\n    append_file(\"@data/a.txt\", \"y\")\n    if x == 2\n        continue\n    end\n    let y = x\nend\n\
@@ -4504,6 +4552,47 @@ fn audit_cases() -> Vec<AuditCase> {
             AUDIT_CAUGHT_SOURCE,
             AuditGrant::ReadWrite,
             Vec::new(),
+            None,
+        ),
+        audit_case(
+            "fs_ten_allow",
+            AUDIT_FS_TEN_SOURCE,
+            AuditGrant::Full,
+            Vec::new(),
+            None,
+        ),
+        audit_case(
+            "fs_ten_deny_ungranted",
+            AUDIT_FS_TEN_CAUGHT_SOURCE,
+            AuditGrant::None,
+            Vec::new(),
+            None,
+        ),
+        audit_case(
+            "fs_ten_deny_operation",
+            AUDIT_FS_TEN_CAUGHT_SOURCE,
+            AuditGrant::ReadWrite,
+            Vec::new(),
+            None,
+        ),
+        audit_case(
+            "fs_ten_host_error",
+            AUDIT_FS_TEN_HOST_ERROR_SOURCE,
+            AuditGrant::Full,
+            Vec::new(),
+            None,
+        ),
+        // 途中（rename・list_dir を含む host call）で sink が Pending を 1 回返す。
+        // ack(14) の根拠: submit は 0 始まりで、0 = ExecutionStarted、1..=5 = source の BudgetCharged、
+        // 6..=8 = write_file の triple、9..=14 = rename の引数の BudgetCharged（HostCalls・HostRequestBytes・
+        // HostCallBytes）、15 = rename の HostCallStarted、22 = list_dir の HostCallStarted。先頭 14 件を
+        // ack すると 14 番目（rename 直前の BudgetCharged）で Pending になり、rename と list_dir の triple が
+        // backpressure の後ろに続く。
+        audit_case(
+            "fs_ten_pending_rename_list_dir",
+            "write_file(\"@data/a\", \"x\")\nrename(\"@data/a\", \"@data/b\")\nlet l = list_dir(\"@data\")\n",
+            AuditGrant::Full,
+            then(ack(14), PendingThenAck { pending_times: 1 }),
             None,
         ),
         audit_case(
