@@ -2344,7 +2344,9 @@ fn fbca_at_03_cow_copy_and_for_iteration() {
             &format!("let d = {}\nlet e = d\n", dict(n)),
         )
     };
-    assert_eq!(shared_dict(30) - shared_dict(5), 25, "共有中の Dict の代入");
+    // 複製する entry 数 25 と、各 key（`k0`〜`k29`、64 byte 以下）の body の copy の `ceil(bytes / 64)` の和 25
+    // （版 6 から。FBCb2-AT-01）で 50。
+    assert_eq!(shared_dict(30) - shared_dict(5), 50, "共有中の Dict の代入");
     let unique_dict = |n: usize| {
         fbca_marginal(
             "一意 dict_set",
@@ -2756,6 +2758,7 @@ fn fbcb_run_cli(
     script: &std::path::Path,
     use_vm: bool,
     args: &[&str],
+    script_args: &[&str],
     stdin_file: &std::path::Path,
     fuel: u64,
 ) -> (bool, String, String, Option<i32>) {
@@ -2767,6 +2770,7 @@ fn fbcb_run_cli(
     command
         .args(args)
         .arg(script)
+        .args(script_args)
         .env("TSUMUGI_MAX_STEPS", fuel.to_string())
         .stdin(std::process::Stdio::from(stdin))
         .stdout(std::process::Stdio::piped())
@@ -2790,6 +2794,18 @@ fn fbcb_min_fuel_cli(
     stdin: &str,
     setup: &dyn Fn(),
 ) -> u64 {
+    fbcb_min_fuel_cli_args(label, source, args, &[], stdin, setup)
+}
+
+/// [`fbcb_min_fuel_cli`] に script の引数（`args()` が返す値）を渡せる版（fuel-bulk-charge-b2）。
+fn fbcb_min_fuel_cli_args(
+    label: &str,
+    source: &str,
+    args: &[&str],
+    script_args: &[&str],
+    stdin: &str,
+    setup: &dyn Fn(),
+) -> u64 {
     let dir = ImportTestDir::new("FBCb CLI");
     let script = dir.path.join("fbcb.tsg");
     std::fs::write(&script, source).expect("script の書き込みに失敗");
@@ -2797,7 +2813,7 @@ fn fbcb_min_fuel_cli(
     std::fs::write(&stdin_file, stdin).expect("標準入力のファイルの書き込みに失敗");
     let run = |use_vm: bool, fuel: u64| {
         setup();
-        fbcb_run_cli(&script, use_vm, args, &stdin_file, fuel)
+        fbcb_run_cli(&script, use_vm, args, script_args, &stdin_file, fuel)
     };
     let search = |use_vm: bool| {
         let (mut lo, mut hi) = (0u64, 4096u64);
@@ -2873,7 +2889,8 @@ fn fbcb_at_03_io_and_host_payload() {
             &format!("{s64}\n"),
             none
         ),
-        1,
+        // 受け取った payload 1 と結果の String body の copy 1（版 6 から。FBCb2-AT-03）。
+        2,
         "input"
     );
     // filesystem: write_file（Str・非 Str）と read_file。
@@ -3007,13 +3024,14 @@ fn fbcb_at_04_fuel_and_single_string_priority() {
     }
 }
 
-/// FBCb-AT-05・FBCc-AT-05: `fuel_accounting_revision` の既定は 5 で、4 と 3 は execution 作成前に拒否される。
+/// FBCb-AT-05・FBCc-AT-05・FBCb2-AT-05: `fuel_accounting_revision` の既定は 6 で、5・4・3 は execution 作成前に
+/// 拒否される。
 #[test]
-fn fbcb_at_05_revision_5() {
+fn fbcb_at_05_revision_6() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 5);
-    for old_revision in [3u32, 4] {
+    assert_eq!(standard.fuel_accounting_revision, 6);
+    for old_revision in [3u32, 4, 5] {
         let mut old = standard;
         old.fuel_accounting_revision = old_revision;
         assert_eq!(
@@ -3021,6 +3039,305 @@ fn fbcb_at_05_revision_5() {
             Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(old_revision))
         );
     }
+}
+
+// =============================================================================
+// fuel-bulk-charge-b2: Dict の key の copy・検索、`env` の key、`input`・`args()`・Str の index 式の結果の copy の fuel
+// （版 6、execution-control §4.1。FBCb2-AT-01〜05）
+// =============================================================================
+
+/// FBCb2-AT-01: Dict の key の copy。key の byte 長だけが違う 2 本の N の差が、index 代入（新しい key・既にある
+/// key）と Dict literal では key の byte 長 64・65・`64 × j` で 2・4・2j（検索と copy）、共有した Dict への最初の
+/// 書き込み（`detach_dict`）では `d` の key の `ceil(bytes / 64)` の和の差になる。両 engine で一致する。
+#[test]
+fn fbcb2_at_01_dict_key_copy() {
+    // key は変数から渡す（literal の評価の `charge_string` が前置きの両方に同じく入り、差に混ざらない）。
+    let marginal = |label: &str, n: usize, pre: &str, stmt: &str| -> i64 {
+        let pre = format!("let k = \"{}\"\n{pre}", fbcb_rep("k", n));
+        fbcb_diff(label, &format!("{pre}let r = 0\n"), &format!("{pre}{stmt}"))
+    };
+    for (label, pre, stmt) in [
+        ("index 代入（新しい key）", "let d = {}\n", "d[k] = 1\n"),
+        (
+            "index 代入（既にある key）",
+            "let d = {}\nd[k] = 0\n",
+            "d[k] = 1\n",
+        ),
+        ("Dict literal", "", "let r = {k: 1}\n"),
+    ] {
+        let at = |n: usize| marginal(label, n, pre, stmt);
+        let base = at(64);
+        assert_eq!(at(65) - base, 2, "[{label}] 64 → 65");
+        assert_eq!(at(128) - base, 2, "[{label}] 64 → 128");
+        assert_eq!(at(192) - base, 4, "[{label}] 64 → 192");
+        assert_eq!(at(256) - base, 6, "[{label}] 64 → 256");
+    }
+    // 共有した Dict への最初の書き込みの `detach_dict`: key の `ceil(bytes / 64)` の和（64 byte と 65 byte の key を
+    // 1 つずつ持つ Dict は 1 + 2 = 3、64 byte の key を 2 つ持つ Dict は 1 + 1 = 2 で、差 1）。entry 数は同じ 2。
+    let detach = |keys: [String; 2]| {
+        let d = format!("{{\"{}\": 1, \"{}\": 2}}", keys[0], keys[1]);
+        let pre = format!("let d = {d}\nlet e = d\n");
+        fbcb_diff(
+            "detach_dict",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}e[\"x\"] = 1\n"),
+        )
+    };
+    let a = detach([fbcb_rep("a", 64), fbcb_rep("b", 65)]);
+    let b = detach([fbcb_rep("a", 64), fbcb_rep("b", 64)]);
+    assert_eq!(a - b, 1, "detach_dict の key の和");
+    // 一意所有の Dict の最初の書き込みは複製しないので key の copy を払わない（key の byte 長に依らない）。
+    let unique = |n: usize| {
+        let d = format!(
+            "{{\"{}\": 1, \"{}\": 2}}",
+            fbcb_rep("a", n),
+            fbcb_rep("b", n)
+        );
+        fbcb_diff(
+            "一意の Dict",
+            &format!("let d = {d}\nlet r = 0\n"),
+            &format!("let d = {d}\nd[\"x\"] = 1\n"),
+        )
+    };
+    assert_eq!(unique(64), unique(192), "一意所有の Dict は複製しない");
+}
+
+/// FBCb2-AT-02: Dict の key の検索。Dict の index `d[k]`（key があるときと無いとき）・`has_key`・Dict の `contains` で、
+/// `k` の byte 長 64・65・`64 × j` で N が 1・2・j 増え、両 engine で一致する。key が Str でない Dict の index・
+/// `has_key` は検索の fuel を払わずに今の error になる。`env` の key は CLI で確かめる。
+#[test]
+fn fbcb2_at_02_dict_key_lookup() {
+    let marginal = |label: &str, n: usize, pre: &str, stmt: &str| -> i64 {
+        let pre = format!("let k = \"{}\"\n{pre}", fbcb_rep("k", n));
+        fbcb_diff(label, &format!("{pre}let r = 0\n"), &format!("{pre}{stmt}"))
+    };
+    for (label, pre, stmt) in [
+        (
+            "index（key あり）",
+            "let d = {}\nd[k] = 0\n",
+            "let r = d[k]\n",
+        ),
+        ("index（key なし）", "let d = {}\n", "let r = d[k]\n"),
+        (
+            "has_key",
+            "let d = {}\nd[k] = 0\n",
+            "let r = has_key(d, k)\n",
+        ),
+        (
+            "has_key（key なし）",
+            "let d = {}\n",
+            "let r = has_key(d, k)\n",
+        ),
+        (
+            "contains",
+            "let d = {}\nd[k] = 0\n",
+            "let r = contains(d, k)\n",
+        ),
+        (
+            "contains（key なし）",
+            "let d = {}\n",
+            "let r = contains(d, k)\n",
+        ),
+        (
+            "関数の local の Dict の index",
+            "let d = {}\nfn at(key)\n  let local = d\n  return local[key]\nend\n",
+            "let r = at(k)\n",
+        ),
+    ] {
+        let at = |n: usize| marginal(label, n, pre, stmt);
+        let base = at(64);
+        assert_eq!(at(65) - base, 1, "[{label}] 64 → 65");
+        assert_eq!(at(128) - base, 1, "[{label}] 64 → 128");
+        assert_eq!(at(192) - base, 2, "[{label}] 64 → 192");
+    }
+    // key が Str でない Dict の index・`has_key` は検索の fuel を払わない（key の byte 長を持たないので、同じ Dict で
+    // key の型だけを変えても、Dict が持つ key の長さに依らず同じ N で今の error になる）。
+    for (label, stmt) in [
+        ("index", "let r = d[1]\n"),
+        ("has_key", "let r = has_key(d, 1)\n"),
+    ] {
+        let at = |n: usize| {
+            let d = format!("{{\"{}\": 1}}", fbcb_rep("k", n));
+            let src = format!("let d = {d}\ntry\n  {stmt}catch e\nend\n");
+            let base = format!("let d = {d}\ntry\n  let r = 0\ncatch e\nend\n");
+            fbcb_diff(label, &base, &src)
+        };
+        assert_eq!(at(64), at(192), "[{label}] key が Str でない呼び出し");
+    }
+}
+
+/// FBCb2-AT-02（`env`）: `env(k)` の key の byte 長 64・65・`64 × j` で N が 1・2・j 増える（Environment を grant した
+/// とき・拒否したとき・key が無いとき）。両 engine で一致し、N − 1 は fuel の上限で止まる。
+#[test]
+fn fbcb2_at_02_env_key() {
+    let none: &dyn Fn() = &|| {};
+    let n = |label: &str, key_len: usize, args: &[&str]| {
+        let src = format!(
+            "let k = \"{}\"\ntry\n  let r = env(k)\ncatch e\nend\n",
+            fbcb_rep("k", key_len)
+        );
+        // key の literal の `ceil(bytes / 64)`（copy と source の分）は env の差から除く。
+        let literal = (key_len as i64 + 63) / 64;
+        let source = (src.len() as i64 + 63) / 64;
+        fbcb_min_fuel_cli(label, &src, args, "", none) as i64 - literal - source
+    };
+    for (label, args) in [
+        ("env 拒否", &[][..]),
+        ("env grant・key なし", &["--allow-env", "B2_UNSET_KEY"][..]),
+    ] {
+        let base = n(label, 64, args);
+        assert_eq!(n(label, 65, args) - base, 1, "[{label}] 64 → 65");
+        assert_eq!(n(label, 128, args) - base, 1, "[{label}] 64 → 128");
+        assert_eq!(n(label, 192, args) - base, 2, "[{label}] 64 → 192");
+    }
+}
+
+/// FBCb2-AT-03: `track_result` を通らない結果の copy。`input` の byte 長だけが違い `ceil(bytes / 64)` が k 違う 2 本の
+/// N の差は 2k（受け取った payload と結果の copy）、`args()` は各引数の byte 長 64・65・`64 × j` で要素ごとに 1・2・j 増える。
+/// Str の index 式 `s[0]` の結果の 1 文字の copy は `s` の byte 長によらず 1 で、範囲外の index では払わない。
+#[test]
+fn fbcb2_at_03_untracked_result_copy() {
+    let none: &dyn Fn() = &|| {};
+    let input_args = ["--allow-script-stdin"];
+    let input = |len: usize| {
+        fbcb_min_fuel_cli(
+            "input",
+            "let x = input()\n",
+            &input_args,
+            &format!("{}\n", fbcb_rep("a", len)),
+            none,
+        ) as i64
+    };
+    let base = input(64);
+    assert_eq!(input(65) - base, 2, "input 64 → 65");
+    assert_eq!(input(128) - base, 2, "input 64 → 128");
+    assert_eq!(input(192) - base, 4, "input 64 → 192");
+    // EOF の `input`（null）は 0。
+    let eof = fbcb_min_fuel_cli("input EOF", "let x = input()\n", &input_args, "", none) as i64;
+    let empty =
+        fbcb_min_fuel_cli("input 空行", "let x = input()\n", &input_args, "\n", none) as i64;
+    assert_eq!(eof, empty, "EOF と空行は 0 byte");
+    // args(): 要素 1 つの引数の byte 長 64・65・128・192 で 1・2・2・3 の payload と同じ形（結果の copy だけが増える）。
+    let args_n = |lens: &[usize]| {
+        let owned: Vec<String> = lens.iter().map(|l| fbcb_rep("a", *l)).collect();
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        fbcb_min_fuel_cli_args("args", "let a = args()\n", &[], &refs, "", none) as i64
+    };
+    let base = args_n(&[64]);
+    assert_eq!(args_n(&[65]) - base, 1, "args 64 → 65");
+    assert_eq!(args_n(&[128]) - base, 1, "args 64 → 128");
+    assert_eq!(args_n(&[192]) - base, 2, "args 64 → 192");
+    assert_eq!(
+        args_n(&[64, 64, 65]) - args_n(&[64, 64, 64]),
+        1,
+        "args は要素ごとの ceil の和"
+    );
+    // Str の index 式: 結果の 1 文字の copy は `s` の byte 長によらず 1。範囲外では払わず `str_index_out_of_range`。
+    let at = |n: usize| {
+        let pre = format!("let s = \"{}\"\n", fbcb_rep("a", n));
+        fbcb_diff(
+            "s[0]",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}let r = s[0]\n"),
+        )
+    };
+    let with_copy = at(64);
+    // 版 5 の値（6）より結果の 1 文字の copy の 1 だけ大きい（`s` の byte 長 64 の走査 1 を含む）。
+    assert_eq!(with_copy, 7, "s[0] の marginal");
+    assert_eq!(
+        at(192),
+        with_copy + 2,
+        "走査は s の byte 長に比例し、結果の copy は 1 で一定"
+    );
+    for vm in [false, true] {
+        let src = "let s = \"abc\"\ntry\n  let r = s[3]\ncatch e\n  print(e[\"type\"])\nend\n";
+        let (_, result) = if vm {
+            run_vm_single(src, Limits::Fuel(10_000))
+        } else {
+            run_tree_single(src, Limits::Fuel(10_000))
+        };
+        assert!(result.is_ok(), "[vm={vm}] 範囲外は catch できる");
+    }
+}
+
+/// FBCb2-AT-04: FBCb2-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、
+/// stdout・stderr・exit code が一致する（`assert_fuel_parity`・`fbcb_min_fuel_cli` が確かめる）。value が副作用を持つ Dict
+/// literal では、key の fuel が最後の課金になる上限でも `side` を出力してから fuel の error になる。
+#[test]
+fn fbcb2_at_04_boundaries_and_side_effect_order() {
+    for (label, src) in [
+        (
+            "index 代入",
+            format!(
+                "let k = \"{}\"\nlet d = {{}}\nd[k] = 1\n",
+                fbcb_rep("k", 65)
+            ),
+        ),
+        (
+            "Dict literal",
+            format!("let k = \"{}\"\nlet d = {{k: 1}}\n", fbcb_rep("k", 65)),
+        ),
+        (
+            "detach",
+            format!(
+                "let d = {{\"{}\": 1, \"{}\": 2}}\nlet e = d\ne[\"x\"] = 1\n",
+                fbcb_rep("a", 64),
+                fbcb_rep("b", 65)
+            ),
+        ),
+        (
+            "index・has_key・contains",
+            format!(
+                "let k = \"{}\"\nlet d = {{}}\nd[k] = 1\nlet a = d[k]\nlet b = has_key(d, k)\nlet c = contains(d, k)\nlet s = \"xyz\"\nlet ch = s[1]\n",
+                fbcb_rep("k", 130)
+            ),
+        ),
+    ] {
+        assert_fuel_parity(label, &src);
+    }
+    // value が副作用を持つ Dict literal: value の評価（print）の後に key の fuel を払う。
+    let dir = ImportTestDir::new("FBCb2 side");
+    let script = dir.path.join("side.tsg");
+    let src = format!(
+        "let k = \"{}\"\nlet d = {{k: print(\"side\")}}\n",
+        fbcb_rep("k", 130)
+    );
+    std::fs::write(&script, &src).expect("script");
+    let stdin_file = dir.path.join("side.stdin");
+    std::fs::write(&stdin_file, "").expect("stdin");
+    let run = |use_vm: bool, fuel: u64| fbcb_run_cli(&script, use_vm, &[], &[], &stdin_file, fuel);
+    let min = |use_vm: bool| {
+        (1u64..4096)
+            .find(|f| run(use_vm, *f).0)
+            .expect("成功する上限がある")
+    };
+    let n = min(false);
+    assert_eq!(n, min(true), "N が tree/VM で一致");
+    let (tree, vm) = (run(false, n - 1), run(true, n - 1));
+    assert!(!tree.0, "N − 1 は失敗する");
+    assert_eq!(tree, vm, "N − 1 の stdout・stderr・exit code が一致");
+    assert_eq!(tree.1, "side\n", "key の fuel の前に value の副作用が出る");
+    assert!(tree.2.contains("ステップ上限に達しました"), "{}", tree.2);
+}
+
+/// FBCb2-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 6 で、5 は execution 作成前に
+/// `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で、Dict の key・`env`・`input`・`args()`・
+/// Str の index 式を使う代表 script が両 engine で成功する。
+#[test]
+fn fbcb2_at_05_revision_6_and_default_total_fuel() {
+    let clock = tsumugi::FakeClock::new();
+    let standard = BudgetConfig::standard(&clock).expect("standard");
+    assert_eq!(standard.fuel_accounting_revision, 6);
+    assert_eq!(standard.total_fuel, 20_000_000);
+    let mut old = standard;
+    old.fuel_accounting_revision = 5;
+    assert_eq!(
+        old.validate(&clock),
+        Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(5))
+    );
+    let src = "let d = {\"a\": 1, \"b\": 2}\nlet e = d\ne[\"c\"] = 3\nlet s = \"xyz\"\nlet i = 0\nlet n = 0\nwhile i < 1000\n  n = n + d[\"a\"] + len(s[1])\n  if has_key(d, \"b\")\n    i = i + 1\n  end\nend\n";
+    let fuel = assert_fuel_parity("代表 script", src);
+    assert!(fuel < standard.total_fuel, "消費 fuel {fuel}");
 }
 
 // =============================================================================

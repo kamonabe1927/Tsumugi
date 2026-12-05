@@ -4000,12 +4000,12 @@ fn f1_fuel_limit_is_not_catchable_in_both_engines() {
 // F-2a: fuel_accounting_revision の field（execution-control §14「F-2a 実装スライス」）
 // =============================================================
 
-/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3、FBCb-AT-05 で版 4、FBCc-AT-05 で版 5 へ更新）: `BudgetConfig::standard` の
-/// `fuel_accounting_revision` は 5 で、5 を明示した config は execution 作成の経路
-/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2・3・4）は同じ経路で
+/// F2a-AT-01（F2c-AT-04 で版 2、FBCa-AT-05 で版 3、FBCb-AT-05 で版 4、FBCc-AT-05 で版 5、FBCb2-AT-05 で版 6 へ更新）: `BudgetConfig::standard` の
+/// `fuel_accounting_revision` は 6 で、6 を明示した config は execution 作成の経路
+/// （`EmbeddingRequest::new`）で受理され、既定の実行と同じ fuel・同じ成否になる。旧版（1・2・3・4・5）は同じ経路で
 /// 拒否される（旧課金で動くのではない）。`language_revision` は変えない。
 #[test]
-fn f2c_at_04_explicit_fuel_revision_5_matches_default() {
+fn f2c_at_04_explicit_fuel_revision_6_matches_default() {
     use tsumugi::eval::Evaluator;
     use tsumugi::lexer::Lexer;
     use tsumugi::parser::Parser;
@@ -4013,15 +4013,15 @@ fn f2c_at_04_explicit_fuel_revision_5_matches_default() {
     let clock: std::sync::Arc<dyn tsumugi::MonotonicClock> =
         std::sync::Arc::new(tsumugi::FakeClock::new());
     let standard = tsumugi::BudgetConfig::standard(clock.as_ref()).expect("standard budget");
-    assert_eq!(standard.fuel_accounting_revision, 5);
+    assert_eq!(standard.fuel_accounting_revision, 6);
     assert_eq!(standard.total_fuel, 20_000_000);
 
     let mut explicit = standard;
-    explicit.fuel_accounting_revision = 5;
+    explicit.fuel_accounting_revision = 6;
     tsumugi::EmbeddingRequest::new(explicit, std::sync::Arc::clone(&clock))
-        .expect("明示した版 5 は execution 作成前の検証を通る")
+        .expect("明示した版 6 は execution 作成前の検証を通る")
         .with_execution_id(tsumugi::ExecutionId::new(std::num::NonZeroU128::MIN));
-    for old in [1u32, 2, 3, 4] {
+    for old in [1u32, 2, 3, 4, 5] {
         let mut unsupported = standard;
         unsupported.fuel_accounting_revision = old;
         assert_eq!(

@@ -2829,6 +2829,78 @@ fn fbcb_at_04_utf8_payload_matches_known_diffs() {
     assert_gate("fbcb/", fuel_bulk_charge_b_cases);
 }
 
+// -----------------------------------------------------------------------------
+// Dict の key の copy・検索と env の key の fuel（fuel-bulk-charge-b2、FBCb2-AT-04）
+// -----------------------------------------------------------------------------
+
+fn fuel_bulk_charge_b2_cases() -> Vec<Case> {
+    let k64 = "k".repeat(64);
+    let k65 = "m".repeat(65);
+    let single = |name: &str, source: String| Case {
+        name: format!("fbcb2/{name}"),
+        mode: Mode::Single,
+        inputs: vec![source],
+        baseline: None,
+    };
+    vec![
+        // Dict literal の key（変数・literal）、index 代入（新しい key・既にある key）、共有 Dict の最初の書き込み（detach）。
+        single(
+            "dict_key_copy",
+            format!(
+                "let k = \"{k64}\"\nlet j = \"{k65}\"\nlet d = {{k: 1, j: 2, \"x\": 3}}\nlet e = d\ne[\"y\"] = 4\nd[k] = 5\nd[\"{k64}z\"] = 6\nprint(len(keys(d)))\nprint(len(keys(e)))\nprint(d[j])\n"
+            ),
+        ),
+        // Dict の key の検索（index・`has_key`・`contains`。key があるときと無いとき）。
+        single(
+            "dict_key_lookup",
+            format!(
+                "let k = \"{k65}\"\nlet d = {{\"a\": 1}}\nd[k] = 2\nprint(d[k])\nprint(d[\"zz\"])\nprint(has_key(d, k))\nprint(has_key(d, \"{k64}\"))\nprint(contains(d, k))\nprint(contains(d, \"q\"))\nfn at(key)\n  let local = d\n  return local[key]\nend\nprint(at(k))\n"
+            ),
+        ),
+        // key が Str でない Dict の index・`has_key` は検索の fuel を払わずに今の error。
+        single(
+            "dict_key_type_error",
+            "let d = {\"a\": 1}\ntry\n  print(d[1])\ncatch e\n  print(e[\"type\"])\nend\ntry\n  print(has_key(d, 1))\ncatch e\n  print(e[\"type\"])\nend\n"
+                .to_string(),
+        ),
+        // `s[i]` の結果の 1 文字（範囲外を含む）。
+        single(
+            "str_index_result",
+            "let s = \"あいう\"\nprint(s[0])\nprint(s[-1])\ntry\n  print(s[3])\ncatch e\n  print(e[\"type\"])\nend\n"
+                .to_string(),
+        ),
+        Case {
+            name: "fbcb2/env".to_string(),
+            mode: Mode::Linked(LinkedSetup {
+                stem: "fbcb2_env",
+                profile: Profile::Legacy,
+            }),
+            inputs: vec![format!(
+                "let dir = env(\"TSG_TEST_DIR\")\nlet missing = env(\"{k65}\")\nprint(len(dir) > 0)\nprint(missing)\n"
+            )],
+            baseline: None,
+        },
+    ]
+}
+
+/// FBCb2-AT-04: Dict の key の copy・検索、`env` の key、Str の index 式の結果のケースで、値・出力・fuel・budget の各カウンタ・
+/// heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn fbcb2_at_04_dict_key_fuel_matches_known_diffs() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = fuel_bulk_charge_b2_cases();
+    for name in [
+        "fbcb2/dict_key_copy",
+        "fbcb2/dict_key_lookup",
+        "fbcb2/dict_key_type_error",
+        "fbcb2/str_index_result",
+        "fbcb2/env",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    assert_gate("fbcb2/", fuel_bulk_charge_b2_cases);
+}
+
 /// DRK-AT-04: index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラルで、
 /// 値・出力・fuel・budget の各カウンタ・heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は増やさない）。
 #[test]

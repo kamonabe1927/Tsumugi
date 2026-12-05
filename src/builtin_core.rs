@@ -216,6 +216,15 @@ pub fn assign_index(
                     return Err(TsumugiError::dict_key_type(line, other));
                 }
             };
+            // key の検索と copy の fuel（それぞれ `ceil(key の byte 長 / 64)`。版 `6` から。fuel-bulk-charge-b2）。
+            // key の型の検査の後、`max_collection_elements` の検査・複製・挿入の前に払う。
+            for _ in 0..2 {
+                budget
+                    .charge_utf8_scan(key.len() as u64, crate::budget::ExecutionPhase::Run)
+                    .map_err(|stop| {
+                        crate::budget::control_stop_to_error(stop, budget.live_heap_bytes(), line)
+                    })?;
+            }
             if !map.contains_key(&key) {
                 check_collection_size(map.len().saturating_add(1), max_collection, line)?;
             }
@@ -2727,6 +2736,9 @@ pub fn str_scan_bytes(name: &str, args: &[Value]) -> Option<u64> {
         | ("slice", [Value::Str(s), Value::Int(_), Value::Int(_)])
         | ("format_time", [Value::Int(_), Value::Str(s)])
         | ("join", [Value::List(_), Value::Str(s)]) => len(s),
+        // Dict の key の検索（版 `6` から。fuel-bulk-charge-b2）。key の byte 長。
+        ("has_key", [Value::Dict(_), Value::Str(k)])
+        | ("contains", [Value::Dict(_), Value::Str(k)]) => len(k),
         ("starts_with", [Value::Str(s), Value::Str(t)])
         | ("ends_with", [Value::Str(s), Value::Str(t)]) => len(s).min(len(t)),
         ("split", [Value::Str(s), Value::Str(t)]) => len(s).saturating_add(len(t)),
@@ -2758,6 +2770,17 @@ pub fn charge_str_scan(
         Some(bytes) => budget.charge_utf8_scan(bytes, crate::budget::ExecutionPhase::Run),
         None => Ok(()),
     }
+}
+
+/// `args()` の各要素（`Value::Str`）の String body の copy の fuel（要素ごとの `ceil(bytes / 64)` の和。
+/// 版 `6` から。fuel-bulk-charge-b2）。tree・VM が同じ値を払う。
+pub fn args_copy_fuel(argv: &[Value]) -> u64 {
+    argv.iter()
+        .map(|v| match v {
+            Value::Str(s) => crate::budget::FuelSchedule::utf8_payload(s.len() as u64),
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// filesystem builtin の path 引数（Str）の byte 長の合計（fuel-bulk-charge-b）。`write_file` /
