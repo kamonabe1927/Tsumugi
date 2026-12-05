@@ -1169,7 +1169,7 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-context-host-call-charge 実装スライス（`env` / `now` / `exit` と `input` を capability 判定の前に host call として数える）" }
 acceptance = ["CHC-AT-01..05"]
-design_pr  = 691
+design_pr  = 695
 order      = 66
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。
@@ -1194,7 +1194,7 @@ order      = 66
 # order の付け直し: 66 → 67（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # 実装 PR #693 は審査の疑い（原則 1・3・9。監査付きの実行で、max_host_calls に数えられない env・now・exit と未 grant・host error の input の
 # triple が、関数本体の中では B-2 の soft limit も効かずに fuel だけを上限に監査の buffer へ積まれる）で閉じた（同じスライスの疑いの 2 件目）。
-# needs-design #694（判断 Q1=A・Q2=A・Q3=A）を反映して設計し直した PR #PRNUM で、数える変更を先に入れる fix-context-host-call-charge に分けて
+# needs-design #694（判断 Q1=A・Q2=A・Q3=A）を反映して設計し直した PR #695 で、数える変更を先に入れる fix-context-host-call-charge に分けて
 # depends_on に足し、「triple を出す host call は、その前に max_host_calls に数えられている」を不変条件として spec の小節と B-2 の行に書いた。
 # depends_on が done でないので ready → todo にした（documentation-guide「ready の条件」3）。fix-context-host-call-charge が done になった後の
 # 設計の回で ready に戻す（spec の小節はこの PR で揃えてあるので、状態の変更と design_pr だけでよい）。受入基準の ID は変えず AHB-AT-02・03 に読み足した。
@@ -1210,7 +1210,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boun
 acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a", "fix-context-host-call-charge"]
 issues     = [690, 694]
-design_pr  = 691
+design_pr  = 695
 order      = 67
 
 # audit-host-boundary-scope の分割の 2 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
