@@ -1,6 +1,6 @@
 # Tsumugi 実行予算・協調実行仕様
 
-最終更新: 2026-11-29
+最終更新: 2026-12-05
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -49,6 +49,11 @@ handle 経路を §3 の `ExecutionRequest` と組み込みAPI仕様 §8 の `Ex
 | `env`・`now`・`exit` の呼び出しは host call として回数と byte を課金しない。§2 は clock・env・process の呼び出しを host call とし、§6.1 は任意の host call で capability 判定の前に `host_calls += 1` とするが、tree（`src/builtin.rs` の `eval_builtin` の Context の arm）と VM（`src/vm.rs` の `exec_builtin` の `env`・`now` などの arm）は Environment・Clock・ProcessExit の authority を引くだけで `charge_host_call_request` を呼ばない（`host_calls` を数えるのは、filesystem builtin の課金の 2 箇所の `charge_host_call_request` と、host counter を co-charge する stdio の `charge_input`・`charge_output`（`src/budget.rs`）だけ）。issue #364 の設計で事実を確かめた。fix スライスは無い（未設計） | §2/§6.1 | REV-015 Slice 2（I-O accounting）・C3・C7 |
 | transaction の journal が「その入力・execution で作った cell」を見分ける集合 `created_cells`（tree は `SubmissionJournal`（`src/env.rs`）、挿入は `Env::set`。VM は `ReplStackCheckpoint`（`src/vm.rs`）、挿入は `ensure_local_cell`。fix-cow-copy-parity-journal で足した）は heap budget へ課金されない。§10 は「journal自身と旧valueの保持はheap budgetへ課金する」とし、同じ journal の undo entry（tree の `undo_log`、VM の `originals`・`cell_originals`）は `entry_tokens` で 1 件ごとに §5.1 の rollback journal entry（48 byte）を先に課金して commit / rollback でまとめて release するが、`created_cells` の挿入にはトークンが無い。要素は journal を張っている間に作った cell の数だけ増え（tree は `let`・引数などすべての binding、VM は closure に捕捉して昇格した binding）、cell が解放されても commit / rollback まで消えないので、上限は fuel の間接の上限だけになり、heap budget の外のホストのメモリになる（allocator が番地を使い回せば集合は小さく保たれうるが、保証ではない）。main 92f1c47 のコードで確かめた（実行での再現はしていない）。fix スライス fix-journal-created-cells-heap-charge（todo、未設計）で、集合の保持を既存の journal entry と同じ形（先に課金し、超過なら journal を汚さず返す。commit / rollback でまとめて release）で heap budget へ課金する。tree と VM を同じスライスで直す（判断役が選択、loop:drift #529 の D-154 の Q1=A）。課金の単位（§5.1 は allocator に依存しない論理サイズを求めるので、番地の使い回しで課金量が変わらない数え方にする）、課金値と `peak_heap_bytes` の変化の扱い（版・受入基準）、tree はすべての binding・VM は捕捉した binding だけがcell になることによる課金の差の書き方は、そのスライスの設計で spec に書く。loop:drift #529 D-154 | §5.1/§10 | fix-cow-copy-parity-journal |
 | Dict リテラルの key が Str でないときの型検査の位置が tree と VM で違う。目標（`## 14` 実装 slice の評価順の項「dict: key → key の型検査 → value → `check_collection`」、§4.1 の lowering 差を fuel 差にしない）は key を評価した直後に型を検査して value を評価しないが、tree はそのとおり（`src/eval.rs` の `Expr::Dict`・index 代入の key 検査）、VM は value を評価してから `OpCode::DictInsert`（`src/vm.rs`）で検査する。このため、エラーで止まったときの committed fuel が 1 違い（`let d = {"a": 1, 2: 3}` は tree 6 / VM 7）、`{2: print("side")}` は tree も VM も同じ `type` エラーだが、tree は value を評価せず、VM は先に `print` の副作用（`side` の出力）を起こす（副作用だけが変わる）。value の評価がエラーになるときはエラーの種別も変わる（`{2: 1 / 0}` は tree が `type`、VM がゼロ除算）。`try` で捕まえたあとも fuel の差が残る。fix-vm-dict-literal-depth-settle（PR #671）の base `69d4d0f` からある取り残しで、PR が作っても広げてもいない。`tests/vm_dict_literal_depth_settle.rs` はこの差のためエラー時の fuel を比較から外し、`tests/vm_parity.rs` の `KNOWN_DIFFS` には載せていない（該当するケースを足していない）。後続スライス fix-vm-dict-key-check-order で直す（PR #671 の審査の引き継ぎ） | §4.1/§14 | fix-vm-dict-literal-depth-settle（取り残し） |
+| `input` の結果（`builtin_core::resolve_input`、`src/builtin_core.rs:1962`）・`args()` の各要素（tree `src/builtin.rs:579`、VM `src/vm.rs:4296`）・Str の index 式 `s[i]` の結果の 1 文字（tree `src/eval.rs:4159`、VM `src/vm.rs:3819`）の String body は `Value::str_constant`（`Tracked::constant`。`bytes` 0・台帳への参照なし）で作られ、`track_result` → `charge_string` を通らない。§5.1・§5.2 は新しい String body を live heap へ課金し、§5.3 は長さを確保の前に確かめるとするが、これらの body は live heap・`peak_heap_bytes` と `StringAllocations`・`StringBytes` の counter に数えられず、`max_single_string_bytes` の検査も通らない（`input` の 1 行の長さは adapter の側の上限だけで抑えられ、`args()` は host が渡す引数の長さ、Str の index 式は 1 文字で 4 byte 以下）。`input` の payload は `charge_input` で I/O として、`args()` の要素数は `check_collection` と `Value::new_list` の List body で数える。main `e6e6b32` のコードで確かめた（実行での再現はしていない）。fuel-bulk-charge-b2 は同じ 3 つの copy の fuel だけを払い（判断 #692-Q2 = A）、heap と counter は変えない。後続スライス fix-str-result-heap-track（todo）で直す（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ） | §5.1/§5.2/§5.3 | REV-015 Slice 2（string accounting）（取り残し） |
+| `catch` で束縛する error 値（`Value::Error`）の `type`・`message` の String body の copy（tree `src/eval.rs:3344`、VM `src/vm.rs:1709` の `error_type().to_string()`・`message().to_string()`）と、index 式 `e["type"]`・`e["message"]` の結果（tree `src/eval.rs:4176`・`:4177`、VM `src/vm.rs:3837`・`:3838` の `Value::str_constant(….clone())`）は、`track_result` → `charge_string` を通らない。§4.1 は新しい String body の copy に `ceil(bytes / 64)` の fuel を課金し、§5.1・§5.2 は live heap へ課金し、§5.3 は長さを確保の前に確かめるとするが、これらの body は fuel を払わず、live heap・`peak_heap_bytes` と `StringAllocations`・`StringBytes` の counter に数えられず、`max_single_string_bytes` の検査も通らない。index 式は Str の index 式と同じ `eval_index` の中の枝だが、VM の `str_index_scan_bytes`（`src/vm.rs:4569`）は Str と Int の組だけを払う。message は識別子の名前などを含み、長さが source に 比例しうる。main `e6e6b32` に前からある穴で、fuel-bulk-charge-b2 は作っても広げてもいない（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `70e4bf2`）の引き継ぎ。コードで確かめた。実行での再現はしていない）。fuel-bulk-charge-b2 の範囲外で、後続スライス fix-str-result-heap-track（todo）の範囲に足した | §4.1/§5.1/§5.2/§5.3 | REV-015 Slice 2（string accounting）（取り残し） |
+| `Value` は `#[derive(Clone)]`（`src/value.rs:771`）で、`Value::Error` の `error_type`・`message`（`:841-845`）と `Value::VmFn` の `name`・`params`（`:818`・`:820`）は `Rc` で共有しない素の `String`・`Vec<String>` なので、これらの値を複製するたび（変数・local・upvalue の読み出し、List・Dict への格納、引数渡し、COW の複製 `detach_list`（`:1164` の `(**list).clone()`）・`detach_dict` の要素の複製など、`Value::clone` を通るすべての経路）に String body が copy される。VM の `MakeClosure` も closure を作るたびに prototype の `name`・`params` を copy する（`src/vm.rs:3211-3216`）。§4.1 は新しい String body の copy に `ceil(bytes / 64)` の fuel を課金し、§5.1・§5.2 は live heap へ課金するが、この copy は fuel の `ceil(bytes / 64)` も `charge_string` も通らず、List の body は要素 1 つを 32 byte としか数えない（`src/budget.rs:873` の `list_body`）。String body として数えるのは `charge_context_baseline`（`src/budget.rs:2804`）の Error の `message` 1 回だけで、VmFn の `name`・`params` はどこにも数えない。そのため error 値・VM の関数値を集めた collection の body は live heap・`peak_heap_bytes`・`max_single_string_bytes` の外に溜まる。message は長さが source や script の値に比例しうる。VmFn の `name`・`params` は識別子で source の長さで有界だが、複製の回数には比例する。tree の `Value::Fn` の名前・引数は `Rc<FnDef>` で共有するので複製では copy しないが、`Stmt::FnDef`・`Lambda` の評価は作るたびに `FnDef` の `name`・`params` を copy し（`src/eval.rs:3602-3603`・`:4068-4069`）、`tree_function`（`src/budget.rs:886`）は header（64 + 16 × captured）だけでこれを数えない。同じく tree の closure の生成は `Env::capture_referenced`（`src/env.rs:355-363`）で捕捉する名前の `String` を instance ごとの `captured` の `HashMap` の key へ copy して保持し（`:359` の `name.clone()`）、`tree_function` は 1 entry を 16 byte と数えるだけで key の body を数えず、copy の fuel も払わない（VM は捕捉を添字の列 `Rc<[u32]>` で持つので該当しない）。VM の `MakeClosure` は prototype（`FunctionPrototype`。`name`・`params`・`captures` を `Rc` の外に持つ）を作るたびに `.cloned()` で丸ごと copy し（`src/vm.rs:3166-3170`。その命令の終わりに捨てる）、そこからさらに `name`・`params` を copy する。String でない body も同じで、tree の `Value::Fn` の `retain_tokens`（`Vec<Rc<HeapToken>>`、`src/value.rs:811`）と VM の `Value::VmFn` の `upvalues`（`Vec<SharedValue>`、`:823`）・`retain_tokens`（`:837`）は `Rc` の外の `Vec` なので `Value::clone` のたびに copy され、§5.1 の `tree_function`・`vm_function`（`src/budget.rs:886`・`:891`）は `Rc` で共有する header に 1 回数えるだけなので、複製した `Vec` は live heap・`peak_heap_bytes` に現れず、copy の仕事も fuel に現れない。`retain_tokens` の長さは自分と transitive な内側の関数・prototype の数、`upvalues` は捕捉の数で、source で有界だが複製の回数に比例する。main `e6e6b32` に前からある穴で、fuel-bulk-charge-b2 は作っても広げてもいない（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `b31c899`）の引き継ぎで Error の分が挙がり、同じ種類の箇所を洗い直して VmFn の分を見つけた。再審査（head `74341f4`）の引き継ぎで `retain_tokens`・`upvalues` の分が挙がり、`Value` の全 variant を型の形で洗い直して tree の `FnDef` の作るたびの copy を見つけた。再審査（head `55bd23f`）の引き継ぎで tree の `capture_referenced` の key の copy が挙がり、closure を作る経路を呼び出し先の葉までたどり直して VM の prototype の丸ごとの copy を見つけた。洗い直しの探し方は fuel-bulk-charge-b2 の小節の「探し方」。コードで確かめた。実行での再現はしていない）。fuel-bulk-charge-b2 の範囲外で、後続スライス fix-value-owned-string-clone（todo）で直す | §4.1/§5.1/§5.2/§5.3 | REV-015 Slice 2（string accounting）（取り残し） |
+| closure を作るたびに、その closure が retain する code object の subtree を全部たどる。VM の `MakeClosure` は `retain_tokens_for_chunk`・`collect_retain_tokens`（`src/vm.rs:812-837`）で自分と transitive な子孫 prototype をたどり、tree の `Stmt::FnDef`・`Lambda` の評価は `referenced_names`（`src/ast.rs:438`。本体で言及される名前の `String` を `HashSet` へ copy する）と `closure_body_subtree_ptrs`（`src/ast.rs:995`）で本体の AST の subtree をたどる。tree の `Env::capture_referenced`（`src/env.rs:355-363`）は捕捉する名前ごとに `get_cell`（`:341-348`）で見えている scope を内側から順にたどり（名前の数 × scope の深さ。`visible_scopes`、`:252-256`）、scope ごとの `HashMap` の検索で名前の UTF-8 を hash する。VM の `MakeClosure` は REPL の journal を張っている間、`select_captured_names`（`src/vm.rs:2396-2418`）が本体の捕捉の名前の表の要素ごとに `globals` の hash の表を名前で引く。どの走査の関数も budget を持たず、走査の長さに比例する fuel は払わない。source で有界だが作る回数に比例する。main `e6e6b32` に前からある穴で、fuel-bulk-charge-b2 は作っても広げてもいない（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `74341f4`）の引き継ぎで VM の分が挙がり、tree の分は同じ引き継ぎの洗い直しで見つけた。捕捉の名前ごとの検索（tree の `get_cell`、VM の `select_captured_names`）は再審査（head `55bd23f`）の引き継ぎで closure を作る経路を葉までたどり直して見つけた。コードで確かめた。実行での再現はしていない）。fuel-bulk-charge-b2 の範囲外で、後続スライス fix-closure-creation-walk（todo）で直す | §4.1/§5.1 | REV-015 Slice 6（retained code）（取り残し） |
+| tree の `Env::journal_scope_entry`（`src/env.rs:190-217`。journal を張っている間に `Env::set`（`:294`）・`set_shared`（`:307`）が binding を足す・置き換えるたびに呼ぶ）は binding の名前の `String` を copy する。呼ばれるたびに `:194` の `name.to_string()` で検索用の key を作り（すでに記録した（scope, 名前）の組でも copy してから捨てる）、新しい組では `seen_scope_entries` の key（`:209`）と `UndoEntry::ScopeEntry` の `name`（`:212`）として commit / rollback まで保持する。§10 は journal 自身の保持を heap budget へ課金するとし、§5.1 の rollback journal entry は「48 + 保持する旧 value の到達 payload」だが、heap に数えるのは entry の 48 byte（`new_journal_entry_token`）だけで、名前の body は live heap・`peak_heap_bytes` に現れず、copy の仕事も §4.1 の `ceil(bytes / 64)` の fuel を払わない。名前は識別子で source の長さで有界だが、journal の entry の数（binding を足す・置き換える回数）に比例して保持する。同じ `Env::set`・`set_shared` が名前を scope の `HashMap` の key へ copy して保持する分（`:297`・`:308`。cell の 32 byte だけを数える）は冒頭の未実装範囲の §4.1 の行の既知の例にある。main `e6e6b32` に前からある穴で、fuel-bulk-charge-b2 は作っても広げてもいない（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `1623b13`）の引き継ぎ。コードで確かめた。実行での再現はしていない）。VM にも同じ形の穴がある: `charge_scope_entry`（`src/vm.rs:2305-2323`。journal（`repl_stack_checkpoint`）を張っている間に `charge_heap_binding`（`:2355`）・`register_global`（`:2848`）などが binding のたびに呼ぶ）は、呼ばれるたびに `:2309` の `name.to_string()` で検索用の key を作り（記録済みの組でも copy してから捨てる）、新しい（scope, 名前）の組では `scope_entry_keys` の key（`:2319`）として commit / rollback まで保持するが、heap に数えるのは `rollback_journal_entry(0)` の 48 byte だけである。同じ `register_global` が名前の `String` を `globals` の key として保持する分（`:2859`。課金は `CAPTURED_CELL` の 32 byte だけ）も名前の body を数えない。VM の分も main `e6e6b32` に前からあり、fuel-bulk-charge-b2 は作っても広げてもいない（PR #692 の審査（head `5e1970e`）の引き継ぎ。コードで確かめた。実行での再現はしていない）。fuel-bulk-charge-b2 の範囲外で、後続スライス fix-env-binding-name-copy（todo。scope の key の copy と VM の `scope_entry_keys`・`globals` の key も同じスライスで直す）で直す | §4.1/§5.1/§10 | REV-015 Slice 2（string accounting）（取り残し） |
 
 ## 未実装範囲（目標仕様 §1〜§13 のうち未着手・延期中）
 
@@ -56,10 +61,10 @@ handle 経路を §3 の `ExecutionRequest` と組み込みAPI仕様 §8 の `Ex
 |---|---|---|
 | closure の capture の連鎖（`f = fn() g() end` で前の関数値を capture し続ける）の破棄による host stack 枯渇の防止。関数値の深度は 0 と数える（[次期意味論・実装決定](semantic-decisions.md) §21.3）ため、値のネスト深度上限では防げず、20 万段の連鎖の破棄で tree-walk 版・VM 版とも abort する（exit 134） | [次期意味論・実装決定](semantic-decisions.md) §21 | fix-closure-capture-chain-stack |
 | 関数本体・callback 本体の中での cooperative host-call の Pending yield と audit drain queue 上限の yield。どちらもトップレベル（driver 上の呼び出しの外）の文/反復境界だけで判定し、関数本体の中で Pending を返す adapter は `may_yield = false` の規約違反（catch 不能 `InternalControl`）になる | §4.2/§6.2 | §14「tree-expr-continuation 実装スライス」の逸脱（audit drain queue は [決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧にも B-2 として記載） |
-| callback なし bulk builtin の chunk 境界での slice yield の残り（fuel-bulk-chunk-yield で `join` / `contains`（List）/ `sort` の走査・描画キーは tree の poll 経路で 256 要素・16 KiB の chunk 境界を yield 可能点にした）。(1) 結果の要素数 n を 1 回で払う bulk builtin（`range` / `keys` / `values` / List の `reverse` / List の `slice` / `split`・COW の複製、fuel-bulk-charge-a の版 `3`）は slice fuel の 1 回分が n になり、区切りが生じない。UTF-8 payload を払う操作（Str の `slice` / `reverse`・`upper` / `lower` / `trim` / `replace` / `split` の走査・連結 `+`・f-string・文字列 literal など、fuel-bulk-charge-b の版 `4`）も、走査する Str と結果の body の `ceil(bytes / 64)` をそれぞれ 1 回で払うので同じ。(2) スカラー要素（`Str` / `Int` / `Float` / `Bool` / `Null`）の List への `join` / `contains` と revision 0.20 以下の `sort` の描画キーは、要素の描画・等価判定が fuel を課金しないので chunk 境界があっても slice fuel では yield せず、1 回分を §4.2 の超過（collection / string 上限で有界）として扱う（Q4 = A）。版 `4` の `join` は区切りの走査を呼び出しの最初に 1 回、結果の body の copy を結果の確定後に 1 回払い、chunk の途中では払わないので、(2) は版 `4` でも変わらない。(3) 1 つの値の描画（`to_str`、`join` の 1 要素）と `replace` / `path_join` は段階実行にしていない。chunk 前の確認は従来どおり各 charge の前の deadline / cancel だけ | §4.1/§4.2 | (1) の 1 回で払う部分は、chunk 境界の yield が要り、fuel-bulk-chunk-yield の延期のまま（未設計）。(2) は要素の描画・等価判定の fuel（下の §4.1 の行の `join` の要素の描画と、fuel-bulk-charge-b2 の比較・等価判定）が入った後。(3) は未設計 |
+| callback なし bulk builtin の chunk 境界での slice yield の残り（fuel-bulk-chunk-yield で `join` / `contains`（List）/ `sort` の走査・描画キーは tree の poll 経路で 256 要素・16 KiB の chunk 境界を yield 可能点にした）。(1) 結果の要素数 n を 1 回で払う bulk builtin（`range` / `keys` / `values` / List の `reverse` / List の `slice` / `split`・COW の複製、fuel-bulk-charge-a の版 `3`）は slice fuel の 1 回分が n になり、区切りが生じない。UTF-8 payload を払う操作（Str の `slice` / `reverse`・`upper` / `lower` / `trim` / `replace` / `split` の走査・連結 `+`・f-string・文字列 literal など、fuel-bulk-charge-b の版 `4`）も、走査する Str と結果の body の `ceil(bytes / 64)` をそれぞれ 1 回で払うので同じ。(2) スカラー要素（`Str` / `Int` / `Float` / `Bool` / `Null`）の List への `join` / `contains` と revision 0.20 以下の `sort` の描画キーは、要素の描画・等価判定が fuel を課金しないので chunk 境界があっても slice fuel では yield せず、1 回分を §4.2 の超過（collection / string 上限で有界）として扱う（Q4 = A）。版 `4` の `join` は区切りの走査を呼び出しの最初に 1 回、結果の body の copy を結果の確定後に 1 回払い、chunk の途中では払わないので、(2) は版 `4` でも変わらない。(3) 1 つの値の描画（`to_str`、`join` の 1 要素）と `replace` / `path_join` は段階実行にしていない。chunk 前の確認は従来どおり各 charge の前の deadline / cancel だけ | §4.1/§4.2 | (1) の 1 回で払う部分は、chunk 境界の yield が要り、fuel-bulk-chunk-yield の延期のまま（未設計）。(2) は要素の描画・等価判定の fuel（下の §4.1 の行の `join` の要素の描画と、fuel-bulk-charge-b3 の比較・等価判定。比較・等価判定は fuel-bulk-charge-b2 の範囲外で、PR #692 の審査の引き継ぎで b3 へ回した）が入った後。(3) は未設計 |
 | VM の式レベル continuation（VM の slice yield と continuation parity） | §9.3 | Slice 6（VM が experimental の間） |
 | script / host の明示 yield（`YieldReason::ExplicitYield`）。型はあるが trigger を配線していない | §9 | — |
-| §4.1 課金表のうち、入っていない fuel の課金点。fuel が入っているのは次の正の一覧だけである: 主要 charge point（F-2c、版 `2`）、collection element の走査・copy・生成（`map` / `filter` / `each`・`range` / `keys` / `values` / List の `slice` / List の `reverse` / `split`・COW の複製・`for` の Dict・Str の反復列。fuel-bulk-charge-a、版 `3`）、UTF-8 payload の `ceil(bytes / 64)`（fuel-bulk-charge-b、版 `4`）: `BudgetLedger::charge_string` を通る新しい String body の copy（`track_result`・`Value::new_iter_str_list`）、Str の走査の共有 helper（`builtin_core::charge_str_scan` / `BudgetLedger::charge_utf8_scan`）を通る builtin（`len`（Str。`len(識別子)` の fast path を含む）・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`・`upper` / `lower` / `trim`・Str の `slice` / `reverse`・`replace`・`split`・`path_join`・`format_time` の書式・`join` の区切り）と Str の index 式 `s[i]`、I/O の 4 関数（`charge_input`・`charge_output`・`charge_host_call_request`（filesystem builtin の書き込む内容と path）・`charge_host_response_bytes`）、source（root・import）の `ceil(bytes / 64)`（`BudgetLedger::charge_source`。link の台帳と execution の台帳の両方）、AST node の 1 / node（run の `Link` フェーズの `charge_link_graph` で root と新しく展開した各 module の parse 済みの program（import 文を含む）の node 数の和を 1 回で、`Engine::link` で root と import の module の node 数を。fuel-bulk-charge-c、版 `5`）。**それ以外で UTF-8 を走査・copy する操作は課金していない。** 既知の例（網羅ではない）: 値どうしの比較・等価判定（`==` / `<`・`sort` の比較・List の `contains`）、Dict の key の検索（Dict の index・`has_key`・Dict の `contains`）、`env` の key の lookup の中の Str の走査、`input` の結果の String body の copy（`builtin_core::resolve_input` の結果は `charge_string` を通らず、受け取った payload の分だけを払う。PR #667 の判断 Q1=A）、Dict の key の String body の copy（共有 Dict の最初の書き込みの複製 `Value::detach_dict` は entry 数だけを払い、index 代入・Dict literal の key の `to_string` は払わない。issue #647）。ほかに、登録 host function の引数・結果の変換と監査の値の serialize、`join` の要素の描画の per-element の fuel も課金していない。run のたびに graph の全 module を parse し直す仕事のうち、context の展開済みの表にあって展開しない module（cache hit）の分も課金していない（網羅ではない）。`Engine::compile`（facade の `compile_inner` と scheduler の `src/engine.rs` の `compile`）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも止まらない（fuel-bulk-charge-c の設計の判断 Q2 = C。判断役が選択（PR #672）） | §4.1 | 一覧の外の UTF-8 の走査・copy は fuel-bulk-charge-b2（Dict の key の copy を含む）、`Engine::compile` の lex・parse の仕事は compile-parse-budget、登録 host function の serialize は fix-host-function-call-charge、監査の serialize と `join` の要素の描画・cache hit の module の parse し直しは未設計 |
+| §4.1 課金表のうち、入っていない fuel の課金点。fuel が入っているのは次の正の一覧だけである: 主要 charge point（F-2c、版 `2`）、collection element の走査・copy・生成（`map` / `filter` / `each`・`range` / `keys` / `values` / List の `slice` / List の `reverse` / `split`・COW の複製・`for` の Dict・Str の反復列。fuel-bulk-charge-a、版 `3`）、UTF-8 payload の `ceil(bytes / 64)`（fuel-bulk-charge-b、版 `4`）: `BudgetLedger::charge_string` を通る新しい String body の copy（`track_result`・`Value::new_iter_str_list`）、Str の走査の共有 helper（`builtin_core::charge_str_scan` / `BudgetLedger::charge_utf8_scan`）を通る builtin（`len`（Str。`len(識別子)` の fast path を含む）・Str の `contains`・`starts_with` / `ends_with`・`to_int` / `to_float`・`upper` / `lower` / `trim`・Str の `slice` / `reverse`・`replace`・`split`・`path_join`・`format_time` の書式・`join` の区切り）と Str の index 式 `s[i]`、I/O の 4 関数（`charge_input`・`charge_output`・`charge_host_call_request`（filesystem builtin の書き込む内容と path）・`charge_host_response_bytes`）、source（root・import）の `ceil(bytes / 64)`（`BudgetLedger::charge_source`。link の台帳と execution の台帳の両方）、AST node の 1 / node（run の `Link` フェーズの `charge_link_graph` で root と新しく展開した各 module の parse 済みの program（import 文を含む）の node 数の和を 1 回で、`Engine::link` で root と import の module の node 数を。fuel-bulk-charge-c、版 `5`）。**それ以外で UTF-8 を走査・copy する操作は課金していない。** 既知の例（網羅ではない）: 値どうしの比較・等価判定（`==` / `<`・`sort` の比較・List の `contains`）、Dict の key の検索（Dict の index・`has_key`・Dict の `contains`）、`env` の key の lookup の中の Str の走査、`input` の結果の String body の copy（`builtin_core::resolve_input` の結果は `charge_string` を通らず、受け取った payload の分だけを払う。PR #667 の判断 Q1=A）、Dict の key の String body の copy（共有 Dict の最初の書き込みの複製 `Value::detach_dict` は entry 数だけを払い、index 代入・Dict literal の key の `to_string` は払わない。issue #647）、`catch` で束縛する error 値の `type`・`message` の String body の copy とその index 式 `e["type"]`・`e["message"]` の結果（冒頭の逸脱一覧の行）、error 値（`type`・`message`）と VM の関数値（`name`・`params`）を複製するたびの String body の copy、関数値を作るたびの `name`・`params`・捕捉する名前（tree の `captured` の key）・VM の prototype の copy（冒頭の逸脱一覧の行）。closure を作るたびの code object の subtree の走査（tree の `referenced_names` の名前の copy と、捕捉の名前ごとの scope・`globals` の検索を含む。冒頭の逸脱一覧の行）。binding の名前の `String` を scope の `HashMap` の key へ copy して保持する分（tree の `Env::set`・`set_shared`、`src/env.rs:297`・`:308`。cell の 32 byte だけを数え、key の body は heap にも fuel にも数えない。closure に限らずすべての binding に当たる）と、journal を張っている間の `Env::journal_scope_entry` と VM の `charge_scope_entry`（`src/vm.rs:2305-2323`）の名前の copy と保持、VM の `register_global` が名前を `globals` の key として保持する分（`src/vm.rs:2859`）（冒頭の逸脱一覧の行）。ほかに、登録 host function の引数・結果の変換と監査の値の serialize、`join` の要素の描画の per-element の fuel も課金していない。run のたびに graph の全 module を parse し直す仕事のうち、context の展開済みの表にあって展開しない module（cache hit）の分も課金していない（網羅ではない）。`Engine::compile`（facade の `compile_inner` と scheduler の `src/engine.rs` の `compile`）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも止まらない（fuel-bulk-charge-c の設計の判断 Q2 = C。判断役が選択（PR #672）） | §4.1 | 一覧の外の UTF-8 の走査・copy は fuel-bulk-charge-b2（Dict の key の copy を含む）。ただし値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の revision 0.20 以下の整列キーの描画は fuel-bulk-charge-b2 の範囲外（判断 #692-Q1 = A）で、後続の fuel-bulk-charge-b3（todo、PR #692 の審査の引き継ぎ）、`Engine::compile` の lex・parse の仕事は compile-parse-budget、`catch` で束縛する error 値の `type`・`message` の copy とその index 式の結果は fix-str-result-heap-track（todo、PR #692 の再審査の引き継ぎ）、error 値と関数値の複製ごと・関数値の生成ごとの owned body の copy は fix-value-owned-string-clone（todo、PR #692 の再審査（`b31c899`・`74341f4`・`55bd23f`）の引き継ぎ）、closure を作るたびの走査は fix-closure-creation-walk（todo、PR #692 の再審査（`74341f4`・`55bd23f`）の引き継ぎ）、登録 host function の serialize は fix-host-function-call-charge、binding の名前の scope の key の copy と journal の名前の copy・保持（tree と VM）・VM の `globals` の key の保持は fix-env-binding-name-copy（todo、PR #692 の再審査（`1623b13`）と審査（`5e1970e`）の引き継ぎ）、監査の serialize と `join` の要素の描画・cache hit の module の parse し直しは未設計 |
 | reservation オブジェクト（§7 の `reserve` が返し `commit(actual)` / `refund()` で settle する型）と、未 settle の drop を release build でも `InternalFailure(UnsettledReservation)` にする規則 7。現状の `Budget::reserve_all` は `Result<(), ControlStop>` を返し、`commit(resource, reserved, actual)`・`refund(resource, reserved)` に量を渡す形で、未 settle は検出しない。`actual > reserved` は規則 3 の拒否でなく `debug_assert` と `min` による丸めで扱う | §7 | budget-reservation-settle |
 | deadline の timer による waker の通知。§9.1 は deadline timer が状態を ready にした後で waker を呼び、host の busy-poll を不要とするが、deadline は poll の checkpoint（`src/engine.rs` の `checkpoint_terminal`）でしか観測せず、deadline に waker を結ぶ timer が無い（`src/engine.rs`・`src/scheduler.rs`・`src/host_pending.rs`・`src/budget.rs`）。`HostCallPending`・`AdmissionQueued` で待つ handle は、host が poll しない限り deadline の到達に気づけない。admission の昇格の wake（逸脱一覧の D-115 の行）とは別。loop:drift #429 D-138 | §9.1 | 未設計 |
 
@@ -4161,6 +4166,354 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   execution の台帳は初回 poll の `begin_execution_from_graph` → `charge_link_graph` で払う。
 - CLI は link と run に同じ budget を渡す（`src/main.rs` の 4 か所）ので、版 `5` では同じ source と AST node の fuel を link の台帳と
   execution の台帳でそれぞれ払う。台帳は別々なので、1 つの台帳が同じ分を 2 度数えることは無い。
+
+##### fuel-bulk-charge-b2 実装スライス（fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の copy と Dict・env の key の検索の fuel、版 5 → 6）
+
+> 状態: **未実装**（設計のみ。2026-12-05 の設計 PR #692、main `e6e6b32` で確かめた）。進捗は
+> [`slices.toml`](slices.toml) の `fuel-bulk-charge-b2` を正とする。fuel-bulk-charge-b の目覚めの前提の見直し（判断 #661-Q1 = A・
+> #661-Q2 = A）で切り出した後続（`lineage = "fuel-bulk-charge-b"`）で、#667-Q1 = A で `input` の結果の copy もここへ回した。
+> 範囲の分け方（判断の候補 Q1）、`track_result` を通らない結果の copy の払い方（Q2）、Dict literal の key の課金の位置（Q3）は
+> 設計 PR の判断の候補に書き、判断役が選択（PR #692）、Q1〜Q3 = A。`input` の結果の copy の fuel を host-call triple の結果の内に置くか
+> 外に置くか（Q4。設計 PR の審査の後に足した候補）も判断役が選択（PR #692）、Q4 = A。本小節はその選択（推奨案）のとおりに書いてある
+> （小節末尾の「判断の記録」）。
+
+§6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する
+（tree と VM の課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト
+`tests/vm_parity.rs` への追加を含める）。fuel-bulk-charge-b の規則（Str を走査する操作は走査の前に走査しうる byte 長の
+`ceil(bytes / 64)` を払う。新しい body の copy は body ごとに `ceil(bytes / 64)` を払う。scan と copy はそれぞれ数える。1 つの操作の中の
+走査の回数は数えない）をそのまま当て、課金関数は b の共有のもの（`FuelSchedule::utf8_payload`・`BudgetLedger::charge_utf8_scan`・
+`builtin_core::str_scan_bytes`）を使う。新しい課金の規則は作らない。
+
+- **探し方**（#661-Q1 の「走査の形と copy の形の 2 種類以上」）: main `e6e6b32` の `src/value.rs`・`src/builtin_core.rs`・`src/builtin.rs`・
+  `src/eval.rs`・`src/vm.rs`・`src/env.rs`・`src/budget.rs` の、`#[cfg(test)]` のテストモジュールより前の行を、次の 2 つの形で grep した。
+  - 走査の形: `.chars()`・`char_indices`・`.matches(`・`.split(`・`.trim`・`to_uppercase`・`to_lowercase`・`.contains(`・`.parse`・
+    `starts_with`・`ends_with`・`.find(`・`.cmp(`・`partial_cmp`・`==`（`Value` の `PartialEq`）・`.bytes()`、それに Dict（`BTreeMap<String, _>`）の
+    key の検索（`.get(`・`contains_key`・`.insert(`）。
+  - copy の形: `.to_string()`・`to_owned()`・`String::from`・`.clone()`（`String` を持つ値・map の複製）・`format!`・`collect::<String>`・
+    `.into_owned`・`Value::str_constant(`・`Value::str_from(`。
+  当たった行から、エラーの文言・監査の値・識別子（変数名・global 名。source の一部で fuel-bulk-charge-c の source の課金に入る）・
+  数値の描画を除き、script の値の UTF-8 を走査・copy する行を残した。ただし「エラーの文言」として除いた行のうち、`catch` で束縛する error 値の
+  `type`・`message` の copy とその index 式の結果は script の値になるので、除いてはいけなかった（設計 PR #692 の再審査（head `70e4bf2`）の
+  引き継ぎで見つかった。下の表の最後の行）。探していないファイル: `src/lexer.rs`・`src/parser.rs`・
+  `src/compiler.rs`・`src/module.rs`（source。fuel-bulk-charge-c）、`src/audit.rs`・`src/determinism.rs`（監査の serialize。範囲外）、
+  `src/capability.rs`・`src/cli_capability.rs`（filesystem の path の検査。b の I/O の課金）、`src/embedding.rs`・`src/host_function.rs`・
+  `src/engine.rs`・`src/scheduler.rs`（登録 host function の変換と handle 経路。範囲外）。grep の 2 つの形に当たらない書き方
+  （例: trait の既定の実装の中の走査、`std` の関数の内部の copy）は探していないので、**この一覧も全数ではない**。冒頭の未実装範囲の
+  §4.1 の行は正の一覧の形のまま保つ（#661-Q1）。
+  - **洗い直し**（設計 PR #692 の再審査（head `b31c899`）の引き継ぎ。引き継ぎが 1 件ずつ挙がって往復が続いたので、同じ種類 ——
+    String body を持つ値の、fuel・`charge_string`・heap の追跡を通らない copy —— を main `e6e6b32` で次の 2 つの形でまとめて探し直した）:
+    - 型の形: `src/value.rs` の `Value` の各 variant と、その variant が直接持つ型（`TrackedStr`・`TrackedList`・`TrackedDict`・`FnDef`・
+      `FnHeader`・`VmFnHeader`・`SharedValue`）の field のうち、`Rc` の外に `String`・`Vec<String>` を持つもの。`Value` は `#[derive(Clone)]`
+      なので、そうした field は `Value::clone` のたびに copy される。当たったのは `Value::Error` の `error_type`・`message` と
+      `Value::VmFn` の `name`・`params` の 2 つ（`Str`・`List`・`Dict` は `Rc<Tracked…>`、`Fn` の名前・引数は `Rc<FnDef>`、captured は
+      `Rc<HashMap>` で、複製は handle の共有になる）。
+    - 作る所の形: 上の 2 つの variant を作る行（`Value::Error {`・`Value::VmFn {` の grep。`src/` のテストモジュールより前）で、作るときに
+      String body を copy して課金を通らないもの。当たったのは、表にすでにある `catch` の束縛（`src/eval.rs:3344`、`src/vm.rs:1709`）と、
+      VM の `MakeClosure` が prototype の `name`・`params` を copy する所（`src/vm.rs:3211-3216`）。
+    `Value::clone` を呼ぶ個々の行（変数の読み出し・stack の操作・collection への格納・COW の複製など）は数が多く、一覧にしていない。
+    直し方は複製する行ではなく値の持ち方の側になる見込みなので、後続のスライスの設計で決める。探していないもの: `Value` の外の型
+    （`RuntimeError`・監査の event・登録 host function の値・scheduler の型）、String でない body の複製（VmFn の `upvalues`・
+    `retain_tokens` の `Vec` の複製など）、上の 2 つの形に当たらない書き方。**この洗い直しも全数ではない**。String でない body の
+    複製は、ここで「種類が違う」として探さなかったが、設計 PR #692 の再審査（head `74341f4`）の引き継ぎで tree の `Fn` の `retain_tokens` と
+    VmFn の `upvalues`・`retain_tokens` が挙がった。直し方が同じ値の持ち方なので、下の「洗い直し（2 回目）」で body の型を問わず探し直した。
+  - **洗い直し（2 回目）**（設計 PR #692 の再審査（head `74341f4`）の引き継ぎ。引き継ぎが 1 件ずつ続いたので、「`Value::clone` で `Rc` の外の
+    owned body（`String`・`Vec`・その他）が copy される箇所」と「closure を作るときの走査」を、`Value` の全 variant について型の形で一度に
+    洗い直した。main `e6e6b32`（`src/` は本 PR の差分に無く head `74341f4` と同じ）の `src/value.rs:771-846` の `Value` の定義を読み、
+    各 field の型が `Rc` の handle か、`Copy` の scalar か、`Rc` の外の owned body かで分けた。closure を作る所は `Value::Fn {`・`Value::VmFn {` の
+    grep（`src/` のテストモジュールより前）で当たった行（`src/eval.rs:3599`・`:4065`、`src/vm.rs:3211`）から、作るときに呼ぶ関数を 1 段たどった）:
+
+    | variant | field の型 | 複製（`Value::clone`）で copy する owned body | 作るときの copy・走査 | 判定 |
+    |---|---|---|---|---|
+    | `Int`・`Float`・`Bool` | `i64`・`f64`・`bool` | 無い（`Copy` の scalar） | 無い | 非該当 |
+    | `Null` | なし | 無い | 無い | 非該当 |
+    | `Str` | `Rc<TrackedStr>` | 無い（handle の共有） | `charge_string`・`track_result` の側（上の表と fix-str-result-heap-track） | 非該当（この洗い直しでは） |
+    | `List`・`Dict` | `Rc<TrackedList>`・`Rc<TrackedDict>` | 無い（handle の共有。COW の複製 `detach_list`・`detach_dict` は要素の `Value::clone` を通り、要素側の行に入る） | 無い（課金は既存の `list_body`・`dict_body`） | 非該当 |
+    | `Fn`（tree） | `id: FunctionId(u64)`・`def: Rc<FnDef>`・`captured: Rc<HashMap<…>>`・`header: Rc<FnHeader>`・**`retain_tokens: Vec<Rc<HeapToken>>`**（`:811`） | `retain_tokens` の `Vec`（長さは自分と transitive な内側の関数の数） | `FnDef` の `name`・`params` の copy（`src/eval.rs:3602-3603`・`:4068-4069`）と、`referenced_names`（`src/ast.rs:438`）・`closure_body_subtree_ptrs`（`src/ast.rs:995`）の本体の subtree の走査 | 該当（`retain_tokens`・`name`・`params` は fix-value-owned-string-clone、走査は fix-closure-creation-walk） |
+    | `VmFn` | `id`・`arity: usize`・`chunk: Rc<Chunk>`・`header: Rc<VmFnHeader>`・**`name: String`**・**`params: Vec<String>`**・**`upvalues: Vec<SharedValue>`**・**`retain_tokens: Vec<Rc<HeapToken>>`**（`:818`・`:820`・`:823`・`:837`） | `name`・`params`・`upvalues`（長さは捕捉の数）・`retain_tokens`（長さは自分と transitive な子孫 prototype の数） | `MakeClosure` の `name`・`params` の copy（`src/vm.rs:3213`・`:3215`）と、`collect_retain_tokens`（`src/vm.rs:812-837`）の子孫 prototype の走査 | 該当（owned body は fix-value-owned-string-clone、走査は fix-closure-creation-walk） |
+    | `Error` | **`error_type: String`**・**`message: String`**・`line: usize`（`:841-845`） | `error_type`・`message` | `catch` の束縛の copy（上の表と fix-str-result-heap-track） | 該当（複製は fix-value-owned-string-clone） |
+
+    `Rc` の外の owned body を持つ variant は `Fn`・`VmFn`・`Error` の 3 つで、表の太字の field がすべてである（`Value` の定義の field の型の
+    読みとして）。`upvalues` の各要素と `retain_tokens` の各要素は `Rc` の handle で、copy されるのは `Vec` の body（要素 1 つ 8 byte）である。
+    VM の `MakeClosure` の upvalue の捕捉の loop は捕捉の数に比例するが、§5.1 の `vm_function` の 16 × upvalue と同じ数で、走査には数えなかった。
+    探していないもの: `Rc` の中の型（`TrackedStr`・`TrackedList`・`TrackedDict`・`FnDef`・`FnHeader`・`VmFnHeader`・`Chunk`・`TrackedCell`）の
+    中の field（handle の共有なので `Value::clone` では copy されない）、作るときに呼ぶ関数の 2 段目より先（closure を作る経路は、下の「洗い直し（3 回目）」で葉までたどった）、`Value` の外の型（`RuntimeError`・監査の event・登録 host function の値・scheduler の型）、`Value::clone` を呼ぶ
+    個々の行の一覧（数が多い。直すのは値の持ち方の側）。**この洗い直しも全数ではない**。
+  - **洗い直し（3 回目）**（設計 PR #692 の再審査（head `55bd23f`）の引き継ぎ。tree の `capture_referenced` の key の copy が挙がった。2 回目は
+    作るときに呼ぶ関数を 1 段しかたどらなかったので、closure を作る経路（tree の `src/eval.rs:3590` の `Stmt::FnDef`・`:4059` の `Lambda`・
+    `:1207` の `retain_tokens_for_body`、VM の `MakeClosure`（`src/vm.rs:3162-3225`））から呼ぶ関数を、`std`・`Rc`・`HashMap` の操作に着くまで
+    （葉まで）たどり、copy・走査・保持で heap・fuel に数えないものを集めた。行番号は main `e6e6b32`（`src/` は本 PR の差分に無い））:
+
+    | 経路 | 呼ぶ関数（葉まで） | 数えないもの | 判定 |
+    |---|---|---|---|
+    | tree | `allocate_function_id`（`src/eval.rs:1011`） | 無い（整数の加算） | 非該当 |
+    | tree | `referenced_names` → `collect_referenced_names`（`src/ast.rs:438-460`。worklist で本体の AST を全部たどり、名前の `String` を `HashSet` へ copy） | 走査と名前の copy（その回の終わりに捨てる） | 既知（fix-closure-creation-walk） |
+    | tree | `Env::capture_referenced`（`src/env.rs:355-363`）→ `get_cell`（`:341-348`）→ `visible_scopes`（`:252-256`）・scope の `HashMap::get` | **捕捉する名前の `String` を `captured` の key へ copy して instance ごとに保持**（heap の key の body と copy の fuel）。**名前ごとの scope の検索**（名前の数 × scope の深さ、名前の hash） | 該当（key の copy は fix-value-owned-string-clone、検索は fix-closure-creation-walk） |
+    | tree | `new_fn_header` → `Value::new_tree_fn_header`（`src/value.rs:1065`）→ `Tracked::new_via_handle` | 無い（`tree_function` を live heap へ課金） | 非該当（ただし key の body は数えない。上の行） |
+    | tree | `retain_tokens_for_body`（`src/eval.rs:1207`）→ `closure_body_subtree_ptrs`（`src/ast.rs:995`）・`retain_token_table` の `HashMap::get`・`Weak::upgrade` | 走査（body の数に比例）と `retain_tokens` の `Vec` | 既知（走査は fix-closure-creation-walk、`Vec` は fix-value-owned-string-clone） |
+    | tree | `FnDef` の `name.clone()`・`params.clone()`（`body` は `Rc<[Stmt]>` の共有） | `name`・`params` の copy | 既知（fix-value-owned-string-clone） |
+    | tree | `env_set` → `Env::set`（`src/env.rs:288-300`）→ `Value::new_cell`・`journal_scope_entry`・`created_cells.insert`・scope の `HashMap::insert(name.to_string(), …)` | **binding の名前の `String` を scope の key へ copy して保持**（cell の 32 byte だけを数える。closure に限らずすべての binding）。`created_cells` は既知（fix-journal-created-cells-heap-charge） | 該当（key の copy は未設計。下の「範囲外」）。再審査（`1623b13`）の引き継ぎで、`journal_scope_entry` の名前の copy・保持（下の「見つけたもの」の表）とともに fix-env-binding-name-copy へ回した |
+    | VM | `frame.chunk.prototypes.get(i).cloned()`（`src/vm.rs:3166-3170`） | **`FunctionPrototype` の丸ごとの copy**（`name`・`params`・`captures` の `Vec`。その命令の終わりに捨てる） | 該当（fix-value-owned-string-clone） |
+    | VM | `ensure_local_cell`（`src/vm.rs:2602`）→ `locals_cells` の伸長・`checkpoint_stack_slot`・`take_heap_binding`・`Value::new_cell`・`created_cells.insert`、`upvalue_cell`（`:2461`。`Rc::clone`） | `locals_cells` の `Vec` は frame ごとに slot 数まで伸びるだけで、作る回数には比例しない（数えないが本件の外）。`created_cells` は既知 | 非該当（この洗い直しでは） |
+    | VM | `select_captured_names`（`src/vm.rs:2396-2418`）→ 二分探索・`Chunk::capture_name`（`src/chunk.rs:176`）・`globals` の `HashMap::contains_key` | **REPL の journal を張っている間、捕捉の名前の表の要素ごとの `globals` の検索**（名前の hash）。結果の `Rc<[u32]>` は `new_vm_fn_header` が 16 byte / 要素で数える | 該当（fix-closure-creation-walk） |
+    | VM | `allocate_function_id`・`Value::new_vm_fn_header`（`src/value.rs:1077`） | 無い | 非該当 |
+    | VM | `retain_tokens_for_chunk` → `collect_retain_tokens`（`src/vm.rs:812-837`） | 走査と `retain_tokens` の `Vec` | 既知（fix-closure-creation-walk・fix-value-owned-string-clone） |
+    | VM | `prototype.name.clone()`・`params.clone()`・`chunk.clone()`（`Rc`） | `name`・`params` の copy | 既知（fix-value-owned-string-clone） |
+
+    探していないもの: closure を作る経路の外の関数（呼び出し・`Value::clone` を呼ぶ個々の行・`return` での捕捉の解放など）、`Env::set` が
+    closure の経路の外で呼ばれる場合の違い（本体の `let` など。key の copy は同じ形）、VM の `globals` の key・local の名前の持ち方（closure の
+    経路の外）、`std` の関数の内部。**この洗い直しも全数ではない**。
+- **見つけたもの**（`charge_string` も Str の走査の helper も通らないもの。行番号は main `e6e6b32`）:
+
+  | 形 | 箇所 | 扱い |
+  |---|---|---|
+  | copy | Dict の COW の複製 `Value::detach_dict`（`src/value.rs:1185` の `(**dict).clone()`。key の body を全部 copy する。issue #647） | 範囲（Dict の key の copy） |
+  | copy | index 代入 `d[k] = v` の key（`builtin_core::assign_index`、`src/builtin_core.rs:214` の `s.to_string()`。両 engine が通る） | 範囲（Dict の key の copy） |
+  | copy | Dict literal の key（tree `src/eval.rs:2878`（式 frame の経路）・`:3998`（再帰の経路）、VM `OpCode::DictInsert` の `src/vm.rs:3445`） | 範囲（Dict の key の copy） |
+  | copy | `input` の結果（`builtin_core::resolve_input`、`src/builtin_core.rs:1962` の `Value::str_constant(text)`。`track_result` を通らない。#667-Q1） | 範囲（結果の copy。Q2） |
+  | copy | `args()` の各要素（tree `src/builtin.rs:579`、VM `src/vm.rs:4296` の `Value::str_constant(arg.clone())`。`Value::new_list` へ直接渡し `track_result` を通らない） | 範囲（結果の copy。Q2） |
+  | copy | Str の index 式 `s[i]` の結果の 1 文字（tree `src/eval.rs:4159`、VM `src/vm.rs:3819` の `Value::str_constant(c.to_string())`。`track_result` を通らない） | 範囲（結果の copy。Q2） |
+  | 走査 | Dict の key の検索: Dict の index `d[k]`（tree `src/eval.rs:4165`、VM `src/vm.rs:3826`）・`has_key`（`src/builtin_core.rs:328`）・Dict の `contains`（`:417`）・index 代入の key（`:219` の `contains_key`、`src/value.rs:1416` の `get`・`:1426` の `insert`）・Dict literal の key の挿入（tree `src/eval.rs:2895`・`:4004`、VM `src/vm.rs:3451`） | 範囲（key の検索。Q1） |
+  | 走査・copy | `env(k)` の key（`builtin_core::resolve_env` の `normalize_ambient_env_key`（`src/builtin_core.rs:1882-1890`。Windows は `to_uppercase`、他は `to_string`）と snapshot の `get`、VM の `src/vm.rs:4236` の `to_string`） | 範囲（key の検索。Q1） |
+  | 走査 | 値どうしの比較・等価判定: `TotalOrder::compare` の Str（`src/value.rs:571`）・`compare_budgeted` の Dict の key（`:641`・`:739`）・`Value` の `PartialEq` の Str（`:865`）・`BudgetLedger::values_equal` の Dict の key（`src/budget.rs` の `ka != kb`）。`==` / `<`・`sort` の比較・List の `contains`・Dict どうしの等価判定が通る | 範囲外（Q1） |
+  | copy | `list_dir` の revision 0.20 以下の整列キー（`src/builtin_core.rs:2409` の `names.sort_by_key(\|v\| v.to_string())`。比較 1 回ごとに `Display` で描画する） | 範囲外（比較の一部。Q1） |
+  | copy | `catch` で束縛する error 値の `type`・`message`（tree `src/eval.rs:3344`、VM `src/vm.rs:1709` の `to_string()`）と、index 式 `e["type"]`・`e["message"]` の結果（tree `src/eval.rs:4176`・`:4177`、VM `src/vm.rs:3837`・`:3838` の `Value::str_constant(….clone())`）。探し方で「エラーの文言」として除いていた（設計 PR #692 の再審査の引き継ぎ） | 範囲外（fix-str-result-heap-track。下の「範囲外」） |
+  | copy | error 値の複製: `Value::Error` の `error_type`・`message`（`src/value.rs:841-845`）は `Rc` の外の `String` で、`Value::clone`（変数の読み出し・List や Dict への格納・引数渡し・`detach_list`（`:1164`）・`detach_dict` の要素の複製など）のたびに copy される（設計 PR #692 の再審査（`b31c899`）の引き継ぎ） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | copy | VM の関数値の複製: `Value::VmFn` の `name`・`params`（`src/value.rs:818`・`:820`）も同じく `Value::clone` のたびに copy され、`MakeClosure`（`src/vm.rs:3211-3216`）も作るたびに prototype から copy する。§5.1 の `vm_function` は header（48 + 16 × upvalue）だけで、`name`・`params` はどこにも数えない（上の「洗い直し」で見つけた） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | copy | 関数値の `Vec` の body の複製: tree の `Value::Fn` の `retain_tokens`（`src/value.rs:811`）と `Value::VmFn` の `upvalues`・`retain_tokens`（`:823`・`:837`）は `Rc` の外の `Vec` で、`Value::clone` のたびに copy される。§5.1 の `tree_function`・`vm_function`（`src/budget.rs:886`・`:891`）は `Rc` で共有する header に 1 回数えるだけ（設計 PR #692 の再審査（`74341f4`）の引き継ぎ） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | copy | tree の関数値を作るたびの `FnDef` の `name`・`params` の copy（`src/eval.rs:3602-3603`・`:4068-4069`。`tree_function` に数えない。上の「洗い直し（2 回目）」で見つけた） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | 走査 | closure を作るたびの code object の subtree の走査: VM の `MakeClosure` の `collect_retain_tokens`（`src/vm.rs:812-837`。設計 PR #692 の再審査（`74341f4`）の引き継ぎ）と、tree の `referenced_names`（`src/ast.rs:438`。名前の `String` を copy する）・`closure_body_subtree_ptrs`（`src/ast.rs:995`）（上の「洗い直し（2 回目）」で見つけた） | 範囲外（fix-closure-creation-walk。下の「範囲外」） |
+  | copy | tree の closure を作るたびの捕捉する名前の copy: `Env::capture_referenced`（`src/env.rs:355-363`）が名前の `String` を instance ごとの `captured` の `HashMap` の key へ copy して保持する。`tree_function` は 1 entry 16 byte だけで key の body を数えず、copy の fuel も払わない。VM は捕捉を添字で持つので該当しない（設計 PR #692 の再審査（`55bd23f`）の引き継ぎ） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | copy | VM の `MakeClosure` の prototype の丸ごとの copy（`src/vm.rs:3166-3170` の `.cloned()`。`FunctionPrototype` の `name`・`params`・`captures`。上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
+  | 走査 | closure を作るたびの捕捉の名前ごとの検索: tree の `get_cell`（`src/env.rs:341-348`。名前の数 × scope の深さ）と、VM の REPL の journal を張っている間の `select_captured_names`（`src/vm.rs:2396-2418`）の `globals` の検索（上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-closure-creation-walk。下の「範囲外」） |
+  | copy | binding の名前の `String` を scope の `HashMap` の key へ copy して保持する分（tree の `Env::set`・`set_shared`、`src/env.rs:297`・`:308`。cell の 32 byte だけを数える。closure に限らない。上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
+  | copy | journal を張っている間の binding の名前の copy と保持: tree の `Env::journal_scope_entry`（`src/env.rs:190-217`）が呼ばれるたびに検索用の key を `name.to_string()` で作り（`:194`）、新しい（scope, 名前）の組では `seen_scope_entries` の key（`:209`）と `UndoEntry::ScopeEntry` の `name`（`:212`）として commit / rollback まで保持する。heap に数えるのは entry の 48 byte だけで、名前の body と copy の fuel は数えない（設計 PR #692 の再審査（`1623b13`）の引き継ぎ。上の「洗い直し（3 回目）」の表の `Env::set` の行で呼ぶ関数に挙げていたが、数えないものに入れていなかった） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
+  | copy | VM の journal を張っている間の binding の名前の copy と保持: `charge_scope_entry`（`src/vm.rs:2305-2323`）が呼ばれるたびに検索用の key を `name.to_string()` で作り（`:2309`）、新しい（scope, 名前）の組では `scope_entry_keys` の key（`:2319`）として commit / rollback まで保持する（heap は `rollback_journal_entry(0)` の 48 byte だけ）。同じ `register_global` が名前を `globals` の key として保持する分（`:2859`。`CAPTURED_CELL` の 32 byte だけ）も名前の body を数えない（設計 PR #692 の審査（`5e1970e`）の引き継ぎ） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
+
+  `charge_string` を通るので b で払っているもの（当たったが一覧に入れなかったもの）: `keys` の各 key（`src/builtin_core.rs:299`、結果の
+  List が `track_result` で要素ごとに `charge_string` を通る）、`env` の結果の値（`resolve_env` の結果を両 engine が `track_result` に通す）、
+  filesystem builtin の結果（`read_file`・`read_lines`・`list_dir`）、`split` の各要素など builtin の結果、文字列の連結 `+` の結果
+  （tree `src/eval.rs:4284`・`:4288`・`:4291`、VM `src/vm.rs:4394`・`:4397`・`:4400` の `Value::str_constant(format!(…))`。呼び出し元が
+  `eval_binop`・`binary_add` の結果を `track_result` に通す: tree は式 frame の経路 `src/eval.rs:2819`・再帰の経路 `:4039`、VM は
+  `src/vm.rs:2935`）。`list_dir` の entry 名の検査（`is_valid_entry_name`）は b の I/O の response の課金に入る。**この列挙は例で、網羅ではない**
+  （`track_result` か `charge_string` を通ると確かめた当たりの一部だけを挙げる）。
+
+- **範囲**（判断役が選択（PR #692）、Q1〜Q4 = A）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
+  - **Dict の key の copy**: key の String body を新しく作る copy 1 つごとに、その byte 長の `ceil(bytes / 64)` を払う（b の「body ごとに
+    `ceil`」。key をまとめた byte 長に 1 回の `ceil` を取らない）。
+    - `Value::detach_dict`: 共有 Dict の複製で、各 key の `ceil(bytes / 64)` の和を、今の `charge_elements(entry 数)` の後・`clone` の前に
+      1 回で払う。`detach_dict` を通るすべての経路（index 代入の最初の書き込みなど）で同じ。一意所有で複製しないときは払わない。
+    - `assign_index` の key（Dict のとき）: key の型の検査の後・`contains_key` の前に、key の検索（下）と key の copy の 2 つを払う
+      （`ceil(key の byte 長 / 64)` を 2 回。b の `upper` の「走査と copy を別に払う」と同じ）。key がすでにあって上書きになる場合も、
+      今の実装は key を copy するので払う。順は「key の型の検査 → 検索と copy の fuel → `max_collection_elements` の検査 → 複製
+      （`detach_dict` の fuel を含む）→ 挿入」。
+    - Dict literal の key: 1 組の key と value を挿入するたびに、key の検索と copy の 2 つを払う。位置は両 engine とも **value の評価の後、
+      挿入の直前**（tree は式 frame の経路の挿入（`src/eval.rs:2895` の前）と再帰の経路の挿入（`:4004` の前）、VM は `DictInsert` の key の
+      型の検査（`:3445`）の後・`contains_key`（`:3451`）の前）にする（判断 Q3 = A。下の「範囲外」の key の型検査の位置の行）。
+  - **Dict・env の key の検索**（判断 Q1 = A）: Dict の key を検索する操作は、検索の前に key の byte 長の `ceil(bytes / 64)` を 1 回払う
+    （`BTreeMap` の比較の回数（entry 数の対数）は数えない。b の「走査の回数は数えない」と同じで、課金は key の長さに比例する）。
+    - Dict の index `d[k]`: b の Str の index 式と同じ位置（operation 1 と index の型の検査の後、検索の前）。VM は `str_index_scan_bytes`
+      （`src/vm.rs:4569`）に Dict と Str の key の組を足し、`Index`・`IndexLocal` の今の `charge_str_index_scan` で払う。tree は
+      `eval_index` の `Value::Dict` の枝で同じ値を払う。key が無く `null` を返す場合も払う。key が Str でなければ払わずに今の error。
+    - `has_key(d, k)`・Dict の `contains(d, k)`: `builtin_core::str_scan_bytes` の表に `("has_key", [Value::Dict(_), Value::Str(k)])` と
+      `("contains", [Value::Dict(_), Value::Str(k)])` を足す（key の byte 長）。b の Str の `contains` と同じ境界・同じ helper で払う。
+    - index 代入と Dict literal の挿入の検索は、上の「Dict の key の copy」の 2 つのうちの 1 つとして払う。
+    - `env(k)`: key は host へ渡す request の payload なので、b の filesystem builtin の path（`host_call_path_bytes`。`host_request_bytes` の
+      counter には数えず、request の fuel には数える）と同じ扱いで、`HostCallAttempt` の後・Environment の authority の検査の前に、key の
+      byte 長の `ceil(bytes / 64)` を 1 回払う（`charge_utf8_scan`）。拒否・key が無い場合も払う。正規化の copy（`normalize_ambient_env_key`）と
+      VM の `to_string` は同じ 1 回に含める（1 つの操作の中の走査・copy の回数は数えない。b の `replace` と同じ読み）。`env` を host call の
+      回数・byte の counter に数えない差（冒頭の逸脱一覧の `env`・`now`・`exit` の行）は変えない。
+  - **`track_result` を通らない結果の String body の copy**（判断 Q2 = A）: `input` の結果・`args()` の各要素・Str の index 式の結果の 1 文字は、
+    body ごとの `ceil(bytes / 64)` の fuel だけを払う（`charge_utf8_scan` と同じ `FuelSchedule::utf8_payload` の値。`StringAllocations`・
+    `StringBytes` と heap は変えない）。位置は、`input` は今の `charge_input` の直後（受け取った後。`read_file` が response と結果の copy を
+    別に払う #667-Q1 の 2k と同じ形になる）で、copy の fuel は `input` の結果の内に置く（判断 Q4 = A。判断役が選択（PR #692））。
+    main の今の形（`resolve_input` → `charge_input` を `?` で順に呼ぶ）では `charge_input` の次の `?` の課金として足し、
+    audit-host-boundary-scope（[決定性・監査仕様](determinism-and-audit.md)の同名の小節）が `input` の triple の結果を「入力の byte の
+    課金までを含めた結果」とする形（課金を `and_then` でつないだ 1 つの `Result`）が先に入っていれば、その中の `charge_input` の直後に
+    足す。どちらの形でも、copy の fuel は `charge_input` と同じ「`input` の受け取りに伴う課金」の側に入り、triple を出す実装では
+    triple の結果に含まれる（copy の fuel で尽きた呼び出しは `charge_input` で尽きた呼び出しと同じく `HostError`・`error_code` は budget
+    の kind。triple の外で払って `Success` の後に terminal にする形は採らない）。triple が未実装のあいだの止まり方は今の `charge_input`
+    の超過と同じである。`args()` は `check_collection` の後・`Value::new_list` の前に要素ごとの和を 1 回、Str の index
+    式は範囲の検査の後・結果の `str_constant` の前（範囲外の error では払わない）。EOF の `input`（`null`）は 0。
+  - **版**: `fuel_accounting_revision` を 5 → 6 にし（受理する版を `6` だけにする。§3.1 の「課金表を変える変更は 1 つ上げる」）、
+    `BudgetConfig::standard` を `6` にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」小節）を版 `6` で測り、通る最小の
+    切りの良い値にする（今の 20,000,000 で通るなら変えない）。`language_revision` は変えない。
+- **範囲外**:
+  - **値どうしの比較・等価判定の走査**（判断 Q1 = A）: `==` / `<`・`sort` の比較・List の `contains`・Dict どうしの等価判定の中の Str・
+    Dict の key の比較（上の表の「範囲外」の行）。fuel-bulk-charge-b の判断 Q1 = A と同じく、`src/value.rs` の比較（`TotalOrder`・
+    `compare_budgeted`）・`BudgetLedger::values_equal`・`sort` という別の仕組みを触り、loop-runbook §14.1「触る仕組みは 1 つまで」を超える。
+    今の課金（operation 1・per-element、`max_single_string_bytes` で有界）のまま、冒頭の未実装範囲の §4.1 の行に既知の例として残す。
+    `list_dir` の revision 0.20 以下の整列キーの描画も同じ行に残す。設計のはじめは後続のスライスを足さず未設計としたが、設計 PR #692 の
+    審査の引き継ぎ（loop-guard §4.3）で、この 2 つを直す後続のスライス fuel-bulk-charge-b3（`todo`、`lineage = "fuel-bulk-charge-b2"`）を
+    足した。冒頭の §4.1 の行と chunk 境界の行の後続の列は、この 2 つについて b3 を指す。
+  - **結果の String body の heap の追跡**: `input` の結果・`args()` の各要素・Str の index 式の結果は `track_result` を通らないので、
+    `StringAllocations`・`StringBytes` と live heap に数えられていない読みになる（コードの読みだけで、実行では確かめていない）。本スライスは
+    fuel だけを払い（判断 Q2 = A）、heap と counter は変えない（§5 の heap accounting の仕組みで、本スライスの仕組みと別）。設計 PR #692 の
+    審査の引き継ぎ（loop-guard §4.3）で、冒頭の逸脱一覧にこの行（コードで確かめた）を足し、直す後続のスライス fix-str-result-heap-track
+    （`todo`、`lineage = "fuel-bulk-charge-b2"`）を足した。実装 PR は実行で事実を確かめ、事実と違えば行を直す。本スライスは heap と counter を
+    変えないので、done にする実装 PR でもこの行は消さない。
+  - **`catch` で束縛する error 値の String body**: error 値を作る `type`・`message` の copy と、index 式 `e["type"]`・`e["message"]` の結果は
+    `track_result` を通らず、fuel・heap・`StringAllocations`・`StringBytes`・`max_single_string_bytes` のどれにも現れない（上の表の最後の行。
+    main に前からある穴で、本スライスは作っても広げてもいない。コードの読みだけで、実行では確かめていない）。本スライスの Str の index 式の
+    結果の copy の fuel（判断 Q2 = A）は Str と Int の組だけで、error 値の index 式には払わない。設計 PR #692 の再審査（head `70e4bf2`）の
+    引き継ぎ（loop-guard §4.3）で、冒頭の逸脱一覧に行を足し、冒頭の未実装範囲の §4.1 の行の既知の例に名前を足し、後続の
+    fix-str-result-heap-track（`todo`）の範囲に足した（同じ `track_result` を通らない結果の String body の穴で、Str の index 式と同じ
+    `eval_index` を触るため）。本スライスはこの行を消さない。
+  - **error 値と VM の関数値の複製ごとの String body の copy**: 上の表の「error 値の複製」「VM の関数値の複製」の行。`Value::clone` のたびに
+    `Rc` の外の `String`・`Vec<String>` が copy され、fuel の `ceil(bytes / 64)`・`charge_string`・live heap・`peak_heap_bytes`・
+    `max_single_string_bytes` のどれにも現れない（List の body は要素 1 つを 32 byte と数えるだけ）。main に前からある穴で、本スライスは
+    作っても広げてもいない（コードの読みだけで、実行では確かめていない）。直すには値の持ち方（body を共有するか、複製を課金・追跡するか）を
+    変えることになり、`track_result` へ通す fix-str-result-heap-track とは仕組みが違うので、設計 PR #692 の再審査（head `b31c899`）の引き継ぎ
+    （loop-guard §4.3）で、冒頭の逸脱一覧に行を足し、冒頭の未実装範囲の §4.1 の行の既知の例に名前を足し、後続のスライス
+    fix-value-owned-string-clone（`todo`、`lineage = "fuel-bulk-charge-b2"`）を足した。本スライスはこの行を消さない。
+    再審査（head `74341f4`）の引き継ぎで、String でない body（tree の `Fn` の `retain_tokens`、VmFn の `upvalues`・`retain_tokens`）の複製と、
+    上の「洗い直し（2 回目）」で見つけた tree の関数値を作るたびの `name`・`params` の copy も、同じ値の持ち方の穴として同じ逸脱一覧の行と
+    fix-value-owned-string-clone の範囲（title も合わせた）に足した。
+    再審査（head `55bd23f`）の引き継ぎで挙がった tree の `capture_referenced` の key の copy と、上の「洗い直し（3 回目）」で見つけた VM の
+    prototype の丸ごとの copy も、作るたびに owned body を copy して数えない同じ値の持ち方の穴（名前を共有するか、copy を課金・追跡するか）
+    なので、同じ逸脱一覧の行と fix-value-owned-string-clone の範囲（title も合わせた）に足した。走査（fix-closure-creation-walk）に足さなかった
+    のは、問題が走査の長さではなく instance ごとに保持する key の body で、tree の `FnDef` の `name`・`params` と同じ形だから。
+  - **closure を作るたびの走査**: 上の表の「closure を作るたびの code object の subtree の走査」の行。VM の `collect_retain_tokens` と tree の
+    `referenced_names`・`closure_body_subtree_ptrs` は budget を持たず、作る回数に比例する走査が fuel に現れない。main に前からある穴で、
+    本スライスは作っても広げてもいない（コードの読みだけで、実行では確かめていない）。直すのは値の持ち方ではなく生成時の走査（link・compile の
+    時点で code object ごとに 1 回求めて共有するか、走査を課金するか）で仕組みが違うので、設計 PR #692 の再審査（head `74341f4`）の引き継ぎ
+    （loop-guard §4.3）で、冒頭の逸脱一覧に行を足し、冒頭の未実装範囲の §4.1 の行の既知の例に名前を足し、後続のスライス
+    fix-closure-creation-walk（`todo`、`lineage = "fuel-bulk-charge-b2"`）を足した。本スライスはこの行を消さない。
+    再審査（head `55bd23f`）の引き継ぎの「洗い直し（3 回目）」で見つけた捕捉の名前ごとの検索（tree の `get_cell`、VM の
+    `select_captured_names`）も、作る回数に比例して budget を持たない生成時の走査なので、同じ逸脱一覧の行と fix-closure-creation-walk の
+    範囲（title も合わせた）に足した。
+  - **binding の名前の key の copy**: 上の表の「binding の名前の `String` を scope の `HashMap` の key へ copy して保持する分」の行。closure に
+    限らずすべての binding に当たり、値の持ち方ではなく環境の持ち方の穴なので、closure の後続 2 本には足さず、冒頭の未実装範囲の §4.1 の行の
+    既知の例に名前を足して未設計として残す。main に前からある穴で、本スライスは作っても広げてもいない（コードの読みだけで、実行では
+    確かめていない）。
+    再審査（head `1623b13`）の引き継ぎ（loop-guard §4.3）で、同じ `Env::set`・`set_shared` から呼ぶ `journal_scope_entry` が journal を
+    張っている間に名前の `String` を copy し、`seen_scope_entries` の key と `UndoEntry::ScopeEntry` の `name` として保持する分が挙がった
+    （heap は entry の 48 byte だけで名前の body を数えず、copy の fuel も払わない。§10・§5.1 の rollback journal entry）。scope の key の copy と
+    同じ「環境が binding の名前を copy して保持する」穴なので、冒頭の逸脱一覧に行を足し、§4.1 の行の既知の例に名前を足し、scope の key の
+    copy と合わせて後続のスライス fix-env-binding-name-copy（`todo`、`lineage = "fuel-bulk-charge-b2"`）を足した。journal の `created_cells` の
+    heap の課金（fix-journal-created-cells-heap-charge）に足さなかったのは、そちらは cell の番地の集合の保持で、名前の body の copy・保持と
+    数え方（名前の長さ）も直す所（名前を共有するか、copy を課金・追跡するか）も違うため。
+    審査（head `5e1970e`）の引き継ぎ（loop-guard §4.3）で、VM の `charge_scope_entry`（`src/vm.rs:2305-2323`）が同じ形で名前を copy し
+    `scope_entry_keys` の key として保持する分と、`register_global` が名前を `globals` の key として保持する分（`:2859`）が挙がった。tree と
+    同じ穴なので、冒頭の逸脱一覧の journal の名前の行と §4.1 の行の既知の例に VM の分を足し、fix-env-binding-name-copy の範囲に VM を足した
+    （tree と VM を同じスライスで扱う。loop-runbook §14.1）。本スライスは逸脱一覧の行を消さない。
+  - **Dict literal の key の型検査の位置**: VM は key の型を value の評価の後に検査する（冒頭の逸脱一覧の行、fix-vm-dict-key-check-order
+    （todo））。本スライスは key の検索と copy の fuel を両 engine とも挿入の直前に置くので、その差を広げない（判断 Q3 = A）。型検査の
+    位置は fix-vm-dict-key-check-order で直す。
+  - 探し方の 2 つの形に当たらない箇所、探していないファイル（上の「探し方」）。登録 host function の引数・結果の変換と監査の値の
+    serialize、`join` の要素の描画、`Engine::compile` の lex・parse（今の §4.1 の行のとおり、それぞれの後続）。
+  - chunk 境界（16 KiB）での slice yield。1 回の課金が slice の残量を超える場合は §4.2 の超過として扱う（`max_single_string_bytes`・
+    `max_collection_elements` で有界）。`detach_dict` の key の和は entry 数と key の長さで決まる 1 回の課金で、冒頭の未実装範囲の chunk 境界の
+    行の (1) と同じ扱いになる。
+- **受入基準**:
+  - **FBCb2-AT-01**: Dict の key の copy。key の byte 長だけが違う 2 本の script（key は変数から渡し、literal の評価の `charge_string` を
+    混ぜない）の「成功する最小の上限 N」の差が、index 代入 `d[k] = v`（key が新しいときと既にあるときの両方）と Dict literal `{k: 1}` では
+    key の byte 長 64・65・`64 × j` で 2・4・2j（検索と copy）、共有した Dict への最初の書き込み（`e = d` の後の `e["x"] = 1`）の
+    `detach_dict` では `d` の key の `ceil(bytes / 64)` の和の差（例: 64 byte と 65 byte の key を 1 つずつ持つ Dict と、64 byte の key を
+    2 つ持つ Dict で 1）で、両 engine で一致する（`tests/differential.rs`）。
+  - **FBCb2-AT-02**: Dict・env の key の検索。Dict の index `d[k]`（key があるときと無いとき）・`has_key(d, k)`・Dict の `contains(d, k)`・
+    `env(k)`（Environment を grant したとき・拒否したとき・key が無いとき）で、`k` の byte 長を 64・65・`64 × j` と変えると N が 1・2・j 増え、
+    両 engine で一致する。key が Str でない Dict の index・`has_key` は検索の fuel を払わずに今の error になる（`tests/differential.rs`）。
+  - **FBCb2-AT-03**: `track_result` を通らない結果の copy。`input` で受け取る行の byte 長だけが違い `ceil(bytes / 64)` が k 違う 2 本の N の差が
+    2k（受け取った payload と結果の copy）、`args()` は各引数の byte 長 64・65・`64 × j` で要素ごとに 1・2・j 増える。Str の index 式 `s[0]` の N は、FBCb-AT-02 の既存テストの
+    期待値より `s` の byte 長によらず 1 大きく（結果の 1 文字の copy）、範囲外の `s[len(s)]` は既存の期待値のまま
+    `str_index_out_of_range` になる。両 engine で一致し、これらの script の `StringAllocations`・`StringBytes` と `peak_heap_bytes` は既存の
+    期待値（版 `5` の main の値）から変わらない（`tests/differential.rs`）。
+  - **FBCb2-AT-04**: FBCb2-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
+    （line・trace を含む）・exit code が一致する。value が副作用を持つ Dict literal（`{k: print("side")}`）で key の fuel が最後の課金になる
+    上限では、両 engine とも `side` を出力してから fuel の error になる（判断 Q3 = A）。`input` の N − 1 では copy の fuel で尽き、
+    stdout・stderr・exit code が `charge_input` で尽きる上限（payload の byte 長の課金が最後になる上限）と同じ形になる。
+    audit-host-boundary-scope の triple が main に入っていれば、copy の fuel で尽きるケースと `charge_input` で尽きるケースの
+    `HostCallFinished` が両 engine とも同じ形（outcome `HostError`、`error_code` は budget の kind）で、terminal も同じになることを
+    監査の event 列で確かめる（判断 Q4 = A）。triple が main に入っていなければ（audit-host-boundary-scope は issue #694 で設計し直しを待つ）、この確かめは audit-host-boundary-scope の側へ送る: 設計し直すときに、`input` の triple の結果に copy の fuel を含め、AHB 側の受入基準で copy の fuel で尽きた `input` の `HostError`（`error_code` は budget の kind）を確かめる。送り先は `docs/slices.toml` の audit-host-boundary-scope のエントリ直前のコメントに書いた（そのスライスの設計し直しで読まれる場所。`docs/determinism-and-audit.md` の小節はこの PR では変えない）。§6.7 の差分テスト `tests/vm_parity.rs` に Dict の key の
+    copy・検索、`env`・`input`・`args()`・Str の index の結果のケースを足し、`KNOWN_DIFFS` は 0 件のままである。
+  - **FBCb2-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は `6` で、`5` は execution 作成前に
+    `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
+    実装 PR 本文に記録する。fuel の期待値を持つ既存テスト（fuel-bulk-charge-b の FBCb-AT-02 の Str の index 式を含む）を新しい課金へ更新して
+    両 engine で緑で、watchdog の停止性ケースは fuel 上限が先に来る。`language_revision` は変わらない。
+- **文書**（実装 PR）: §3.1 の本文の現在版（`6` と本スライスの課金）と §3.1 の表の値、[次期意味論・実装決定](semantic-decisions.md)
+  §17.7.3 の fuel の論理課金点、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `FuelSchedule`・
+  `fuel_accounting_revision` の doc を合わせる。冒頭の未実装範囲の §4.1 の行は正の一覧の形のまま、入った課金点に本スライスの分
+  （Dict の key の copy と検索、`env` の key、`input`・`args()`・Str の index 式の結果の copy、版 `6`）を足し、既知の例から入ったもの
+  （Dict の key の検索・`env` の key の lookup・`input` の結果の copy・Dict の key の copy）を消し、残る既知の例（比較・等価判定、`list_dir` の
+  revision 0.20 以下の整列キー）は「網羅ではない」と添えて残す。後続の列の「一覧の外の UTF-8 の走査・copy は fuel-bulk-charge-b2」は、
+  本スライスの分を消し、比較・等価判定と `list_dir` の revision 0.20 以下の整列キーの描画は fuel-bulk-charge-b3（`todo`）を指すまま
+  残す（判断 Q1 = A で本スライスの範囲外。設計 PR #692 の審査の引き継ぎで b3 を足し、設計 PR の時点で後続の列を b3 へ書き直した）。
+  冒頭の未実装範囲の chunk 境界の slice yield の行の後続の列の「fuel-bulk-charge-b3 の比較・等価判定」も、そのまま残す。冒頭の逸脱一覧の
+  `input`・`args()`・Str の index 式の結果の heap の追跡の行と、`catch` で束縛する error 値の String body の行（どちらも fix-str-result-heap-track）と、error 値・VM の関数値の
+  複製ごと・生成ごとの owned body の copy の行（fix-value-owned-string-clone）と closure を作るたびの走査の行（fix-closure-creation-walk）と journal の名前の copy・保持の行（fix-env-binding-name-copy）は消さず、§4.1 の行の既知の例の error 値の copy・関数値の copy・closure の走査・binding の名前の key の copy・journal の名前の copy も残す。「全数」「残りは〜だけ」のような、表の外に未課金が無いと読める文は書かない。
+  [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
+- **想定の変更規模**: `src/` 約 170〜270 行（`detach_dict` の key の和 約 15、`assign_index` の検索と copy 約 15〜25、Dict literal の挿入の
+  2 か所（tree の式 frame・再帰の経路、VM の `DictInsert`） 約 25〜40、Dict の index（tree の `eval_index`、VM の `str_index_scan_bytes`）
+  約 15〜25、`has_key`・Dict の `contains` の表 約 5、`env` の key（両 engine） 約 15〜20、`input`・`args()`・Str の index の結果の copy
+  （両 engine） 約 30〜45、版と既定値 約 10、doc 約 40〜70）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは budget の
+  byte の課金 1 つ（b の共有の課金関数を両 engine の境界・共有の関数から呼ぶ。比較・等価判定と heap の追跡は触らない）、受入基準 5。
+  §14.1 の tree と VM の両方に当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
+- **触る trust boundary と脅威**: B2（capability dispatcher。`env` の key の fuel を Environment の authority の検査の前に、`input` の結果の
+  copy の fuel を受け取った後に足す。authority の判定そのものと拒否の error は変えない）と B4（host adapter と OS の間。stdin から受け取った
+  payload の copy の課金）。脅威は TM-005（loop・host call の連打で CPU を占有する）で、Dict の key の copy・検索と host から受け取った文字列の
+  copy が fuel に現れ、TM-AT-05 の「fuel N−1/N は完了、N+1 は `BudgetExceeded`」が本スライスの範囲で成り立つことを FBCb2-AT-01〜04 で
+  確かめる。B1（parser・linker）は source の課金を触らない。B3（host function registry）は登録 host function の変換を範囲外にしたので
+  触らない。B5（audit sink）は監査の serialize を範囲外にしたので触らない。
+
+**設計時の注記**（main `e6e6b32` で確かめた。実装で読み違えやすい点）:
+
+- `assign_index`（`src/builtin_core.rs:186`）は tree（`src/eval.rs:2520`）と VM（`src/vm.rs:3864`・`:3881`）の両方が通り、`budget` を受け取る。
+  key の検索と copy の fuel はこの関数の中で払えば両 engine が同じ位置になる。
+- Dict literal は tree に 2 つの経路（式 frame の `pending_key`（`src/eval.rs:2878`）と再帰の `Expr::Dict`（`:3998`））がある。どちらも
+  挿入の直前で払う（片方だけに入れると、式 frame で評価する場合と再帰で評価する場合で fuel が変わる）。
+- VM の `IndexLocal` は `with_local_ref` の中で `eval_index`（`&self`）を呼ぶ。Dict の key の検索の fuel は b の Str の index 式と同じく、
+  先に `str_index_scan_bytes` で byte 長を読んで払い、もう一度借りて検索する。Str の index 式の結果の copy の fuel は範囲の検査の後に
+  払うので、`eval_index` の中で払えない VM では、範囲の検査と結果の作成を分けるか、結果が Str の 1 文字であることを返り値で知って
+  払う（範囲外の error で払わない順を tree と揃える。FBCb2-AT-04 で確かめる）。
+- `detach_dict` の key の和は、複製の前の map（`dict.data`）の key を数える。`Tracked::new` の heap の課金（`dict_body` の key の byte 長）とは
+  別で、fuel だけを足す。
+- `env` は tree（`src/builtin.rs:452` の前）と VM（`src/vm.rs:4244` の前）で `HostCallAttempt` の後に `resolve_env` を呼ぶ。key の fuel は
+  その間に払う（`resolve_env` は budget を受け取らない）。
+
+**判断の記録**（設計 PR #692 の判断の候補。判断役が選択（PR #692）、Q1〜Q4 = A）:
+
+- **Q1 = A（Dict の key の検索と `env` の key は本スライスで払い、値どうしの比較・等価判定と `list_dir` の旧整列キーは今の課金のまま
+  §4.1 の行の既知の例に残す）**: key の長さに比例する走査が fuel に現れ（[マニフェスト](manifesto.md)原則 3、優先順位の表「制御可能な
+  最悪時負荷」）、fuel-bulk-charge-b の Str の index 式・Str の `contains` と同じ境界・同じ共有 helper（`str_index_scan_bytes`・
+  `str_scan_bytes`）を両 engine が通るので値が揃う（原則 5、§4.1「同じ共有 `FuelSchedule` API」）。触る仕組みは budget の byte の課金
+  1 つのまま（原則 8、loop-runbook §14.1）。比較・等価判定の未課金は main に前からある取り残しで、本スライスが作りも広げもせず、
+  operation 1・per-element と `max_single_string_bytes` で有界で、§4.1 の行（正の一覧。#661-Q1）に名前で残るので記録から消えない
+  （原則 9。fuel-bulk-charge-b の判断 Q1 = A と同じ線引き）。残す比較・等価判定に後続のスライスを置くかどうかは候補に無く、この判断では
+  決めていない（審査で引き継ぎになれば loop-guard §4.3 の扱いになる）。設計 PR #692 の審査で引き継ぎになり、後続の fuel-bulk-charge-b3（`todo`）を足した。採らなかった案: B（比較・等価判定も本スライスで払う）は、
+  `TotalOrder`・`compare_budgeted`・`values_equal`・`sort` という別の仕組みを足して §14.1 を超え、`lineage` を持つ本スライスをさらに
+  分ける必要がある（原則 8・9）。C（key の検索も払わず版 6 を固定する）は、入力に比例する key の走査を fuel に現さないまま残し、
+  fuel-bulk-charge-b の Str の index 式（#645-Q1）と扱いが分かれる。原則 3 に反しうるので選ばない。
+- **Q2 = A（`input` の結果・`args()` の各要素・Str の index 式の結果の 1 文字は、body ごとの `ceil(bytes / 64)` の fuel だけを払い、
+  `StringAllocations`・`StringBytes` と heap は変えない）**: 実際に起きる copy が fuel-bulk-charge-b の規則（body ごとに `ceil`、scan と
+  copy は別）のまま fuel に現れ（原則 3）、`input` は `read_file` の 2k（#667-Q1 = A）と同じ増分になり、両 engine が同じ
+  `FuelSchedule::utf8_payload` の値を払う（原則 5）。観測値の変更は fuel だけで、触る仕組みは 1 つのまま（原則 8）。heap に数えられて
+  いない読みは、実装 PR で確かめて逸脱一覧に行を足すと範囲外に書いてあり、記録として残る（原則 9）。設計 PR #692 の審査で引き継ぎになり、逸脱一覧に行を足し、後続の fix-str-result-heap-track（`todo`）を足した。採らなかった案: B（heap と
+  counter も同時に数える）は、heap の追跡の穴も同時にふさがる利点はあるが、§5 の heap accounting という別の仕組みと
+  `StringAllocations`・`StringBytes`・`peak_heap_bytes` の観測値を同じスライスで変え、§14.1 を超える。#667-Q1 が B を退けた理由（小節に
+  無い観測値の変更、箇所の追加で課金点を広げる形）と同じ広がりになる（原則 8・9）。マニフェストに反するとは見ていない。C（払わない）は、
+  実際に起きる copy（`input`・`args()` の payload）を fuel に現さないまま残す。原則 3 に反しうるので選ばない。
+- **Q3 = A（Dict literal の key の検索と copy の fuel は、両 engine とも value の評価の後・挿入の直前で払う）**: 両 engine の挿入の位置は
+  同じなので、N − 1 の失敗（value の副作用の有無を含む）まで tree と VM が一致し（原則 5、§4.1「lowering 差を fuel 差にしない」）、冒頭の
+  逸脱一覧の「key の型検査の位置」の差を広げない。検索の fuel は検索の前に払う fuel-bulk-charge-b の規則も保つ。
+  fix-vm-dict-key-check-order（`todo`、order 116）を待たず、触る仕組みは 1 つのまま（原則 8、§14.1）で、FBCb2-AT-04 の
+  `{k: print("side")}` で直接確かめられる（原則 9）。採らなかった案: B（VM の型検査の位置も本スライスで揃える）は、評価順という別の
+  仕組みを取り込んで §14.1 を超え、PM が切ったスライスの境界（fix-vm-dict-key-check-order）を変える。C（fix-vm-dict-key-check-order の
+  後に回す）は、order 116 の `todo` を待つあいだ本スライスが入れる key の copy・検索の課金が main に入らず、未課金の期間が延びる
+  （原則 3 の方向に逆。原則 8）。B・C ともマニフェストに反するとは見ていない。
+- **Q4 = A（`input` の結果の copy の fuel は `charge_input` の直後で払い、host-call triple の結果の内に入れる）**: 判断役が選択（PR #692）。
+  audit-host-boundary-scope の小節（[決定性・監査仕様](determinism-and-audit.md)）は triple の結果を「`input` は入力の byte の課金まで、
+  `env` は `track_result` までを含めた結果」と決めており、`env` の `track_result` は結果の String body の copy の課金なので、`input` に
+  足す copy の fuel はその同じ種類の課金にあたる。同じ `input` の受け取りに伴う 2 つの課金（`charge_input` と copy）が同じ側に入り、
+  止まり方はその小節の決め方（`Err` なら kind によらず `HostError`、`error_code` は budget の kind）にそのまま当たるので、監査の側に
+  新しい規則を足さずに済む（spec の既存の決定との一貫性、原則 8）。fuel がちょうど尽きる呼び出しで、どの課金で止まっても同じ triple
+  と terminal になり、両 engine が同じ論理位置で払う（原則 5）。止まった呼び出しが triple の上でも止まったと読める（原則 7）。
+  audit-host-boundary-scope の実装（PR #693）は main に入っていない（issue #694）ので、位置は main の今の形を基準に書き、どちらが先に
+  入っても同じ側に置かれる書き方にした（範囲の小見出し「`track_result` を通らない結果の String body の copy」）。採らなかった案: B
+  （copy の fuel を triple の後で払う）は、同じ `input` の中で `charge_input` は triple の内、copy は外と分かれ、fuel の残りが 1 違う
+  だけで同じ呼び出しの `HostCallFinished` が `HostError` になったり `Success`（＋ terminal の `BudgetExceeded`）になったりし、`env`
+  とも食い違う。B が揃えようとする fs builtin の形（triple の後で response と `track_result` を払う）は fs の triple の決め方で、context
+  builtin 5 つには audit-host-boundary-scope の小節が別の形を決めている。#667-Q1 の「2k と同じ形」は払う量の話で、triple の内か外かを
+  決めていない。A・B ともマニフェストに反するとは見ていない。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 

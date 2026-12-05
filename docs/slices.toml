@@ -713,15 +713,176 @@ impl_pr    = 675
 # c は source・AST node の課金で b2 と独立）。はじめ 59 にしたが、main の fix-asr-at-03-cli-timeout（PR #665）の付け直しで
 # audit-host-boundary-scope が 59 になったので、main を取り込んだあと空いている 61 にした（のち fix-heap-charge-baseline-notify の差し込みで 62 へ、fix-audit-error-field-truncate の差し込みで 63 へ、audit-fs-builtin-scope の審査の引き継ぎ 2 本の差し込みで 66 へ、3 本目の差し込みで 67 へ、4 本目の差し込みで 68 へ）。
 # 見積もり: src/ 約 100〜300 行（探し直しの結果で変わる）、触る仕組みは budget の byte の課金 1 つ、受入基準は設計で決める（5 以内）。
+# 設計 PR #692（2026-12-05、main e6e6b32）で小節と受入基準を書き ready にした。探し方（走査の形と copy の形の 2 種類の grep）と見つけた箇所は
+# spec の小節に書いた。範囲の分け方（Q1。比較・等価判定は範囲外）・track_result を通らない結果の copy の払い方（Q2）・Dict literal の
+# key の課金の位置（Q3）・`input` の結果の copy の fuel を triple の内に置くか（Q4）は設計 PR の判断の候補で、判断役が選択（PR #692）、
+# Q1〜Q4 = A（推奨案のとおり）。版は 5 → 6（§3.1）。
+# 見積もり: src/ 約 170〜270 行、触る仕組みは budget の byte の課金 1 つ（tree と VM に同じ変更）、受入基準 5。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
 title      = "fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の走査・copy（Dict の key の copy ほか）の fuel 課金（§4.1 ceil(bytes/64)）"
-status     = "todo"
+status     = "ready"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
+spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b2 実装スライス（fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の copy と Dict・env の key の検索の fuel、版 5 → 6）" }
+acceptance = ["FBCb2-AT-01..05"]
+design_pr  = 692
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
 order      = 68
+
+# fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (1)（loop-guard §4.3、PR #692 のコメント。原則 3）。値どうしの比較・
+# 等価判定の中の Str・Dict の key の走査（TotalOrder::compare の Str（src/value.rs:571）・compare_budgeted の Dict の key（:641・:739）・Value の PartialEq の
+# Str（:865）・BudgetLedger::values_equal の Dict の key（src/budget.rs））と、list_dir の revision 0.20 以下の整列キーの描画（src/builtin_core.rs:2409 の
+# sort_by_key(|v| v.to_string())）は、b2 の判断 #692-Q1 = A で b2 の範囲外になった（main に前からある穴で、#692 が作った・広げたものではない）。
+# spec は execution-control の未実装範囲の §4.1 の行の既知の例と、chunk 境界の行の (2)。どちらの後続の列も b2 を指したままで入口が無くなるので、
+# このスライスを足して後続の列をここへ向けた。fuel-bulk-charge-b の規則（Str を走査する操作は走査しうる byte 長の ceil(bytes / 64)）を比較・等価判定に
+# 当てるか、どの単位（比較 1 回ごと・走査した byte）で払うか、版（6 → 7）と §4.2 の chunk 境界の yield との関係は、ready にする設計 PR で決める。
+# order は b2（68）の次（loop-runbook §6.1 の 6）。69〜79 は done で空きが無いので 80 にし、後ろの todo を相対順を保って付け直した（done の order は変えない。
+# 81 は done）: compile-parse-budget 80 → 83、audit-record-replay 82 → 84、audit-host-function-scope 83 → 85、audit-import-resolver-scope 84 → 86、
+# audit-handle-path-sink 85 → 87。
+# 見積もり: src/ 約 100〜300 行（src/value.rs の比較・src/budget.rs の values_equal・sort の比較・list_dir の整列キー。tree と VM は同じ比較の関数を通る）、
+# 触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fuel-bulk-charge-b3"
+title      = "値どうしの比較・等価判定の中の Str・Dict の key の走査と list_dir の旧整列キーの描画の fuel 課金（§4.1 ceil(bytes/64)、fuel-bulk-charge-b2 の審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+spec_slice = "exec-control Slice 6"
+depends_on = ["fuel-bulk-charge-b2"]
+lineage    = "fuel-bulk-charge-b2"
+order      = 80
+
+# fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (2)（loop-guard §4.3、PR #692 のコメント。原則 3）。input の結果
+# （builtin_core::resolve_input、src/builtin_core.rs:1962）・args() の各要素（tree src/builtin.rs:579、VM src/vm.rs:4296）・Str の index 式の結果の 1 文字
+# （tree src/eval.rs:4159、VM src/vm.rs:3819）は Value::str_constant（untracked）のまま track_result を通らず、live heap・peak_heap_bytes と
+# StringAllocations・StringBytes に数えられず、max_single_string_bytes の検査も通らない（main に前からある穴で、#692 は fuel だけを払う。判断 #692-Q2 = A）。
+# spec は execution-control の逸脱一覧の「input の結果・args() の各要素・Str の index 式の結果の String body」の行（コードで確かめた。実行での再現はしていない）。
+# track_result（charge_string）へ通すか、heap だけを課金するか、input の行の長さを読む前に抑えるか、heap と counter の観測値の変化の扱いは、ready にする
+# 設計 PR で決める。b2 と同じ 3 つの箇所を触るので b2 の後にする。
+# order は b3（80）の次で、81 は done なので 82（loop-runbook §6.1 の 6）。
+# 範囲の追加: fuel-bulk-charge-b2 の設計 PR #692 の再審査（manifesto-gate、head 70e4bf2）の引き継ぎ（loop-guard §4.3、PR #692 のコメント。原則 3）。catch で束縛する
+# error 値の type・message の String body の copy（tree src/eval.rs:3344、VM src/vm.rs:1709 の to_string()）と、index 式 e["type"]・e["message"] の結果（tree
+# src/eval.rs:4176-4177、VM src/vm.rs:3837-3838 の Value::str_constant(….clone())）は track_result を通らず、fuel の ceil(bytes / 64) も heap・
+# StringAllocations・StringBytes・max_single_string_bytes の検査も通らない（main に前からある穴で、#692 は作っても広げてもいない。コードで確かめた。
+# 実行での再現はしていない）。spec は execution-control の逸脱一覧の「catch で束縛する error 値」の行と、未実装範囲の §4.1 の行の既知の例。新しいスライスに
+# せずこのスライスへ足したのは、同じ「track_result を通らない結果の String body」の穴で、Str の index 式と同じ eval_index の枝と同じ Value::str_constant を
+# 触り、このスライスの設計の候補（track_result へ通す）が fuel と heap を一緒に直すため。error 値の分は fuel も払っていないので、このスライスは error 値に
+# ついて fuel も払う（b2 で fuel を払う 3 箇所と二重に払わない形は ready にする設計 PR で決める）。title を合わせて直した。
+# 見積もり: src/ 約 50〜140 行（3 箇所と error 値の 2 箇所 × tree と VM）、触る仕組みは track_result を通らない結果の String body の課金 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-str-result-heap-track"
+title      = "input の結果・args() の各要素・Str の index 式の結果の String body を heap と String counter に数え、catch で束縛する error 値の type・message の String body とその index 式の結果を fuel・heap・String counter に数える（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+spec_slice = "exec-control Slice 6"
+depends_on = ["fuel-bulk-charge-b2"]
+lineage    = "fuel-bulk-charge-b2"
+order      = 82
+
+# fuel-bulk-charge-b2 の設計 PR #692 の再審査（manifesto-gate、head b31c899）の引き継ぎ（loop-guard §4.3、PR #692 のコメント。原則 3）。Value は
+# #[derive(Clone)]（src/value.rs:771）で、Value::Error の error_type・message（:841-845）と Value::VmFn の name・params（:818・:820）は Rc で共有しない
+# 素の String・Vec<String> なので、値を複製するたび（変数・local の読み出し、List・Dict への格納、引数渡し、detach_list（:1164）・detach_dict の要素の
+# 複製など Value::clone を通るすべての経路）に String body が copy されるが、fuel の ceil(bytes / 64) も charge_string も通らず、List の body は要素
+# 1 つを 32 byte としか数えない（src/budget.rs:873）。VM の MakeClosure も作るたびに prototype の name・params を copy する（src/vm.rs:3211-3216）。
+# 引き継ぎで挙がったのは Error の分で、同じ種類（String body を持つ値の、課金・heap の追跡を通らない copy）を型の形と作る所の形でまとめて探し直して
+# VmFn の分を見つけた（探し方・探していないものは spec の小節の「探し方」の「洗い直し」。全数ではない）。main に前からある穴で、#692 は作っても
+# 広げてもいない（コードで確かめた。実行での再現はしていない）。spec は execution-control の逸脱一覧の「error 値・VM の関数値の複製」の行と、
+# 未実装範囲の §4.1 の行の既知の例。fix-str-result-heap-track（結果を track_result へ通す）に足さず新しいスライスにしたのは、直すのが値の持ち方
+# （body を Rc で共有するか、複製を課金・追跡するか）で、track_result の経路とは仕組みが違うため。Value は公開の型なので、持ち方を変えるなら
+# embedding-api への影響を ready にする設計 PR で確かめる。error 値を作る所（catch の束縛）は fix-str-result-heap-track が触るので、その後にする。
+# order は fix-str-result-heap-track（82）の次の 83（loop-runbook §6.1 の 6）。後ろの todo を相対順を保って付け直した（done の order は変えない）:
+# compile-parse-budget 83 → 84、audit-record-replay 84 → 85、audit-host-function-scope 85 → 86、audit-import-resolver-scope 86 → 87、
+# audit-handle-path-sink 87 → 88。
+# 見積もり: src/ 約 60〜200 行（src/value.rs の Value::Error・VmFn の持ち方と、それを読む tree・VM・budget の箇所。持ち方で変わる）、触る仕組みは
+# 値の String body の複製の課金・追跡 1 つ、受入基準は設計で決める（5 以内）。
+# 範囲の拡大（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `74341f4`）の引き継ぎ。loop-guard §4.3）: tree の Value::Fn の retain_tokens
+# （Vec<Rc<HeapToken>>）と VM の Value::VmFn の upvalues（Vec<SharedValue>）・retain_tokens も Rc の外の Vec で、Value::clone のたびに copy され、
+# live heap・peak_heap_bytes・fuel に現れない（§5.1 の tree_function・vm_function は Rc で共有する header に 1 回数えるだけ）。String でない body
+# だが、直すのは同じ「値の持ち方（Rc の外の owned body を共有するか、複製を課金・追跡するか）」なので、新しいスライスにせずこの範囲に足した。
+# 同じ引き継ぎで Value の全 variant を型の形で洗い直し（fuel-bulk-charge-b2 の小節の「洗い直し（2 回目）」の表）、tree の Stmt::FnDef・Lambda の
+# 評価が作るたびに FnDef の name・params を copy する所（src/eval.rs:3602-3603・:4068-4069。Rc の中に入るが、作るたびの copy で tree_function に
+# 数えない）も見つけ、VM の MakeClosure の name・params の copy と同じ扱いでこの範囲に足した。closure を作るときの走査（VM の collect_retain_tokens、
+# tree の referenced_names・closure_body_subtree_ptrs）は仕組みが違うので、別の後続 fix-closure-creation-walk（todo）にした。
+# 見積もり（拡大後）: src/ 約 80〜250 行（src/value.rs の Value::Error・Fn・VmFn の持ち方と、それを読む tree・VM・budget の箇所。持ち方で変わる）。
+# 範囲の拡大 2 回目（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `55bd23f`）の引き継ぎ。loop-guard §4.3）: tree の closure の生成で
+# Env::capture_referenced（src/env.rs:355-363）が捕捉する名前の String を instance ごとの captured の HashMap の key へ copy して保持するが、
+# tree_function は 1 entry 16 byte だけで key の body を数えず、copy の fuel も払わない（VM は捕捉を添字で持つので該当しない）。同じ引き継ぎで
+# closure を作る経路を呼び出し先の葉までたどり直し（fuel-bulk-charge-b2 の小節の「洗い直し（3 回目）」）、VM の MakeClosure が prototype
+# （FunctionPrototype の name・params・captures）を作るたびに .cloned() で丸ごと copy する所（src/vm.rs:3166-3170）も見つけた。どちらも作るたびに
+# owned body を copy して数えない、FnDef・MakeClosure の name・params と同じ形の値の持ち方の穴（名前を共有するか、copy を課金・追跡するか）
+# なので、新しいスライスにせずこの範囲に足した。走査の fix-closure-creation-walk に足さなかったのは、問題が走査の長さではなく instance ごとに
+# 保持する key の body だから。order は変えない。
+# 見積もり（拡大 2 回目の後）: src/ 約 90〜280 行（上に src/env.rs の capture_referenced と src/vm.rs の MakeClosure の prototype の扱いを足す）。
+[[slice]]
+id         = "fix-value-owned-string-clone"
+title      = "Value の Rc の外の owned body（error 値の type・message、VM の関数値の name・params・upvalues・retain_tokens、tree の関数値の retain_tokens）と、関数値を作るときの name・params・捕捉する名前（tree の captured の key）・VM の prototype の copy を、複製・生成のたびに fuel・heap・String counter の外で copy しない（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+spec_slice = "exec-control Slice 6"
+depends_on = ["fix-str-result-heap-track"]
+lineage    = "fuel-bulk-charge-b2"
+order      = 83
+
+# fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `74341f4`）の引き継ぎ（loop-guard §4.3。原則 3、原則 1 にも関わる）で、Value の全 variant の
+# 型の形の洗い直しと合わせて見つけた、closure を作るたびの走査。VM の MakeClosure は作るたびに retain_tokens_for_chunk・collect_retain_tokens
+# （src/vm.rs:812-837）で自分と transitive な子孫 prototype を全部たどり、tree の Stmt::FnDef・Lambda の評価は作るたびに referenced_names
+# （src/ast.rs:438。名前の String を HashSet へ copy する）と closure_body_subtree_ptrs（src/ast.rs:995）で本体の AST の subtree を全部たどる。
+# どちらも source で有界だが作る回数に比例し、走査の長さに比例する fuel は払わない（走査の関数は budget を持たない）。main e6e6b32 に前からある穴
+# （コードで確かめた。実行での再現はしていない）。fix-value-owned-string-clone に足さず新しいスライスにしたのは、直すのが値の持ち方ではなく
+# 生成時の走査（link・compile の時点で code object ごとに 1 回求めて共有するか、走査を課金するか）で、仕組みが違うため。
+# order は fix-value-owned-string-clone（83）の次の 84（loop-runbook §6.1 の 6）。後ろの todo を相対順を保って付け直した（done の order は変えない）:
+# compile-parse-budget 84 → 85、audit-record-replay 85 → 86、audit-host-function-scope 86 → 87、audit-import-resolver-scope 87 → 88、
+# audit-handle-path-sink 88 → 89。
+# 見積もり: src/ 約 50〜200 行（src/vm.rs の MakeClosure、src/eval.rs の FnDef・Lambda の評価、src/ast.rs の走査。手段で変わる）、触る仕組みは
+# closure の生成時の走査 1 つ、受入基準は設計で決める（5 以内）。
+# 範囲の拡大（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `55bd23f`）の引き継ぎで closure を作る経路を呼び出し先の葉までたどり直した
+# 「洗い直し（3 回目）」で見つけた）: tree の capture_referenced が捕捉する名前ごとに get_cell（src/env.rs:341-348）で見えている scope を内側から
+# たどる検索（名前の数 × scope の深さ）と、VM の MakeClosure が REPL の journal を張っている間に select_captured_names（src/vm.rs:2396-2418）で
+# 捕捉の名前の表の要素ごとに globals を名前で引く検索。どちらも作る回数に比例し budget を持たない生成時の走査で、直し方（code object ごとに
+# 1 回求めて共有するか、課金するか）が同じなのでこの範囲に足した。order は変えない。
+[[slice]]
+id         = "fix-closure-creation-walk"
+title      = "closure を作るたびの transitive な走査と捕捉の名前ごとの検索（VM の MakeClosure の collect_retain_tokens・select_captured_names、tree の referenced_names・closure_body_subtree_ptrs・capture_referenced の get_cell）を、fuel の外で作る回数に比例させない（§4.1、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+spec_slice = "exec-control Slice 6"
+lineage    = "fuel-bulk-charge-b2"
+order      = 84
+
+# fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `1623b13`）の引き継ぎ（loop-guard §4.3。原則 3）。tree の Env::journal_scope_entry
+# （src/env.rs:190-217。journal を張っている間に Env::set（:294）・set_shared（:307）が binding を足す・置き換えるたびに呼ぶ）は、呼ばれるたびに
+# name.to_string() で検索用の key を作り（:194。すでに記録した組でも copy してから捨てる）、新しい（scope, 名前）の組では seen_scope_entries の
+# key（:209）と UndoEntry::ScopeEntry の name（:212）として commit / rollback まで保持する。heap に数えるのは journal entry の 48 byte
+# （new_journal_entry_token）だけで、名前の body は live heap・peak_heap_bytes に現れず、copy の fuel も払わない（§10 の「journal 自身の保持は
+# heap budget へ課金する」、§5.1 の rollback journal entry）。main e6e6b32 に前からある穴（コードで確かめた。実行での再現はしていない）。
+# 同じ Env::set・set_shared が名前を scope の HashMap の key へ copy して保持する分（:297・:308。cell の 32 byte だけを数える。closure に限らず
+# すべての binding）は、同じ PR の再審査（55bd23f）の引き継ぎの洗い直しで見つけ、execution-control の未実装範囲の §4.1 の行の既知の例に
+# 未設計として残していた。どちらも「環境が binding の名前の String を copy して保持し、名前の body と copy を数えない」同じ穴なので、
+# このスライスでまとめて直す。fix-value-owned-string-clone（値の持ち方）・fix-closure-creation-walk（closure の生成時の走査）に足さなかったのは、
+# 直す所が Value ではなく Env の名前の持ち方で、closure に限らないため。fix-journal-created-cells-heap-charge（journal の created_cells の
+# heap の課金）に足さなかったのは、そちらは cell の番地の集合の保持で、名前の body の copy・保持とは数え方（名前の長さ）も直す所も違うため。
+# 同じ PR の審査（head 5e1970e）の引き継ぎ（loop-guard §4.3）で、VM の同じ形の穴を範囲に足した: VM の charge_scope_entry（src/vm.rs:2305-2323。
+# journal（repl_stack_checkpoint）を張っている間に charge_heap_binding（:2355）・register_global（:2848）などが binding のたびに呼ぶ）は、
+# 呼ばれるたびに :2309 の name.to_string() で検索用の key を作り、新しい（scope, 名前）の組では scope_entry_keys の key（:2319）として
+# commit / rollback まで保持する（heap は rollback_journal_entry(0) の 48 byte だけ）。同じ register_global が名前を globals の key として
+# 保持する分（:2859。CAPTURED_CELL の 32 byte だけ）も名前の body を数えない。main e6e6b32 に前からある穴（コードで確かめた。実行での再現は
+# していない）。tree と同じ穴なので同じスライスで扱う（loop-runbook §14.1）。
+# 直し方（名前を Rc<str> などで共有するか、copy を課金・heap へ追跡するか）と VM の local の名前の持ち方を含めるかは、
+# ready にする設計 PR で決める。
+# order は fix-closure-creation-walk（84）の次の 85（loop-runbook §6.1 の 6）。後ろの todo を相対順を保って付け直した（done の order は変えない）:
+# compile-parse-budget 85 → 86、audit-record-replay 86 → 87、audit-host-function-scope 87 → 88、audit-import-resolver-scope 88 → 89、
+# audit-handle-path-sink 89 → 91（90 は done の fix-repl-import-gate なので飛ばした。done の order は変えない）。
+# 見積もり: src/ 約 60〜250 行（src/env.rs の set・set_shared・journal_scope_entry と UndoEntry、src/vm.rs の charge_scope_entry・register_global、budget の数え方。手段で変わる）、触る仕組みは
+# 環境の binding の名前の保持の課金・追跡 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-env-binding-name-copy"
+title      = "環境が binding の名前の String を copy して保持する分（tree の Env の scope の HashMap の key・journal の seen_scope_entries の key と UndoEntry::ScopeEntry の name、VM の journal の scope_entry_keys の key と globals の key）を、fuel・heap の外で copy・保持しない（§4.1・§5.1・§10、fuel-bulk-charge-b2 の再審査・審査の引き継ぎ）"
+status     = "todo"
+parent     = "REV-015"
+spec_slice = "exec-control Slice 6"
+lineage    = "fuel-bulk-charge-b2"
+order      = 85
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -732,6 +893,10 @@ order      = 68
 # 生まれたスライスで、前提の見直し・審査の引き継ぎのどちらでもない）。order は c（56）の次で空いている最小の番号。
 # 見積もり: 設計で決める（手段による。公開 API を変えるなら embedding-api §4 の目標の変更を含む）。
 # order の付け直し: audit-fs-builtin-scope の審査の引き継ぎ（PR #684）の差し込みで 67 → 68、4 本目（fix-list-dir-bounded-entries）で 68 → 80（69〜79 は done で空きが無く、audit-record-replay を 82 へ送った）。
+# order の付け直し: 80 → 83（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ 2 本（fuel-bulk-charge-b3・fix-str-result-heap-track）を 80・82 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 83 → 84（fuel-bulk-charge-b2 の設計 PR #692 の再審査の引き継ぎ fix-value-owned-string-clone を 83 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 84 → 85（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 85 → 86（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "compile-parse-budget"
 title      = "Engine::compile（facade・scheduler）の root source の lex・parse の仕事を予算で止める（§4.1 compile 中、threat-model の「実行」）"
@@ -739,7 +904,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-c"]
-order      = 80
+order      = 86
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -993,6 +1158,9 @@ order      = 64
 # accumulator の確定済みも持たない。fs の triple・flush の引き継ぎもこのスライスで直す）を反映して設計し直した PR #691 で ready のままにした
 # （受入基準の ID は変えず AHB-AT-02・05 に読み足し）。design_pr をその PR にした。初版の設計 PR は #686。
 # 見積もり（設計し直し後）: src/ 約 600〜650 行、触る仕組みは監査の buffer への積み込み 1 つ（tree と VM に同じ変更）、受入基準 5。
+# 設計し直し（issue #694）への申し送り: fuel-bulk-charge-b2 が先に main に入ったときは、`input` の triple の結果に b2 の結果の copy の fuel を含め
+# （`charge_input` の次の課金。どちらで尽きても outcome `HostError`、`error_code` は budget の kind）、AHB 側の受入基準で copy の fuel で尽きた
+# `input` の `HostError` を確かめる（PR #692 の判断 Q4 = A。docs/execution-control.md の fuel-bulk-charge-b2 小節の FBCb2-AT-04）。
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "print / input / env / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目）"
@@ -1011,6 +1179,10 @@ order      = 66
 # order は今の todo どうしの相対順を変えずに済む空きの 83（付け直しをしない）。
 # 見積もり: src/ 約 150〜350 行（src/eval.rs の apply_host_call と cooperative の経路、src/host_function.rs）、触る仕組みは host function の
 # host-call triple 1 つ、受入基準は設計で決める（5 以内）。
+# order の付け直し: 83 → 85（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ 2 本（fuel-bulk-charge-b3・fix-str-result-heap-track）を 80・82 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 85 → 86（fuel-bulk-charge-b2 の設計 PR #692 の再審査の引き継ぎ fix-value-owned-string-clone を 83 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 87 → 88（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
@@ -1018,13 +1190,17 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
-order      = 83
+order      = 88
 
 # audit-host-boundary-scope の分割の 3 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
 # import resolver は Engine::link の中で呼ばれ、ExecutionStarted より前（execution の外）にある。resolver の event をどの execution の journal に
 # 置くかは設計で決める（公開 API に関わりうる）。order は 83 の次の空き 84。
 # 見積もり: src/ 約 200〜500 行（src/embedding.rs の link と監査付きの run の入口）、触る仕組みは import resolver の監査 1 つ、
 # 受入基準は設計で決める（5 以内）。
+# order の付け直し: 84 → 86（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ 2 本（fuel-bulk-charge-b3・fix-str-result-heap-track）を 80・82 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査の引き継ぎ fix-value-owned-string-clone を 83 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 87 → 88（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 88 → 89（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
@@ -1032,7 +1208,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
-order      = 84
+order      = 89
 
 # 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
 # main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
@@ -1058,6 +1234,10 @@ order      = 67
 # order は今の todo どうしの相対順を変えずに済む空きの 85（付け直しをしない。先例 audit-host-function-scope の 83）。
 # 見積もり: src/ 約 400〜900 行（src/engine.rs の poll・drop と src/embedding.rs の AuditDelivery の共有）、触る仕組みは handle の経路の
 # 監査の駆動 1 つ、受入基準は設計で決める（5 以内）。§14.1 に収まらなければ設計で分ける。
+# order の付け直し: 85 → 87（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ 2 本（fuel-bulk-charge-b3・fix-str-result-heap-track）を 80・82 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 87 → 88（fuel-bulk-charge-b2 の設計 PR #692 の再審査の引き継ぎ fix-value-owned-string-clone を 83 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 88 → 89（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 89 → 91（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。90 は done の fix-repl-import-gate なので飛ばした。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "audit-handle-path-sink"
 title      = "scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す（determinism-and-audit §1.1・§8・§10。E10 統合の監査の部分）"
@@ -1065,7 +1245,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 85
+order      = 91
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
@@ -1475,13 +1655,17 @@ depends_on = ["audit-vm-triple-c", "audit-vm-slice-fuel-a"]
 order      = 75
 
 # order の付け直し: 80 → 82（audit-fs-builtin-scope の審査の引き継ぎ fix-list-dir-bounded-entries の差し込みで compile-parse-budget を 80 へ送ったため。todo どうしの相対順は変えない）。
+# order の付け直し: 82 → 84（fuel-bulk-charge-b2 の設計 PR #692 の審査の引き継ぎ 2 本（fuel-bulk-charge-b3・fix-str-result-heap-track）を 80・82 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 84 → 85（fuel-bulk-charge-b2 の設計 PR #692 の再審査の引き継ぎ fix-value-owned-string-clone を 83 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 85 → 86（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
+# order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay（大きいため設計時に複数スライスへ分割する想定）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
-order      = 82
+order      = 87
 
 # 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
 #   止まった原因（blocked_reason「E10 統合後」。複数 execution 共有の queue 会計と wake 経路が scheduler と不可分）は main 69d4d0f にも残る
