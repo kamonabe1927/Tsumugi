@@ -3673,11 +3673,22 @@ mod host_call_triple_tests {
         }
         match request_payload(&deny).fields.get("arguments") {
             Some(AuditField::Revealed {
+                class,
                 value: AuditValue::Sequence(elements),
                 original_bytes,
-                ..
             }) => {
+                assert_eq!(*class, AuditFieldClass::Public);
                 assert_eq!(elements.len(), 2);
+                for (element, raw) in elements.iter().zip(["@a/from-long-name", "@b/to"]) {
+                    assert_eq!(
+                        *element,
+                        AuditField::Omitted {
+                            class: AuditFieldClass::Path,
+                            original_bytes: owned_len(raw)
+                        },
+                        "{raw}"
+                    );
+                }
                 assert_eq!(
                     *original_bytes,
                     owned_arguments_len(&[

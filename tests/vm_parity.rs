@@ -4583,6 +4583,11 @@ fn audit_cases() -> Vec<AuditCase> {
             None,
         ),
         // 途中（rename・list_dir を含む host call）で sink が Pending を 1 回返す。
+        // ack(14) の根拠: submit は 0 始まりで、0 = ExecutionStarted、1..=5 = source の BudgetCharged、
+        // 6..=8 = write_file の triple、9..=14 = rename の引数の BudgetCharged（HostCalls・HostRequestBytes・
+        // HostCallBytes）、15 = rename の HostCallStarted、22 = list_dir の HostCallStarted。先頭 14 件を
+        // ack すると 14 番目（rename 直前の BudgetCharged）で Pending になり、rename と list_dir の triple が
+        // backpressure の後ろに続く。
         audit_case(
             "fs_ten_pending_rename_list_dir",
             "write_file(\"@data/a\", \"x\")\nrename(\"@data/a\", \"@data/b\")\nlet l = list_dir(\"@data\")\n",

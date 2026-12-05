@@ -938,10 +938,13 @@ fn afs_at_01_ten_builtins_emit_allow_triples() {
             }
             let (dec, resource) = decision(t);
             assert_eq!(dec, CapabilityDecisionKind::Allow, "{name}");
-            assert!(matches!(
-                resource.fields["rule_id"],
-                AuditField::Revealed { .. }
-            ));
+            match &resource.fields["rule_id"] {
+                AuditField::Revealed {
+                    value: tsumugi::AuditValue::Scalar(tsumugi::AuditScalar::Utf8(rule_id)),
+                    ..
+                } => assert_eq!(rule_id, "mount-granted", "{name}"),
+                other => panic!("{name}: rule_id {other:?}"),
+            }
             let (outcome, effect, code, response_bytes) = finished(t);
             assert_eq!(outcome, HostCallOutcome::Success, "{name}");
             assert_eq!(code, None);
