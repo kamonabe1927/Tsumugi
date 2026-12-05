@@ -2206,9 +2206,11 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
     encode の失敗で変わらない。§7.2）。`withheld` は既存の `append_terminal` の失敗の分岐と同じく元の Terminal の outcome にする。
     この Terminal の配送が失敗しても `failure` は原因の `InvariantViolation` のままにする（Started の ack 失敗の経路が原因の `Sink` を返すのと同じ）。
     `append_terminal` 自身が失敗したらその失敗を返す（既存の分岐のまま）。
-  - Completed・Exited の language-state は Terminal の組み立ての前に commit 済みなので、この `AuditFailed` でも rollback しない。これは冒頭の逸脱一覧の
-    「Terminal 配送失敗後に完了済み script の language-state を rollback しない」行と同じ原因・同じ範囲（host は `AuditFailed` を受けた context を再利用してはならない）で、
-    c4 の done PR はその行の冒頭を「Terminal 配送失敗後と、Terminal の `AuditError` の encode 失敗（audit-strict-cbor-c4）後に」と読める形に直す。新しい逸脱の行は足さない。
+  - この経路に入るのは `RuntimeError`・`BudgetExceeded` の Terminal だけである（`Full(AuditError)` を持つのはこの 2 つだけで、`audit_error_payload_from` は
+    Completed・Exited などには `None` を返す）。この 2 つの language-state は Terminal の組み立ての前に rollback 済み（`context_committed = false`。tree の
+    `terminal_from_run_error`・VM の commit の分岐）なので、この `AuditFailed` で language-state について新しく扱うことは無い。冒頭の逸脱一覧の
+    「Terminal 配送失敗後に完了済み script の language-state を rollback しない」行は Completed・Exited の配送失敗の行で、この経路は当たらないため、c4 の done PR は
+    その行を変えず、新しい逸脱の行も足さない。host は `AuditFailed` を受けた context を再利用してはならない（既存の制約のまま）。
   - **test の差し込み口**: encode の失敗は通常の入力からは起きない（size pass の `u64` 超えは入力が budget で有界なので起きず、write pass の長さの不一致は encoder の
     不変条件の破れ）。そこで `#[cfg(test)]` の差し込み口（既存の `ExecutionContext` の `panic_in_run_for_test` と同じ形の test 専用の flag など）で、
     `Emergency` への置き換えの中の `AuditError` の encode を `CborError::LengthMismatch` にできるようにする。差し込み口は crate の外（`tests/` と公開 API）から見えず、
