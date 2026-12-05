@@ -1182,6 +1182,14 @@ impl Value {
         }
         // 複製する entry 数を複製の前に 1 回で払う（fuel-bulk-charge-a）。
         budget.charge_elements(dict.data.len() as u64, phase)?;
+        // 各 key の body の copy は body ごとの `ceil(bytes / 64)` の和を、複製の前に 1 回で払う
+        // （版 `6` から。fuel-bulk-charge-b2。key をまとめた byte 長に 1 回の ceil を取らない）。
+        let key_fuel: u64 = dict
+            .data
+            .keys()
+            .map(|k| crate::budget::FuelSchedule::utf8_payload(k.len() as u64))
+            .fold(0u64, u64::saturating_add);
+        budget.charge_fuel_amount(key_fuel, phase)?;
         let cloned: BTreeMap<String, Value> = (**dict).clone();
         let key_bytes_total: u64 = cloned
             .keys()

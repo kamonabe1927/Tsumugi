@@ -1065,6 +1065,17 @@ impl Evaluator {
         .map_err(|stop| self.control_stop_to_error(stop, line))
     }
 
+    /// Dict literal の 1 組の key の検索と copy の fuel（それぞれ `ceil(key の byte 長 / 64)`。版 `6` から。
+    /// fuel-bulk-charge-b2）。式 frame の経路と再帰の経路が同じ値を払う。
+    fn charge_dict_key_fuel(&mut self, key_bytes: usize, line: usize) -> Result<(), TsumugiError> {
+        for _ in 0..2 {
+            self.budget
+                .charge_utf8_scan(key_bytes as u64, ExecutionPhase::Run)
+                .map_err(|stop| self.control_stop_to_error(stop, line))?;
+        }
+        Ok(())
+    }
+
     /// collection 要素数の per-item 検査（REV-015 Slice 1）。
     ///
     /// 既存の `check_collection_size_public` を置き換える入口。上限超過時は
@@ -2892,6 +2903,10 @@ impl Evaluator {
                     );
                 };
                 let key = frame.pending_key.take().expect("pending key");
+                // key の検索と copy の fuel（版 `6` から。fuel-bulk-charge-b2。value の評価の後、挿入の直前。
+                // VM の `DictInsert` と同じ位置）。
+                self.charge_dict_key_fuel(key.len(), line)?;
+                let frame = self.expr_frame_mut();
                 let new_len = (!frame.map.contains_key(&key)).then(|| frame.map.len() + 1);
                 if let Some(len) = new_len {
                     self.check_collection(len, line)?;
@@ -4001,6 +4016,7 @@ impl Evaluator {
                         }
                     };
                     let val = self.eval_expr(val_expr, line)?;
+                    self.charge_dict_key_fuel(key.len(), line)?;
                     if !map.contains_key(&key) {
                         self.check_collection(map.len().saturating_add(1), line)?;
                     }
@@ -4156,12 +4172,21 @@ impl Evaluator {
                     return Err(TsumugiError::str_index_out_of_range(line, *i, count));
                 }
                 let ch = s.chars().nth(actual as usize).unwrap();
-                Ok(Value::str_constant(ch.to_string()))
+                let result = ch.to_string();
+                // 結果の 1 文字の copy の fuel（範囲の検査の後。版 `6` から。fuel-bulk-charge-b2）。
+                self.budget
+                    .charge_utf8_scan(result.len() as u64, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
+                Ok(Value::str_constant(result))
             }
             Value::Dict(map) => {
                 let Value::Str(key) = index else {
                     return Err(TsumugiError::dict_key_type(line, index));
                 };
+                // key の検索の fuel（版 `6` から。fuel-bulk-charge-b2。key が無く null のときも払う）。
+                self.budget
+                    .charge_utf8_scan(key.len() as u64, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 Ok(map.get(key.as_str()).cloned().unwrap_or(Value::Null))
             }
             Value::Error {

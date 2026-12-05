@@ -473,11 +473,11 @@ fn fwr_at_04_audit_body_and_render_fuel_position() {
     let (before, after) = fuel_split_at_started(&envelopes);
     let (base_before, base_after) = fuel_split_at_started(&base_envelopes);
     // host call より前の差は、引数のリテラルの expression の数の差（8 − 1、F-2c の §4.1）と、同じ数の
-    // AST node の差（7、版 5 の fuel-bulk-charge-c。Link フェーズで払う。source は両方 1）だけで、
-    // 描画の fuel を含まない。
+    // AST node の差（7、版 5 の fuel-bulk-charge-c。Link フェーズで払う。source は両方 1）と、Dict literal の
+    // key `"k"` の検索と copy（2、版 6 の fuel-bulk-charge-b2）だけで、描画の fuel を含まない。
     assert_eq!(
         before - base_before,
-        14,
+        16,
         "host call より前の消費が描画の fuel を含む"
     );
     assert_eq!(

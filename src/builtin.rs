@@ -449,6 +449,11 @@ impl Evaluator {
         };
         // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
         self.charge(crate::budget::ChargeKind::HostCallAttempt, line)?;
+        // key は host へ渡す payload なので byte 長の `ceil(bytes / 64)` を、authority の検査（拒否・key が無い場合も）
+        // の前に払う（版 `6` から。fuel-bulk-charge-b2）。正規化の copy を含む 1 回。
+        self.budget
+            .charge_utf8_scan(key.len() as u64, ExecutionPhase::Run)
+            .map_err(|stop| self.control_stop_to_error(stop, line))?;
         let value = crate::builtin_core::resolve_env(
             self.capabilities().environment(),
             key.as_str(),
@@ -566,6 +571,11 @@ impl Evaluator {
                 self.budget
                     .charge_input(payload_bytes, ExecutionPhase::Run)
                     .map_err(|stop| self.control_stop_to_error(stop, line))?;
+                // 結果の String body の copy の fuel（`ceil(bytes / 64)`。`track_result` を通らない。版 `6` から。
+                // fuel-bulk-charge-b2。`input` の受け取りに伴う課金として `charge_input` の直後）。
+                self.budget
+                    .charge_utf8_scan(payload_bytes, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 Ok(Some(value))
             }
             "args" => {
@@ -579,6 +589,12 @@ impl Evaluator {
                     .map(|arg| Value::str_constant(arg.clone()))
                     .collect();
                 self.check_collection(argv.len(), line)?;
+                // 各要素の String body の copy の fuel（要素ごとの `ceil(bytes / 64)` の和。版 `6` から。
+                // fuel-bulk-charge-b2）。
+                let copy_fuel = crate::builtin_core::args_copy_fuel(&argv);
+                self.budget
+                    .charge_fuel_amount(copy_fuel, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 let listed = Value::new_list(argv, &mut self.budget, ExecutionPhase::Run)
                     .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 Ok(Some(listed))

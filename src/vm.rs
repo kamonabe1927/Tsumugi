@@ -3386,20 +3386,27 @@ impl Vm {
                 let index = self.pop(line)?;
                 let collection = self.pop(line)?;
                 self.charge_str_index_scan(str_index_scan_bytes(&collection, &index), line)?;
+                let str_index = matches!((&collection, &index), (Value::Str(_), Value::Int(_)));
                 let result = self.eval_index(&collection, &index, line)?;
+                // Str の index 式の結果の 1 文字の copy（範囲の検査の後。版 `6` から。fuel-bulk-charge-b2）。
+                self.charge_str_index_result(str_index, &result, line)?;
                 self.stack.push(result);
             }
             OpCode::IndexLocal(slot) => {
                 let index = self.pop(line)?;
                 // `eval_index` は `&self` なので、先に型と byte 長だけを読んで払い、もう一度借りて走査する
                 // （fuel-bulk-charge-b。走査の後に払うと範囲外の index で tree と食い違う）。
-                let scan = self.with_local_ref(slot, line, |collection| {
-                    Ok(str_index_scan_bytes(collection, &index))
+                let (scan, str_index) = self.with_local_ref(slot, line, |collection| {
+                    Ok((
+                        str_index_scan_bytes(collection, &index),
+                        matches!((collection, &index), (Value::Str(_), Value::Int(_))),
+                    ))
                 })?;
                 self.charge_str_index_scan(scan, line)?;
                 let result = self.with_local_ref(slot, line, |collection| {
                     self.eval_index(collection, &index, line)
                 })?;
+                self.charge_str_index_result(str_index, &result, line)?;
                 self.stack.push(result);
             }
             OpCode::ListPush => {
@@ -3445,6 +3452,10 @@ impl Vm {
                     Value::Str(k) => k.to_string(),
                     other => return Err(TsumugiError::dict_key_type(line, &other)),
                 };
+                // key の検索と copy の fuel（それぞれ `ceil(key の byte 長 / 64)`。版 `6` から。
+                // fuel-bulk-charge-b2。tree と同じ位置: value の評価の後、挿入の直前）。
+                self.charge_str_index_scan(Some(k.len() as u64), line)?;
+                self.charge_str_index_scan(Some(k.len() as u64), line)?;
                 // 新規 key のときだけ候補サイズを確定して collection 検査する。
                 let candidate = match self.stack.last() {
                     Some(Value::Dict(map)) => {
@@ -3782,6 +3793,20 @@ impl Vm {
             .map_err(|stop| {
                 Self::control_stop_to_error(&self.budget, &self.last_budget_resource, stop, line)
             })
+    }
+
+    /// Str の index 式 `s[i]` の結果の 1 文字の copy の fuel（`ceil(bytes / 64)`）を払う。範囲外の error では
+    /// 呼ばれない（版 `6` から。fuel-bulk-charge-b2）。
+    fn charge_str_index_result(
+        &mut self,
+        str_index: bool,
+        result: &Value,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        match (str_index, result) {
+            (true, Value::Str(c)) => self.charge_str_index_scan(Some(c.len() as u64), line),
+            _ => Ok(()),
+        }
     }
 
     fn eval_index(
@@ -4225,6 +4250,9 @@ impl Vm {
                             line,
                         )
                     })?;
+                // 結果の String body の copy の fuel（tree と同じく `charge_input` の直後。版 `6` から。
+                // fuel-bulk-charge-b2）。
+                self.charge_str_index_scan(Some(payload_bytes), line)?;
                 Ok(value)
             }
             "env" => {
@@ -4240,6 +4268,8 @@ impl Vm {
                 };
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
                 self.charge(ChargeKind::HostCallAttempt, line)?;
+                // key の byte 長の fuel（tree と同じ位置。版 `6` から。fuel-bulk-charge-b2）。
+                self.charge_str_index_scan(Some(key.len() as u64), line)?;
                 let value =
                     crate::builtin_core::resolve_env(self.capabilities.environment(), &key, line)?;
                 // env が生成した untracked String body を tracked 化しつつ heap 課金する。
@@ -4296,6 +4326,20 @@ impl Vm {
                     .map(|arg| Value::str_constant(arg.clone()))
                     .collect();
                 self.check_collection(argv.len(), line)?;
+                // 各要素の String body の copy の fuel（tree と同じ位置。版 `6` から。fuel-bulk-charge-b2）。
+                self.budget
+                    .charge_fuel_amount(
+                        crate::builtin_core::args_copy_fuel(&argv),
+                        ExecutionPhase::Run,
+                    )
+                    .map_err(|stop| {
+                        Self::control_stop_to_error(
+                            &self.budget,
+                            &self.last_budget_resource,
+                            stop,
+                            line,
+                        )
+                    })?;
                 Value::new_list(argv, &mut self.budget, ExecutionPhase::Run).map_err(|stop| {
                     Self::control_stop_to_error(
                         &self.budget,
@@ -4569,6 +4613,8 @@ impl Vm {
 fn str_index_scan_bytes(collection: &Value, index: &Value) -> Option<u64> {
     match (collection, index) {
         (Value::Str(s), Value::Int(_)) => Some(s.len() as u64),
+        // Dict の index `d[k]` の key の検索（版 `6` から。fuel-bulk-charge-b2）。
+        (Value::Dict(_), Value::Str(k)) => Some(k.len() as u64),
         _ => None,
     }
 }

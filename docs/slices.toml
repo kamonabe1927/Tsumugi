@@ -721,7 +721,7 @@ impl_pr    = 675
 [[slice]]
 id         = "fuel-bulk-charge-b2"
 title      = "fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の走査・copy（Dict の key の copy ほか）の fuel 課金（§4.1 ceil(bytes/64)）"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b2 実装スライス（fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の copy と Dict・env の key の検索の fuel、版 5 → 6）" }
@@ -730,6 +730,7 @@ design_pr  = 692
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
 order      = 68
+impl_pr    = 696
 
 # fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (1)（loop-guard §4.3、PR #692 のコメント。原則 3）。値どうしの比較・
 # 等価判定の中の Str・Dict の key の走査（TotalOrder::compare の Str（src/value.rs:571）・compare_budgeted の Dict の key（:641・:739）・Value の PartialEq の

@@ -269,7 +269,7 @@ fn jrp_at_03_path_join_limit() {
 /// JRP-AT-04: 予算内の結果と課金（fuel・string の累積）が変更前と同じ。値は変更前の main で測った。
 /// fuel は F-2c の版 2 で、builtin 自体の課金（変更前の値）に §4.1 の主要 charge point の課金（`eq_script` の
 /// `let` と `if` の文・式・operation 13 と、引数の expression の数）を足した値に更新した。fuel-bulk-charge-b の
-/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を、版 5（fuel-bulk-charge-c）で source の `ceil` 1 と AST node（script 固定の 9 + 式の node）を足した。
+/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を、版 5（fuel-bulk-charge-c）で source の `ceil` 1 と AST node（script 固定の 9 + 式の node）を足した。版 6（fuel-bulk-charge-b2）で Dict literal の key `"k"` の検索と copy で 2 を足した（`join([[1, "a"], {"k": [2]}], "|")` の 53 → 55）。
 #[cfg(unix)]
 #[test]
 fn jrp_at_04_in_budget_results_and_usage_unchanged() {
@@ -310,7 +310,7 @@ const CASES: &[(&str, &str, u64, u64, u64)] = &[
     (
         "join([[1, \"a\"], {\"k\": [2]}], \"|\")",
         "\"[1, \\\"a\\\"]|{\\\"k\\\": [2]}\"",
-        53,
+        55,
         5,
         41,
     ),
