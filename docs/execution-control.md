@@ -4290,7 +4290,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   （Dict の key の copy と検索、`env` の key、`input`・`args()`・Str の index 式の結果の copy、版 `6`）を足し、既知の例から入ったもの
   （Dict の key の検索・`env` の key の lookup・`input` の結果の copy・Dict の key の copy）を消し、残る既知の例（比較・等価判定、`list_dir` の
   revision 0.20 以下の整列キー）は「網羅ではない」と添えて残す。後続の列の「一覧の外の UTF-8 の走査・copy は fuel-bulk-charge-b2」は、
-  比較・等価判定を「未設計」と書き直す。「全数」「残りは〜だけ」のような、表の外に未課金が無いと読める文は書かない。
+  比較・等価判定を「未設計」と書き直す。冒頭の未実装範囲の chunk 境界の slice yield の行の後続の列の
+  「fuel-bulk-charge-b2 の比較・等価判定」も、同じく比較・等価判定は「未設計」と書き直す（判断 Q1 = A で比較・等価判定は本スライスの
+  範囲外）。「全数」「残りは〜だけ」のような、表の外に未課金が無いと読める文は書かない。
   [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
 - **想定の変更規模**: `src/` 約 170〜270 行（`detach_dict` の key の和 約 15、`assign_index` の検索と copy 約 15〜25、Dict literal の挿入の
   2 か所（tree の式 frame・再帰の経路、VM の `DictInsert`） 約 25〜40、Dict の index（tree の `eval_index`、VM の `str_index_scan_bytes`）
