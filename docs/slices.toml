@@ -1221,8 +1221,9 @@ order      = 67
 
 # audit-host-boundary-scope（設計 PR #695、head 5469bf8）の審査の引き継ぎ（loop-guard §4.3、PR #695 のコメント。原則 1・3）。audit-host-boundary-scope の
 # 小節は `env` の key を Identifier として CapabilityDecision の resource と HostCallStarted の arguments に載せる（base から同じ記述）。Identifier は既定で
-# Revealed（src/audit.rs）、key は script が決める Str で、1 event は 60 KiB までしか縮まない。key の byte はどの予算にも数えられない（request bytes 0、
-# fuel は attempt の分だけ）ので、#694 の不変条件（triple の件数 ≤ max_host_calls）の後も、関数本体の中で長い key の `env` を max_host_calls 回呼ぶと
+# Revealed（src/audit.rs）、key は script が決める Str で、1 event は 60 KiB までしか縮まない。key の byte は request bytes・heap に数えられず、
+# fuel は fuel-bulk-charge-b2（#696、版 6）の ceil(bytes / 64) だけ（60 KiB の key で約 960、既定の max_host_calls 回でも既定の total_fuel に
+# 届かない。#696 の後も結論は変わらない）なので、#694 の不変条件（triple の件数 ≤ max_host_calls）の後も、関数本体の中で長い key の `env` を max_host_calls 回呼ぶと
 # 監査の buffer が 1 呼び出しあたり 2 event 分（審査の見積もりで約 118 KiB、既定の max_host_calls で合計約 1.1 GB。計測はしていない）伸びうる。
 # main の実装は `env` の triple をまだ出さないので、#695 が作った・広げた穴ではなく、audit-host-boundary-scope の done で生じる。spec は
 # determinism-and-audit の逸脱一覧の「`env` の key の byte が予算に数えられないまま …」の行。直し方（key の byte を request bytes などの予算に数えるか、
