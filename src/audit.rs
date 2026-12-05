@@ -954,7 +954,7 @@ pub fn budget_resource_from_error_kind(kind: crate::error::ErrorKind) -> Option<
 ///
 /// flush の出力は `(resource 優先順位, reason 宣言順)` の安定キー順にソートし、確定 buffer を
 /// 先に、その後に残り進行中グループを置く。これにより backend 非依存の決定的 audit 列になる。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BudgetChargeAccumulator {
     /// 進行中グループ: (resource, reason) → 集約中の running 値。
     groups: Vec<ChargeGroup>,
@@ -971,6 +971,23 @@ pub struct BudgetChargeAccumulator {
     /// event の順は変えない（vm-parity-for-iter-peak-heap、判断役が選択（PR #607）、Q1=B）。
     /// `groups` の並びが変わるとき（グループの切り出し・flush）は [`Self::rebuild_index`] で作り直す。
     index: Vec<u8>,
+    /// 確定した `BudgetCharged` を `finalized` に持つか。`false` は監査を通さない実行（CLI・sink 無しの
+    /// scheduler）で、256 charge で切り出した event を捨てる（drain されない buffer に溜め続けない。
+    /// audit-host-boundary-scope）。進行中のグループ（resource と reason の組ごとに 1 件）は影響しない。
+    /// 既定は `true`（単体で使うときは今までどおり持つ）。
+    emit_finalized: bool,
+}
+
+impl Default for BudgetChargeAccumulator {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            finalized: Vec::new(),
+            finalized_event_bytes: 0,
+            index: Vec::new(),
+            emit_finalized: true,
+        }
+    }
 }
 
 /// 索引が受け持つ [`BudgetResource`] の数（宣言順の番号が `0..RESOURCE_KEY_COUNT` のもの）。
@@ -1053,6 +1070,21 @@ impl BudgetChargeAccumulator {
     /// 空のアキュムレータを作る。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 確定した `BudgetCharged` を持つかを切り替える（`false` で監査を通さない実行。既に持つ分は捨てる）。
+    pub(crate) fn set_emit_finalized(&mut self, enabled: bool) {
+        self.emit_finalized = enabled;
+        if !enabled {
+            self.finalized.clear();
+            self.finalized_event_bytes = 0;
+        }
+    }
+
+    /// 確定済み（emission 待ち）の件数（テスト・診断用）。
+    #[cfg(test)]
+    pub(crate) fn finalized_len(&self) -> usize {
+        self.finalized.len()
     }
 
     /// 進行中・確定済みが共に空か（主にテスト・診断用）。
@@ -1205,6 +1237,9 @@ impl BudgetChargeAccumulator {
 
     /// 確定 buffer へ 1 件積み、audit drain queue 用の byte 合計を更新する（B-2）。
     fn push_finalized(&mut self, event: AuditEvent) {
+        if !self.emit_finalized {
+            return;
+        }
         self.finalized_event_bytes = self
             .finalized_event_bytes
             .saturating_add(queued_event_bytes(&event));
@@ -3608,6 +3643,27 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(run(), first);
         }
+    }
+
+    /// AHB-AT-02: 確定した `BudgetCharged` を持たない accumulator（監査を通さない実行）は、256 charge を
+    /// 何度越えても確定済みが 0 件のまま、進行中のグループは 1 件で有界。持つ向きに戻すと確定済みが溜まる。
+    #[test]
+    fn ahb_at_02_accumulator_without_emission_keeps_no_finalized() {
+        let mut acc = BudgetChargeAccumulator::new();
+        acc.set_emit_finalized(false);
+        for n in 1..=(CHARGE_FLUSH_THRESHOLD * 20) {
+            acc.note_charge(BudgetResource::Fuel, BudgetChargeReason::Operation, 1, n);
+        }
+        assert_eq!(acc.finalized_len(), 0);
+        assert_eq!(acc.finalized_queue_bytes(1_000), 0);
+        assert!(acc.groups.len() <= 1);
+        acc.set_emit_finalized(true);
+        for n in 1..=CHARGE_FLUSH_THRESHOLD {
+            acc.note_charge(BudgetResource::Fuel, BudgetChargeReason::Operation, 1, n);
+        }
+        assert_eq!(acc.finalized_len(), 1);
+        acc.set_emit_finalized(false);
+        assert_eq!(acc.finalized_len(), 0, "持つのをやめると既にある分も捨てる");
     }
 
     /// accumulator の確定済み（256-charge cut）分だけが queue byte に数えられ、flush で 0 に戻る。

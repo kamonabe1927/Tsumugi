@@ -250,6 +250,8 @@ pub struct Vm {
     /// push は常に走ってよい軽量操作で、意味論・課金・外部効果を変えない。crate 内の
     /// [`Self::drain_audit_events`] だけが取り出す（監査付き実行の VM 経路は audit-vm-triple-b）。
     audit_events: Vec<crate::audit::AuditEvent>,
+    /// tree の `Evaluator::audit_emission_enabled` と同じ意味（audit-host-boundary-scope）。
+    audit_emission_enabled: bool,
 
     /// host-call 監査 event に発番する operation_id の次値（§7.2/§8）。execution（REPL では
     /// submission）ごとに 0 始まりで単調増加し、`checked_add` で溢れたら internal error。
@@ -465,7 +467,11 @@ impl Vm {
             repl_stack_checkpoint: None,
             repl_top_level_initialized: 0,
             globals: HashMap::new(),
-            budget: BudgetLedger::with_config(config),
+            budget: {
+                let mut budget = BudgetLedger::with_config(config);
+                budget.set_audit_emission(false);
+                budget
+            },
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
             binding_charged: Vec::new(),
@@ -484,6 +490,7 @@ impl Vm {
             language_revision: crate::embedding::LanguageRevision::CURRENT,
             // host-call 監査（audit-vm-triple-a）は execution の開始で 0・空から始める。
             audit_events: Vec::new(),
+            audit_emission_enabled: false,
             next_host_operation_id: 0,
             host_effects_may_remain: false,
             redaction_policy: crate::audit::RedactionPolicy::default(),
@@ -521,7 +528,11 @@ impl Vm {
             repl_stack_checkpoint: None,
             repl_top_level_initialized: 0,
             globals: HashMap::new(),
-            budget: BudgetLedger::with_config(config),
+            budget: {
+                let mut budget = BudgetLedger::with_config(config);
+                budget.set_audit_emission(false);
+                budget
+            },
             try_handlers: Vec::new(),
             heap_scopes: Vec::new(),
             binding_charged: Vec::new(),
@@ -540,6 +551,7 @@ impl Vm {
             language_revision: crate::embedding::LanguageRevision::CURRENT,
             // host-call 監査（audit-vm-triple-a）は execution の開始で 0・空から始める。
             audit_events: Vec::new(),
+            audit_emission_enabled: false,
             next_host_operation_id: 0,
             host_effects_may_remain: false,
             redaction_policy: crate::audit::RedactionPolicy::default(),
@@ -909,6 +921,8 @@ impl Vm {
 
     /// queue の計器を外す（sink 無しの経路と同じ「計上・判定なし」へ戻す）。
     fn clear_audit_queue(&mut self) {
+        self.audit_emission_enabled = false;
+        self.budget.set_audit_emission(false);
         self.audit_queue = None;
         self.audit_queue_progress = false;
         self.yield_for_audit_queue = false;
@@ -1135,8 +1149,25 @@ impl Vm {
         if let Some(meter) = self.audit_queue.as_ref() {
             meter.shrink_to_fit(&mut event);
         }
+        // 監査を通さない実行は drain されないので積まない（audit-host-boundary-scope）。
+        if !self.audit_emission_enabled {
+            return;
+        }
         self.audit_queue_admit(&event);
         self.audit_events.push(event);
+    }
+
+    /// 監査の buffer の件数と、accumulator の確定済みの件数（テスト用。監査を通さない実行で 0 のまま）。
+    #[cfg(test)]
+    pub(crate) fn audit_buffered_counts(&self) -> (usize, usize) {
+        (self.audit_events.len(), self.budget.audit_finalized_len())
+    }
+
+    /// 監査付き facade が、この実行の event を drain して journal へ流すと宣言する（tree の
+    /// `Evaluator::enable_audit_emission` と同じ）。据え直しの後に呼ぶ。
+    pub(crate) fn enable_audit_emission(&mut self) {
+        self.audit_emission_enabled = true;
+        self.budget.set_audit_emission(true);
     }
 
     /// accumulator を flush して確定した `BudgetCharged` を buffer へ移す（§7.3・§8 規則 7。tree の
@@ -1145,6 +1176,30 @@ impl Vm {
         for charge in self.budget.drain_budget_charges() {
             self.push_audit_event(charge);
         }
+    }
+
+    /// fs 以外の context builtin 5 つの host call の triple を発番・構築して buffer へ積む
+    /// （`audit-host-boundary-scope`。tree の `emit_context_host_call` と同じ共有関数を通す）。
+    fn emit_context_host_call(
+        &mut self,
+        call: &crate::builtin_core::ContextHostCall<'_>,
+        result: &Result<Value, TsumugiError>,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let op_id = crate::builtin_core::alloc_host_call_operation_id(
+            &mut self.next_host_operation_id,
+            line,
+        )?;
+        let triple = crate::builtin_core::context_host_call_triple(
+            op_id,
+            call,
+            result,
+            &self.redaction_policy,
+        );
+        for event in triple {
+            self.push_audit_event(event);
+        }
+        Ok(())
     }
 
     /// host call の開始前の flush（tree の `Evaluator::flush_charges_before_host_call` と同じ。
@@ -3316,12 +3371,12 @@ impl Vm {
                 // output（stdio host call）を課金する（§6.1、REV-015 Slice 2、I-O accounting）。
                 // tree engine（builtin.rs の print）と同じ論理位置で payload を host へ渡す
                 // 前に課金する。host call attempt（§4.1、F-2c Q1 = A）は回数の課金の直前。
+                // §7.3: host call の開始前に accumulator を flush する（tree の apply_print と同じ位置）。
+                self.flush_charges_before_host_call();
                 self.charge(ChargeKind::HostCallAttempt, line)?;
+                let request_bytes = crate::builtin_core::print_charge_bytes(&payload);
                 self.budget
-                    .charge_output(
-                        crate::builtin_core::print_charge_bytes(&payload),
-                        ExecutionPhase::Run,
-                    )
+                    .charge_output(request_bytes, ExecutionPhase::Run)
                     .map_err(|stop| {
                         Self::control_stop_to_error(
                             &self.budget,
@@ -3332,7 +3387,20 @@ impl Vm {
                     })?;
                 // C4（CAP-AT-08）: Stdout authority を consult してから adapter へ write する。
                 // tree engine（builtin.rs の print）と同じ共有ロジックを通す。
-                crate::builtin_core::resolve_print(self.capabilities.stdout(), &payload, line)?;
+                let result =
+                    crate::builtin_core::resolve_print(self.capabilities.stdout(), &payload, line)
+                        .map(|()| Value::Null);
+                let call = crate::builtin_core::ContextHostCall {
+                    name: "print",
+                    granted: self.capabilities.stdout().is_some(),
+                    print_payload: Some(&payload),
+                    env_key: None,
+                    exit_code: None,
+                    env_classification: None,
+                    request_bytes,
+                };
+                self.emit_context_host_call(&call, &result, line)?;
+                result?;
             }
             OpCode::Pop => {
                 // 単一 pop 時もセルをクリア
@@ -4204,28 +4272,43 @@ impl Vm {
             "input" => {
                 crate::builtin_core::check_arity(name, &args, 0, line)?;
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定・host からの読み取りより前。
+                self.flush_charges_before_host_call();
                 self.charge(ChargeKind::HostCallAttempt, line)?;
                 // C4（CAP-AT-07）: Stdin authority を consult する。tree engine と同じ共有
                 // ロジック（`resolve_input`）を通す。未 grant は catch 可能な `capability` error、
                 // EOF は null、host 失敗は catch 可能な `host` error。
-                let value = crate::builtin_core::resolve_input(self.capabilities.stdin(), line)?;
                 // input（stdio host call）を課金する（§6.1、REV-015 Slice 2）。tree engine
                 // と同じく受け取った payload の byte 長を count と併せて課金する。
-                let payload_bytes = match &value {
-                    Value::Str(s) => s.len() as u64,
-                    _ => 0,
+                // triple の結果は入力の課金までを含める（audit-host-boundary-scope）。
+                let result = crate::builtin_core::resolve_input(self.capabilities.stdin(), line)
+                    .and_then(|value| {
+                        let payload_bytes = match &value {
+                            Value::Str(s) => s.len() as u64,
+                            _ => 0,
+                        };
+                        self.budget
+                            .charge_input(payload_bytes, ExecutionPhase::Run)
+                            .map_err(|stop| {
+                                Self::control_stop_to_error(
+                                    &self.budget,
+                                    &self.last_budget_resource,
+                                    stop,
+                                    line,
+                                )
+                            })?;
+                        Ok(value)
+                    });
+                let call = crate::builtin_core::ContextHostCall {
+                    name: "input",
+                    granted: self.capabilities.stdin().is_some(),
+                    print_payload: None,
+                    env_key: None,
+                    exit_code: None,
+                    env_classification: None,
+                    request_bytes: 0,
                 };
-                self.budget
-                    .charge_input(payload_bytes, ExecutionPhase::Run)
-                    .map_err(|stop| {
-                        Self::control_stop_to_error(
-                            &self.budget,
-                            &self.last_budget_resource,
-                            stop,
-                            line,
-                        )
-                    })?;
-                Ok(value)
+                self.emit_context_host_call(&call, &result, line)?;
+                result
             }
             "env" => {
                 // C3（CAP-AT-05）: arity 1・Str を検査してから Environment authority を
@@ -4239,27 +4322,57 @@ impl Vm {
                     }
                 };
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
+                self.flush_charges_before_host_call();
                 self.charge(ChargeKind::HostCallAttempt, line)?;
-                let value =
-                    crate::builtin_core::resolve_env(self.capabilities.environment(), &key, line)?;
                 // env が生成した untracked String body を tracked 化しつつ heap 課金する。
-                self.budget
-                    .track_result(value, ExecutionPhase::Run)
-                    .map_err(|stop| {
-                        Self::control_stop_to_error(
-                            &self.budget,
-                            &self.last_budget_resource,
-                            stop,
-                            line,
-                        )
-                    })
+                // triple の結果は `track_result` までを含める（audit-host-boundary-scope）。
+                let result =
+                    crate::builtin_core::resolve_env(self.capabilities.environment(), &key, line)
+                        .and_then(|value| {
+                            self.budget
+                                .track_result(value, ExecutionPhase::Run)
+                                .map_err(|stop| {
+                                    Self::control_stop_to_error(
+                                        &self.budget,
+                                        &self.last_budget_resource,
+                                        stop,
+                                        line,
+                                    )
+                                })
+                        });
+                let call = crate::builtin_core::ContextHostCall {
+                    name: "env",
+                    granted: self.capabilities.environment().is_some(),
+                    print_payload: None,
+                    env_key: Some(key.as_str()),
+                    exit_code: None,
+                    env_classification: crate::builtin_core::env_value_classification(
+                        self.capabilities.environment(),
+                        &key,
+                    ),
+                    request_bytes: 0,
+                };
+                self.emit_context_host_call(&call, &result, line)?;
+                result
             }
             "now" => {
                 // C3（CAP-AT-06）: Clock authority を consult する。system clock へは触れない。
                 crate::builtin_core::check_arity(name, &args, 0, line)?;
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
+                self.flush_charges_before_host_call();
                 self.charge(ChargeKind::HostCallAttempt, line)?;
-                crate::builtin_core::resolve_now(self.capabilities.clock(), line)
+                let result = crate::builtin_core::resolve_now(self.capabilities.clock(), line);
+                let call = crate::builtin_core::ContextHostCall {
+                    name: "now",
+                    granted: self.capabilities.clock().is_some(),
+                    print_payload: None,
+                    env_key: None,
+                    exit_code: None,
+                    env_classification: None,
+                    request_bytes: 0,
+                };
+                self.emit_context_host_call(&call, &result, line)?;
+                result
             }
             "exit" => {
                 if args.len() > 1 {
@@ -4280,9 +4393,23 @@ impl Vm {
                     }
                 };
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
+                self.flush_charges_before_host_call();
                 self.charge(ChargeKind::HostCallAttempt, line)?;
                 let has_exit = self.capabilities.process_exit().is_some();
-                let code = crate::builtin_core::resolve_exit(code, has_exit, line)?;
+                let resolved = crate::builtin_core::resolve_exit(code, has_exit, line);
+                // triple は terminal 信号（Exited）より前に積む（audit-host-boundary-scope）。
+                let result = resolved.as_ref().map(|_| Value::Null).map_err(Clone::clone);
+                let call = crate::builtin_core::ContextHostCall {
+                    name: "exit",
+                    granted: has_exit,
+                    print_payload: None,
+                    env_key: None,
+                    exit_code: code,
+                    env_classification: None,
+                    request_bytes: 0,
+                };
+                self.emit_context_host_call(&call, &result, line)?;
+                let code = resolved?;
                 // pending_exit を載せ、catch 不可の ProcessExit 信号を返す。
                 self.pending_exit = Some(code);
                 Err(TsumugiError::process_exit_signal(line))
@@ -5450,6 +5577,7 @@ mod audit_triple_parity {
         let dir = seeded_dir("tree", seed);
         let program = parse(source);
         let mut evaluator = Evaluator::with_budget(budget());
+        evaluator.enable_audit_emission();
         evaluator.set_capabilities(capabilities(grant, &dir));
         let result = evaluator.run(&program, source.len() as u64);
         evaluator.flush_charges_into_audit_events();
@@ -5467,6 +5595,7 @@ mod audit_triple_parity {
         let program = parse(source);
         let chunk = Compiler::new().compile(&program).expect("compile に失敗");
         let mut vm = Vm::with_budget(chunk, budget());
+        vm.enable_audit_emission();
         vm.set_capabilities(capabilities(grant, &dir));
         // tree の `run()` は root source を link で課金する。VM 単発の入口は通らないため、tree と同じ
         // 課金を先に行って比較を揃える（tests/differential.rs の run_vm_single と同じ対称化）。
@@ -5771,6 +5900,7 @@ mod audit_triple_parity {
                     crate::budget::CancellationToken::new(),
                 );
             }
+            evaluator.enable_audit_emission();
             let program = parse(input);
             let result = evaluator.run_repl_submission(&program, input.len() as u64);
             evaluator.flush_charges_into_audit_events();
@@ -5793,6 +5923,7 @@ mod audit_triple_parity {
         let mut observed = Vec::new();
         for input in inputs {
             vm.begin_repl_submission(budget());
+            vm.enable_audit_emission();
             let program = parse(input);
             vm.charge_link_graph(input.len() as u64, &program, &[])
                 .expect("link 課金");
@@ -5913,6 +6044,7 @@ mod audit_triple_parity {
         let program = parse(ALLOW_SOURCE);
         let chunk = Compiler::new().compile(&program).expect("compile に失敗");
         let mut vm = Vm::with_budget(chunk, budget());
+        vm.enable_audit_emission();
         vm.set_capabilities(capabilities(Grant::ReadWrite, &dir));
         vm.run().expect("allow の source は成功する");
         let before = vm.budget_usage();
@@ -5922,6 +6054,37 @@ mod audit_triple_parity {
         assert!(vm.drain_audit_events().is_empty(), "drain の後は空");
         assert!(vm.host_effects_may_remain(), "drain しても flag は戻さない");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AHB-AT-02（VM の CLI 経路。`Compiler`・`Vm` の直呼びは監査を通さない）: 5 つの builtin（未 grant）・
+    /// fs builtin・charge だけの script を 1,000 回以上まわしても、監査の buffer と accumulator の確定済みは
+    /// 空のまま。flag を立てた同じ script は buffer に積む（flag が積む・積まないを決める）。
+    #[test]
+    fn ahb_at_02_vm_without_emission_buffers_nothing() {
+        let source = "let i = 0\nlet s = 0\nwhile i < 1100\n\
+            try\n  now()\ncatch e\n  s = s + 1\nend\n\
+            try\n  input()\ncatch e\n  s = s + 1\nend\n\
+            try\n  env(\"K\")\ncatch e\n  s = s + 1\nend\n\
+            try\n  read_file(\"@data/missing.txt\")\ncatch e\n  s = s + 1\nend\n\
+            i = i + 1\nend\n";
+        let run = |enabled: bool| {
+            let dir = temp_dir("ahb-vm");
+            let program = parse(source);
+            let chunk = Compiler::new().compile(&program).expect("compile に失敗");
+            let mut vm = Vm::with_budget(chunk, budget());
+            if enabled {
+                vm.enable_audit_emission();
+            }
+            vm.set_capabilities(capabilities(Grant::None, &dir));
+            vm.run().expect("catch するので成功する");
+            let _ = std::fs::remove_dir_all(&dir);
+            (vm.audit_buffered_counts(), vm.budget_usage())
+        };
+        let (off, usage_off) = run(false);
+        let (on, usage_on) = run(true);
+        assert_eq!(off, (0, 0));
+        assert!(on.0 > 4000, "flag を立てた実行は triple を積む: {on:?}");
+        assert_eq!(usage_off, usage_on, "flag は課金を変えない");
     }
 }
 
