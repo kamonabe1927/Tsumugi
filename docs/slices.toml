@@ -976,16 +976,56 @@ depends_on = ["audit-fs-builtin-scope"]
 lineage    = "audit-fs-builtin-scope"
 order      = 64
 
-# loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。未設計。
+# loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。
 # order は fs builtin の監査範囲（audit-fs-builtin-scope）の後に置いた（同じ監査の host-call 範囲の拡張のため。audit-fs-builtin-scope の審査の引き継ぎ 4 本が間に入った）。
+# PM が loop-runbook §6.2 の 6・§6.3 の組 2 で order 最小の todo として選び、設計した。§14.1 の「触る仕組みは 1 つまで」に収めるため 3 つに割り
+# （spec「audit-host-boundary-scope のスライス分割」小節に理由。判断の候補 Q1）、この id は print / input / env / now / exit の 5 つに狭めて ready にした。
+# 登録 host function は audit-host-function-scope、import resolver は audit-import-resolver-scope（どちらも todo）。
+# 対象の 5 つは resolve_print / resolve_input / resolve_env / resolve_now / resolve_exit の呼び出し元を src/ で grep して数えた（tree と VM の各 5 箇所）。
+# audit-fs-builtin-scope（ready、実装中）とは src/builtin_core.rs の fs の triple の関数を共有せず別の組み立て関数にするので depends_on には入れない。
+# 同じファイルと tests/audit_hostcall.rs・tests/vm_parity.rs を触るが、loop:impl は同時に 1 本（loop-runbook §4）で order もこちらが後なので、
+# 実装は audit-fs-builtin-scope のマージ後の main で始まる。判断の候補 Q2〜Q5 は設計 PR に書いた。
+# 見積もり: src/ 約 250〜450 行（src/builtin_core.rs の共有の組み立て関数と、src/builtin.rs・src/vm.rs の各 5 箇所）、
+# 触る仕組みは fs 以外の context builtin の host-call triple の組み立て 1 つ（tree と VM が同じ共有関数を通る）、受入基準 5。
 [[slice]]
 id         = "audit-host-boundary-scope"
-title      = "fs 以外の host call（stdout・stdin・clock・env・exit・登録 host function・import resolver）へ監査 triple を広げる（determinism-and-audit §5・§8 規則3）"
+title      = "print / input / env / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目）"
+status     = "ready"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boundary-scope 実装スライス（`print` / `input` / `env` / `now` / `exit` で host-call triple を出す）" }
+acceptance = ["AHB-AT-01..05"]
+depends_on = ["R-1a"]
+order      = 66
+
+# audit-host-boundary-scope の分割の 2 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
+# 登録 host function（同期と cooperative）の triple。host function の redaction metadata（threat-model TM-AT-10）と §9.1 の Body の対応、
+# cooperative の HostCallPending と triple の順序は設計で決める。VM は host function を build で拒否するので tree だけ。
+# order は今の todo どうしの相対順を変えずに済む空きの 83（付け直しをしない）。
+# 見積もり: src/ 約 150〜350 行（src/eval.rs の apply_host_call と cooperative の経路、src/host_function.rs）、触る仕組みは host function の
+# host-call triple 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "audit-host-function-scope"
+title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
-depends_on = ["R-1a"]
-order      = 66
+depends_on = ["audit-host-boundary-scope"]
+order      = 83
+
+# audit-host-boundary-scope の分割の 3 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
+# import resolver は Engine::link の中で呼ばれ、ExecutionStarted より前（execution の外）にある。resolver の event をどの execution の journal に
+# 置くかは設計で決める（公開 API に関わりうる）。order は 83 の次の空き 84。
+# 見積もり: src/ 約 200〜500 行（src/embedding.rs の link と監査付きの run の入口）、触る仕組みは import resolver の監査 1 つ、
+# 受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "audit-import-resolver-scope"
+title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["audit-host-boundary-scope"]
+order      = 84
 
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
