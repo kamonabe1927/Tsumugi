@@ -719,6 +719,7 @@ impl_pr    = 675
 # Q1〜Q4 = A（推奨案のとおり）。版は 5 → 6（§3.1）。
 # 見積もり: src/ 約 170〜270 行、触る仕組みは budget の byte の課金 1 つ（tree と VM に同じ変更）、受入基準 5。
 # order の付け直し: 68 → 80（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 80 → 82（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fuel-bulk-charge-b2"
 title      = "fuel-bulk-charge-b の課金点の一覧の外の UTF-8 の走査・copy（Dict の key の copy ほか）の fuel 課金（§4.1 ceil(bytes/64)）"
@@ -730,7 +731,7 @@ acceptance = ["FBCb2-AT-01..05"]
 design_pr  = 692
 depends_on = ["fuel-bulk-charge-b"]
 lineage    = "fuel-bulk-charge-b"
-order      = 80
+order      = 82
 
 # fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (1)（loop-guard §4.3、PR #692 のコメント。原則 3）。値どうしの比較・
 # 等価判定の中の Str・Dict の key の走査（TotalOrder::compare の Str（src/value.rs:571）・compare_budgeted の Dict の key（:641・:739）・Value の PartialEq の
@@ -745,6 +746,7 @@ order      = 80
 # 見積もり: src/ 約 100〜300 行（src/value.rs の比較・src/budget.rs の values_equal・sort の比較・list_dir の整列キー。tree と VM は同じ比較の関数を通る）、
 # 触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 80 → 82（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 82 → 83（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fuel-bulk-charge-b3"
 title      = "値どうしの比較・等価判定の中の Str・Dict の key の走査と list_dir の旧整列キーの描画の fuel 課金（§4.1 ceil(bytes/64)、fuel-bulk-charge-b2 の審査の引き継ぎ）"
@@ -753,7 +755,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
-order      = 82
+order      = 83
 
 # fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (2)（loop-guard §4.3、PR #692 のコメント。原則 3）。input の結果
 # （builtin_core::resolve_input、src/builtin_core.rs:1962）・args() の各要素（tree src/builtin.rs:579、VM src/vm.rs:4296）・Str の index 式の結果の 1 文字
@@ -773,6 +775,7 @@ order      = 82
 # ついて fuel も払う（b2 で fuel を払う 3 箇所と二重に払わない形は ready にする設計 PR で決める）。title を合わせて直した。
 # 見積もり: src/ 約 50〜140 行（3 箇所と error 値の 2 箇所 × tree と VM）、触る仕組みは track_result を通らない結果の String body の課金 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 82 → 83（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 83 → 84（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fix-str-result-heap-track"
 title      = "input の結果・args() の各要素・Str の index 式の結果の String body を heap と String counter に数え、catch で束縛する error 値の type・message の String body とその index 式の結果を fuel・heap・String counter に数える（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の審査の引き継ぎ）"
@@ -781,7 +784,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
-order      = 83
+order      = 84
 
 # fuel-bulk-charge-b2 の設計 PR #692 の再審査（manifesto-gate、head b31c899）の引き継ぎ（loop-guard §4.3、PR #692 のコメント。原則 3）。Value は
 # #[derive(Clone)]（src/value.rs:771）で、Value::Error の error_type・message（:841-845）と Value::VmFn の name・params（:818・:820）は Rc で共有しない
@@ -818,6 +821,7 @@ order      = 83
 # 保持する key の body だから。order は変えない。
 # 見積もり（拡大 2 回目の後）: src/ 約 90〜280 行（上に src/env.rs の capture_referenced と src/vm.rs の MakeClosure の prototype の扱いを足す）。
 # order の付け直し: 83 → 84（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 84 → 85（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fix-value-owned-string-clone"
 title      = "Value の Rc の外の owned body（error 値の type・message、VM の関数値の name・params・upvalues・retain_tokens、tree の関数値の retain_tokens）と、関数値を作るときの name・params・捕捉する名前（tree の captured の key）・VM の prototype の copy を、複製・生成のたびに fuel・heap・String counter の外で copy しない（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
@@ -826,7 +830,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fix-str-result-heap-track"]
 lineage    = "fuel-bulk-charge-b2"
-order      = 84
+order      = 85
 
 # fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `74341f4`）の引き継ぎ（loop-guard §4.3。原則 3、原則 1 にも関わる）で、Value の全 variant の
 # 型の形の洗い直しと合わせて見つけた、closure を作るたびの走査。VM の MakeClosure は作るたびに retain_tokens_for_chunk・collect_retain_tokens
@@ -846,6 +850,7 @@ order      = 84
 # 捕捉の名前の表の要素ごとに globals を名前で引く検索。どちらも作る回数に比例し budget を持たない生成時の走査で、直し方（code object ごとに
 # 1 回求めて共有するか、課金するか）が同じなのでこの範囲に足した。order は変えない。
 # order の付け直し: 84 → 85（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 85 → 86（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fix-closure-creation-walk"
 title      = "closure を作るたびの transitive な走査と捕捉の名前ごとの検索（VM の MakeClosure の collect_retain_tokens・select_captured_names、tree の referenced_names・closure_body_subtree_ptrs・capture_referenced の get_cell）を、fuel の外で作る回数に比例させない（§4.1、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
@@ -853,7 +858,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 lineage    = "fuel-bulk-charge-b2"
-order      = 85
+order      = 86
 
 # fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `1623b13`）の引き継ぎ（loop-guard §4.3。原則 3）。tree の Env::journal_scope_entry
 # （src/env.rs:190-217。journal を張っている間に Env::set（:294）・set_shared（:307）が binding を足す・置き換えるたびに呼ぶ）は、呼ばれるたびに
@@ -881,6 +886,7 @@ order      = 85
 # 見積もり: src/ 約 60〜250 行（src/env.rs の set・set_shared・journal_scope_entry と UndoEntry、src/vm.rs の charge_scope_entry・register_global、budget の数え方。手段で変わる）、触る仕組みは
 # 環境の binding の名前の保持の課金・追跡 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 85 → 86（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 86 → 87（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "fix-env-binding-name-copy"
 title      = "環境が binding の名前の String を copy して保持する分（tree の Env の scope の HashMap の key・journal の seen_scope_entries の key と UndoEntry::ScopeEntry の name、VM の journal の scope_entry_keys の key と globals の key）を、fuel・heap の外で copy・保持しない（§4.1・§5.1・§10、fuel-bulk-charge-b2 の再審査・審査の引き継ぎ）"
@@ -888,7 +894,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 lineage    = "fuel-bulk-charge-b2"
-order      = 86
+order      = 87
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -904,6 +910,7 @@ order      = 86
 # order の付け直し: 84 → 85（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 85 → 86（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 86 → 87（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 87 → 88（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "compile-parse-budget"
 title      = "Engine::compile（facade・scheduler）の root source の lex・parse の仕事を予算で止める（§4.1 compile 中、threat-model の「実行」）"
@@ -911,7 +918,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 depends_on = ["fuel-bulk-charge-c"]
-order      = 87
+order      = 88
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -1213,6 +1220,31 @@ issues     = [690, 694]
 design_pr  = 695
 order      = 67
 
+# audit-host-boundary-scope（設計 PR #695、head 5469bf8）の審査の引き継ぎ（loop-guard §4.3、PR #695 のコメント。原則 1・3）。audit-host-boundary-scope の
+# 小節は `env` の key を Identifier として CapabilityDecision の resource と HostCallStarted の arguments に載せる（base から同じ記述）。Identifier は既定で
+# Revealed（src/audit.rs）、key は script が決める Str で、1 event は 60 KiB までしか縮まない。key の byte はどの予算にも数えられない（request bytes 0、
+# fuel は attempt の分だけ）ので、#694 の不変条件（triple の件数 ≤ max_host_calls）の後も、関数本体の中で長い key の `env` を max_host_calls 回呼ぶと
+# 監査の buffer が 1 呼び出しあたり 2 event 分（審査の見積もりで約 118 KiB、既定の max_host_calls で合計約 1.1 GB。計測はしていない）伸びうる。
+# main の実装は `env` の triple をまだ出さないので、#695 が作った・広げた穴ではなく、audit-host-boundary-scope の done で生じる。spec は
+# determinism-and-audit の逸脱一覧の「`env` の key の byte が予算に数えられないまま …」の行。直し方（key の byte を request bytes などの予算に数えるか、
+# 監査の field の大きさを抑えるか、ほか）は ready にする設計 PR で決める。
+# order は元のスライス（67）の次の 68（loop-runbook §6.1 の 6・§8）。todo・ready どうしの相対順を変えず付け直した（done の order は変えない。
+# 69〜79・81・90・93 は done）: audit-yield-emission-engine-poll 68 → 80、fuel-bulk-charge-b2 80 → 82、fuel-bulk-charge-b3 82 → 83、
+# fix-str-result-heap-track 83 → 84、fix-value-owned-string-clone 84 → 85、fix-closure-creation-walk 85 → 86、fix-env-binding-name-copy 86 → 87、
+# compile-parse-budget 87 → 88、audit-record-replay 88 → 89、audit-host-function-scope 89 → 91、audit-import-resolver-scope 91 → 92、
+# audit-handle-path-sink 92 → 94。
+# 見積もり: src/ 約 20〜100 行（直し方で変わる。tree と VM は共有の triple の組み立て関数を通る）、触る仕組みは `env` の key の byte の扱い 1 つ、
+# 受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-env-key-audit-bytes"
+title      = "`env` の key の byte を予算に数えないまま host-call triple（CapabilityDecision の resource・HostCallStarted の arguments）に載せず、1 呼び出しあたりの監査の buffer の伸びを host の予算で有界にする（原則 1・3、audit-host-boundary-scope の審査の引き継ぎ）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 5"
+depends_on = ["audit-host-boundary-scope"]
+lineage    = "audit-host-boundary-scope"
+order      = 68
+
 # audit-host-boundary-scope の分割の 2 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
 # 登録 host function（同期と cooperative）の triple。host function の redaction metadata（threat-model TM-AT-10）と §9.1 の Body の対応、
 # cooperative の HostCallPending と triple の順序は設計で決める。VM は host function を build で拒否するので tree だけ。
@@ -1228,6 +1260,7 @@ order      = 67
 # 疑い（監査付きの実行で buffer が fuel だけを上限に伸びる）になる。今の order・depends_on のままでは、このスライスの triple が課金より先に入りうる。
 # fix-host-function-call-charge を depends_on に足して先に入れるか、このスライスで数えるかは、ready にする設計 PR で決める。
 # order の付け直し: 88 → 89（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 89 → 91（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
@@ -1235,7 +1268,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
-order      = 89
+order      = 91
 
 # audit-host-boundary-scope の分割の 3 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
 # import resolver は Engine::link の中で呼ばれ、ExecutionStarted より前（execution の外）にある。resolver の event をどの execution の journal に
@@ -1247,6 +1280,7 @@ order      = 89
 # order の付け直し: 87 → 88（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 88 → 89（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 89 → 91（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 91 → 92（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
@@ -1254,7 +1288,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
-order      = 91
+order      = 92
 
 # 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
 # main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
@@ -1263,6 +1297,7 @@ order      = 91
 # 次の設計の回もこのスライスが選ばれて同じ結論になるため。
 # 見積もり（前提の後）: src/ 約 80〜200 行（src/engine.rs の poll の step 3・5 と pause・resume）、触る仕組みは yield の emission 1 つ、受入基準 5 以内。
 # order の付け直し: 67 → 68（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 68 → 80（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
@@ -1270,7 +1305,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1", "audit-handle-path-sink"]
-order      = 68
+order      = 80
 
 # audit-yield-emission-engine-poll の前提（同スライスの設計の回、2026-12-05。spec「audit-yield-emission-engine-poll の設計」小節）。未設計。
 # scheduler の handle の経路（src/engine.rs の Engine・ExecutionHandle）に audit sink を配線し、ExecutionStarted・Terminal と既存の event
@@ -1286,6 +1321,7 @@ order      = 68
 # order の付け直し: 88 → 89（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 89 → 91（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。90 は done の fix-repl-import-gate なので飛ばした。todo どうしの相対順は変えない）。
 # order の付け直し: 91 → 92（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 92 → 94（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "audit-handle-path-sink"
 title      = "scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す（determinism-and-audit §1.1・§8・§10。E10 統合の監査の部分）"
@@ -1293,7 +1329,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 92
+order      = 94
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
@@ -1708,13 +1744,14 @@ order      = 75
 # order の付け直し: 85 → 86（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`74341f4`）の引き継ぎ fix-closure-creation-walk を 84 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 87 → 88（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# order の付け直し: 88 → 89（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 68 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay（大きいため設計時に複数スライスへ分割する想定）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
-order      = 88
+order      = 89
 
 # 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
 #   止まった原因（blocked_reason「E10 統合後」。複数 execution 共有の queue 会計と wake 経路が scheduler と不可分）は main 69d4d0f にも残る
