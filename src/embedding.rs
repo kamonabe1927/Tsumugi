@@ -5358,11 +5358,18 @@ mod tests {
         for (i, env) in envelopes.iter().enumerate() {
             assert_eq!(env.sequence as usize, i, "sequence は 0 始まり gap なし");
         }
-        // 中間はすべて BudgetCharged（§8: Started と Terminal の間）。
+        // 中間は BudgetCharged と host call の triple（§8: Started と Terminal の間。`exit` など
+        // fs 以外の host call も audit-host-boundary-scope で triple を出す）。
         for env in &envelopes[1..envelopes.len() - 1] {
             assert!(
-                matches!(env.event, crate::audit::AuditEvent::BudgetCharged { .. }),
-                "中間 event は BudgetCharged のはず: {:?}",
+                matches!(
+                    env.event,
+                    crate::audit::AuditEvent::BudgetCharged { .. }
+                        | crate::audit::AuditEvent::HostCallStarted { .. }
+                        | crate::audit::AuditEvent::CapabilityDecision { .. }
+                        | crate::audit::AuditEvent::HostCallFinished { .. }
+                ),
+                "中間 event は BudgetCharged / host call のはず: {:?}",
                 env.event
             );
         }

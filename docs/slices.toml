@@ -991,13 +991,14 @@ order      = 64
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "print / input / env / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boundary-scope 実装スライス（`print` / `input` / `env` / `now` / `exit` で host-call triple を出す）" }
 acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a"]
 design_pr  = 686
+impl_pr    = 689
 order      = 66
 
 # audit-host-boundary-scope の分割の 2 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
