@@ -804,9 +804,18 @@ order      = 82
 # 数えない）も見つけ、VM の MakeClosure の name・params の copy と同じ扱いでこの範囲に足した。closure を作るときの走査（VM の collect_retain_tokens、
 # tree の referenced_names・closure_body_subtree_ptrs）は仕組みが違うので、別の後続 fix-closure-creation-walk（todo）にした。
 # 見積もり（拡大後）: src/ 約 80〜250 行（src/value.rs の Value::Error・Fn・VmFn の持ち方と、それを読む tree・VM・budget の箇所。持ち方で変わる）。
+# 範囲の拡大 2 回目（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `55bd23f`）の引き継ぎ。loop-guard §4.3）: tree の closure の生成で
+# Env::capture_referenced（src/env.rs:355-363）が捕捉する名前の String を instance ごとの captured の HashMap の key へ copy して保持するが、
+# tree_function は 1 entry 16 byte だけで key の body を数えず、copy の fuel も払わない（VM は捕捉を添字で持つので該当しない）。同じ引き継ぎで
+# closure を作る経路を呼び出し先の葉までたどり直し（fuel-bulk-charge-b2 の小節の「洗い直し（3 回目）」）、VM の MakeClosure が prototype
+# （FunctionPrototype の name・params・captures）を作るたびに .cloned() で丸ごと copy する所（src/vm.rs:3166-3170）も見つけた。どちらも作るたびに
+# owned body を copy して数えない、FnDef・MakeClosure の name・params と同じ形の値の持ち方の穴（名前を共有するか、copy を課金・追跡するか）
+# なので、新しいスライスにせずこの範囲に足した。走査の fix-closure-creation-walk に足さなかったのは、問題が走査の長さではなく instance ごとに
+# 保持する key の body だから。order は変えない。
+# 見積もり（拡大 2 回目の後）: src/ 約 90〜280 行（上に src/env.rs の capture_referenced と src/vm.rs の MakeClosure の prototype の扱いを足す）。
 [[slice]]
 id         = "fix-value-owned-string-clone"
-title      = "Value の Rc の外の owned body（error 値の type・message、VM の関数値の name・params・upvalues・retain_tokens、tree の関数値の retain_tokens）と、関数値を作るときの name・params の copy を、複製・生成のたびに fuel・heap・String counter の外で copy しない（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
+title      = "Value の Rc の外の owned body（error 値の type・message、VM の関数値の name・params・upvalues・retain_tokens、tree の関数値の retain_tokens）と、関数値を作るときの name・params・捕捉する名前（tree の captured の key）・VM の prototype の copy を、複製・生成のたびに fuel・heap・String counter の外で copy しない（§4.1・§5.1・§5.2・§5.3、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
 status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
@@ -826,9 +835,14 @@ order      = 83
 # audit-handle-path-sink 88 → 89。
 # 見積もり: src/ 約 50〜200 行（src/vm.rs の MakeClosure、src/eval.rs の FnDef・Lambda の評価、src/ast.rs の走査。手段で変わる）、触る仕組みは
 # closure の生成時の走査 1 つ、受入基準は設計で決める（5 以内）。
+# 範囲の拡大（fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `55bd23f`）の引き継ぎで closure を作る経路を呼び出し先の葉までたどり直した
+# 「洗い直し（3 回目）」で見つけた）: tree の capture_referenced が捕捉する名前ごとに get_cell（src/env.rs:341-348）で見えている scope を内側から
+# たどる検索（名前の数 × scope の深さ）と、VM の MakeClosure が REPL の journal を張っている間に select_captured_names（src/vm.rs:2396-2418）で
+# 捕捉の名前の表の要素ごとに globals を名前で引く検索。どちらも作る回数に比例し budget を持たない生成時の走査で、直し方（code object ごとに
+# 1 回求めて共有するか、課金するか）が同じなのでこの範囲に足した。order は変えない。
 [[slice]]
 id         = "fix-closure-creation-walk"
-title      = "closure を作るたびの transitive な走査（VM の MakeClosure の collect_retain_tokens、tree の referenced_names・closure_body_subtree_ptrs）を、fuel の外で作る回数に比例させない（§4.1、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
+title      = "closure を作るたびの transitive な走査と捕捉の名前ごとの検索（VM の MakeClosure の collect_retain_tokens・select_captured_names、tree の referenced_names・closure_body_subtree_ptrs・capture_referenced の get_cell）を、fuel の外で作る回数に比例させない（§4.1、fuel-bulk-charge-b2 の再審査の引き継ぎ）"
 status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
