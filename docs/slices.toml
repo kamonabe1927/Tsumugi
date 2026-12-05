@@ -895,7 +895,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-fs-builti
 acceptance = ["AFS-AT-01..05"]
 depends_on = ["R-1a"]
 design_pr  = 684
-impl_pr    = 0
+impl_pr    = 687
 order      = 60
 
 # audit-fs-builtin-scope（PR #684）の審査の引き継ぎ (2)（loop-guard §4.3、PR #684 のコメント。原則 1・3・4）。remove_tree は RemoveKind::Tree の adapter
