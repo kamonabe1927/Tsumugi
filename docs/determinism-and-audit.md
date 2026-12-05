@@ -2555,7 +2555,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）
 
-> 状態: **未設計のまま `todo`**。設計の回（[開発ループ手順書](loop-runbook.md) §6.2 の 6、2026-12-05）で、このスライスの前提（sink を持つ scheduler の handle の経路）が main に無いことを確かめた。`ready` にせず、前提を作るスライス `audit-handle-path-sink`（`todo`、未設計）を足して `depends_on` に入れた（設計 PR #688 の判断の候補 Q1。判断待ち）。この小節は設計の回の記録で、実装範囲・受入基準は前提のスライスが done になった後の設計で書く。
+> 状態: **未設計のまま `todo`**。設計の回（[開発ループ手順書](loop-runbook.md) §6.2 の 6、2026-12-05）で、このスライスの前提（sink を持つ scheduler の handle の経路）が main に無いことを確かめた。`ready` にせず、前提を作るスライス `audit-handle-path-sink`（`todo`、未設計）を足して `depends_on` に入れた（設計 PR #688 の判断の候補 Q1。判断役が選択（PR #688）Q1=A で確定した。下の決定記録）。この小節は設計の回の記録で、実装範囲・受入基準は前提のスライスが done になった後の設計で書く。
 
 設計時点（main `a25847e`）の事実（`src/` を `AdmissionQueued`・`SchedulerPreempted`・`HostPaused`・`audit_yield_reason`・`admit`・`SchedulerShared`・`audit` の語で grep して確かめた）:
 
@@ -2576,6 +2576,8 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 - **範囲外（この設計の回）**: 逸脱一覧の A-1 の行・B-1 の行と、未実装範囲の scheduler の再入検出の行は変えない。前提のスライスの設計（sink の置き場所・event の配送・drop の監査）もこの PR では行わない。
 - **触る trust boundary と脅威（見込み）**: B5（audit sink）。[脅威モデル](threat-model.md) TM-011（event の drop・reorder で host call を監査から隠す）に対し、既存の受入試験 TM-AT-11（sequence に欠番・重複が無く、Started・Terminal が各 1）を handle の経路にも当てることになる。受入基準は前提のスライスの後の設計で書く。
 - **想定の変更規模（見込み）**: このスライスは、前提のスライスの後で `src/engine.rs` の poll の step 3・5 と pause・resume に event を積む点を足す形で、`src/` 約 80〜200 行、触る仕組みは yield の emission 1 つ、受入基準 5 以内の見込み。前提のスライス `audit-handle-path-sink` は sink の置き場所と handle の経路の監査の駆動 1 つで、公開 API を含むため、その設計で §14.1 に収まるかを見て分ける（見込みは `slices.toml` のエントリの直前のコメント）。
+- **決定記録**（判断役が選択（PR #688）。Q1=A）:
+  - **Q1=A（前提の handle の経路の監査が無いこのスライスをどう扱うか）**: このスライスは `todo` のままにし、前提のスライス `audit-handle-path-sink`（`todo`、未設計）を足して `depends_on` に入れる。`order` は 85 のまま（付け直しの指示は無し）。理由: 3 つの事由は `src/engine.rs` の `ExecutionHandle` の経路だけで生じ（poll の step 3・step 5、pause）、同ファイルは journal も配送も持たない。`src/embedding.rs` にはこれらの事由も admission・run-turn・pause の入口も無い（上の事実。逸脱一覧の A-1 の行・B-1 の行、未実装範囲の scheduler の再入検出の行も同じ内容）。この状態で `Yielded`/`Resumed` だけを handle の経路に足すと §8 の Started・Terminal を欠いた event 列になり、[マニフェスト](manifesto.md) 原則 7（どのように終了したかを構造化して記録する）を満たさないので、今 `ready` にしない。そのうえで A は、(1) 前提の仕事（sink の置き場所という公開 API の判断を含む、handle の経路の監査の駆動）に持ち主のあるスライスを作り、未解決事項を記録として残す（原則 9）、(2) yield の emission と handle の経路の監査の駆動を別の仕組みとして分け、[開発ループ手順書](loop-runbook.md) §14.1 の「触る仕組みは 1 つまで」と原則 8 に沿う、(3) `depends_on` が満たされたままで次の設計の回も同じスライスが選ばれて空振りする状態を消す（同 §6.2 の 6）。先例 audit-queue-engine-limit の PR #670 Q1=A（E10 にスライスが無いことを理由に含めて進められる形を選んだ）とも一貫し、今回は E10 の監査の部分に初めてスライスを置く。この選択は文書だけの変更で、言語の挙動・公開 API・既存のスライスの目標を変えず、sink の置き場所も決めない（公開 API の判断は前提のスライスの設計で判断の候補として出す）。採らなかった案: B（このスライスの範囲を handle の経路の監査全体に広げて設計する）は、範囲が sink の置き場所（公開 API）・Started/Terminal・既存の event の配送・drop と cancel の監査・3 つの事由に広がり、仕組みが複数で §14.1 に収まらない見込み（前提だけで `src/` 400〜900 行の見積もり）。マニフェストに反するとまでは言えないが、原則 8 と「小さく監査可能な中核」の側から A に劣り、結局設計で分けることになる。C（スライスを足さず記録だけする）は、変更は最小だが前提の仕事に持ち主が無いまま残り、`depends_on = ["B-1"]` が満たされたままなので設計の枠が同じ結論の空振りに使われ続ける。未実装の監査範囲（handle の経路の yield）が解消の道筋なしに残る点で原則 7・原則 9 の側から A に劣る。
 
 #### audit-fs-builtin-scope 実装スライス（filesystem builtin の 14 個すべてで host-call triple を出す）
 
