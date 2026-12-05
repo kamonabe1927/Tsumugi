@@ -4284,12 +4284,15 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   | copy | VM の `MakeClosure` の prototype の丸ごとの copy（`src/vm.rs:3166-3170` の `.cloned()`。`FunctionPrototype` の `name`・`params`・`captures`。上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-value-owned-string-clone。下の「範囲外」） |
   | 走査 | closure を作るたびの捕捉の名前ごとの検索: tree の `get_cell`（`src/env.rs:341-348`。名前の数 × scope の深さ）と、VM の REPL の journal を張っている間の `select_captured_names`（`src/vm.rs:2396-2418`）の `globals` の検索（上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-closure-creation-walk。下の「範囲外」） |
   | copy | binding の名前の `String` を scope の `HashMap` の key へ copy して保持する分（tree の `Env::set`・`set_shared`、`src/env.rs:297`・`:308`。cell の 32 byte だけを数える。closure に限らない。上の「洗い直し（3 回目）」で見つけた） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
-| copy | journal を張っている間の binding の名前の copy と保持: tree の `Env::journal_scope_entry`（`src/env.rs:190-217`）が呼ばれるたびに検索用の key を `name.to_string()` で作り（`:194`）、新しい（scope, 名前）の組では `seen_scope_entries` の key（`:209`）と `UndoEntry::ScopeEntry` の `name`（`:212`）として commit / rollback まで保持する。heap に数えるのは entry の 48 byte だけで、名前の body と copy の fuel は数えない（設計 PR #692 の再審査（`1623b13`）の引き継ぎ。上の「洗い直し（3 回目）」の表の `Env::set` の行で呼ぶ関数に挙げていたが、数えないものに入れていなかった） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
+  | copy | journal を張っている間の binding の名前の copy と保持: tree の `Env::journal_scope_entry`（`src/env.rs:190-217`）が呼ばれるたびに検索用の key を `name.to_string()` で作り（`:194`）、新しい（scope, 名前）の組では `seen_scope_entries` の key（`:209`）と `UndoEntry::ScopeEntry` の `name`（`:212`）として commit / rollback まで保持する。heap に数えるのは entry の 48 byte だけで、名前の body と copy の fuel は数えない（設計 PR #692 の再審査（`1623b13`）の引き継ぎ。上の「洗い直し（3 回目）」の表の `Env::set` の行で呼ぶ関数に挙げていたが、数えないものに入れていなかった） | 範囲外（fix-env-binding-name-copy。下の「範囲外」） |
 
   `charge_string` を通るので b で払っているもの（当たったが一覧に入れなかったもの）: `keys` の各 key（`src/builtin_core.rs:299`、結果の
   List が `track_result` で要素ごとに `charge_string` を通る）、`env` の結果の値（`resolve_env` の結果を両 engine が `track_result` に通す）、
-  filesystem builtin の結果（`read_file`・`read_lines`・`list_dir`）、`split` の各要素など builtin の結果。`list_dir` の entry 名の検査
-  （`is_valid_entry_name`）は b の I/O の response の課金に入る。
+  filesystem builtin の結果（`read_file`・`read_lines`・`list_dir`）、`split` の各要素など builtin の結果、文字列の連結 `+` の結果
+  （tree `src/eval.rs:4284`・`:4288`・`:4291`、VM `src/vm.rs:4394`・`:4397`・`:4400` の `Value::str_constant(format!(…))`。呼び出し元が
+  `eval_binop`・`binary_add` の結果を `track_result` に通す: tree は式 frame の経路 `src/eval.rs:2819`・再帰の経路 `:4039`、VM は
+  `src/vm.rs:2935`）。`list_dir` の entry 名の検査（`is_valid_entry_name`）は b の I/O の response の課金に入る。**この列挙は例で、網羅ではない**
+  （`track_result` か `charge_string` を通ると確かめた当たりの一部だけを挙げる）。
 
 - **範囲**（判断役が選択（PR #692）、Q1〜Q3 = A）: 上の表の「範囲」の行を、b の共有の課金関数で、両 engine の同じ論理位置・同じ値で払う。
   - **Dict の key の copy**: key の String body を新しく作る copy 1 つごとに、その byte 長の `ceil(bytes / 64)` を払う（b の「body ごとに
