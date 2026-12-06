@@ -751,6 +751,10 @@ impl_pr    = 696
 # 予算を持たない整列も見つけた。Str の比較 1 回の払い方（Q1）・見つけた箇所を範囲に入れるか（Q2）・list_dir の整列の払い方（Q3）・
 # 共有 backing の Str の扱い（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A）のとおりに書いた。版は 1 つ上げる（設計時点で 6 → 7）。
 # 見積もり: src/ 約 110〜190 行、触る仕組みは比較・等価判定の fuel の課金 1 つ（tree と VM が通る共有の比較関数）、受入基準 5。
+# 判断役が Q1〜Q4 = A を選んだ（PR #701）。spec の小節の「判断の記録」に書いた。
+# 範囲は title より広い（Q2 = A）: title の「Str・Dict の key と list_dir の旧整列キー」に加え、error 値どうしの等価判定・sort（revision 0.20 以下）の
+# 描画キーの比較・list_dir（revision 0.21 以降）の予算を持たない整列も範囲に入る。範囲は spec の小節（「見つけたもの」の表と「範囲」）を正とする。
+# スライスの目標（比較・等価判定の中の Str の走査の fuel）は変えない。
 [[slice]]
 id         = "fuel-bulk-charge-b3"
 title      = "値どうしの比較・等価判定の中の Str・Dict の key の走査と list_dir の旧整列キーの描画の fuel 課金（§4.1 ceil(bytes/64)、fuel-bulk-charge-b2 の審査の引き継ぎ）"

@@ -4522,8 +4522,11 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 > （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
 > 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
 > 探し直しで見つけた箇所を範囲に入れるか（Q2）、`list_dir` の整列の比較の払い方（Q3）、共有 backing（同じ `Rc`）の Str の扱い（Q4）は
-> 設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q4 = A）のとおりに書いてあり、判断役が別の案を選んだら、選んだ内容に直して
-> 「判断の記録」に書く。
+> 設計 PR の判断の候補に書いた。判断役が Q1〜Q4 = A を選んだ（判断役が選択（PR #701）。本小節末の「判断の記録」）。
+>
+> **範囲は slices.toml の title より広い**（Q2 = A）: title は「Str・Dict の key と `list_dir` の旧整列キー」だが、本スライスの範囲は
+> 下の「見つけたもの」の表と「範囲」に書いたもの（error 値どうしの等価判定、`sort`（revision 0.20 以下）の描画キーの比較、`list_dir`
+> （revision 0.21 以降）の予算を持たない整列を含む）を正とする。スライスの目標（比較・等価判定の中の Str の走査の fuel）は変えない。
 
 §6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する（tree と VM の
 課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト `tests/vm_parity.rs` への
@@ -4583,8 +4586,10 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     （コードのコメント「実効順序はコードポイント順で両 revision 同一」）。比較 1 回ごとの Q1 の値を整列の中で足し合わせ（`dispatch_fs` は
     予算を持たないので、`FsDispatch` に払う量を持たせる）、両 engine が `charge_host_response_bytes` の直後・`track_result` の前に 1 回で
     払う（tree `src/builtin.rs:376-379`、VM `src/vm.rs:4199-4210`）。整列は host call の結果を作る中にあるので、整列の仕事は払う前に
-    行う（fuel-bulk-charge-c の source・AST node と同じ「仕事のあとに払う」形。名前の数は `max_collection_elements`、名前の合計の byte 長は
-    response bytes の上限で抑えられる）。監査の host-call triple（`fs_host_call_triple`）と整列の位置は変えない。
+    行う（fuel-bulk-charge-c の source・AST node と同じ「仕事のあとに払う」形。超過は §4.2 の有界な超過）。整列の前に効いている抑えは
+    名前の数の上限（`check_collection_size(…, max_collection_elements)`、`src/builtin_core.rs:2395-2410`）だけである。response bytes の
+    課金は整列の後にあるので、名前の合計の byte 長が response bytes の上限で抑えられるのは整列の後（事後）で、整列の時点の抑えではない。
+    列挙・整列の前で止める点は fix-list-dir-bounded-entries（todo）の範囲として残る。監査の host-call triple（`fs_host_call_triple`）と整列の位置は変えない。
   - **版**: `fuel_accounting_revision` を 1 つ上げ（設計時点の main では 6 → 7。先に版を上げるスライスが入っていれば、その次の値）、受理する
     版を新しい版だけにする（§3.1）。`BudgetConfig::standard` を新しい版にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」
     小節）を新しい版で測り、通る最小の切りの良い値にする（今の 20,000,000 で通るなら変えない）。`language_revision` は変えない。
@@ -4648,7 +4653,30 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - Rust の安定整列（`sort_by`）の比較の回数と組は入力と標準ライブラリの版で決まる（`sort` の revision 0.21 以降の `compare_budgeted` と
   同じ前提）。テストは要素 2 つ（比較 1 回）で値を固定し、それより多い要素では両 engine と 2 つの revision の一致だけを確かめる。
 
-**判断の記録**: 設計 PR #701 の判断の候補（Q1〜Q4）の判断役の選択をここに書く（未記入）。
+**判断の記録**（設計 PR #701 の判断の候補。判断役が選択（PR #701、2026-12-06）: Q1〜Q4 = A）:
+
+- **Q1 = A**（Str の比較 1 回の払い方）: 比べる前に `ceil(min(左, 右の byte 長) / 64)` を払う。理由: 値が 2 つの長さだけで決まるので走査の前に
+  払え、fuel の上限で比較の前に止まれる（原則 1・3）。中身・比較の結果に依らないので両 engine で同じ値になる（原則 5）。辞書式の比較も等価判定も
+  短い方の終わりまでで決着するので「走査しうる byte 長」の上限として過不足が無く、fuel-bulk-charge-b の規則をそのまま当てる形で新しい課金の
+  規則を作らない（原則 8）。採らなかったもの: B（走査しない分まで払い、b の Str の index 式・`contains` の数え方とずれる）、C（比べ終わるまで
+  量が決まらず、払う前に仕事をし値が中身に依る。原則 1・3 に反しうる）。
+- **Q2 = A**（探し直しで見つけた 3 か所を範囲に入れる）: error 値の比較（`src/value.rs:878-890`）、`sort`（revision 0.20 以下）の描画キーの
+  比較、`list_dir`（revision 0.21 以降）の整列は、同じ共有の比較関数・`bulk_step`・`dispatch_fs` に同じ Q1 の規則で置け、触る仕組みは 1 つの
+  まま、規模は §14.1 の上限に収まる。同じ原因の未課金を箇所ごとに後続へ回すと、fuel-bulk-charge-b（#643・#645・#647）の「箇所は毎回違うが
+  原因は同じ」を繰り返す（原則 3・9）。範囲が slices.toml の title より広がるので、範囲は本小節（冒頭の注記・「見つけたもの」・「範囲」）と
+  slices.toml のコメントを正とする。スライスの目標は変えない。採らなかったもの: B（同じ関数の隣の枝を既知の穴として残し、後続が 1 本増える）。
+- **Q3 = A**（`list_dir` の整列）: 両 revision で同じ比較にし、比較ごとの Q1 の値を `FsDispatch` に持たせて `charge_host_response_bytes` の直後に
+  1 回で払う。0.20 以下の `sort_by_key(|v| v.to_string())` は比較ごとに 2 つの名前を copy するだけで並びは変わらないので、やめても言語の挙動は
+  変わらず、fuel に現れない仕事が減る（原則 1・5）。仕事のあとに払う形は残るが、今は払っていない整列を fuel に現すので main を悪くせず、超過は
+  名前の数の上限で有界（§4.2）。dispatcher の signature・host-call triple・整列の位置を変えないので触る仕組みは 1 つのまま（原則 8、§14.1）。
+  申し送り: 判断の候補にあった「名前の合計の byte 長は response bytes の上限で抑えられる」は、response bytes の課金が整列の後にあるので整列の
+  時点では事後の抑えである。「範囲」の `list_dir` の項はこの順序どおりに書き直した。採らなかったもの: B（host call の中で fuel が尽きる新しい
+  止まり方という候補に無い決定が要り、B2 の signature と監査の経路に触れて仕組みが 2 つになる）、C（title にある `list_dir` を落とし、main に
+  前からある穴を範囲から黙って外す。原則 9）。
+- **Q4 = A**（共有 backing の Str）: 同じ `Rc` の Str も長さで同じ値を払う。fuel が値の共有の有無に依らず script と入力だけで決まる（原則 5、
+  §4.1「lowering 差を script の fuel 差にしない」）。`Rc::ptr_eq` の近道は走査を省くだけで、払う量は実際の仕事の上限のまま（原則 3）。
+  `values_equal` の List・Dict の共有の枝刈り（REV-001）は変えない。採らなかったもの: B（Str の共有の有無が tree と VM で揃う保証が spec に
+  無く、同じ入力で fuel が engine ごとに変わりうる。原則 5 に反しうる）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
