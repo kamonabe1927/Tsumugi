@@ -4666,11 +4666,11 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     （revision 0.21 以降）の N の差が Q1 の値になる。両 engine で一致する（`tests/differential.rs`）。
   - **FBCb3-AT-03**: `list_dir`。決まった名前の entry を持つ directory で、revision 0.21 以降と 0.20 以下の結果の並びが今と同じ（コードポイント順）
     で互いに一致し、消費 fuel も 2 つの revision で一致する。名前の byte 長だけが違う 2 つの directory（entry 2 つ、比較 1 回）の N の差が、
-    response bytes の差に比較の Q1 の値を足したものになる。両 engine で一致する。
+    response bytes に払う fuel（`charge_host_response_bytes` の `ceil(合計 byte 長 / 64)`）の差に、比較の Q1 の値の差を足したものになる。両 engine で一致する。
     列挙順に依らないこと（#703-Q1 = A）: 同じ名前の集合を違う順で返す test 用の `DirectoryHandle`（`tests/list_dir_metadata_grant.rs` の
     `Fake`・`Shared` と同じ形）で、entry 3 つ以上（例: 3 つと 5 つ）の directory を整列済みの順・逆順・それ以外の順で返させると、消費 fuel
     が順に依らず一致し、2 つの revision と両 engine でも一致する。名前の byte 長だけが違う 2 つの directory（entry 3 つ）の N の差が、
-    response bytes の差に式の値（隣り合う 2 組の Q1 の値の和 × 2）の差を足したものになる。同じ名前を 2 回返す adapter でも、返す順に依らず消費 fuel が一致する（整列後の並びが同じ）。
+    response bytes に払う fuel（同上）の差に、式の値（隣り合う 2 組の Q1 の値の和 × 2）の差を足したものになる。同じ名前を 2 回返す adapter でも、返す順に依らず消費 fuel が一致する（整列後の並びが同じ）。
   - **FBCb3-AT-04**: FBCb3-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
     （line・trace を含む）・exit code が一致する。`sort` の比較の途中で尽きる場合も両 engine で同じ error になる。§6.7 の差分テスト
     `tests/vm_parity.rs` に Str・Dict・error 値の `==` / `!=`、`contains`、`sort`（2 つの revision）のケースを足し、`KNOWN_DIFFS` は 0 件の
