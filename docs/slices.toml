@@ -1207,17 +1207,29 @@ order      = 66
 # 設計の回で ready に戻す（spec の小節はこの PR で揃えてあるので、状態の変更と design_pr だけでよい）。受入基準の ID は変えず AHB-AT-02・03 に読み足した。
 # design_pr をその PR にした（前の設計 PR は #686・#691）。fuel-bulk-charge-b2 への申し送り（上）は小節の「審査の疑いによる設計し直し（issue #694）」の項に書いた。
 # 見積もり（設計し直し後）: src/ は issue #690 の後のまま約 600〜650 行（数える変更は fix のスライスにある）、触る仕組みは監査の buffer への積み込み 1 つ、受入基準 5。
+# fix-context-host-call-charge が実装 PR #699 で done になった後の設計 PR #700（main 5958833）で todo → ready にした。tree・VM の各 5 箇所で
+# resolve_* の前に HostCalls を数えること（env は #695 の Q1=B のとおり attempt → key の fuel → count）を resolve_* の呼び出しの grep で確かめ、
+# #693 の疑いの根は件数について解消したと spec の小節の「依存の done の後の確かめ直し」の項に書いた。AHB-AT-02 に env・exit・input の
+# 関数本体の中の繰り返しと env の key の fuel で止まる呼び出しを読み足した（ID は変えない）。design_pr をその PR にした（前の設計 PR は #686・#691・#695）。
+# env の key の 1 件あたりの byte（fix-env-key-audit-bytes）をこのスライスより先に直すかは、その PR の判断の候補にした。
+# 見積もり: 変わらない（src/ 約 600〜650 行、触る仕組みは監査の buffer への積み込み 1 つ、受入基準 5）。
+# 同じ PR #700 の判断 Q1=A（判断役が選択）で、範囲から env の triple を外し print / input / now / exit の 4 つで ready にした。env の triple は
+# key の byte の扱いと一緒に fix-env-key-audit-bytes で入れる（env の key の 1 件あたりの byte が予算で抑えられない triple が main に入る期間を作らない。
+# 原則 1・3）。title を 4 つに直した。spec の小節の見出しと上の記述は書き換えず、小節の「判断の候補の決定記録（PR #700）」の項で実装範囲・受入基準
+# （ID は変えない。AHB-AT-01・02・04・05 を 4 つに読む）・逸脱一覧の更新を読み足した。
+# 見積もり（PR #700 の Q1=A の後）: src/ 約 500〜600 行（tree と VM の env の 2 箇所と env の payload の組み立てが減る）、触る仕組みは監査の buffer への
+# 積み込み 1 つ、受入基準 5。
 [[slice]]
 id         = "audit-host-boundary-scope"
-title      = "print / input / env / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目）"
-status     = "todo"
+title      = "print / input / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目。env は判断 Q1=A（PR #700）で fix-env-key-audit-bytes へ移した）"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boundary-scope 実装スライス（`print` / `input` / `env` / `now` / `exit` で host-call triple を出す）" }
 acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a", "fix-context-host-call-charge"]
 issues     = [690, 694]
-design_pr  = 695
+design_pr  = 700
 order      = 67
 
 # audit-host-boundary-scope（設計 PR #695、head 5469bf8）の審査の引き継ぎ（loop-guard §4.3、PR #695 のコメント。原則 1・3）。audit-host-boundary-scope の
@@ -1236,9 +1248,19 @@ order      = 67
 # audit-handle-path-sink 92 → 94。
 # 見積もり: src/ 約 20〜100 行（直し方で変わる。tree と VM は共有の triple の組み立て関数を通る）、触る仕組みは `env` の key の byte の扱い 1 つ、
 # 受入基準は設計で決める（5 以内）。
+# audit-host-boundary-scope の設計 PR #700 の判断 Q1=A（判断役が選択）で、`env` の host-call triple をこのスライスへ移した（audit-host-boundary-scope は
+# print / input / now / exit の 4 つ）。`env` の triple と key の byte の扱いを同じ PR で入れ、1 件あたりの byte が予算で抑えられない triple が main に入る
+# 期間を作らない。`env` の payload の規則（resource の key、arguments の key の Identifier、response body の値と Secret class の畳み方）は
+# determinism-and-audit の audit-host-boundary-scope の小節に設計として残してあり、key の扱いと一緒に見直してよい。title を直した。
+# 設計で守ること（PR #700 の決定。選択 A の中身）: lineage のあるスライスなので、これ以上分けない前提で「触る仕組みは 1 つ」（loop-runbook §14.1）に
+# 収まる直し方を設計 PR の判断の候補に出す。課金の変更が要る直し方を出すなら、#694 の Q2=A（課金と監査を 1 つの審査に載せない）との関係をその候補に書く。
+# key の byte を host_request_bytes に数えないこと（execution-control の fuel-bulk-charge-b2 の判断 Q1=A、PR #692）と、fs の path を監査で固定長に
+# 畳む形（src/audit.rs の Path の枝）を比べる。depends_on は audit-host-boundary-scope のまま（triple の共有の組み立て関数と flush・発番の経路を使う）。
+# 見積もり（PR #700 の Q1=A の後）: src/ 約 100〜250 行（tree と VM の env の 2 箇所の flush・発番・積み込み、共有の組み立て関数の env の分岐、
+# key の byte の扱い。直し方で変わる）、触る仕組みは `env` の host-call triple（key の byte の扱いを含む）1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
 id         = "fix-env-key-audit-bytes"
-title      = "`env` の key の byte を予算に数えないまま host-call triple（CapabilityDecision の resource・HostCallStarted の arguments）に載せず、1 呼び出しあたりの監査の buffer の伸びを host の予算で有界にする（原則 1・3、audit-host-boundary-scope の審査の引き継ぎ）"
+title      = "`env` で host-call triple を出し、key の byte を予算に数えないまま CapabilityDecision の resource・HostCallStarted の arguments に載せず、1 呼び出しあたりの監査の buffer の伸びを host の予算で有界にする（原則 1・3、audit-host-boundary-scope の審査の引き継ぎ。env の triple は判断 Q1=A（PR #700）で移した）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
