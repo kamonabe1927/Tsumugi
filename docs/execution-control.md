@@ -4669,8 +4669,8 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     response bytes の差に比較の Q1 の値を足したものになる。両 engine で一致する。
     列挙順に依らないこと（#703-Q1 = A）: 同じ名前の集合を違う順で返す test 用の `DirectoryHandle`（`tests/list_dir_metadata_grant.rs` の
     `Fake`・`Shared` と同じ形）で、entry 3 つ以上（例: 3 つと 5 つ）の directory を整列済みの順・逆順・それ以外の順で返させると、消費 fuel
-    が順に依らず一致し、2 つの revision と両 engine でも一致する。entry 3 つでは N の差が式の値（隣り合う 2 組の Q1 の値の和 × 2）に
-    なる。同じ名前を 2 回返す adapter でも、返す順に依らず消費 fuel が一致する（整列後の並びが同じ）。
+    が順に依らず一致し、2 つの revision と両 engine でも一致する。名前の byte 長だけが違う 2 つの directory（entry 3 つ）の N の差が、
+    response bytes の差に式の値（隣り合う 2 組の Q1 の値の和 × 2）の差を足したものになる。同じ名前を 2 回返す adapter でも、返す順に依らず消費 fuel が一致する（整列後の並びが同じ）。
   - **FBCb3-AT-04**: FBCb3-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
     （line・trace を含む）・exit code が一致する。`sort` の比較の途中で尽きる場合も両 engine で同じ error になる。§6.7 の差分テスト
     `tests/vm_parity.rs` に Str・Dict・error 値の `==` / `!=`、`contains`、`sort`（2 つの revision）のケースを足し、`KNOWN_DIFFS` は 0 件の
@@ -4685,7 +4685,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
     実装 PR 本文に記録する。fuel の期待値を持つ既存テスト（Str の `==`・`contains`・`sort` を含むもの）を新しい課金へ更新して両 engine で
     緑で、watchdog の停止性ケースは fuel 上限が先に来る。`language_revision` は変わらない。
 - **文書**（実装 PR）: §3.1 の本文の現在版と表の値、[次期意味論・実装決定](semantic-decisions.md) §17.7.3 の fuel の論理課金点と §17.8.5 の
-  比較の課金、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `FuelSchedule`・`fuel_accounting_revision` の doc を
+  比較の課金、[言語仕様](language-spec.md) の `## 実行安全性` の段落のステップ予算（fuel）の列挙、`src/budget.rs` の `FuelSchedule`・`fuel_accounting_revision` の doc を
   合わせる。冒頭の未実装範囲の §4.1 の行は正の一覧の形のまま、入った課金点に本スライスの分（比較・等価判定の Str・Dict の key・error 値の
   文字列、`list_dir` の整列の価格、新しい版）を足し、既知の例から入ったもの（値どうしの比較・等価判定、`list_dir` の revision 0.20 以下の
   整列キーの描画）を消し、後続の列の fuel-bulk-charge-b3 を消す。残る既知の例は「網羅ではない」と添えて残し、「全数」「残りは〜だけ」の
@@ -4693,7 +4693,9 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   上限ではないこと（実回数との差は §4.2 の有界な超過）を書く（#703 の申し送り (2)）。chunk 境界の行の (2) を上の「範囲外」のとおり事実を確かめて直す。
   [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
   冒頭の逸脱一覧の「`sort` の比較の途中で fuel が尽きると std の整列が panic しうる」の行（#705 の設計し直しで足した）を消し、`sort` の
-  比較の段の行（§4.2、Slice 3 PR-d）の「`sort_by`」を自前の helper の名前に直す（1 段で yield しないという中身は変えない）。
+  比較の段の行（§4.2、Slice 3 PR-d）の「`sort_by`」を自前の helper の名前に直し、行の対象を revision 0.20 以下の `SortKeys` の整列
+  （比較ごとに描画キーの Q1 の値を払い、同じ helper で途中 yield せず 1 段で整列する。上の「`sort` の整列」）まで広げる（1 段で yield
+  しないという中身は変えない）。
   `src/builtin_core.rs` の `SortCompare`・`SortKeys` のコメント（「`sort_by` は stable」「以降は `Equal` を返し」）を helper に合わせて直す。
 - **想定の変更規模**: `src/` 約 145〜245 行（自前の安定マージソートの helper と `SortCompare`・`SortKeys` の 2 か所の置き換え 約 40〜70、
   `values_equal` の Str・error 値・Dict の key 約 20〜30、`compare_budgeted` の Str・Dict の key 約 10〜15、`SortKeys` の描画キーの比較の
