@@ -763,7 +763,7 @@ impl_pr    = 696
 # 設計 PR #704 は審査で原則 6・5 の疑い（sort の比較の途中で fuel が尽きると、Equal を返す comparator を渡した std の sort_by が panic しうる。
 # revision 0.20 以下の SortKeys に新しく作り、main の SortCompare にも前からある）になり閉じた（loop-guard §4.3。このスライスの疑いは 2 件目）。
 # needs-design issue #705 の判断 Q1 = A で、失敗を返せる自前の安定マージソートの helper で SortCompare と SortKeys の両方を整列する形にして
-# 設計し直した（設計 PR #PRX、main 31a9124）。要素 3 つ以上の sort の fuel の変化は版 6 → 7 の中で扱う。#701 の Q1〜Q4 と #703 の Q1 はそのまま使う。
+# 設計し直した（設計 PR #706、main 31a9124）。要素 3 つ以上の sort の fuel の変化は版 6 → 7 の中で扱う。#701 の Q1〜Q4 と #703 の Q1 はそのまま使う。
 # 受入基準 FBCb3-AT-04 に、要素 21 個以上の sort で上限を比較の途中の複数の値で振っても両 engine とも BudgetExceeded で止まることを足し、
 # main に前からある panic の経路を execution-control の逸脱一覧に足した（後続の列はこのスライス）。
 # 見積もり: src/ 約 145〜245 行、触る仕組みは比較・等価判定の fuel の課金 1 つ（sort の整列の helper はその止まり方として含める）、受入基準 5。
@@ -775,6 +775,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）" }
 acceptance = ["FBCb3-AT-01..05"]
+design_pr  = 706
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
 order      = 83

@@ -4519,7 +4519,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 ##### fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）
 
 > 状態: **未実装**（設計のみ。2026-12-06 の設計 PR #701 を、審査の疑いの needs-design issue #703 の判断 Q1 = A で設計し直した
-> 設計 PR #704 を、さらに審査の疑いの needs-design issue #705 の判断 Q1 = A で設計し直した設計 PR #PRX。main `31a9124` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> 設計 PR #704 を、さらに審査の疑いの needs-design issue #705 の判断 Q1 = A で設計し直した設計 PR #706。main `31a9124` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-b3` を正とする。fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head `188fb61`）の引き継ぎ (1)
 > （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
 > 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
@@ -4786,7 +4786,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   整列の前提、見出し（「整列の比較の fuel」→「整列の fuel」）。#701 の Q1・Q2・Q4 と Q3 の残りの点（両 revision で同じ比較、払う位置、
   dispatcher の signature・triple は変えない）はそのまま使う。行番号は main `31a9124` で確かめ直した。
 
-**審査の疑いによる設計し直し（needs-design issue #705、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #PRX）:
+**審査の疑いによる設計し直し（needs-design issue #705、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #706）:
 
 - **経緯**: 設計 PR #704（head `9d587c3`。#703 の判断を反映して #701 を出し直したもの）は審査
   （https://github.com/kamonabe1927/Tsumugi/pull/704#issuecomment-7455222987 ）で原則 6・5 の疑い（悪化）と引き継ぎ 1 件になり、loop-guard §4.3
