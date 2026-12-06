@@ -454,6 +454,11 @@ impl Evaluator {
         self.budget
             .charge_utf8_scan(key.len() as u64, ExecutionPhase::Run)
             .map_err(|stop| self.control_stop_to_error(stop, line))?;
+        // host call の count（`HostCalls` +1。request bytes 0）は key の fuel の後・capability 判定の前
+        // （§6.1、fix-context-host-call-charge）。
+        self.budget
+            .charge_host_call_request(0, ExecutionPhase::Run)
+            .map_err(|stop| self.control_stop_to_error(stop, line))?;
         let value = crate::builtin_core::resolve_env(
             self.capabilities().environment(),
             key.as_str(),
@@ -483,6 +488,10 @@ impl Evaluator {
         };
         // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
         self.charge(crate::budget::ChargeKind::HostCallAttempt, line)?;
+        // host call の count は capability 判定・範囲の検査（`resolve_exit`）の前（§6.1、fix-context-host-call-charge）。
+        self.budget
+            .charge_host_call_request(0, ExecutionPhase::Run)
+            .map_err(|stop| self.control_stop_to_error(stop, line))?;
         let has_exit = self.capabilities().process_exit().is_some();
         let code = crate::builtin_core::resolve_exit(code, has_exit, line)?;
         // record_exit は pending_exit を載せ、catch 不可の ProcessExit 信号を返す。
@@ -561,18 +570,22 @@ impl Evaluator {
                 // catch 可能な `capability` error。EOF は null、host 失敗は catch 可能な `host` error。
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定・読み取りより前。
                 self.charge(crate::budget::ChargeKind::HostCallAttempt, line)?;
+                // count の側（`InputCalls`・`HostCalls` +1）は capability 判定・読み取りの前に払う
+                // （§6.1、fix-context-host-call-charge）。未 grant・host error の `input` も数える。
+                self.budget
+                    .charge_input_call(ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 let value = crate::builtin_core::resolve_input(self.capabilities().stdin(), line)?;
-                // input（stdio host call）を課金する（§6.1、REV-015 Slice 2）。受け取った
-                // payload の byte 長を count と併せて課金する（EOF 時は 0 byte）。
+                // byte の側（§6.1、REV-015 Slice 2）。受け取った payload の byte 長を課金する（EOF 時は 0 byte）。
                 let payload_bytes = match &value {
                     Value::Str(s) => s.len() as u64,
                     _ => 0,
                 };
                 self.budget
-                    .charge_input(payload_bytes, ExecutionPhase::Run)
+                    .charge_input_bytes(payload_bytes, ExecutionPhase::Run)
                     .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 // 結果の String body の copy の fuel（`ceil(bytes / 64)`。`track_result` を通らない。版 `6` から。
-                // fuel-bulk-charge-b2。`input` の受け取りに伴う課金として `charge_input` の直後）。
+                // fuel-bulk-charge-b2。`input` の byte の側の課金の直後）。
                 self.budget
                     .charge_utf8_scan(payload_bytes, ExecutionPhase::Run)
                     .map_err(|stop| self.control_stop_to_error(stop, line))?;
@@ -611,6 +624,10 @@ impl Evaluator {
                 crate::builtin_core::check_arity_count(name, args.len(), 0, line)?;
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
                 self.charge(crate::budget::ChargeKind::HostCallAttempt, line)?;
+                // host call の count は capability 判定の前（§6.1、fix-context-host-call-charge）。
+                self.budget
+                    .charge_host_call_request(0, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 let value = crate::builtin_core::resolve_now(self.capabilities().clock(), line)?;
                 Ok(Some(value))
             }
