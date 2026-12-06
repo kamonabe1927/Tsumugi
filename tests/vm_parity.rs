@@ -142,6 +142,9 @@ enum ContextSetup {
     /// どの入力も実行の heap の上限（`max_live_heap_bytes`）を `heap` にする（vm-parity-binding-journal-heap の
     /// BJH-AT-04）。
     Heap { heap: u64 },
+    /// どの入力も `max_host_calls` を `max` にする（fix-context-host-call-charge の CHC-AT-05）。`grant` が
+    /// true なら Environment（`K`）・Clock・Stdin も grant する（`exit` の grant は常にある）。
+    HostCalls { grant: bool, max: u64 },
     /// 名前 `names` を返す fake の adapter を `d` mount に grant する（fix-list-dir-metadata-grant の
     /// LMG-AT-05）。`both` が true なら `Metadata` と `List`、false なら `List` だけ。
     ListDir {
@@ -443,6 +446,29 @@ fn run_context(
                 }))
                 .expect("stdin grant");
         }
+        if let ContextSetup::HostCalls { grant: true, .. } = setup
+            && granted
+        {
+            use tsumugi::{DataClassification, EnvironmentSnapshot, EnvironmentValue};
+            let env = EnvironmentSnapshot::from_entries([(
+                "K".to_string(),
+                EnvironmentValue::new("v", DataClassification::Public).expect("value"),
+            )])
+            .expect("snapshot");
+            builder = builder
+                .environment(env)
+                .expect("env grant")
+                .clock(Arc::new(tsumugi::capability::FixedClock::new(
+                    policy(9),
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+                )))
+                .expect("clock grant")
+                .stdin(Arc::new(LinesInput {
+                    policy: policy(5),
+                    lines: Mutex::new(vec!["x".repeat(8); 8]),
+                }))
+                .expect("stdin grant");
+        }
         if setup == ContextSetup::Import {
             use tsumugi::{FilesystemModuleResolver, MountName, OsDirectoryHandle, SymlinkPolicy};
             let pid = policy(7);
@@ -505,6 +531,9 @@ fn run_context(
             }
             if let ContextSetup::Heap { heap } = setup {
                 budget.max_live_heap_bytes = heap;
+            }
+            if let ContextSetup::HostCalls { max, .. } = setup {
+                budget.max_host_calls = max;
             }
             let link_request = LinkRequest::new(
                 ExecutionId::new(policy(1)),
@@ -1653,6 +1682,10 @@ fn scope_cases() -> Vec<Case> {
 const LIST_DIR_CAUGHT: &str =
     "try\n  for x in list_dir(\"@d\")\n    print(x)\n  end\ncatch e\n  print(e[\"type\"])\nend\n";
 
+/// `now`・`env`・`input`・`print` を別々の `try` / `catch` で 3 回繰り返し、最後に `exit(3)`（CHC-AT-05）。
+/// 数える host call は grant の有無によらず 3 × 3 + 3 × 3（`print`）+ 1 = 19 回。
+const HOST_CALLS_SCRIPT: &str = "fn step()\n  try\n    print(now())\n  catch e\n    print(e[\"type\"])\n  end\n  try\n    print(env(\"K\"))\n  catch e\n    print(e[\"type\"])\n  end\n  try\n    print(input())\n  catch e\n    print(e[\"type\"])\n  end\nend\nstep()\nstep()\nstep()\nexit(3)\n";
+
 fn context_cases() -> Vec<Case> {
     let case = |name: &str, setup: ContextSetup, inputs: &[&str]| Case {
         name: format!("context/{name}"),
@@ -1727,6 +1760,41 @@ fn context_cases() -> Vec<Case> {
                 "n = 100\nwhile true\n  n = n + 1\nend\n",
                 "print(n)\n",
             ],
+        ),
+        // CHC-AT-05（fix-context-host-call-charge）: `now`・`env`・`input`・`print`・`exit` を繰り返し、
+        // grant あり・なしの両方で `max_host_calls` に届く（5 回目で止まる）／届かない（19 回で exit まで進む）
+        // 実行の結果・usage が tree と VM で一致する。
+        case(
+            "host_calls_granted_limit",
+            ContextSetup::HostCalls {
+                grant: true,
+                max: 4,
+            },
+            &[HOST_CALLS_SCRIPT, "print(\"after\")\n"],
+        ),
+        case(
+            "host_calls_granted_within",
+            ContextSetup::HostCalls {
+                grant: true,
+                max: 100,
+            },
+            &[HOST_CALLS_SCRIPT, "print(\"after\")\n"],
+        ),
+        case(
+            "host_calls_ungranted_limit",
+            ContextSetup::HostCalls {
+                grant: false,
+                max: 4,
+            },
+            &[HOST_CALLS_SCRIPT, "print(\"after\")\n"],
+        ),
+        case(
+            "host_calls_ungranted_within",
+            ContextSetup::HostCalls {
+                grant: false,
+                max: 100,
+            },
+            &[HOST_CALLS_SCRIPT, "print(\"after\")\n"],
         ),
         // VRR-AT-04: pre-cancel の Cancelled（usage を含む）。language-state を変えない。
         case(
@@ -3889,6 +3957,22 @@ fn vrr_at_03_04_context_cases_observe_intended_outcomes() {
         "{}",
         message(&s[3])
     );
+
+    // CHC-AT-05: 上限 4 は grant の有無によらず 5 回目で止まり、100 なら exit(3) まで進む（`print` も数えるので 9 + 9 + 1 = 19 回）。
+    for name in ["host_calls_granted_limit", "host_calls_ungranted_limit"] {
+        let s = steps(&format!("context/{name}"));
+        assert!(
+            message(&s[0]).contains("host call の呼び出し回数が上限を超えました"),
+            "{name}: {}",
+            message(&s[0])
+        );
+        assert_eq!(s[0].usage.committed.host_calls, 4, "{name}");
+    }
+    for name in ["host_calls_granted_within", "host_calls_ungranted_within"] {
+        let s = steps(&format!("context/{name}"));
+        assert_eq!(s[0].result, Err(exit_error(Some(3))), "{name}");
+        assert_eq!(s[0].usage.committed.host_calls, 19, "{name}");
+    }
 
     let s = steps("context/exit_commit");
     assert_eq!(s[1].result, Err(exit_error(Some(3))));

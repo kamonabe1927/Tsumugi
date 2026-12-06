@@ -247,8 +247,8 @@ pub enum ChargeKind {
     /// UTF-8 payload の scan・copy・encode/decode（64 byte ごとに 1、版 `4` から。fuel-bulk-charge-b）。
     /// byte 長 `bytes` の payload は [`FuelSchedule::utf8_payload`] の `ceil(bytes / 64)` を払う。
     /// 新しい String body の copy（[`BudgetLedger::charge_string`]）・Str 引数の走査
-    /// （[`BudgetLedger::charge_utf8_scan`]）・I/O と host payload（`charge_input` / `charge_output` /
-    /// `charge_host_call_request` / `charge_host_response_bytes`）が Rust 側で直接課金し、bytecode には出ない。
+    /// （[`BudgetLedger::charge_utf8_scan`]）・I/O と host payload（`charge_input_call` / `charge_input_bytes` /
+    /// `charge_output` / `charge_host_call_request` / `charge_host_response_bytes`）が Rust 側で直接課金し、bytecode には出ない。
     Utf8Payload,
     /// AST node 1 つの生成・複製（1、版 `5` から。fuel-bulk-charge-c）。compile・import link 中の
     /// 1 つの program の node 数 n を [`BudgetLedger::charge_ast_nodes`] が 1 回で払う。Rust 側が

@@ -1251,7 +1251,7 @@ pub fn builtin_format_time(args: &[Value], line: usize) -> Result<Value, Tsumugi
 /// かどうか（§6.1、REV-015 Slice 2、fix-fs-builtin-host-call-charge）。
 ///
 /// stdio（`print` / `input`）は各 engine が固有実装を持ち、`charge_output` /
-/// `charge_input` で別途課金するためここには含めない。filesystem builtin の 14 個すべて
+/// `charge_input_call` / `charge_input_bytes` で別途課金するためここには含めない。filesystem builtin の 14 個すべて
 /// （[`is_filesystem_builtin`]）が capability 判定・adapter の呼び出しの前に host call として
 /// 課金される。env・clock 等その他の host 境界 builtin の課金は本関数の範囲外。
 pub fn is_host_call_builtin(name: &str) -> bool {
