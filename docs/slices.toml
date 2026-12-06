@@ -757,7 +757,7 @@ impl_pr    = 696
 # スライスの目標（比較・等価判定の中の Str の走査の fuel）は変えない。
 # 設計 PR #701 は審査で原則 5 の疑い（list_dir の整列の比較ごとの fuel が adapter の列挙順に依る）になり閉じた（loop-guard §4.3）。
 # needs-design issue #703 の判断 Q1 = A で、list_dir の整列の fuel を「整列後の並びで隣り合う組ごとの Q1 の値の和 × ceil(log2 n)」の価格
-# （比較の実回数の上限ではない）にして設計し直した（設計 PR #NEWPR、main 31a9124）。#701 の Q1・Q2・Q4 と Q3 の残りの点はそのまま使う。
+# （比較の実回数の上限ではない）にして設計し直した（設計 PR #704、main 31a9124）。#701 の Q1・Q2・Q4 と Q3 の残りの点はそのまま使う。
 # 受入基準 FBCb3-AT-03 に、同じ名前を違う順で返す adapter（entry 3 つ以上・重複あり）で消費 fuel が順に依らないことを足した。
 # 見積もり: src/ 約 115〜195 行、触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準 5。
 [[slice]]
@@ -768,6 +768,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）" }
 acceptance = ["FBCb3-AT-01..05"]
+design_pr  = 704
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
 order      = 83

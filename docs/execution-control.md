@@ -4518,7 +4518,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 ##### fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）
 
 > 状態: **未実装**（設計のみ。2026-12-06 の設計 PR #701 を、審査の疑いの needs-design issue #703 の判断 Q1 = A で設計し直した
-> 設計 PR #NEWPR。main `31a9124` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> 設計 PR #704。main `31a9124` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-b3` を正とする。fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head `188fb61`）の引き継ぎ (1)
 > （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
 > 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
@@ -4712,7 +4712,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   `values_equal` の List・Dict の共有の枝刈り（REV-001）は変えない。採らなかったもの: B（Str の共有の有無が tree と VM で揃う保証が spec に
   無く、同じ入力で fuel が engine ごとに変わりうる。原則 5 に反しうる）。
 
-**審査の疑いによる設計し直し（needs-design issue #703、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #NEWPR）:
+**審査の疑いによる設計し直し（needs-design issue #703、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #704）:
 
 - **経緯**: 設計 PR #701（head `15c00f4`）は審査（https://github.com/kamonabe1927/Tsumugi/pull/701#issuecomment-7454047480 ）で原則 5 の疑い
   （悪化）になり、loop-guard §4.3 により閉じた。疑いは、Q3 = A の「`list_dir` の整列の比較 1 回ごとに Q1 の値を払う」が、安定整列の比較の
