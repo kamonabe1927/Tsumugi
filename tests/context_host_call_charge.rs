@@ -163,12 +163,7 @@ fn chc_at_01_ungranted_calls_stop_at_max_host_calls() {
             for in_fn in [false, true] {
                 let mut cfg = config();
                 cfg.max_host_calls = u64::from(N);
-                let ok = run(
-                    &repeat_guarded(call, N, in_fn),
-                    cfg.clone(),
-                    Grant::None,
-                    use_vm,
-                );
+                let ok = run(&repeat_guarded(call, N, in_fn), cfg, Grant::None, use_vm);
                 assert!(
                     ok.result.is_ok(),
                     "[{mode}] {call} fn={in_fn}: N 回目まで catch できるはず: {}",
@@ -292,7 +287,7 @@ fn chc_at_04_charge_precedes_host_boundary() {
         let mode = if use_vm { "VM" } else { "tree" };
         let mut cfg = config();
         cfg.max_host_calls = 1;
-        let out = run("input()\ninput()\n", cfg.clone(), Grant::All, use_vm);
+        let out = run("input()\ninput()\n", cfg, Grant::All, use_vm);
         assert!(message(&out).contains(CALLS_MSG), "[{mode}]");
         assert_eq!(out.reads, 1, "[{mode}] 2 回目は stdin を読まない");
 
