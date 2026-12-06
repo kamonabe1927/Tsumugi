@@ -4517,7 +4517,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 
 ##### fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の比較の fuel、版 6 → 7）
 
-> 状態: **未実装**（設計のみ。2026-12-06 の設計 PR、main `7319c16` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> 状態: **未実装**（設計のみ。2026-12-06 の設計 PR #701、main `7319c16` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `fuel-bulk-charge-b3` を正とする。fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head `188fb61`）の引き継ぎ (1)
 > （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
 > 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
@@ -4648,7 +4648,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - Rust の安定整列（`sort_by`）の比較の回数と組は入力と標準ライブラリの版で決まる（`sort` の revision 0.21 以降の `compare_budgeted` と
   同じ前提）。テストは要素 2 つ（比較 1 回）で値を固定し、それより多い要素では両 engine と 2 つの revision の一致だけを確かめる。
 
-**判断の記録**: 設計 PR の判断の候補（Q1〜Q4）の判断役の選択をここに書く（未記入）。
+**判断の記録**: 設計 PR #701 の判断の候補（Q1〜Q4）の判断役の選択をここに書く（未記入）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 

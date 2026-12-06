@@ -746,7 +746,7 @@ impl_pr    = 696
 # 触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 80 → 82（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 82 → 83（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# 設計 PR（2026-12-06、main 7319c16）で小節と受入基準を書き ready にした。探し方（比較の形と呼び出し口の形の 2 種類の grep）と見つけた箇所は
+# 設計 PR #701（2026-12-06、main 7319c16）で小節と受入基準を書き ready にした。探し方（比較の形と呼び出し口の形の 2 種類の grep）と見つけた箇所は
 # spec の小節に書いた。探し直しで、error 値どうしの等価判定・sort（revision 0.20 以下）の描画キーの比較・list_dir（revision 0.21 以降）の
 # 予算を持たない整列も見つけた。Str の比較 1 回の払い方（Q1）・見つけた箇所を範囲に入れるか（Q2）・list_dir の整列の払い方（Q3）・
 # 共有 backing の Str の扱い（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A）のとおりに書いた。版は 1 つ上げる（設計時点で 6 → 7）。
@@ -759,6 +759,7 @@ parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の比較の fuel、版 6 → 7）" }
 acceptance = ["FBCb3-AT-01..05"]
+design_pr  = 701
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
 order      = 83
