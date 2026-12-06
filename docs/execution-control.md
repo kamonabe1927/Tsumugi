@@ -4608,8 +4608,12 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
       組は今（std）と変わりうるので、fuel の値が変わる。本スライスが上げる版（6 → 7）の中で扱う（FBCb3-AT-05）。
     - 中断可能にはしない。比較の段は今と同じ 1 段で、途中で yield しない（冒頭の逸脱一覧の `sort` の行、fuel-bulk-chunk-yield の Q3 = A の
       §4.2 の有界な超過のまま）。
-    - merge の作業領域は要素の数（`max_collection_elements` で有界）の `Value` の clone（`Rc` の参照の複製）で、std の `sort_by` が内部で
-      確保する作業領域と同じ程度である。再帰で書くなら深さは `ceil(log2 n)` 以下で、要素の値の入れ子の深さには依らない（入れ子は
+    - helper は要素を clone せず move する（要素の型 `T` に `Clone` を求めない。作業用の Vec との間で要素を動かす、または添字の列を
+      整列して最後に要素を並べ替える。どちらにするかは実装 PR で決めて helper の doc に書く）。`SortKeys` の要素は `(String, Value)` で
+      （`src/builtin_core.rs:803` の `keyed.push`）、clone する helper だと描画キーの body を merge の段ごとに複製し、fuel・heap を払わない
+      仕事になるからである。merge の作業領域は要素 n 個（`max_collection_elements` で有界）分の move で（`SortKeys` の描画キーの body を
+      複製しない）、std の `sort_by` が内部で確保する作業領域と同じ程度である。fuel・並び・比較の回数はこの書き方に依らない。
+      再帰で書くなら深さは `ceil(log2 n)` 以下で、要素の値の入れ子の深さには依らない（入れ子は
       比較関数の側の `compare_budgeted` が今のとおり扱う）。heap の課金は今と同じく増やさない（`SortCompare` の整列の前の clone と結果の `Tracked::constant` も
       今のまま）。
     - fuel が尽きると helper は止まり、`bulk_step` は今の `SortCompare` の整列の後と同じく `to_error` で error に写す。整列は script の
@@ -4827,7 +4831,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 - **変えたもの**: 冒頭の状態の注記、小節の前文（`sort` の整列の helper）、「範囲」の `sort`（revision 0.20 以下）の描画キーの比較の項と
   「`sort` の整列」の項（新設）、FBCb3-AT-04（要素 21 個以上・上限を振る場合）、「文書」の項（逸脱一覧の行の消し方、`sort` の行と
   コメントの直し）、「想定の変更規模」（`src/` 約 145〜245 行）、「触る trust boundary と脅威」（TM-015）、「設計時の注記」の整列の前提、
-  冒頭の逸脱一覧の行（`sort` の比較の途中で尽きたときの panic の経路、後続の列は本スライス）。#701 の Q1〜Q4 と #703 の Q1 の決定はそのまま
+  冒頭の逸脱一覧の行（`sort` の比較の途中で尽きたときの panic の経路。直すスライスは逸脱内容の欄に本スライスと書いた）。#701 の Q1〜Q4 と #703 の Q1 の決定はそのまま
   使う（`list_dir` の整列は失敗しない比較なので std の `sort_by` のままで、価格の式も変えない）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
