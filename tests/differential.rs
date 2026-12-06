@@ -4099,6 +4099,35 @@ fn fbcb3_at_02_collection_comparisons() {
     let e29 = error(29);
     assert_eq!(error(30) - e29, 1, "error の message 64 → 65");
     assert_eq!(error(94) - e29, 2, "error の message 64 → 129");
+    // `type` の組も N に入ることを値で確かめる: 同じ形の script で Int どうしの `==`（走査なし）との差が、
+    // `type` の組（"name" 4 byte、1）と `message` の組（64 byte で 1、65 byte で 2、129 byte で 3）の和になる。
+    let error_vs_int = |len: usize| {
+        let pre = format!(
+            "let i1 = 1\nlet i2 = 2\nlet e1 = 0\nlet e2 = 0\ntry\n  let z = {}\ncatch e\n  e1 = e\nend\ntry\n  let z = {}\ncatch e\n  e2 = e\nend\n",
+            fbcb_rep("p", len),
+            fbcb_rep("q", len)
+        );
+        fbcb_diff(
+            "error == と Int ==",
+            &format!("{pre}let r = i1 == i2\n"),
+            &format!("{pre}let r = e1 == e2\n"),
+        )
+    };
+    assert_eq!(
+        error_vs_int(29),
+        1 + 1,
+        "error == の type と message 64 の和"
+    );
+    assert_eq!(
+        error_vs_int(30),
+        1 + 2,
+        "error == の type と message 65 の和"
+    );
+    assert_eq!(
+        error_vs_int(94),
+        1 + 3,
+        "error == の type と message 129 の和"
+    );
     // `sort` の要素 2 つ（比較 1 回）。
     for revision in [LanguageRevision::CURRENT, LanguageRevision::V0_20] {
         let sort_str = |n: usize| {

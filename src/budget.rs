@@ -3065,7 +3065,7 @@ mod tests {
         // AVSF-AT-05: heap の会計版の既定は 3（決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap の
         // issue #633 の Q1=A・Q2=A で 3）。
         assert_eq!(config.heap_accounting_revision, 3);
-        // FBCb2-AT-05: fuel の会計版の既定は 6、既定 total_fuel は版 6 で測った値。
+        // fuel の会計版の既定は 7（FBCb2-AT-05 で 6、FBCb3-AT-05 で 7 に上げた）。既定 total_fuel は版 7 でも変えていない。
         assert_eq!(config.fuel_accounting_revision, 7);
         assert_eq!(config.total_fuel, 20_000_000);
         assert_eq!(config.max_live_heap_bytes, 64 * 1_048_576);
