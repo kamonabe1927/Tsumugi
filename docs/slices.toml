@@ -1171,11 +1171,12 @@ order      = 64
 [[slice]]
 id         = "fix-context-host-call-charge"
 title      = "env / now / exit と未 grant・host error の input を capability 判定の前に host call として max_host_calls に数える（execution-control §2・§6.1、needs-design issue #694）"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-context-host-call-charge 実装スライス（`env` / `now` / `exit` と `input` を capability 判定の前に host call として数える）" }
 acceptance = ["CHC-AT-01..05"]
 design_pr  = 695
+impl_pr    = 699
 order      = 66
 
 # loop:drift #342 の D-52（機械的）で逸脱一覧に載せた「fs 以外の host call は triple を出さない」の延期先。
