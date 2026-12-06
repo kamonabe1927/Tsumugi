@@ -143,7 +143,7 @@ enum ContextSetup {
     /// BJH-AT-04）。
     Heap { heap: u64 },
     /// どの入力も `max_host_calls` を `max` にする（fix-context-host-call-charge の CHC-AT-05）。`grant` が
-    /// true なら Environment（`K`）・Clock・Stdin も grant する（`exit` の grant は常にある）。
+    /// true なら Environment（`K`）・Clock・Stdin・stdout・ProcessExit を grant する（false はどれも grant しない）。
     HostCalls { grant: bool, max: u64 },
     /// 名前 `names` を返す fake の adapter を `d` mount に grant する（fix-list-dir-metadata-grant の
     /// LMG-AT-05）。`both` が true なら `Metadata` と `List`、false なら `List` だけ。
@@ -431,7 +431,8 @@ fn run_context(
     let mut context = EmbeddingContext::new(&engine);
     let capabilities = |granted: bool| {
         let mut builder = CapabilitySet::builder();
-        if granted {
+        let host_calls_ungranted = matches!(setup, ContextSetup::HostCalls { grant: false, .. });
+        if granted && !host_calls_ungranted {
             builder = builder
                 .stdout(Arc::new(CaptureOutput(Arc::clone(&sink))))
                 .expect("stdout grant")
@@ -1682,9 +1683,10 @@ fn scope_cases() -> Vec<Case> {
 const LIST_DIR_CAUGHT: &str =
     "try\n  for x in list_dir(\"@d\")\n    print(x)\n  end\ncatch e\n  print(e[\"type\"])\nend\n";
 
-/// `now`・`env`・`input`・`print` を別々の `try` / `catch` で 3 回繰り返し、最後に `exit(3)`（CHC-AT-05）。
-/// 数える host call は grant の有無によらず 3 × 3 + 3 × 3（`print`）+ 1 = 19 回。
-const HOST_CALLS_SCRIPT: &str = "fn step()\n  try\n    print(now())\n  catch e\n    print(e[\"type\"])\n  end\n  try\n    print(env(\"K\"))\n  catch e\n    print(e[\"type\"])\n  end\n  try\n    print(input())\n  catch e\n    print(e[\"type\"])\n  end\nend\nstep()\nstep()\nstep()\nexit(3)\n";
+/// `now`・`env`・`input`・`print`・`exit(256)` を別々の `try` / `catch` で 3 回繰り返し、最後に `exit(3)`
+/// （CHC-AT-05）。数える host call は grant の有無によらず 5 × 3 + 1 = 16 回。grant なしでは `print`・`exit` も
+/// grant されず、catch の中は `print` を使わない。
+const HOST_CALLS_SCRIPT: &str = "fn step()\n  try\n    now()\n  catch e\n    let t = e[\"type\"]\n  end\n  try\n    env(\"K\")\n  catch e\n    let t = e[\"type\"]\n  end\n  try\n    input()\n  catch e\n    let t = e[\"type\"]\n  end\n  try\n    print(\"p\")\n  catch e\n    let t = e[\"type\"]\n  end\n  try\n    exit(256)\n  catch e\n    let t = e[\"type\"]\n  end\nend\nstep()\nstep()\nstep()\nexit(3)\n";
 
 fn context_cases() -> Vec<Case> {
     let case = |name: &str, setup: ContextSetup, inputs: &[&str]| Case {
@@ -1762,8 +1764,8 @@ fn context_cases() -> Vec<Case> {
             ],
         ),
         // CHC-AT-05（fix-context-host-call-charge）: `now`・`env`・`input`・`print`・`exit` を繰り返し、
-        // grant あり・なしの両方で `max_host_calls` に届く（5 回目で止まる）／届かない（19 回で exit まで進む）
-        // 実行の結果・usage が tree と VM で一致する。
+        // grant あり・なしの両方で `max_host_calls` に届く（5 回目で止まる）／届かない（16 回で最後の exit まで進む）
+        // 実行の結果・usage が tree と VM で一致する（5 回目の `exit(256)` で止まる／16 回で最後の `exit(3)` まで進む）。
         case(
             "host_calls_granted_limit",
             ContextSetup::HostCalls {
@@ -3958,7 +3960,8 @@ fn vrr_at_03_04_context_cases_observe_intended_outcomes() {
         message(&s[3])
     );
 
-    // CHC-AT-05: 上限 4 は grant の有無によらず 5 回目で止まり、100 なら exit(3) まで進む（`print` も数えるので 9 + 9 + 1 = 19 回）。
+    // CHC-AT-05: 上限 4 は grant の有無によらず 5 回目（`exit(256)`）で止まり、100 なら最後の `exit(3)` まで進む
+    // （5 × 3 + 1 = 16 回）。grant なしの最後の `exit(3)` は capability error になる。
     for name in ["host_calls_granted_limit", "host_calls_ungranted_limit"] {
         let s = steps(&format!("context/{name}"));
         assert!(
@@ -3968,11 +3971,16 @@ fn vrr_at_03_04_context_cases_observe_intended_outcomes() {
         );
         assert_eq!(s[0].usage.committed.host_calls, 4, "{name}");
     }
-    for name in ["host_calls_granted_within", "host_calls_ungranted_within"] {
-        let s = steps(&format!("context/{name}"));
-        assert_eq!(s[0].result, Err(exit_error(Some(3))), "{name}");
-        assert_eq!(s[0].usage.committed.host_calls, 19, "{name}");
-    }
+    let s = steps("context/host_calls_granted_within");
+    assert_eq!(s[0].result, Err(exit_error(Some(3))));
+    assert_eq!(s[0].usage.committed.host_calls, 16);
+    let s = steps("context/host_calls_ungranted_within");
+    assert!(
+        s[0].result.is_err() && s[0].result != Err(exit_error(Some(3))),
+        "{}",
+        message(&s[0])
+    );
+    assert_eq!(s[0].usage.committed.host_calls, 16);
 
     let s = steps("context/exit_commit");
     assert_eq!(s[1].result, Err(exit_error(Some(3))));
