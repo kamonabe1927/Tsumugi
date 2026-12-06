@@ -356,7 +356,7 @@ pub enum ConfigError {
 /// 禁止できる。deadline だけは作成時点より後でなければならない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetConfig {
-    /// 論理 accounting 契約。初期実装は 1 だけを受理する。
+    /// 論理 accounting 契約。現状は [`HEAP_ACCOUNTING_REVISION`]（3）だけを受理する。
     pub heap_accounting_revision: u32,
 
     /// fuel 課金表（§4.1 の charge point と課金値）の版。初期実装は 1 だけを受理する。
