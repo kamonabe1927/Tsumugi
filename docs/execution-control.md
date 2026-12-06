@@ -1,6 +1,6 @@
 # Tsumugi 実行予算・協調実行仕様
 
-最終更新: 2026-12-05
+最終更新: 2026-12-06
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -30,6 +30,7 @@ handle 経路を §3 の `ExecutionRequest` と組み込みAPI仕様 §8 の `Ex
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
 | tree evaluator の `sort`（revision 0.21 以降）の比較の段（`sort_by` と比較ごとの `compare_budgeted`、`src/builtin_core.rs` の `bulk_step`）は 1 段で実行し、途中で yield しない。slice の使用量は台帳の commit 済み fuel の差分で数える（fuel-bulk-chunk-yield の Q1 = A）ので builtin の per-element fuel も slice に入るが、比較の段 1 回分だけは slice を超えうる（§4.2 の超過例外。`max_collection_elements` で有界）。中断可能なソートへの書き換えは比較回数・比較順と fuel 値が変わるため行っていない（fuel-bulk-chunk-yield の Q3 = A） | §4.2 | Slice 3 PR-d |
+| `sort`（revision 0.21 以降）の比較の段（`BulkPhase::SortCompare`、`src/builtin_core.rs:775-792`）は std の `sort_by` に、最初の `ControlStop`（fuel・deadline・cancel ほか）の後は `Equal` を返す comparator を渡す。この comparator は全順序でなく、std の `sort_by` は全順序でない comparator で panic しうる（std の doc の「May panic if `compare` does not implement a total order」）。List・Dict の要素を 21 個以上持つ List の `sort` で比較の途中に fuel が尽きると、`BudgetExceeded` ではなく std の整列の panic になりうる（fuel-bulk-charge-b3 の設計 PR #704 の審査の実測: 41 要素の List を 64 個並べた List、`TSUMUGI_MAX_STEPS=62740` で tree は「内部障害が発生しました」で exit 70、`--vm` は panic の出力のまま exit 1 で、engine で結果も違う）。§2（不変条件 5）は tree と VM で同じ script・入力・budget なら同じ charge 列とし、§4.2 は total 残量を超える fuel の charge を `BudgetExceeded(Fuel)` への terminal 遷移とし、[脅威モデル](threat-model.md) TM-015 は runtime の panic で host process を終了させないとする。main `31a9124` のコードと審査の実測で確かめた。スライス fuel-bulk-charge-b3 で、失敗を返せる自前の安定マージソートに置き換えて直す（needs-design issue #705 の判断 Q1 = A。PR #704 の審査の引き継ぎ） | §2/§4.2 | REV-017（revision 0.21 の全順序 `sort`）（取り残し） |
 | `ExecutionRequest`（`src/embedding.rs` の `ExecutionRequest`、crate root では `EmbeddingRequest`）の field は private で、目標に無い `clock: Arc<dyn MonotonicClock>`（`budget.deadline` を効かせる clock）を持つ。`execution_id` は `Option<ExecutionId>` で、`with_execution_id` で設定し、公開の入口（`Engine::run`・`run_audited`。audit-sink-required で常に監査付き）で実行するときは必須（未設定なら script work 前に fail-closed の `InternalFailure`）で、監査を通さない CLI の shim（`run_for_cli`・`run_for_repl`）では使わない。`arguments` は `Arc<[String]>` でなく `Vec<String>`。constructor は目標の `new(execution_id, capabilities, budget)` でなく `new(budget, clock) -> Result<Self, ConfigError>` で、capability は `with_capabilities`（既定は `CapabilitySet::empty`）、引数は `with_arguments(Vec<String>)`（目標は `arguments(impl Into<Arc<[String]>>)`）で設定する。`cancellation` builder は目標どおり | §3 | REV-015 最終形移行 Slice 1・Slice 2、Phase 6 A-1（`execution_id`） |
 | scheduler（`src/engine.rs`、crate root の `Engine`）の handle 経路の `ExecutionRequest`（`src/engine.rs` の `ExecutionRequest`、crate root では `ExecutionRequest`）は field を持たない骨格（`new()` / `Default` だけ）で、§3 の `ExecutionRequest` と別型である。budget は context 内の評価器が持つ `BudgetConfig` を使い、capability・cancellation token・実行 ID を request で渡せない | §3/§9.1 | Slice 3 PR-a |
 | `Engine::create_execution`（`src/engine.rs`）に `link_options: LinkOptions` 引数が無い（`LinkOptions` 型も無い）。`Engine::start` は `&LinkedScript` でなく `&CompiledScript`（`src/engine.rs` の `CompiledScript`）を取り、Link を初回 poll で行う。`create_execution` との違いは開始 phase（Created / Linked）だけである | §9.1 | Slice 3 PR-a |
@@ -4514,6 +4515,320 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   とも食い違う。B が揃えようとする fs builtin の形（triple の後で response と `track_result` を払う）は fs の triple の決め方で、context
   builtin 5 つには audit-host-boundary-scope の小節が別の形を決めている。#667-Q1 の「2k と同じ形」は払う量の話で、triple の内か外かを
   決めていない。A・B ともマニフェストに反するとは見ていない。
+
+##### fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）
+
+> 状態: **未実装**（設計のみ。2026-12-06 の設計 PR #701 を、審査の疑いの needs-design issue #703 の判断 Q1 = A で設計し直した
+> 設計 PR #704 を、さらに審査の疑いの needs-design issue #705 の判断 Q1 = A で設計し直した設計 PR #PRX。main `31a9124` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> `fuel-bulk-charge-b3` を正とする。fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head `188fb61`）の引き継ぎ (1)
+> （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
+> 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
+> 探し直しで見つけた箇所を範囲に入れるか（Q2）、`list_dir` の整列の比較の払い方（Q3）、共有 backing（同じ `Rc`）の Str の扱い（Q4）は
+> 設計 PR の判断の候補に書いた。判断役が Q1〜Q4 = A を選んだ（判断役が選択（PR #701）。本小節末の「判断の記録」）。
+> #701 は審査で原則 5 の疑い（`list_dir` の整列の fuel が adapter の列挙順に依る）になり、loop-guard §4.3 により閉じた。
+> needs-design issue #703 で判断役が Q1 = A（`list_dir` の整列の fuel を、返った名前の列の整列後の並びだけで決まる価格にする）を選び、
+> 「範囲」の `list_dir` の整列の項と FBCb3-AT-03 をその形にした（本小節末の「審査の疑いによる設計し直し（issue #703）」）。
+> #704 は審査で原則 6・5 の疑い（`sort` の比較の途中で fuel が尽きたときに std の整列が panic しうる）になり、loop-guard §4.3 により閉じた。
+> needs-design issue #705 で判断役が Q1 = A（失敗を返せる自前の安定マージソートで `SortCompare` と `SortKeys` の両方を整列する）を選び、
+> 「範囲」に `sort` の整列の項を足し、FBCb3-AT-04 と冒頭の逸脱一覧の行をその形にした（本小節末の「審査の疑いによる設計し直し（issue #705）」）。
+>
+> **範囲は slices.toml の title より広い**（Q2 = A）: title は「Str・Dict の key と `list_dir` の旧整列キー」だが、本スライスの範囲は
+> 下の「見つけたもの」の表と「範囲」に書いたもの（error 値どうしの等価判定、`sort`（revision 0.20 以下）の描画キーの比較、`list_dir`
+> （revision 0.21 以降）の予算を持たない整列を含む）を正とする。スライスの目標（比較・等価判定の中の Str の走査の fuel）は変えない。
+
+§6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する（tree と VM の
+課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト `tests/vm_parity.rs` への
+追加を含める）。比較・等価判定の関数（`BudgetLedger::values_equal`・`TotalOrder::compare_budgeted`）と `sort`・`contains` の段階実行
+（`builtin_core::bulk_step`）、`list_dir` の `dispatch_fs` は両 engine が同じものを通るので、課金をその中に置けば両 engine で同じ論理位置・
+同じ値になる。fuel-bulk-charge-b の規則（Str を走査する操作は走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う。1 つの操作の中の
+走査の回数は数えない）を比較 1 回に当て、課金関数は b の共有のもの（`FuelSchedule::utf8_payload`・`BudgetLedger::charge_utf8_scan`）を使う。
+新しい課金の規則は作らない。例外は `list_dir` の整列で、比較 1 回ごとではなく、Q1 の値を使った整列後の並びだけで決まる価格を払う
+（#703-Q1 = A。下の「範囲」の `list_dir` の整列の項。価格であって比較の実回数の上限ではない）。
+`sort` の整列は、std の `sort_by` をやめて失敗を返せる自前の安定マージソートの共有の helper で行う（#705-Q1 = A。下の「範囲」の
+`sort` の整列の項）。比較 1 回ごとに払う規則は変えず、比較の回数と組が std の実装ではなくこの helper の手順で決まるようにする。
+
+- **探し方**（#661-Q1 の「走査の形と copy の形の 2 種類以上」に合わせ、比較の形と呼び出し口の形の 2 種類）: main `7319c16`（#701）の
+  `src/value.rs`・`src/budget.rs`・`src/builtin_core.rs`・`src/builtin.rs`・`src/eval.rs`・`src/vm.rs`・`src/env.rs` の、最後の
+  `#[cfg(test)]` より前の行を、次の 2 つの形で grep した。
+  - 比較の形: `.cmp(`・`partial_cmp`・`sort_by`・`sort_by_key`・`sort_unstable`・`.dedup`・`binary_search`・`max_by`・`min_by`・`.eq(`、
+    それに `==`・`!=` のうち `Value`・`String`・`&str` を比べる行（`len()`・数値・enum の比較を除く）。
+  - 呼び出し口の形: 比較の入口 `BudgetLedger::values_equal`・`TotalOrder::compare_budgeted`・`TotalOrder::compare`・
+    `NumericOrder::compare_relational`・`Value` の `PartialEq` を呼ぶ行と、それを呼ぶ builtin・演算子（tree の `eval_binop`、VM の
+    `OpCode::Eq`・`NotEq` と `compare_lt` ほか）。
+  探していないもの: `src/capability.rs`・`src/embedding.rs`・`src/audit.rs` の整列（mount・module id・監査の group など、script の値でない
+  host 側のデータ）、Dict の key の検索（`BTreeMap` の `get`・`insert` の中の比較。fuel-bulk-charge-b2 で key の byte 長を払う）、`std` の
+  関数の内部、2 つの形に当たらない書き方。**この一覧も全数ではない**。
+  設計し直し（#703）の時点の main `31a9124` との差（#701 の後に入った audit-host-boundary-scope、PR #702）は、`git diff 7319c16 31a9124 -- src/`
+  の足された行を同じ 2 つの形で grep し、script の値を比べる新しい箇所が無いこと（当たったのは builtin 名など host 側の文字列の比較だけ）を
+  確かめた。下の表の行番号は main `31a9124` で確かめ直した。
+- **見つけたもの**（Str・Dict の key・error 値の文字列を走査し、fuel の `ceil(bytes / 64)` を払わないもの。行番号は main `31a9124`）:
+
+  | 箇所 | 通る操作 | 扱い |
+  |---|---|---|
+  | `BudgetLedger::values_equal` のスカラーの枝（`src/budget.rs:2336` の `a != b` → `Value` の `PartialEq` の Str（`src/value.rs:865`）） | `==` / `!=`（tree `src/eval.rs:4371`・`:4378`、VM `src/vm.rs:3032`・`:3048`）、List の `contains`（`src/builtin_core.rs:748`）、List・Dict の中の要素 | 範囲 |
+  | `values_equal` の Dict の key の比較（`src/budget.rs:2327` の `ka != kb`） | Dict どうしの `==` / `!=`・`contains` | 範囲 |
+  | `values_equal` のスカラーの枝の error 値（`PartialEq` の `Value::Error`、`src/value.rs:878-890` の `error_type`・`message` の比較） | error 値どうしの `==` / `!=`・`contains` | 範囲（Q2。探し直しで見つけた） |
+  | `TotalOrder::compare_budgeted` の Str（`src/value.rs:657` の `_ => Ok(Self::compare(a, b))` → `:571`）と Dict の key（`:641`） | `sort`（revision 0.21 以降）の比較の段（`src/builtin_core.rs:784`） | 範囲 |
+  | `sort`（revision 0.20 以下）の描画キーの比較（`src/builtin_core.rs:812` の `keyed.sort_by(\|a, b\| a.0.cmp(&b.0))`） | `sort`（revision 0.20 以下） | 範囲（Q2。探し直しで見つけた。描画そのものは範囲外） |
+  | `list_dir` の整列（`src/builtin_core.rs:2640` の `names.sort_by(TotalOrder::compare)`、revision 0.21 以降。予算を持たない比較） | `list_dir`（revision 0.21 以降） | 範囲（Q2・Q3。探し直しで見つけた） |
+  | `list_dir` の整列（`src/builtin_core.rs:2642` の `names.sort_by_key(\|v\| v.to_string())`、revision 0.20 以下。比較 1 回ごとに 2 つの名前を描画する） | `list_dir`（revision 0.20 以下） | 範囲（Q3） |
+
+  `<` / `>` / `<=` / `>=` は数値（Int・Float）だけを比べ、Str を含む組は比べずに `comparison_type` の error になる（tree `src/eval.rs:4344-4389`、
+  VM `src/vm.rs:4711` の `compare_lt` ほか。`NumericOrder::compare_relational` は数値でない組に `None` を返す）。Str を走査しないので範囲に
+  入らない（冒頭の未実装範囲の §4.1 の行の既知の例の「`==` / `<`」の `<` は、実装 PR の文書の更新で外す）。`TotalOrder::compare` の
+  List・Dict の再帰（`compare_seq`・`compare_dict`、`:707`・`:729`）は、予算を持たない呼び出し口が `list_dir` の整列（要素は常に Str）だけ
+  なので、`list_dir` の行に含めた。`TotalOrder::compare` の Fn・Error の帯は内容を見ずに `Equal` を返すので走査しない。
+- **範囲**（Q1〜Q4 = A、推奨案）:
+  - **Str の比較 1 回の払い方**（Q1 = A）: 2 つの Str（Dict の key、error 値の `error_type`・`message` を含む）を比べる 1 回ごとに、比べる前に
+    `ceil(min(左の byte 長, 右の byte 長) / 64)` を払う（`charge_utf8_scan(min)`）。走査しうる byte 長は短い方で決まる（辞書式の比較も等価判定も
+    短い方の終わりまでで決着する）。等価判定で長さが違って実際には走査しない場合も、順序の比較と同じ値を払う（値は中身によらず 2 つの
+    長さだけで決まる）。
+  - **共有 backing**（Q4 = A）: 同じ `Rc` を指す 2 つの Str（`PartialEq` の `Rc::ptr_eq` の近道）も、長さで同じ値を払う（近道で走査を省くのは
+    今のまま）。fuel が値の共有の有無（engine の lowering・COW の経路で変わりうる）に依らないようにする。List・Dict の backing の共有を
+    `values_equal` が枝刈りして払わない今の規則（REV-001）は変えない。
+  - **`values_equal`**（`==` / `!=`・List の `contains`・要素の再帰）: スカラーの枝で、両方が Str なら Q1 の値を、両方が error 値なら
+    `error_type` の組と `message` の組のそれぞれの Q1 の値の和を、`a != b` の前に払う。Dict の枝では key の組ごとに、今の node の
+    `charge_fuel(1)` の後・`ka != kb` の前に key の組の Q1 の値を払う。型が違う組・数値・Bool・Null・関数値は払わない（走査しない）。
+    List の `contains` は `bulk_step` の `Contains` が要素ごとに `values_equal` を呼ぶので、同じ値が要素ごとに入る。
+  - **`compare_budgeted`**（`sort` の revision 0.21 以降の比較の段）: Str の帯の組（今は `_ => Ok(Self::compare(a, b))` に落ちる）で Q1 の値を
+    払ってから比べる。Dict の枝では key の組ごとに、今の `charge_fuel(1)` の後・`kx.cmp(ky)` の前に払う。
+  - **`sort`（revision 0.20 以下）の描画キーの比較**: `SortKeys` の整列の比較 1 回ごとに、比べる前に 2 つの描画キー（`String`）の Q1 の値を
+    払う。整列は下の「`sort` の整列」の helper で行う（std の `sort_by` に失敗しうる comparator を渡さない。#705-Q1 = A）。描画キーを作る
+    `render_display` の課金は変えない。
+  - **`sort` の整列**（#705-Q1 = A）: 失敗を返せる自前の安定マージソートを `builtin_core` の共有の helper にする。比較関数は
+    `Result<Ordering, ControlStop>` を返し、helper は最初の `Err` でその場で整列をやめてその `ControlStop` を返す（以降の比較をしない）。
+    `BulkPhase::SortCompare`（revision 0.21 以降、比較は `compare_budgeted`、今は `src/builtin_core.rs:780` の `sorted.sort_by`）と
+    `BulkPhase::SortKeys`（revision 0.20 以下、比較は描画キーの Q1 の値を払ってから `String::cmp`、今は `:812` の `keyed.sort_by`）の両方を
+    この helper で整列し、`SortCompare` の「最初の `ControlStop` の後は `Equal` を返す」comparator（`:778-792`）は消す。
+    - 安定性: merge で左右の先頭が `Equal` なら左（元の並びで前）を先に取る。同じ全順序による安定整列の結果は一意なので、`sort` の結果の
+      並び（言語の挙動）は今と同じである（revision 0.20 以下は今の `sort_by_key(to_string)` 相当と同じ並び）。
+    - 比較の回数と組: helper の手順（分割の仕方と merge の順）と入力の並び（script の値）と比較の結果だけで決まり、std の実装（toolchain の
+      版。MSRV 1.97 と CI の stable）に依らない。要素 n の比較の回数は `n × ceil(log2 n)` 以下である。手順は実装 PR で決めて helper の doc に
+      書き、fuel の値の一部になるので、後で手順を変えるときは `fuel_accounting_revision` を上げる（§3.1）。要素 3 つ以上の `sort` の比較の回数・
+      組は今（std）と変わりうるので、fuel の値が変わる。本スライスが上げる版（6 → 7）の中で扱う（FBCb3-AT-05）。
+    - 中断可能にはしない。比較の段は今と同じ 1 段で、途中で yield しない（冒頭の逸脱一覧の `sort` の行、fuel-bulk-chunk-yield の Q3 = A の
+      §4.2 の有界な超過のまま）。
+    - merge の作業領域は要素の数（`max_collection_elements` で有界）の `Value` の clone（`Rc` の参照の複製）で、std の `sort_by` が内部で
+      確保する作業領域と同じ程度である。再帰で書くなら深さは `ceil(log2 n)` 以下で、要素の値の入れ子の深さには依らない（入れ子は
+      比較関数の側の `compare_budgeted` が今のとおり扱う）。heap の課金は今と同じく増やさない（`SortCompare` の整列の前の clone と結果の `Tracked::constant` も
+      今のまま）。
+    - fuel が尽きると helper は止まり、`bulk_step` は今の `SortCompare` の整列の後と同じく `to_error` で error に写す。整列は script の
+      List の copy の上で行うので、途中で止まった並びは script から見えない。panic・内部障害にはならず、両 engine とも `BudgetExceeded` に
+      なる（main `31a9124` の `SortCompare` は、21 要素以上の List で比較の途中に尽きると std の整列が panic しうる。冒頭の逸脱一覧の行）。
+    - `list_dir` の整列（`TotalOrder::compare`、失敗しない全順序）は std の `sort_by` のままでよい（払う量は整列の後に価格として数える。
+      下の `list_dir` の項）。
+  - **`list_dir` の整列**（Q3 = A）: revision 0.20 以下の `sort_by_key(|v| v.to_string())` をやめ、revision 0.21 以降と同じ比較（Str の
+    コードポイント順）で整列する。要素は常に Str で、Str の `Display` は中身そのもの（`src/value.rs:1479`）なので、並びは今と同じである
+    （コードのコメント「実効順序はコードポイント順で両 revision 同一」）。
+    **払う量は、比較を実際に行った回数と組ではなく、返った名前の列の整列後の並びだけで決まる式にする**（#703-Q1 = A）。整列の後の
+    並びを `s_1, …, s_n`（n は返った名前の数）として、
+    `list_dir の整列の fuel = (Σ_{i=1}^{n-1} ceil(min(len(s_i), len(s_{i+1})) / 64)) × ceil(log2 n)`（n ≤ 1 なら 0。len は byte 長）
+    を払う。隣り合う組ごとの値は Q1 の値と同じ式である。整列の後の並びは、返った名前の列（多重集合）をコードポイント順に並べたもので、
+    adapter が返した順に依らずに決まる。公開 trait `DirectoryHandle` の adapter は同じ名前を 2 回返しうる（`is_valid_entry_name`、
+    `src/builtin_core.rs:2694`、は重複を見ない）が、同じ名前が並んでも整列後の並びは一意なので、順に依らないことは変わらない（根拠を
+    OS の directory の名前の一意性には置かない）。std の整列の比較回数（toolchain の版）にも依らない。整列は今のまま行い、終わってから
+    この式で量を数えて `FsDispatch` に持たせ（`dispatch_fs` は予算を持たない）、両 engine が `charge_host_response_bytes` の直後・
+    `track_result` の前に 1 回で払う（tree `src/builtin.rs:375-379`、VM `src/vm.rs:4262-4275`）。和と積は飽和演算にする（`u64`。既存の
+    `host_call_response_bytes` の和と同じ）。
+    **この値は価格であって、比較の実回数の厳密な上限ではない**。Q1 の値（隣り合う組の `ceil(min / 64)`）を使うが「比較 1 回ごと」に
+    払う規則ではなく、`list_dir` の整列だけの価格である（上の「新しい課金の規則は作らない」は、Q1 の値と払う位置を新しく作らないという
+    意味で、この価格の式は本項だけの決まりである）。実際の比較の数・組が式より多い分の CPU は、名前の数の上限で抑えられた §4.2 の有界な
+    超過になる。main（`31a9124`）は `list_dir` の整列に 1 も払っていない（課金は host call 1 回と response bytes だけ、
+    `src/builtin_core.rs:1324-1342`）ので、main より悪くはならない。整列は host call の結果を作る中にあるので、整列の仕事は払う前に
+    行う（fuel-bulk-charge-c の source・AST node と同じ「仕事のあとに払う」形。超過は §4.2 の有界な超過）。整列の前に効いている抑えは
+    名前の数の上限（`check_collection_size(…, max_collection_elements)`、`src/builtin_core.rs:2619-2634`）だけである。response bytes の
+    課金は整列の後にあるので、名前の合計の byte 長が response bytes の上限で抑えられるのは整列の後（事後）で、整列の時点の抑えではない。
+    列挙・整列の前で止める点は fix-list-dir-bounded-entries（todo）の範囲として残る。監査の host-call triple（`fs_host_call_triple`）と整列の位置は変えない。
+  - **版**: `fuel_accounting_revision` を 1 つ上げ（設計時点の main では 6 → 7。先に版を上げるスライスが入っていれば、その次の値）、受理する
+    版を新しい版だけにする（§3.1）。`BudgetConfig::standard` を新しい版にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」
+    小節）を新しい版で測り、通る最小の切りの良い値にする（今の 20,000,000 で通るなら変えない）。`language_revision` は変えない。
+- **範囲外**:
+  - `sort`（revision 0.20 以下）の描画キーと `join` の要素の描画（`render_display`）の UTF-8 の copy の fuel。冒頭の未実装範囲の §4.1 の行の
+    「`join` の要素の描画の per-element の fuel」と同じ描画の穴で、比較とは別の仕組み（描画）なので本スライスでは扱わない。
+  - chunk 境界での slice yield。`sort` の比較の段は 1 段で実行し（冒頭の逸脱一覧の `sort` の行）、本スライスの比較の fuel もその 1 段の
+    有界な超過（§4.2）に入る。List の `contains` は 256 要素の chunk ごとに yield 可能点があり、本スライスで Str・Dict・error 値の要素の
+    等価判定が fuel を払うようになるので、それらの要素では slice fuel の消費が chunk 境界で見えるようになる（数値・Bool・Null の要素は
+    今のまま払わない）。冒頭の未実装範囲の chunk 境界の行の (2) は、実装 PR で事実を確かめて書き直す。
+  - `list_dir` の列挙の上限（fix-list-dir-bounded-entries（todo））。本スライスは整列だけを触り、列挙・`max_entries` は変えない。
+  - 探し方の 2 つの形に当たらない箇所と、探していないもの（上の「探し方」）。
+- **受入基準**:
+  - **FBCb3-AT-01**: `==` / `!=` の Str。同じ byte 長の 2 つの Str（変数から渡し、literal の評価の `charge_string` を混ぜない）の byte 長を
+    64・65・`64 × j` と変えると、「成功する最小の上限 N」が 1・2・j 増える。長さの違う 2 つの Str（例: 64 byte と 200 byte）では短い方で
+    決まる（1）。同じ値を代入した 2 つの変数（`let b = a` の後の `a == b`）と別々に作った同じ中身の Str で N の差が同じ（Q4 = A）。両 engine
+    で一致する（`tests/differential.rs`）。
+  - **FBCb3-AT-02**: collection の中の比較。Dict どうしの `==` で key の byte 長 64・65 の差が 1、Str の要素を持つ List の `contains`（見つから
+    ない場合）で要素ごとの Q1 の値の和、error 値どうしの `==`（`catch` で束縛した 2 つ）で `type`・`message` の組の Q1 の値の和が N に現れる。
+    `sort` は要素 2 つの List（比較 1 回）で、Str の要素（revision 0.21 以降と 0.20 以下の両方）と、key の byte 長だけが違う Dict の要素
+    （revision 0.21 以降）の N の差が Q1 の値になる。両 engine で一致する（`tests/differential.rs`）。
+  - **FBCb3-AT-03**: `list_dir`。決まった名前の entry を持つ directory で、revision 0.21 以降と 0.20 以下の結果の並びが今と同じ（コードポイント順）
+    で互いに一致し、消費 fuel も 2 つの revision で一致する。名前の byte 長だけが違う 2 つの directory（entry 2 つ、比較 1 回）の N の差が、
+    response bytes の差に比較の Q1 の値を足したものになる。両 engine で一致する。
+    列挙順に依らないこと（#703-Q1 = A）: 同じ名前の集合を違う順で返す test 用の `DirectoryHandle`（`tests/list_dir_metadata_grant.rs` の
+    `Fake`・`Shared` と同じ形）で、entry 3 つ以上（例: 3 つと 5 つ）の directory を整列済みの順・逆順・それ以外の順で返させると、消費 fuel
+    が順に依らず一致し、2 つの revision と両 engine でも一致する。entry 3 つでは N の差が式の値（隣り合う 2 組の Q1 の値の和 × 2）に
+    なる。同じ名前を 2 回返す adapter でも、返す順に依らず消費 fuel が一致する（整列後の並びが同じ）。
+  - **FBCb3-AT-04**: FBCb3-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
+    （line・trace を含む）・exit code が一致する。`sort` の比較の途中で尽きる場合も両 engine で同じ error になる。§6.7 の差分テスト
+    `tests/vm_parity.rs` に Str・Dict・error 値の `==` / `!=`、`contains`、`sort`（2 つの revision）のケースを足し、`KNOWN_DIFFS` は 0 件の
+    ままである。
+    `sort` の比較の途中で尽きる場合（#705-Q1 = A）: 要素 21 個以上の List（例: 41 要素の List を 64 個並べた List（revision 0.21 以降）と、
+    Str の要素 64 個の List（revision 0.21 以降と 0.20 以下の両方））の `sort` で、上限を「整列の前の段は終わり、比較の途中で尽きる」複数の値
+    （例: 成功する最小の上限 N から比較の段の消費の範囲で等間隔に 16 通り以上）に振っても、両 engine とも panic・内部障害にならず、
+    stdout・stderr（line・trace を含む）・exit code が一致する `BudgetExceeded` で止まる。要素 20 以下では std の整列でもこの経路は出ないので、
+    要素 2 つの固定だけでは捕まえない。CLI（tree と `--vm`）で exit code と stderr の一致も確かめる。
+  - **FBCb3-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は新しい版で、1 つ前の版は execution 作成前に
+    `UnsupportedFuelAccountingRevision` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
+    実装 PR 本文に記録する。fuel の期待値を持つ既存テスト（Str の `==`・`contains`・`sort` を含むもの）を新しい課金へ更新して両 engine で
+    緑で、watchdog の停止性ケースは fuel 上限が先に来る。`language_revision` は変わらない。
+- **文書**（実装 PR）: §3.1 の本文の現在版と表の値、[次期意味論・実装決定](semantic-decisions.md) §17.7.3 の fuel の論理課金点と §17.8.5 の
+  比較の課金、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `FuelSchedule`・`fuel_accounting_revision` の doc を
+  合わせる。冒頭の未実装範囲の §4.1 の行は正の一覧の形のまま、入った課金点に本スライスの分（比較・等価判定の Str・Dict の key・error 値の
+  文字列、`list_dir` の整列の価格、新しい版）を足し、既知の例から入ったもの（値どうしの比較・等価判定、`list_dir` の revision 0.20 以下の
+  整列キーの描画）を消し、後続の列の fuel-bulk-charge-b3 を消す。残る既知の例は「網羅ではない」と添えて残し、「全数」「残りは〜だけ」の
+  ような、表の外に未課金が無いと読める文は書かない。`list_dir` の整列の課金点には、整列後の並びで決まる価格であって比較の実回数の
+  上限ではないこと（実回数との差は §4.2 の有界な超過）を書く（#703 の申し送り (2)）。chunk 境界の行の (2) を上の「範囲外」のとおり事実を確かめて直す。
+  [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
+  冒頭の逸脱一覧の「`sort` の比較の途中で fuel が尽きると std の整列が panic しうる」の行（#705 の設計し直しで足した）を消し、`sort` の
+  比較の段の行（§4.2、Slice 3 PR-d）の「`sort_by`」を自前の helper の名前に直す（1 段で yield しないという中身は変えない）。
+  `src/builtin_core.rs` の `SortCompare`・`SortKeys` のコメント（「`sort_by` は stable」「以降は `Equal` を返し」）を helper に合わせて直す。
+- **想定の変更規模**: `src/` 約 145〜245 行（自前の安定マージソートの helper と `SortCompare`・`SortKeys` の 2 か所の置き換え 約 40〜70、
+  `values_equal` の Str・error 値・Dict の key 約 20〜30、`compare_budgeted` の Str・Dict の key 約 10〜15、`SortKeys` の描画キーの比較の
+  課金 約 5〜10、`list_dir` の整列の一本化と価格の式・払う量の受け渡し（`FsDispatch` の field、両 engine の
+  支払い） 約 30〜50、版と既定値 約 10、doc 約 30〜60）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは比較・等価判定の
+  fuel の課金 1 つ（共有の比較関数と `bulk_step`・`dispatch_fs` の中に置き、両 engine は `list_dir` の支払いだけを足す。`sort` の整列の
+  helper は、比較の課金で `sort` が比較の途中に止まるときの止まり方で、同じ仕組みに含める。#705-Q1 = A）、受入基準 5。
+  §14.1 の tree と VM の両方に当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
+- **触る trust boundary と脅威**: B4（host adapter と OS の間）。`list_dir` の adapter が返した名前の整列を、整列後の並びで決まる価格として fuel に
+  数える（adapter の返す順は fuel に影響させない。adapter の
+  呼び出し・entry の検査・response bytes の課金・監査の triple は変えない）。B2（capability dispatcher）の認可の判定と拒否の error は変えない。
+  脅威は TM-005（loop・callback・host call の連打で CPU を占有する）で、script が長い Str・Dict の key・error 値を比べる回数を増やして
+  fuel に現れない CPU を使う経路を閉じ、TM-AT-05 の「fuel N−1/N は完了、N+1 は `BudgetExceeded`」が本スライスの範囲で成り立つことを
+  FBCb3-AT-01〜04 で確かめる。あわせて TM-015（runtime bug・panic が host process を終了する）に関わる: `sort` の比較の途中で fuel が
+  尽きたときの std の整列の panic の経路（main `31a9124` の `SortCompare` に前からある。冒頭の逸脱一覧の行）を、失敗を返せる helper で
+  消し、`BudgetExceeded` で止まることを FBCb3-AT-04 で両 engine について確かめる（TM-AT-15 の「runtime panic は `InternalFailure`」に
+  頼らず、panic そのものを起こさない）。B1（parser・linker）・B3（host function registry）・B5（audit sink）は触らない（source・登録 host function・
+  監査の serialize を範囲に入れていない）。
+
+**設計時の注記**（main `7319c16` で確かめ、設計し直しで main `31a9124` で確かめ直した。実装で読み違えやすい点）:
+
+- `values_equal` は worklist で走査し、List・Dict の node のペアを visited で枝刈りする。Str の課金はスカラーの枝で払うので、枝刈りされた
+  共有 backing の List・Dict の中の Str は払わない（REV-001 の今の規則。Q4 の「共有 backing」は Str どうしの `Rc::ptr_eq` の近道だけを指す）。
+- `compare_budgeted` の Str は今 `_ =>` の枝（`Self::compare`）で決まるので、Str の組を `_ =>` の前に取り出す。Error・Fn の帯は内容を見ない
+  ので払わない（`values_equal` の error 値の等価判定は内容を見るので払う。2 つの関数の違いはそのまま）。
+- `list_dir` の整列は `dispatch_filesystem_capability`（`src/builtin_core.rs:2402`、本体は `dispatch_filesystem_capability_labeled` `:2427`）の中で行われ、`dispatch_fs`（`:2274`）は `FsDispatch`
+  （`:2362`）を返す。払う量は整列の中で数えて `FsDispatch` に持たせ、`fs_result` が `Ok` のときだけ両 engine が払う（error・拒否では
+  整列しないので 0）。
+- `sort`（revision 0.21 以降の `compare_budgeted` と 0.20 以下の描画キーの比較）は比較ごとに払う。比較の回数と組は自前の helper の手順と
+  入力の並び（script の値）で決まり、std の実装（toolchain の版）に依らない（#705-Q1 = A。#704 までの「std の比較の回数は入力と標準
+  ライブラリの版で決まる」という前提は要らなくなった）。同じ script・入力なら同じ fuel になる。テストは要素 2 つ（比較 1 回）で値を固定し、
+  それより多い要素では両 engine と 2 つの revision の一致と、比較の途中で尽きたときの止まり方（FBCb3-AT-04）を確かめる。
+  std の `sort_by` は全順序でない comparator で panic しうる（std の doc の「May panic if `compare` does not implement a total order」。
+  #704 の審査で rustc 1.97 で 21 要素以上の List で確かめられた）ので、失敗しうる比較を std の整列の comparator に渡さない。
+  `list_dir` の整列はこの前提に立たない（整列の前の並びは adapter の返す順で script の値ではないので、比較ごとに
+  払わず、整列後の並びで決まる価格を払う。「範囲」の `list_dir` の項）。
+- `list_dir` の価格は、整列の後の `names`（`Vec<Value>`、要素は Str）を先頭から隣り合う組で見て数える。比較の comparator の中で数えない
+  （数えると比較の実回数に戻る）。
+
+**判断の記録**（設計 PR #701 の判断の候補。判断役が選択（PR #701、2026-12-06）: Q1〜Q4 = A）:
+
+- **Q1 = A**（Str の比較 1 回の払い方）: 比べる前に `ceil(min(左, 右の byte 長) / 64)` を払う。理由: 値が 2 つの長さだけで決まるので走査の前に
+  払え、fuel の上限で比較の前に止まれる（原則 1・3）。中身・比較の結果に依らないので両 engine で同じ値になる（原則 5）。辞書式の比較も等価判定も
+  短い方の終わりまでで決着するので「走査しうる byte 長」の上限として過不足が無く、fuel-bulk-charge-b の規則をそのまま当てる形で新しい課金の
+  規則を作らない（原則 8）。採らなかったもの: B（走査しない分まで払い、b の Str の index 式・`contains` の数え方とずれる）、C（比べ終わるまで
+  量が決まらず、払う前に仕事をし値が中身に依る。原則 1・3 に反しうる）。
+- **Q2 = A**（探し直しで見つけた 3 か所を範囲に入れる）: error 値の比較（`src/value.rs:878-890`）、`sort`（revision 0.20 以下）の描画キーの
+  比較、`list_dir`（revision 0.21 以降）の整列は、同じ共有の比較関数・`bulk_step`・`dispatch_fs` に同じ Q1 の規則で置け、触る仕組みは 1 つの
+  まま、規模は §14.1 の上限に収まる。同じ原因の未課金を箇所ごとに後続へ回すと、fuel-bulk-charge-b（#643・#645・#647）の「箇所は毎回違うが
+  原因は同じ」を繰り返す（原則 3・9）。範囲が slices.toml の title より広がるので、範囲は本小節（冒頭の注記・「見つけたもの」・「範囲」）と
+  slices.toml のコメントを正とする。スライスの目標は変えない。採らなかったもの: B（同じ関数の隣の枝を既知の穴として残し、後続が 1 本増える）。
+- **Q3 = A**（`list_dir` の整列）: 両 revision で同じ比較にし、比較ごとの Q1 の値を `FsDispatch` に持たせて `charge_host_response_bytes` の直後に
+  1 回で払う。0.20 以下の `sort_by_key(|v| v.to_string())` は比較ごとに 2 つの名前を copy するだけで並びは変わらないので、やめても言語の挙動は
+  変わらず、fuel に現れない仕事が減る（原則 1・5）。仕事のあとに払う形は残るが、今は払っていない整列を fuel に現すので main を悪くせず、超過は
+  名前の数の上限で有界（§4.2）。dispatcher の signature・host-call triple・整列の位置を変えないので触る仕組みは 1 つのまま（原則 8、§14.1）。
+  申し送り: 判断の候補にあった「名前の合計の byte 長は response bytes の上限で抑えられる」は、response bytes の課金が整列の後にあるので整列の
+  時点では事後の抑えである。「範囲」の `list_dir` の項はこの順序どおりに書き直した。採らなかったもの: B（host call の中で fuel が尽きる新しい
+  止まり方という候補に無い決定が要り、B2 の signature と監査の経路に触れて仕組みが 2 つになる）、C（title にある `list_dir` を落とし、main に
+  前からある穴を範囲から黙って外す。原則 9）。
+  このうち「比較ごとの Q1 の値を（整列の中で足して）払う」点は、下の #703-Q1 = A で「整列後の並びで決まる価格を払う」に置き換えた。
+  両 revision で同じ比較にすること・払う位置・dispatcher の signature と triple を変えないことは、この Q3 = A のまま使う。
+- **Q4 = A**（共有 backing の Str）: 同じ `Rc` の Str も長さで同じ値を払う。fuel が値の共有の有無に依らず script と入力だけで決まる（原則 5、
+  §4.1「lowering 差を script の fuel 差にしない」）。`Rc::ptr_eq` の近道は走査を省くだけで、払う量は実際の仕事の上限のまま（原則 3）。
+  `values_equal` の List・Dict の共有の枝刈り（REV-001）は変えない。採らなかったもの: B（Str の共有の有無が tree と VM で揃う保証が spec に
+  無く、同じ入力で fuel が engine ごとに変わりうる。原則 5 に反しうる）。
+
+**審査の疑いによる設計し直し（needs-design issue #703、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #704）:
+
+- **経緯**: 設計 PR #701（head `15c00f4`）は審査（https://github.com/kamonabe1927/Tsumugi/pull/701#issuecomment-7454047480 ）で原則 5 の疑い
+  （悪化）になり、loop-guard §4.3 により閉じた。疑いは、Q3 = A の「`list_dir` の整列の比較 1 回ごとに Q1 の値を払う」が、安定整列の比較の
+  回数と組を決める整列の前の並び（adapter の返す順。OS adapter は `fs::read_dir` の順のまま返す、`src/capability.rs:2107-2130`）に依り、
+  同じ script・同じ directory の中身でも消費 fuel が変わる（entry 3 つ以上）こと。main の `list_dir` の課金は並びに依らない。
+  #701 の FBCb3-AT-03 は entry 2 つ（比較 1 回）だけで値を固定していたので、受入基準に現れなかった。
+- **決定記録（判断役が選択（issue #703）。Q1 = A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/issues/703#issuecomment-7454076006 、
+  決定 https://github.com/kamonabe1927/Tsumugi/issues/703#issuecomment-7454091377 。Q1（`list_dir` の整列の fuel を adapter の返す順に依らない形にするには）= A:
+  払う量を、比較の回数ではなく返った名前の列の整列後の並びだけで決まる式（隣り合う組ごとの Q1 の値の和 × `ceil(log2 n)`、n ≤ 1 なら 0）
+  にし、整列の後に数えて `FsDispatch` に持たせ、`charge_host_response_bytes` の直後に 1 回で払う。理由: 払う量が整列の後の並び（script に
+  返る値そのもの）と名前の数だけで決まるので、adapter の列挙順にも std の整列の実装にも依らず、同じ script・同じ directory の中身なら
+  両 engine・両 revision で同じ fuel になる（原則 5、[決定性・実行時監査仕様](determinism-and-audit.md) §3 の budget charge 列）。量は監査の
+  `host_responses` に残る整列の後の値から計算し直せる（原則 7）。main は `list_dir` の整列に何も払っていないので、価格であって厳密な上限
+  でなくても main を悪くせず、超過は名前の数の上限で有界（原則 3、§4.2）。Q1 の値と既存の払う位置を使うので仕組みは増えない（原則 8）。
+  受入基準に順に依らないことのテストが入る（原則 9）。言語の挙動・公開 API・スライスの目標は変えない（大きな変更が要る疑いには当たらない）。
+  n = 2 では比較 1 回分の値と同じなので、FBCb3-AT-03 の entry 2 つの値はそのまま使える。採らなかったもの: B（`list_dir` の整列を範囲から
+  外し後続へ回す。title にある `list_dir` を外してスライスの目標の範囲を狭め、払い方を後続でもう一度決めることになる）。C（adapter・公開
+  trait に列挙の順を約束させる）・D（列挙順を決定性の入力に数える）・E（依存を記録するだけ）は疑いを残したまま進める形（原則 5。D は原則 7
+  にも反しうる）なので選ばない。
+- **申し送りの反映**: (1) 式は「名前の集合で一意」ではなく「返った名前の列（多重集合）の整列後の並びで決まる」と書き、根拠を OS の
+  名前の一意性に置かない（公開 trait の adapter は同じ名前を 2 回返しうる。`is_valid_entry_name` は重複を見ない）。「範囲」の `list_dir` の
+  項と FBCb3-AT-03 の重複の場合に書いた。(2) 式は Q1 の値を使うが比較 1 回ごとではない `list_dir` だけの価格なので、価格であること・比較の
+  実回数の上限ではないことを、小節の冒頭の「新しい課金の規則は作らない」の例外として、「範囲」の `list_dir` の項と、実装 PR が直す §4.1 の
+  行（「文書」の項）に書くようにした。
+- **変えたもの**: 「範囲」の `list_dir` の整列の項（払う量の式）、FBCb3-AT-03（entry 3 つ以上・順の違う adapter・重複）、「文書」の項
+  （§4.1 の行の価格の記述）、「想定の変更規模」（`src/` 約 115〜195 行）、「触る trust boundary と脅威」の B4 の文、「設計時の注記」の
+  整列の前提、見出し（「整列の比較の fuel」→「整列の fuel」）。#701 の Q1・Q2・Q4 と Q3 の残りの点（両 revision で同じ比較、払う位置、
+  dispatcher の signature・triple は変えない）はそのまま使う。行番号は main `31a9124` で確かめ直した。
+
+**審査の疑いによる設計し直し（needs-design issue #705、判断 Q1 = A）**（2026-12-06、main `31a9124`。設計 PR #PRX）:
+
+- **経緯**: 設計 PR #704（head `9d587c3`。#703 の判断を反映して #701 を出し直したもの）は審査
+  （https://github.com/kamonabe1927/Tsumugi/pull/704#issuecomment-7455222987 ）で原則 6・5 の疑い（悪化）と引き継ぎ 1 件になり、loop-guard §4.3
+  により閉じた。疑いは、#704 の「範囲」の「`sort`（revision 0.20 以下）の描画キーの比較」が、`SortKeys` の `keyed.sort_by` に「最初の
+  `ControlStop` の後は `Equal` を返す」comparator を入れると決めていたこと。この comparator は全順序でなく、std の `sort_by` は panic しうる
+  ので、revision 0.20 以下の `sort` に panic の経路を新しく作り、Str の組に課金することで Str の要素の `sort`（revision 0.21 以降）でも
+  既存の経路に届くようになる。引き継ぎは、main `31a9124` の `BulkPhase::SortCompare`（`src/builtin_core.rs:775-792`）に前からある同じ形の
+  経路（21 要素以上の List・Dict の要素の `sort` で比較の途中に尽きると、tree は内部障害 exit 70、`--vm` は panic で exit 1）が逸脱一覧に
+  記録されていないこと。#704 の FBCb3-AT-04 は要素 2 つで固定していたので、受入基準に現れなかった。#701 の疑い（`list_dir` の整列の
+  fuel が列挙順に依る）は #704 の式で消えていると判定された。
+- **決定記録（判断役が選択（issue #705）。Q1 = A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/issues/705#issuecomment-7455259777 、
+  決定 https://github.com/kamonabe1927/Tsumugi/issues/705#issuecomment-7455273548 。Q1（`sort` の比較の途中で fuel が尽きたときに std の整列の
+  panic にならない形を、どこまでどう作るか）= A: 失敗を返せる自前の安定マージソートを `builtin_core` の共有の helper にし（比較関数は
+  `Result<Ordering, ControlStop>` を返し、最初の `ControlStop` でその場で整列をやめて返す）、`SortCompare`（revision 0.21 以降）と
+  `SortKeys`（revision 0.20 以下）の両方をこれで整列する。std の `sort_by` に失敗しうる comparator を渡す箇所を無くし、引き継ぎの経路も
+  本スライスで直す（逸脱一覧の行は本 PR で足し、実装 PR で消す）。比較の回数が変わることによる要素 3 つ以上の `sort` の fuel の値の変化は、
+  本スライスの `fuel_accounting_revision` 6 → 7 の中で扱う。helper は中断可能にしない。
+  理由: 失敗しうる比較を失敗を返せない std の comparator に入れる形そのものを無くすので、#704 が作る経路（悪化）と main に前からある経路
+  （取り残し）が同じ変更で消え、fuel が尽きたら panic・内部障害ではなく `BudgetExceeded` で止まる（原則 6、優先順位の表の「構造化された
+  停止・失敗」）。最初の `ControlStop` でその場で整列をやめるので、尽きた後の仕事は今の形より増えない（原則 1・3）。比較の回数と組が std の
+  実装（toolchain の版）に依らなくなる（原則 5）。同じ全順序の安定整列なので `sort` の結果は変わらない。fuel-bulk-chunk-yield の Q3 = A
+  （本 spec の fuel-bulk-chunk-yield 実装スライスの小節）が自前のマージソートを採らなかった理由は「既存の `sort` の fuel 値が変わり、fuel 会計の
+  revision と合わせて扱う別の設計が要る」で、revision を上げる本スライスではその理由が当たらない。helper は中断可能にしないので、逸脱一覧の
+  `sort` の比較の段の行（§4.2）の中身とも食い違わない。std に失敗しうる comparator を渡す箇所が無くなる分、説明は単純になる（原則 8）。
+  受入基準に要素 21 個以上・上限を比較の途中の複数の値で振る場合を足す（原則 9）。言語の挙動・公開 API・スライスの目標は変えない
+  （大きな変更が要る疑いには当たらない）。採らなかったもの: B（std の `sort_by` のまま、最初の `ControlStop` の後は予算を持たない同じ順序で
+  返す。尽きた後も整列を最後まで続け、`compare_budgeted` が止めるために課金している深い走査を予算なしで続けるので、原則 1・3 と
+  「構造化された停止・失敗 ＞ best-effort での実行継続」に反しうる。比較の回数が std の版に依る前提も残る）。C（`sort` の比較の課金を
+  範囲から外して後続へ回す。スライスの目標を狭め、同じ原因の判断を先送りし、main の panic の経路は記録だけで残る）。D（#704 の形のまま
+  記録だけ）・E（`catch_unwind` で包む。panic そのものは起き、`panic = "abort"` の埋め込み側ではホストが落ちる）・F（要素 20 以下だけを
+  受入基準にし、std の実装の詳細に頼る）は疑いを残したまま進める形（原則 5・6）なので選ばない。
+- **探し方**（「std の整列に失敗しうる comparator を渡す箇所を無くす」の確かめ方）: main `31a9124` の `src/` の各ファイルの最後の
+  `#[cfg(test)]` より前の行を、整列・探索の形（`sort_by`・`sort_by_key`・`sort_unstable_by`・`binary_search_by`・`max_by`・`min_by`・`dedup_by`・
+  `select_nth`）と、失敗の型の形（`ControlStop`・`compare_budgeted` を呼ぶ行）の 2 種類で grep した。script の値を予算付きで比べて std の
+  整列に渡すのは `SortCompare`（`src/builtin_core.rs:780`）だけで、#704 の設計がこれに `SortKeys`（`:812`）を足すところだった。`list_dir` の
+  整列（`:2640`・`:2642`）は失敗しない比較で、ほかは host 側のデータ（`src/audit.rs`・`src/capability.rs`・`src/embedding.rs`・`src/compiler.rs`
+  ほか）の整列である。2 つの形に当たらない書き方（例: 自前の comparator 型を経由するもの）は探していないので、この一覧も全数ではない。
+- **変えたもの**: 冒頭の状態の注記、小節の前文（`sort` の整列の helper）、「範囲」の `sort`（revision 0.20 以下）の描画キーの比較の項と
+  「`sort` の整列」の項（新設）、FBCb3-AT-04（要素 21 個以上・上限を振る場合）、「文書」の項（逸脱一覧の行の消し方、`sort` の行と
+  コメントの直し）、「想定の変更規模」（`src/` 約 145〜245 行）、「触る trust boundary と脅威」（TM-015）、「設計時の注記」の整列の前提、
+  冒頭の逸脱一覧の行（`sort` の比較の途中で尽きたときの panic の経路、後続の列は本スライス）。#701 の Q1〜Q4 と #703 の Q1 の決定はそのまま
+  使う（`list_dir` の整列は失敗しない比較なので std の `sort_by` のままで、価格の式も変えない）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
