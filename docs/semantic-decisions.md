@@ -2007,7 +2007,7 @@ run_frames dispatch loop:
 push_call_frame(...):      # frame を積む唯一の経路（Call / callback。root frame は数えない）
   watchdog_tick(line)?     # (W2) frame の追加
 
-fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 6 の表）:
+fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 7 の表）:
   (F1) ループの反復の開始 : body の先頭の `Charge(LoopIteration)`（`while` は条件の `JumpIfFalse` の後、
                              `for` は次の要素の判定の後。`Loop` は back-edge 専用で、`Loop` 自体は課金しない。
                              `for` の `continue` は前方 `Jump` で increment へ飛ばす）
@@ -2033,6 +2033,13 @@ fuel の論理課金点（tree の課金点と同じ。値は実行予算・協�
                              `input`・`args()`・Str の index 式の結果の String body の copy を、byte 長の `ceil(bytes / 64)` で
                              Rust 側が直接課金する（bytecode に出ない。Str の index 式・Dict の index は `Index` / `IndexLocal`
                              の共有 helper、Dict literal は `DictInsert`。fuel-bulk-charge-b2）
+  (F8) 比較・等価判定と `list_dir` の整列（版 7）: 値どうしの比較・等価判定の中の Str の組（Dict の key、error 値の
+                             `type`・`message` を含む）を比べる 1 回ごとに、比べる前に `ceil(min(左, 右の byte 長) / 64)` を、
+                             tree と VM が通る共有の `BudgetLedger::values_equal`（`Eq` / `NotEq`・List の `contains`）・
+                             `TotalOrder::compare_budgeted`（`sort`）・revision 0.20 以下の `sort` の描画キーの比較が直接課金する。
+                             `sort` の整列は自前の安定マージソート（`stable_merge_sort_by`）で、比較の回数と組はその手順で決まる。
+                             `list_dir` は整列後の並びで決まる価格を `exec_builtin` が response bytes の課金の直後に 1 回で払う
+                             （bytecode に出ない。fuel-bulk-charge-b3）
   ほか statement・expression・operation の `Charge`（compiler が文・式・演算の境界に出す）と、builtin の
   実行が直接課金する host call attempt。どれも dispatch 自体は課金しない
 ```
@@ -2201,6 +2208,7 @@ sort / 比較の per-element 課金は **execution-control.md の charge table�
 - 文字列描画をやめることで `render_display` の per-item byte 課金（UTF-8 payload scan 課金）が sort 経路から**減る**（HumanDisplay への依存が切れる）。これは課金値の引き下げではなく、不要になった描画作業の除去であり、charge table の既存値はそのまま。
 - `TotalOrder::compare` は値どうしの直接比較で、List / Dict の再帰比較も要素走査として `1 / element` の範囲に収まる。深いネストは要素走査課金が自然に積み上がり有限で停止する。
 - **新しい課金概念が必要かどうか**（例: 比較 1 回あたりの明示課金を sort の `n log n` 比較へ課すべきか）は execution-control.md を正本とする設計項目として同書側で確定する。本節では「charge table の per-element 課金で有限性は担保され、現行の charge 値を変更しない」ことだけを固定し、charge table の数値編集は行わない。
+- 比較の中の UTF-8 の走査（`fuel_accounting_revision` 版 `7`、execution-control.md §14「fuel-bulk-charge-b3 実装スライス」）: `compare_budgeted` は Str の組と Dict の key の組を比べる 1 回ごとに、比べる前に `ceil(min(左, 右の byte 長) / 64)` を払う（fuel-bulk-charge-b の UTF-8 payload の scan の規則を比較 1 回に当てたもの。Fn・Error の帯は内容を見ないので払わない）。revision 0.20 以下の描画キーの比較も同じ値を払う。sort の整列は std の `sort_by` でなく、失敗を返せる自前の安定マージソート（`builtin_core::stable_merge_sort_by`）で行い、比較の途中で budget が尽きるとその場で整列をやめて既存の budget error へ写す。比較の回数と組はこの helper の手順で決まり（要素 n で `n × ceil(log2 n)` 以下）、std の実装に依らない。並び（安定整列の結果）は変わらない。`list_dir` の整列は比較ごとに払わず、整列後の並びで決まる価格を払う（同書 §4.1）。
 
 #### 17.8.6 error
 

@@ -269,7 +269,7 @@ fn jrp_at_03_path_join_limit() {
 /// JRP-AT-04: 予算内の結果と課金（fuel・string の累積）が変更前と同じ。値は変更前の main で測った。
 /// fuel は F-2c の版 2 で、builtin 自体の課金（変更前の値）に §4.1 の主要 charge point の課金（`eq_script` の
 /// `let` と `if` の文・式・operation 13 と、引数の expression の数）を足した値に更新した。fuel-bulk-charge-b の
-/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を、版 5（fuel-bulk-charge-c）で source の `ceil` 1 と AST node（script 固定の 9 + 式の node）を足した。版 6（fuel-bulk-charge-b2）で Dict literal の key `"k"` の検索と copy で 2 を足した（`join([[1, "a"], {"k": [2]}], "|")` の 53 → 55）。
+/// 版 4 で、UTF-8 payload の `ceil(bytes / 64)`（文字列 literal と結果の body の copy・Str 引数の走査）を、版 5（fuel-bulk-charge-c）で source の `ceil` 1 と AST node（script 固定の 9 + 式の node）を足した。版 6（fuel-bulk-charge-b2）で Dict literal の key `"k"` の検索と copy で 2 を足した（`join([[1, "a"], {"k": [2]}], "|")` の 53 → 55）。版 7（fuel-bulk-charge-b3）で `eq_script` の結果と期待値の Str の `==` の `ceil(min(左, 右の byte 長) / 64)`（結果が空でなければ 1、空なら 0）を足した。
 #[cfg(unix)]
 #[test]
 fn jrp_at_04_in_budget_results_and_usage_unchanged() {
@@ -298,51 +298,51 @@ fn jrp_at_04_in_budget_results_and_usage_unchanged() {
 
 const CASES: &[(&str, &str, u64, u64, u64)] = &[
     ("join([], \",\")", "\"\"", 31, 3, 1),
-    ("join([1, 2, 3], \"\")", "\"123\"", 37, 3, 6),
-    ("join([\"a\"], \",\")", "\"a\"", 36, 4, 4),
+    ("join([1, 2, 3], \"\")", "\"123\"", 38, 3, 6),
+    ("join([\"a\"], \",\")", "\"a\"", 37, 4, 4),
     (
         "join([1, \"a\", null, true, 1.5], \"-\")",
         "\"1-a-null-true-1.5\"",
-        45,
+        46,
         4,
         36,
     ),
     (
         "join([[1, \"a\"], {\"k\": [2]}], \"|\")",
         "\"[1, \\\"a\\\"]|{\\\"k\\\": [2]}\"",
-        55,
+        56,
         5,
         41,
     ),
     (
         "join([\"あい\", \"う\"], \"、\")",
         "\"あい、う\"",
-        40,
+        41,
         5,
         36,
     ),
-    ("replace(\"abc\", \"\", \"-\")", "\"-a-b-c-\"", 37, 5, 18),
-    ("replace(\"abc\", \"z\", \"y\")", "\"abc\"", 38, 5, 11),
+    ("replace(\"abc\", \"\", \"-\")", "\"-a-b-c-\"", 38, 5, 18),
+    ("replace(\"abc\", \"z\", \"y\")", "\"abc\"", 39, 5, 11),
     (
         "replace(\"あいう\", \"い\", \"XY\")",
         "\"あXYう\"",
-        38,
+        39,
         5,
         30,
     ),
-    ("replace(\"aaa\", \"aa\", \"\")", "\"a\"", 37, 5, 7),
+    ("replace(\"aaa\", \"aa\", \"\")", "\"a\"", 38, 5, 7),
     ("replace(\"abab\", \"ab\", \"\")", "\"\"", 35, 5, 6),
     ("path_join()", "\"\"", 25, 2, 0),
-    ("path_join(\"a\")", "\"a\"", 31, 3, 3),
-    ("path_join(\"a\", \"\", \"b\")", "\"a/b\"", 37, 5, 8),
+    ("path_join(\"a\")", "\"a\"", 32, 3, 3),
+    ("path_join(\"a\", \"\", \"b\")", "\"a/b\"", 38, 5, 8),
     (
         "path_join(\"a\", \"b\", \"c\", \"d\")",
         "\"a/b/c/d\"",
-        41,
+        42,
         6,
         18,
     ),
-    ("path_join(\"a\", \"/b\", \"c\")", "\"/b/c\"", 38, 5, 12),
+    ("path_join(\"a\", \"/b\", \"c\")", "\"/b/c\"", 39, 5, 12),
 ];
 
 /// JRP-AT-05: `replace` の結果の長さの計算は wrap せず、overflow は `None`（§7.1）。

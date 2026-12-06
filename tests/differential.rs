@@ -3027,14 +3027,14 @@ fn fbcb_at_04_fuel_and_single_string_priority() {
     }
 }
 
-/// FBCb-AT-05・FBCc-AT-05・FBCb2-AT-05: `fuel_accounting_revision` の既定は 6 で、5・4・3 は execution 作成前に
+/// FBCb-AT-05・FBCc-AT-05・FBCb2-AT-05・FBCb3-AT-05: `fuel_accounting_revision` の既定は 7 で、6・5・4・3 は execution 作成前に
 /// 拒否される。
 #[test]
-fn fbcb_at_05_revision_6() {
+fn fbcb_at_05_revision_current() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 6);
-    for old_revision in [3u32, 4, 5] {
+    assert_eq!(standard.fuel_accounting_revision, 7);
+    for old_revision in [3u32, 4, 5, 6] {
         let mut old = standard;
         old.fuel_accounting_revision = old_revision;
         assert_eq!(
@@ -3407,13 +3407,13 @@ fn fbcb2_at_04_boundaries_and_side_effect_order() {
 }
 
 /// FBCb2-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 6 で、5 は execution 作成前に
-/// `UnsupportedFuelAccountingRevision(5)` で拒否される。既定 `total_fuel` で、Dict の key・`env`・`input`・`args()`・
+/// `UnsupportedFuelAccountingRevision(5)` で拒否される（FBCb3-AT-05 で版 7 へ更新。6 も拒否される）。既定 `total_fuel` で、Dict の key・`env`・`input`・`args()`・
 /// Str の index 式を使う代表 script が両 engine で成功する。
 #[test]
-fn fbcb2_at_05_revision_6_and_default_total_fuel() {
+fn fbcb2_at_05_revision_and_default_total_fuel() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 6);
+    assert_eq!(standard.fuel_accounting_revision, 7);
     assert_eq!(standard.total_fuel, 20_000_000);
     let mut old = standard;
     old.fuel_accounting_revision = 5;
@@ -3931,4 +3931,309 @@ fn fbcc_runs_limited(
         ExecutionOutcome::BudgetExceeded { error, .. } => format!("{:?}", error.code),
         other => format!("{other:?}"),
     }
+}
+
+// =============================================================================
+// fuel-bulk-charge-b3: 値どうしの比較・等価判定の中の Str・Dict の key・error 値の文字列の走査と `sort` の整列の fuel
+// （版 7、execution-control §4.1。FBCb3-AT-01・02・04・05。FBCb3-AT-03（`list_dir`）は `tests/list_dir_sort_fuel.rs`）
+// =============================================================================
+
+/// 言語の revision を指定して、tree か VM で `source` を fuel 上限 `fuel` で実行する（VM は tree の `run` と同じく
+/// Link フェーズの source・AST node を払う）。
+fn fbcb3_run(
+    source: &str,
+    use_vm: bool,
+    revision: tsumugi::LanguageRevision,
+    fuel: u64,
+) -> Result<(), TsumugiError> {
+    let program = Parser::new(Lexer::new(source).tokenize())
+        .parse()
+        .expect("パースに失敗");
+    let config = BudgetConfig::for_legacy(fuel, 1_000_000);
+    if use_vm {
+        let chunk = Compiler::new().compile(&program).expect("compile に失敗");
+        let mut vm = Vm::with_budget(chunk, config);
+        vm.set_capabilities(print_capabilities());
+        vm.set_language_revision(revision);
+        vm.charge_link_graph(source.len() as u64, &program, &[])?;
+        vm.run()
+    } else {
+        let mut evaluator = Evaluator::with_budget(config);
+        evaluator.set_capabilities(print_capabilities());
+        evaluator.set_language_revision(revision);
+        evaluator.run(&program, source.len() as u64)
+    }
+}
+
+/// revision を指定した「成功する最小の上限 N」。両 engine で一致し、N − 1 では両 engine とも fuel の上限で失敗して
+/// error（kind・message・line・trace）が一致することを確かめて返す（FBCb3-AT-04）。
+fn fbcb3_min(label: &str, source: &str, revision: tsumugi::LanguageRevision) -> u64 {
+    let tree = min_fuel(&format!("{label} [tree]"), |n| {
+        fbcb3_run(source, false, revision, n).is_ok()
+    });
+    let vm = min_fuel(&format!("{label} [vm]"), |n| {
+        fbcb3_run(source, true, revision, n).is_ok()
+    });
+    assert_eq!(tree, vm, "[{label}] N が tree/VM で不一致");
+    if tree > 0 {
+        let tree_err = fbcb3_run(source, false, revision, tree - 1).expect_err("N − 1 は失敗する");
+        let vm_err = fbcb3_run(source, true, revision, tree - 1).expect_err("N − 1 は失敗する");
+        assert!(
+            tree_err.to_string().contains("ステップ上限に達しました"),
+            "[{label}] {tree_err}"
+        );
+        assert_eq!(
+            tree_err, vm_err,
+            "[{label}] N − 1 の error が tree/VM で不一致"
+        );
+    }
+    tree
+}
+
+/// [`fbcb_diff`] の revision 指定版（source の `ceil(bytes / 64)` の差を除く）。
+fn fbcb3_diff(label: &str, a: &str, b: &str, revision: tsumugi::LanguageRevision) -> i64 {
+    let na = fbcb3_min(&format!("{label} [a]"), a, revision) as i64;
+    let nb = fbcb3_min(&format!("{label} [b]"), b, revision) as i64;
+    let ceil = |source: &str| (source.len() as i64 + 63) / 64;
+    nb - na - (ceil(b) - ceil(a))
+}
+
+/// FBCb3-AT-01: `==` / `!=` の Str。同じ byte 長の 2 つの Str（変数から渡す）の byte 長を 64・65・`64 × j` と変えると
+/// N が 1・2・j 増え、長さの違う 2 つ（64 byte と 200 byte）は短い方で決まる（1）。同じ値を代入した 2 つの変数
+/// （`let b = a`）と別々に作った同じ中身の Str で N の差が同じ（Q4 = A）。両 engine で一致する。
+#[test]
+fn fbcb3_at_01_str_equality() {
+    for op in ["==", "!="] {
+        // 比較の文の N から、比較しない文（`let r = 0`）の N を引いた値。
+        let separate = |n: usize, m: usize| {
+            let pre = format!(
+                "let a = \"{}\"\nlet b = \"{}\"\n",
+                fbcb_rep("a", n),
+                fbcb_rep("a", m)
+            );
+            fbcb_diff(
+                &format!("Str {op} {n}/{m}"),
+                &format!("{pre}let r = 0\n"),
+                &format!("{pre}let r = a {op} b\n"),
+            )
+        };
+        let shared = |n: usize| {
+            let pre = format!("let a = \"{}\"\nlet b = a\n", fbcb_rep("a", n));
+            fbcb_diff(
+                &format!("共有 Str {op} {n}"),
+                &format!("{pre}let r = 0\n"),
+                &format!("{pre}let r = a {op} b\n"),
+            )
+        };
+        let base = separate(0, 0);
+        assert_eq!(separate(64, 64) - base, 1, "[{op}] 64");
+        assert_eq!(separate(65, 65) - base, 2, "[{op}] 65");
+        for j in [3usize, 4] {
+            assert_eq!(separate(64 * j, 64 * j) - base, j as i64, "[{op}] 64 × {j}");
+        }
+        assert_eq!(separate(64, 200) - base, 1, "[{op}] 短い方で決まる");
+        assert_eq!(separate(200, 64) - base, 1, "[{op}] 短い方で決まる（逆）");
+        // Q4 = A: 共有 backing でも長さで同じ値を払う。
+        let shared_base = shared(0);
+        for n in [64usize, 65, 130] {
+            assert_eq!(
+                shared(n) - shared_base,
+                separate(n, n) - base,
+                "[{op}] 共有 {n}"
+            );
+        }
+    }
+}
+
+/// FBCb3-AT-02: collection の中の比較。Dict どうしの `==` の key、Str の要素を持つ List の `contains`（見つからない
+/// 場合）、error 値どうしの `==`、要素 2 つの `sort`（Str は revision 0.21 以降と 0.20 以下、Dict は 0.21 以降）で、
+/// 比較の Q1 の値が N に現れる。両 engine で一致する。
+#[test]
+fn fbcb3_at_02_collection_comparisons() {
+    use tsumugi::LanguageRevision;
+    // Dict どうしの `==`: key の byte 長 64 → 65 で 1。
+    let dict = |n: usize| {
+        let pre = format!(
+            "let k = \"{}\"\nlet d1 = {{k: 1}}\nlet d2 = {{k: 1}}\n",
+            fbcb_rep("k", n)
+        );
+        fbcb_diff(
+            "Dict ==",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}let r = d1 == d2\n"),
+        )
+    };
+    assert_eq!(dict(65) - dict(64), 1, "Dict の key 64 → 65");
+    assert_eq!(dict(192) - dict(64), 2, "Dict の key 64 → 192");
+    // List の `contains`（見つからない）: 要素 3 つの Q1 の値の和。
+    let contains = |n: usize| {
+        let pre = format!(
+            "let x = \"{}\"\nlet y = \"{}\"\nlet z = \"{}\"\nlet w = \"{}\"\nlet l = [x, y, z]\n",
+            fbcb_rep("x", n),
+            fbcb_rep("y", n),
+            fbcb_rep("z", n),
+            fbcb_rep("w", n)
+        );
+        fbcb_diff(
+            "contains",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}let r = contains(l, w)\n"),
+        )
+    };
+    assert_eq!(contains(65) - contains(64), 3, "contains 64 → 65");
+    assert_eq!(contains(192) - contains(64), 6, "contains 64 → 192");
+    // error 値どうしの `==`（`catch` で束縛した 2 つ）: `type`（"name"、1）と `message` の組の Q1 の値の和。
+    // message は「未定義の変数または関数: 」（35 byte）+ 名前なので、名前 29 byte で 64、30 byte で 65、94 byte で 129。
+    let error = |len: usize| {
+        let pre = format!(
+            "let e1 = 0\nlet e2 = 0\ntry\n  let z = {}\ncatch e\n  e1 = e\nend\ntry\n  let z = {}\ncatch e\n  e2 = e\nend\n",
+            fbcb_rep("p", len),
+            fbcb_rep("q", len)
+        );
+        fbcb_diff(
+            "error ==",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}let r = e1 == e2\n"),
+        )
+    };
+    let e29 = error(29);
+    assert_eq!(error(30) - e29, 1, "error の message 64 → 65");
+    assert_eq!(error(94) - e29, 2, "error の message 64 → 129");
+    // `sort` の要素 2 つ（比較 1 回）。
+    for revision in [LanguageRevision::CURRENT, LanguageRevision::V0_20] {
+        let sort_str = |n: usize| {
+            let pre = format!(
+                "let a = \"{}\"\nlet b = \"{}\"\nlet l = [a, b]\n",
+                fbcb_rep("b", n),
+                fbcb_rep("a", n)
+            );
+            fbcb3_diff(
+                "sort Str",
+                &format!("{pre}let r = 0\n"),
+                &format!("{pre}let r = sort(l)\n"),
+                revision,
+            )
+        };
+        let base = sort_str(64);
+        assert_eq!(sort_str(65) - base, 1, "[{revision:?}] sort Str 64 → 65");
+        assert_eq!(sort_str(192) - base, 2, "[{revision:?}] sort Str 64 → 192");
+    }
+    let sort_dict = |n: usize| {
+        let pre = format!(
+            "let k = \"{}\"\nlet d1 = {{k: 2}}\nlet d2 = {{k: 1}}\nlet l = [d1, d2]\n",
+            fbcb_rep("k", n)
+        );
+        fbcb3_diff(
+            "sort Dict",
+            &format!("{pre}let r = 0\n"),
+            &format!("{pre}let r = sort(l)\n"),
+            LanguageRevision::CURRENT,
+        )
+    };
+    assert_eq!(sort_dict(65) - sort_dict(64), 1, "sort Dict の key 64 → 65");
+}
+
+/// `sort` の比較の途中で尽きる script（要素 64 個）。`lists` なら 41 要素の List を 64 個、そうでなければ 102〜103 byte の
+/// Str を 64 個並べた List を作り、`sort` する。`with_sort` が false なら `sort` の文を除く（整列の前までの N を測る）。
+fn fbcb3_sort_script(lists: bool, with_sort: bool) -> String {
+    let build = if lists {
+        "let ys = []\nfor i in range(0, 64)\n  let inner = []\n  for j in range(0, 40)\n    push(inner, j)\n  end\n  push(inner, (i * 37) % 64)\n  push(ys, inner)\nend\n".to_string()
+    } else {
+        format!(
+            "let p = \"{}\"\nlet ys = []\nfor i in range(0, 64)\n  push(ys, p + to_str((i * 37) % 64))\nend\n",
+            fbcb_rep("s", 101)
+        )
+    };
+    if with_sort {
+        format!("{build}let s = sort(ys)\nprint(len(s))\n")
+    } else {
+        build
+    }
+}
+
+/// FBCb3-AT-04: `sort` の比較の途中で fuel が尽きる場合（#705-Q1 = A）。要素 21 個以上の List の `sort` で、上限を
+/// 「整列の前の段は終わり、比較の途中で尽きる」16 通りの値に振っても、両 engine とも panic・内部障害にならず、
+/// error（kind・message・line・trace）が一致する fuel の上限で止まる。CLI（tree と `--vm`）でも stdout・stderr・
+/// exit code が一致する。
+#[test]
+fn fbcb3_at_04_sort_stops_mid_compare_without_panic() {
+    use tsumugi::LanguageRevision;
+    let cases = [
+        ("List の List", true, LanguageRevision::CURRENT),
+        ("Str（0.21 以降）", false, LanguageRevision::CURRENT),
+        ("Str（0.20 以下）", false, LanguageRevision::V0_20),
+    ];
+    let dir = ImportTestDir::new("FBCb3 sort");
+    let stdin_file = dir.path.join("empty.stdin");
+    std::fs::write(&stdin_file, "").expect("stdin");
+    for (label, lists, revision) in cases {
+        let full = fbcb3_sort_script(lists, true);
+        let n = fbcb3_min(label, &full, revision);
+        let pre = fbcb3_min(
+            &format!("{label} 整列の前"),
+            &fbcb3_sort_script(lists, false),
+            revision,
+        );
+        // 整列の前の段（`sort` の文の主要 charge point と走査 64）は 100 未満。比較の段の消費の範囲で 16 通り。
+        let lo = pre + 100;
+        let hi = n - 10;
+        assert!(
+            hi > lo + 16,
+            "[{label}] 比較の段の消費が小さすぎる（{pre}..{n}）"
+        );
+        let limits: Vec<u64> = (0..16).map(|i| lo + (hi - lo) * i / 15).collect();
+        for &limit in &limits {
+            let tree = fbcb3_run(&full, false, revision, limit);
+            let vm = fbcb3_run(&full, true, revision, limit);
+            let tree = tree.expect_err("比較の途中で尽きる");
+            let vm = vm.expect_err("比較の途中で尽きる");
+            assert!(
+                tree.to_string().contains("ステップ上限に達しました"),
+                "[{label} {limit}] {tree}"
+            );
+            assert_eq!(tree, vm, "[{label} {limit}] tree/VM の error が一致");
+        }
+        // CLI は既定の revision（0.21 以降）だけ。
+        if revision == LanguageRevision::CURRENT {
+            let script = dir.path.join(format!("sort_{lists}.tsg"));
+            std::fs::write(&script, &full).expect("script");
+            for &limit in &limits {
+                let tree = fbcb_run_cli(&script, false, &[], &[], &stdin_file, &[], limit);
+                let vm = fbcb_run_cli(&script, true, &[], &[], &stdin_file, &[], limit);
+                assert!(!tree.0, "[{label} CLI {limit}] 失敗する");
+                assert_eq!(
+                    tree.3,
+                    Some(1),
+                    "[{label} CLI {limit}] exit code: {}",
+                    tree.2
+                );
+                assert!(tree.2.contains("ステップ上限に達しました"), "{}", tree.2);
+                assert_eq!(tree, vm, "[{label} CLI {limit}] tree/VM で一致");
+            }
+        }
+    }
+}
+
+/// FBCb3-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 7 で、6 は execution 作成前に
+/// `UnsupportedFuelAccountingRevision(6)` で拒否される。既定 `total_fuel` は 20,000,000 のままで、比較・等価判定と
+/// `sort` を使う代表 script が両 engine で成功する。`language_revision` の既定は変わらない。
+#[test]
+fn fbcb3_at_05_revision_7_and_default_total_fuel() {
+    let clock = tsumugi::FakeClock::new();
+    let standard = BudgetConfig::standard(&clock).expect("standard");
+    assert_eq!(standard.fuel_accounting_revision, 7);
+    assert_eq!(standard.total_fuel, 20_000_000);
+    let mut old = standard;
+    old.fuel_accounting_revision = 6;
+    assert_eq!(
+        old.validate(&clock),
+        Err(tsumugi::budget::ConfigError::UnsupportedFuelAccountingRevision(6))
+    );
+    assert_eq!(
+        tsumugi::LanguageRevision::CURRENT,
+        tsumugi::LanguageRevision::V0_21
+    );
+    let src = "let names = []\nfor i in range(0, 500)\n  push(names, \"name-\" + to_str((i * 37) % 500))\nend\nlet sorted = sort(names)\nlet hits = 0\nfor x in sorted\n  if x == \"name-7\"\n    hits = hits + 1\n  end\nend\nlet d1 = {\"a\": [1, \"x\"], \"b\": \"y\"}\nlet d2 = {\"a\": [1, \"x\"], \"b\": \"y\"}\nlet same = d1 == d2 and contains(sorted, \"name-499\")\n";
+    let fuel = assert_fuel_parity("代表 script（比較）", src);
+    assert!(fuel < standard.total_fuel, "消費 fuel {fuel}");
 }

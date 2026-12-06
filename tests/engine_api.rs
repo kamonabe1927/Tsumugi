@@ -3907,14 +3907,18 @@ end
                 nested.clone(),
                 "let s = sort(ys)\n".to_string(),
                 LanguageRevision::CURRENT,
-                1799 - 600,
+                // 版 7（fuel-bulk-charge-b3）から `sort` は自前の安定マージソートで整列し、比較の回数がその手順で
+                // 決まる（整列済みの 600 要素で std の 599 回から増えた。1199 → 3260）。
+                3260,
                 9 + 5,
             ),
             (
                 nested.clone(),
                 "let s = sort(ys)\n".to_string(),
                 LanguageRevision::V0_20,
-                1200 - 600,
+                // 版 7（fuel-bulk-charge-b3）から描画キーの比較 1 回ごとに `ceil(min / 64)`（ここでは 1）を払い、
+                // 整列は自前の安定マージソートで行う（600 → 3752）。
+                3752,
                 9 + 5,
             ),
             (

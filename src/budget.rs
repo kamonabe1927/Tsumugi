@@ -44,8 +44,10 @@ pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 /// copy・scan と I/O・host payload の課金（`ceil(bytes / 64)`）を足して 4 にし、fuel-bulk-charge-c で
 /// source（root・import）の UTF-8 payload（`ceil(bytes / 64)`）と AST node（1 / node）の課金を足して 5 にし、
 /// fuel-bulk-charge-b2 で Dict の key の copy・検索・`env` の key・`input`・`args()`・Str の index 式の結果の copy の
-/// UTF-8 payload を足して 6 にした。
-pub const FUEL_ACCOUNTING_REVISION: u32 = 6;
+/// UTF-8 payload を足して 6 にし、fuel-bulk-charge-b3 で値どうしの比較・等価判定の中の Str・Dict の key・error 値の
+/// 文字列の走査（比較 1 回ごとに `ceil(min(左, 右の byte 長) / 64)`）と `list_dir` の整列の価格を足し、`sort` の整列を
+/// 自前の安定マージソート（比較の回数と組がその手順で決まる）にして 7 にした。
+pub const FUEL_ACCOUNTING_REVISION: u32 = 7;
 
 /// 既定の `total_fuel`（§3.1）。版 `2` の課金で代表 script 集合を測って決めた（F-2c。最大は F1-AT-04 の
 /// 2 文ループ 1,000,000 反復の 18,000,029 で、それが通る最小の切りの良い値）。版 `3` で測り直しても
@@ -306,12 +308,12 @@ impl SliceFuelMeter {
 
 /// fuel の課金値の表（§4.1）。tree と VM が同じ表から課金する共有 API。
 ///
-/// 現在の表は `fuel_accounting_revision = 6`。
+/// 現在の表は `fuel_accounting_revision = 7`。
 #[derive(Debug, Clone, Copy)]
 pub struct FuelSchedule;
 
 impl FuelSchedule {
-    /// 種別 `kind` の課金値（版 `6`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
+    /// 種別 `kind` の課金値（版 `7`）。[`ChargeKind::Utf8Payload`] は 64 byte の単位 1 つ分の値で、
     /// byte 長からの課金値は [`Self::utf8_payload`] で取る。
     pub const fn cost(kind: ChargeKind) -> u64 {
         match kind {
@@ -333,6 +335,13 @@ impl FuelSchedule {
         let units = if bytes == 0 { 0 } else { 1 + (bytes - 1) / 64 };
         Self::cost(ChargeKind::Utf8Payload).saturating_mul(units)
     }
+
+    /// 2 つの Str を比べる 1 回の課金値（`ceil(min(左, 右の byte 長) / 64)`、版 `7` から。
+    /// fuel-bulk-charge-b3 の Q1 = A）。辞書式の比較も等価判定も短い方の終わりまでで決着するので、
+    /// 走査しうる byte 長は短い方で決まる。
+    pub fn str_compare(left_bytes: usize, right_bytes: usize) -> u64 {
+        Self::utf8_payload(left_bytes.min(right_bytes) as u64)
+    }
 }
 
 /// execution 作成時の設定エラー（§3）。
@@ -340,7 +349,7 @@ impl FuelSchedule {
 pub enum ConfigError {
     /// `heap_accounting_revision` が受理しない版（現状は [`HEAP_ACCOUNTING_REVISION`]（3）以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
-    /// `fuel_accounting_revision` が受理しない版（現状は 6 以外）。値は指定された版。
+    /// `fuel_accounting_revision` が受理しない版（現状は 7 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
     /// deadline が別 clock domain の instant。
     ForeignClock,
@@ -564,7 +573,7 @@ impl BudgetConfig {
     /// config の妥当性を検証する（§3）。execution 作成前に呼ぶ。
     ///
     /// - `heap_accounting_revision` が [`HEAP_ACCOUNTING_REVISION`]（3）以外なら拒否（先に検査する）。
-    /// - `fuel_accounting_revision` が 6 以外なら拒否。
+    /// - `fuel_accounting_revision` が 7 以外なら拒否。
     /// - deadline が `clock` と別 domain なら拒否。
     /// - deadline が `clock.now()` 以前なら拒否。
     pub fn validate(&self, clock: &dyn MonotonicClock) -> Result<(), ConfigError> {
@@ -1722,6 +1731,18 @@ impl BudgetLedger {
         self.charge_fuel(amount, phase)
     }
 
+    /// 2 つの Str を比べる 1 回の走査の fuel（`ceil(min(左, 右の byte 長) / 64)`）を、比べる前に払う
+    /// （版 `7` から。fuel-bulk-charge-b3 の Q1 = A）。値は 2 つの byte 長だけで決まり、中身・比較の結果・
+    /// 共有 backing の有無に依らない。
+    pub fn charge_str_compare(
+        &mut self,
+        left_bytes: usize,
+        right_bytes: usize,
+        phase: ExecutionPhase,
+    ) -> Result<(), ControlStop> {
+        self.charge_fuel_amount(FuelSchedule::str_compare(left_bytes, right_bytes), phase)
+    }
+
     /// 複数の body の UTF-8 payload の fuel（body ごとの `ceil(bytes / 64)` の和。呼び出し側が
     /// [`FuelSchedule::utf8_payload`] で求める）を 1 回で払う（版 `6` から。fuel-bulk-charge-b2）。0 は何もしない。
     pub fn charge_fuel_amount(
@@ -2324,6 +2345,8 @@ impl BudgetLedger {
                     // key 集合が一致し、同じ key の値どうしが等価なら等価（BTreeMap は
                     // 順序が揃うため key 単位で対応づく）。
                     for ((ka, va), (kb, vb)) in da.iter().zip(db.iter()) {
+                        // key の組の比較 1 回の走査（版 `7` から。fuel-bulk-charge-b3 の Q1 = A）。
+                        self.charge_str_compare(ka.len(), kb.len(), phase)?;
                         if ka != kb {
                             return Ok(false);
                         }
@@ -2333,6 +2356,31 @@ impl BudgetLedger {
                 // スカラーおよび型不一致は既存の等価規則へ委ねる（budget 不要の軽量比較）。
                 // List/Dict と非 List/Dict の組み合わせもここで false になる。
                 (a, b) => {
+                    // Str・error 値の文字列の比較の走査（版 `7` から。fuel-bulk-charge-b3 の Q1 = A）。
+                    // 共有 backing（同じ `Rc`）の Str も長さで同じ値を払う（Q4 = A）。型が違う組・数値・
+                    // Bool・Null・関数値は走査しないので払わない。
+                    match (a, b) {
+                        (Value::Str(x), Value::Str(y)) => {
+                            self.charge_str_compare(x.as_str().len(), y.as_str().len(), phase)?;
+                        }
+                        (
+                            Value::Error {
+                                error_type: t1,
+                                message: m1,
+                                ..
+                            },
+                            Value::Error {
+                                error_type: t2,
+                                message: m2,
+                                ..
+                            },
+                        ) => {
+                            let amount = FuelSchedule::str_compare(t1.len(), t2.len())
+                                .saturating_add(FuelSchedule::str_compare(m1.len(), m2.len()));
+                            self.charge_fuel_amount(amount, phase)?;
+                        }
+                        _ => {}
+                    }
                     if a != b {
                         return Ok(false);
                     }
@@ -3018,7 +3066,7 @@ mod tests {
         // issue #633 の Q1=A・Q2=A で 3）。
         assert_eq!(config.heap_accounting_revision, 3);
         // FBCb2-AT-05: fuel の会計版の既定は 6、既定 total_fuel は版 6 で測った値。
-        assert_eq!(config.fuel_accounting_revision, 6);
+        assert_eq!(config.fuel_accounting_revision, 7);
         assert_eq!(config.total_fuel, 20_000_000);
         assert_eq!(config.max_live_heap_bytes, 64 * 1_048_576);
         assert_eq!(config.max_single_string_bytes, 8 * 1_048_576);
@@ -3046,7 +3094,7 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedHeapAccountingRevision(2))
         );
-        // F2c-AT-04 / FBCa-AT-05 / FBCb-AT-05: 旧版 1・2・3 は旧課金で動くのではなく拒否される。旧版 5 と未来の版 7 も拒否される。
+        // F2c-AT-04 / FBCa-AT-05 / FBCb-AT-05: 旧版 1・2・3 は旧課金で動くのではなく拒否される。旧版 5 も拒否される。
         let mut config = BudgetConfig::standard(&clock).unwrap();
         config.fuel_accounting_revision = 1;
         assert_eq!(
@@ -3073,10 +3121,16 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(5))
         );
-        config.fuel_accounting_revision = 7;
+        // FBCb3-AT-05: 1 つ前の版 6 と未来の版 8 も拒否される。
+        config.fuel_accounting_revision = 6;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedFuelAccountingRevision(7))
+            Err(ConfigError::UnsupportedFuelAccountingRevision(6))
+        );
+        config.fuel_accounting_revision = 8;
+        assert_eq!(
+            config.validate(&clock),
+            Err(ConfigError::UnsupportedFuelAccountingRevision(8))
         );
         config.heap_accounting_revision = 4;
         assert_eq!(

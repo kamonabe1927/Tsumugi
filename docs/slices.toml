@@ -770,7 +770,7 @@ impl_pr    = 696
 [[slice]]
 id         = "fuel-bulk-charge-b3"
 title      = "値どうしの比較・等価判定の中の Str・Dict の key の走査と list_dir の旧整列キーの描画の fuel 課金（§4.1 ceil(bytes/64)、fuel-bulk-charge-b2 の審査の引き継ぎ）"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）" }
@@ -779,6 +779,7 @@ design_pr  = 706
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
 order      = 83
+impl_pr    = 710
 
 # fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head 188fb61）の引き継ぎ (2)（loop-guard §4.3、PR #692 のコメント。原則 3）。input の結果
 # （builtin_core::resolve_input、src/builtin_core.rs:1962）・args() の各要素（tree src/builtin.rs:579、VM src/vm.rs:4296）・Str の index 式の結果の 1 文字

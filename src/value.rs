@@ -638,6 +638,8 @@ impl TotalOrder {
                     match (ix.next(), iy.next()) {
                         (Some((kx, vx)), Some((ky, vy))) => {
                             budget.charge_fuel(1, phase)?;
+                            // key の組の比較の走査（版 `7` から。fuel-bulk-charge-b3 の Q1 = A）。
+                            budget.charge_str_compare(kx.len(), ky.len(), phase)?;
                             match kx.as_str().cmp(ky.as_str()) {
                                 Ordering::Equal => {}
                                 non_eq => return Ok(non_eq),
@@ -653,7 +655,14 @@ impl TotalOrder {
                     }
                 }
             }
-            // 非 collection 帯（スカラ・Str・Fn・Error）は再帰しないので課金なしで決着する。
+            // Str の比較 1 回の走査は、比べる前に `ceil(min(左, 右の byte 長) / 64)` を払う
+            // （版 `7` から。fuel-bulk-charge-b3 の Q1 = A。共有 backing でも同じ値、Q4 = A）。
+            (Value::Str(x), Value::Str(y)) => {
+                budget.charge_str_compare(x.as_str().len(), y.as_str().len(), phase)?;
+                Ok(x.as_str().cmp(y.as_str()))
+            }
+            // 非 collection 帯（スカラ・Fn・Error）は再帰も走査もしないので課金なしで決着する
+            // （Fn・Error の帯は内容を見ない）。
             _ => Ok(Self::compare(a, b)),
         }
     }
