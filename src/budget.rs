@@ -2291,10 +2291,17 @@ impl BudgetLedger {
     /// `charge_fuel(1)` を課金して指数時間を fuel 上限で有限化し、(2) 既に比較済みの
     /// `(Rc, Rc)` ペアを visited set で枝刈りして共有 DAG の再訪を防ぐ（指数を多項式へ）。
     ///
-    /// スカラー（Int/Float/Bool/Null/Str/Fn/VmFn/Error）は既存の [`PartialEq`] へ委ね、
-    /// 数値の跨ぎ比較（Int↔Float、REV-003 の `NumericOrder`）も含めてそのまま使う。
-    /// List/Dict だけを budget 付きで再帰的に辿る。fuel 超過は catch 不能 terminal の
-    /// `ControlStop` として返る（比較の途中で止まる）。等価判定の結果は `Ok(bool)`。
+    /// 版 `7` から（fuel-bulk-charge-b3 の Q1 = A）、文字列の比較の走査にも fuel を払う。
+    /// Str の組は比べる前に `charge_str_compare` で `ceil(min(左, 右の byte 長) / 64)` を払う
+    /// （共有 backing の Str でも同じ値、Q4 = A）。error 値の組は `error_type` と `message`
+    /// それぞれに同じ式で求めた値の和を払う。Dict は key の組ごとに `charge_str_compare` を払う。
+    /// 型が違う組・数値・Bool・Null・関数値は走査しないので払わない。
+    ///
+    /// スカラー（Int/Float/Bool/Null/Str/Fn/VmFn/Error）の等価の判定は既存の [`PartialEq`]
+    /// へ委ねる（Str・error 値は上の走査の fuel を払ってから）。数値の跨ぎ比較（Int↔Float、
+    /// REV-003 の `NumericOrder`）も含めてそのまま使う。再帰的に辿るのは List/Dict だけである。
+    /// fuel 超過は catch 不能 terminal の `ControlStop` として返る（比較の途中で止まる）。
+    /// 等価判定の結果は `Ok(bool)`。
     pub fn values_equal(
         &mut self,
         left: &crate::value::Value,
