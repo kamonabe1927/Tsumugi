@@ -746,12 +746,28 @@ impl_pr    = 696
 # 触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 80 → 82（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 82 → 83（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計 PR #701（2026-12-06、main 7319c16。審査の疑いで閉じた。下の #703 の行）で小節と受入基準を書いた。探し方（比較の形と呼び出し口の形の 2 種類の grep）と見つけた箇所は
+# spec の小節に書いた。探し直しで、error 値どうしの等価判定・sort（revision 0.20 以下）の描画キーの比較・list_dir（revision 0.21 以降）の
+# 予算を持たない整列も見つけた。Str の比較 1 回の払い方（Q1）・見つけた箇所を範囲に入れるか（Q2）・list_dir の整列の払い方（Q3）・
+# 共有 backing の Str の扱い（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A）のとおりに書いた。版は 1 つ上げる（設計時点で 6 → 7）。
+# 見積もり: src/ 約 110〜190 行、触る仕組みは比較・等価判定の fuel の課金 1 つ（tree と VM が通る共有の比較関数）、受入基準 5。
+# 判断役が Q1〜Q4 = A を選んだ（PR #701）。spec の小節の「判断の記録」に書いた。
+# 範囲は title より広い（Q2 = A）: title の「Str・Dict の key と list_dir の旧整列キー」に加え、error 値どうしの等価判定・sort（revision 0.20 以下）の
+# 描画キーの比較・list_dir（revision 0.21 以降）の予算を持たない整列も範囲に入る。範囲は spec の小節（「見つけたもの」の表と「範囲」）を正とする。
+# スライスの目標（比較・等価判定の中の Str の走査の fuel）は変えない。
+# 設計 PR #701 は審査で原則 5 の疑い（list_dir の整列の比較ごとの fuel が adapter の列挙順に依る）になり閉じた（loop-guard §4.3）。
+# needs-design issue #703 の判断 Q1 = A で、list_dir の整列の fuel を「整列後の並びで隣り合う組ごとの Q1 の値の和 × ceil(log2 n)」の価格
+# （比較の実回数の上限ではない）にして設計し直した（設計 PR #NEWPR、main 31a9124）。#701 の Q1・Q2・Q4 と Q3 の残りの点はそのまま使う。
+# 受入基準 FBCb3-AT-03 に、同じ名前を違う順で返す adapter（entry 3 つ以上・重複あり）で消費 fuel が順に依らないことを足した。
+# 見積もり: src/ 約 115〜195 行、触る仕組みは比較・等価判定の fuel の課金 1 つ、受入基準 5。
 [[slice]]
 id         = "fuel-bulk-charge-b3"
 title      = "値どうしの比較・等価判定の中の Str・Dict の key の走査と list_dir の旧整列キーの描画の fuel 課金（§4.1 ceil(bytes/64)、fuel-bulk-charge-b2 の審査の引き継ぎ）"
-status     = "todo"
+status     = "ready"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
+spec       = { doc = "docs/execution-control.md", section = "fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の fuel、版 6 → 7）" }
+acceptance = ["FBCb3-AT-01..05"]
 depends_on = ["fuel-bulk-charge-b2"]
 lineage    = "fuel-bulk-charge-b2"
 order      = 83
