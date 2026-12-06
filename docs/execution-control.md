@@ -1,6 +1,6 @@
 # Tsumugi 実行予算・協調実行仕様
 
-最終更新: 2026-12-05
+最終更新: 2026-12-06
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -4514,6 +4514,141 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
   とも食い違う。B が揃えようとする fs builtin の形（triple の後で response と `track_result` を払う）は fs の triple の決め方で、context
   builtin 5 つには audit-host-boundary-scope の小節が別の形を決めている。#667-Q1 の「2k と同じ形」は払う量の話で、triple の内か外かを
   決めていない。A・B ともマニフェストに反するとは見ていない。
+
+##### fuel-bulk-charge-b3 実装スライス（値どうしの比較・等価判定の中の Str・Dict の key の走査と `list_dir` の整列の比較の fuel、版 6 → 7）
+
+> 状態: **未実装**（設計のみ。2026-12-06 の設計 PR、main `7319c16` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> `fuel-bulk-charge-b3` を正とする。fuel-bulk-charge-b2 の設計 PR #692 の審査（manifesto-gate、head `188fb61`）の引き継ぎ (1)
+> （loop-guard §4.3）で足した後続（`lineage = "fuel-bulk-charge-b2"`）。b2 の判断 #692-Q1 = A で b2 の範囲外にした、値どうしの比較・
+> 等価判定の中の Str・Dict の key の走査と、`list_dir` の revision 0.20 以下の整列キーの描画を扱う。Str の比較 1 回の払い方（判断の候補 Q1）、
+> 探し直しで見つけた箇所を範囲に入れるか（Q2）、`list_dir` の整列の比較の払い方（Q3）、共有 backing（同じ `Rc`）の Str の扱い（Q4）は
+> 設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q4 = A）のとおりに書いてあり、判断役が別の案を選んだら、選んだ内容に直して
+> 「判断の記録」に書く。
+
+§6.7 の VM parity フェーズの後の課金のスライスなので、loop-runbook §14.1 の「tree と VM を同じスライスで」の規則で設計する（tree と VM の
+課金を同じ PR で入れ、同じ変更を両 engine に当てるものを触る仕組み 1 つと数え、受入基準に §6.7 の差分テスト `tests/vm_parity.rs` への
+追加を含める）。比較・等価判定の関数（`BudgetLedger::values_equal`・`TotalOrder::compare_budgeted`）と `sort`・`contains` の段階実行
+（`builtin_core::bulk_step`）、`list_dir` の `dispatch_fs` は両 engine が同じものを通るので、課金をその中に置けば両 engine で同じ論理位置・
+同じ値になる。fuel-bulk-charge-b の規則（Str を走査する操作は走査の前に走査しうる byte 長の `ceil(bytes / 64)` を払う。1 つの操作の中の
+走査の回数は数えない）を比較 1 回に当て、課金関数は b の共有のもの（`FuelSchedule::utf8_payload`・`BudgetLedger::charge_utf8_scan`）を使う。
+新しい課金の規則は作らない。
+
+- **探し方**（#661-Q1 の「走査の形と copy の形の 2 種類以上」に合わせ、比較の形と呼び出し口の形の 2 種類）: main `7319c16` の
+  `src/value.rs`・`src/budget.rs`・`src/builtin_core.rs`・`src/builtin.rs`・`src/eval.rs`・`src/vm.rs`・`src/env.rs` の、最後の
+  `#[cfg(test)]` より前の行を、次の 2 つの形で grep した。
+  - 比較の形: `.cmp(`・`partial_cmp`・`sort_by`・`sort_by_key`・`sort_unstable`・`.dedup`・`binary_search`・`max_by`・`min_by`・`.eq(`、
+    それに `==`・`!=` のうち `Value`・`String`・`&str` を比べる行（`len()`・数値・enum の比較を除く）。
+  - 呼び出し口の形: 比較の入口 `BudgetLedger::values_equal`・`TotalOrder::compare_budgeted`・`TotalOrder::compare`・
+    `NumericOrder::compare_relational`・`Value` の `PartialEq` を呼ぶ行と、それを呼ぶ builtin・演算子（tree の `eval_binop`、VM の
+    `OpCode::Eq`・`NotEq` と `compare_lt` ほか）。
+  探していないもの: `src/capability.rs`・`src/embedding.rs`・`src/audit.rs` の整列（mount・module id・監査の group など、script の値でない
+  host 側のデータ）、Dict の key の検索（`BTreeMap` の `get`・`insert` の中の比較。fuel-bulk-charge-b2 で key の byte 長を払う）、`std` の
+  関数の内部、2 つの形に当たらない書き方。**この一覧も全数ではない**。
+- **見つけたもの**（Str・Dict の key・error 値の文字列を走査し、fuel の `ceil(bytes / 64)` を払わないもの。行番号は main `7319c16`）:
+
+  | 箇所 | 通る操作 | 扱い |
+  |---|---|---|
+  | `BudgetLedger::values_equal` のスカラーの枝（`src/budget.rs:2336` の `a != b` → `Value` の `PartialEq` の Str（`src/value.rs:865`）） | `==` / `!=`（tree `src/eval.rs:4346`・`:4353`、VM `src/vm.rs:2977`・`:2993`）、List の `contains`（`src/builtin_core.rs:748`）、List・Dict の中の要素 | 範囲 |
+  | `values_equal` の Dict の key の比較（`src/budget.rs:2327` の `ka != kb`） | Dict どうしの `==` / `!=`・`contains` | 範囲 |
+  | `values_equal` のスカラーの枝の error 値（`PartialEq` の `Value::Error`、`src/value.rs:878-890` の `error_type`・`message` の比較） | error 値どうしの `==` / `!=`・`contains` | 範囲（Q2。探し直しで見つけた） |
+  | `TotalOrder::compare_budgeted` の Str（`src/value.rs:657` の `_ => Ok(Self::compare(a, b))` → `:571`）と Dict の key（`:641`） | `sort`（revision 0.21 以降）の比較の段（`src/builtin_core.rs:784`） | 範囲 |
+  | `sort`（revision 0.20 以下）の描画キーの比較（`src/builtin_core.rs:812` の `keyed.sort_by(\|a, b\| a.0.cmp(&b.0))`） | `sort`（revision 0.20 以下） | 範囲（Q2。探し直しで見つけた。描画そのものは範囲外） |
+  | `list_dir` の整列（`src/builtin_core.rs:2416` の `names.sort_by(TotalOrder::compare)`、revision 0.21 以降。予算を持たない比較） | `list_dir`（revision 0.21 以降） | 範囲（Q2・Q3。探し直しで見つけた） |
+  | `list_dir` の整列（`src/builtin_core.rs:2418` の `names.sort_by_key(\|v\| v.to_string())`、revision 0.20 以下。比較 1 回ごとに 2 つの名前を描画する） | `list_dir`（revision 0.20 以下） | 範囲（Q3） |
+
+  `<` / `>` / `<=` / `>=` は数値（Int・Float）だけを比べ、Str を含む組は比べずに `comparison_type` の error になる（tree `src/eval.rs:4322-4362`、
+  VM `src/vm.rs:4605` の `compare_lt` ほか。`NumericOrder::compare_relational` は数値でない組に `None` を返す）。Str を走査しないので範囲に
+  入らない（冒頭の未実装範囲の §4.1 の行の既知の例の「`==` / `<`」の `<` は、実装 PR の文書の更新で外す）。`TotalOrder::compare` の
+  List・Dict の再帰（`compare_seq`・`compare_dict`、`:707`・`:729`）は、予算を持たない呼び出し口が `list_dir` の整列（要素は常に Str）だけ
+  なので、`list_dir` の行に含めた。`TotalOrder::compare` の Fn・Error の帯は内容を見ずに `Equal` を返すので走査しない。
+- **範囲**（Q1〜Q4 = A、推奨案）:
+  - **Str の比較 1 回の払い方**（Q1 = A）: 2 つの Str（Dict の key、error 値の `error_type`・`message` を含む）を比べる 1 回ごとに、比べる前に
+    `ceil(min(左の byte 長, 右の byte 長) / 64)` を払う（`charge_utf8_scan(min)`）。走査しうる byte 長は短い方で決まる（辞書式の比較も等価判定も
+    短い方の終わりまでで決着する）。等価判定で長さが違って実際には走査しない場合も、順序の比較と同じ値を払う（値は中身によらず 2 つの
+    長さだけで決まる）。
+  - **共有 backing**（Q4 = A）: 同じ `Rc` を指す 2 つの Str（`PartialEq` の `Rc::ptr_eq` の近道）も、長さで同じ値を払う（近道で走査を省くのは
+    今のまま）。fuel が値の共有の有無（engine の lowering・COW の経路で変わりうる）に依らないようにする。List・Dict の backing の共有を
+    `values_equal` が枝刈りして払わない今の規則（REV-001）は変えない。
+  - **`values_equal`**（`==` / `!=`・List の `contains`・要素の再帰）: スカラーの枝で、両方が Str なら Q1 の値を、両方が error 値なら
+    `error_type` の組と `message` の組のそれぞれの Q1 の値の和を、`a != b` の前に払う。Dict の枝では key の組ごとに、今の node の
+    `charge_fuel(1)` の後・`ka != kb` の前に key の組の Q1 の値を払う。型が違う組・数値・Bool・Null・関数値は払わない（走査しない）。
+    List の `contains` は `bulk_step` の `Contains` が要素ごとに `values_equal` を呼ぶので、同じ値が要素ごとに入る。
+  - **`compare_budgeted`**（`sort` の revision 0.21 以降の比較の段）: Str の帯の組（今は `_ => Ok(Self::compare(a, b))` に落ちる）で Q1 の値を
+    払ってから比べる。Dict の枝では key の組ごとに、今の `charge_fuel(1)` の後・`kx.cmp(ky)` の前に払う。
+  - **`sort`（revision 0.20 以下）の描画キーの比較**: `SortKeys` の `keyed.sort_by` の比較 1 回ごとに、2 つの描画キー（`String`）の Q1 の値を
+    払う。`sort_by` の comparator は失敗を返せないので、`SortCompare` と同じく最初の `ControlStop` を捕まえて以降は `Equal` を返し、整列の後で
+    error へ写す。描画キーを作る `render_display` の課金は変えない。
+  - **`list_dir` の整列**（Q3 = A）: revision 0.20 以下の `sort_by_key(|v| v.to_string())` をやめ、revision 0.21 以降と同じ比較（Str の
+    コードポイント順）で整列する。要素は常に Str で、Str の `Display` は中身そのもの（`src/value.rs:1479`）なので、並びは今と同じである
+    （コードのコメント「実効順序はコードポイント順で両 revision 同一」）。比較 1 回ごとの Q1 の値を整列の中で足し合わせ（`dispatch_fs` は
+    予算を持たないので、`FsDispatch` に払う量を持たせる）、両 engine が `charge_host_response_bytes` の直後・`track_result` の前に 1 回で
+    払う（tree `src/builtin.rs:376-379`、VM `src/vm.rs:4199-4210`）。整列は host call の結果を作る中にあるので、整列の仕事は払う前に
+    行う（fuel-bulk-charge-c の source・AST node と同じ「仕事のあとに払う」形。名前の数は `max_collection_elements`、名前の合計の byte 長は
+    response bytes の上限で抑えられる）。監査の host-call triple（`fs_host_call_triple`）と整列の位置は変えない。
+  - **版**: `fuel_accounting_revision` を 1 つ上げ（設計時点の main では 6 → 7。先に版を上げるスライスが入っていれば、その次の値）、受理する
+    版を新しい版だけにする（§3.1）。`BudgetConfig::standard` を新しい版にする。既定 `total_fuel` は代表 script 集合（「F-2 実装スライス」
+    小節）を新しい版で測り、通る最小の切りの良い値にする（今の 20,000,000 で通るなら変えない）。`language_revision` は変えない。
+- **範囲外**:
+  - `sort`（revision 0.20 以下）の描画キーと `join` の要素の描画（`render_display`）の UTF-8 の copy の fuel。冒頭の未実装範囲の §4.1 の行の
+    「`join` の要素の描画の per-element の fuel」と同じ描画の穴で、比較とは別の仕組み（描画）なので本スライスでは扱わない。
+  - chunk 境界での slice yield。`sort` の比較の段は 1 段で実行し（冒頭の逸脱一覧の `sort` の行）、本スライスの比較の fuel もその 1 段の
+    有界な超過（§4.2）に入る。List の `contains` は 256 要素の chunk ごとに yield 可能点があり、本スライスで Str・Dict・error 値の要素の
+    等価判定が fuel を払うようになるので、それらの要素では slice fuel の消費が chunk 境界で見えるようになる（数値・Bool・Null の要素は
+    今のまま払わない）。冒頭の未実装範囲の chunk 境界の行の (2) は、実装 PR で事実を確かめて書き直す。
+  - `list_dir` の列挙の上限（fix-list-dir-bounded-entries（todo））。本スライスは整列だけを触り、列挙・`max_entries` は変えない。
+  - 探し方の 2 つの形に当たらない箇所と、探していないもの（上の「探し方」）。
+- **受入基準**:
+  - **FBCb3-AT-01**: `==` / `!=` の Str。同じ byte 長の 2 つの Str（変数から渡し、literal の評価の `charge_string` を混ぜない）の byte 長を
+    64・65・`64 × j` と変えると、「成功する最小の上限 N」が 1・2・j 増える。長さの違う 2 つの Str（例: 64 byte と 200 byte）では短い方で
+    決まる（1）。同じ値を代入した 2 つの変数（`let b = a` の後の `a == b`）と別々に作った同じ中身の Str で N の差が同じ（Q4 = A）。両 engine
+    で一致する（`tests/differential.rs`）。
+  - **FBCb3-AT-02**: collection の中の比較。Dict どうしの `==` で key の byte 長 64・65 の差が 1、Str の要素を持つ List の `contains`（見つから
+    ない場合）で要素ごとの Q1 の値の和、error 値どうしの `==`（`catch` で束縛した 2 つ）で `type`・`message` の組の Q1 の値の和が N に現れる。
+    `sort` は要素 2 つの List（比較 1 回）で、Str の要素（revision 0.21 以降と 0.20 以下の両方）と、key の byte 長だけが違う Dict の要素
+    （revision 0.21 以降）の N の差が Q1 の値になる。両 engine で一致する（`tests/differential.rs`）。
+  - **FBCb3-AT-03**: `list_dir`。決まった名前の entry を持つ directory で、revision 0.21 以降と 0.20 以下の結果の並びが今と同じ（コードポイント順）
+    で互いに一致し、消費 fuel も 2 つの revision で一致する。名前の byte 長だけが違う 2 つの directory（entry 2 つ、比較 1 回）の N の差が、
+    response bytes の差に比較の Q1 の値を足したものになる。両 engine で一致する。
+  - **FBCb3-AT-04**: FBCb3-AT-01〜03 の各 script で N は両 engine とも成功、N − 1 は両 engine とも fuel の上限で失敗し、stdout・stderr
+    （line・trace を含む）・exit code が一致する。`sort` の比較の途中で尽きる場合も両 engine で同じ error になる。§6.7 の差分テスト
+    `tests/vm_parity.rs` に Str・Dict・error 値の `==` / `!=`、`contains`、`sort`（2 つの revision）のケースを足し、`KNOWN_DIFFS` は 0 件の
+    ままである。
+  - **FBCb3-AT-05**: `BudgetConfig::standard` の `fuel_accounting_revision` は新しい版で、1 つ前の版は execution 作成前に
+    `UnsupportedFuelAccountingRevision` で拒否される。既定 `total_fuel` で代表 script 集合が両 engine で成功し、各 script の消費 fuel を
+    実装 PR 本文に記録する。fuel の期待値を持つ既存テスト（Str の `==`・`contains`・`sort` を含むもの）を新しい課金へ更新して両 engine で
+    緑で、watchdog の停止性ケースは fuel 上限が先に来る。`language_revision` は変わらない。
+- **文書**（実装 PR）: §3.1 の本文の現在版と表の値、[次期意味論・実装決定](semantic-decisions.md) §17.7.3 の fuel の論理課金点と §17.8.5 の
+  比較の課金、[言語仕様](language-spec.md) の「ステップ予算」の数え方、`src/budget.rs` の `FuelSchedule`・`fuel_accounting_revision` の doc を
+  合わせる。冒頭の未実装範囲の §4.1 の行は正の一覧の形のまま、入った課金点に本スライスの分（比較・等価判定の Str・Dict の key・error 値の
+  文字列、`list_dir` の整列の比較、新しい版）を足し、既知の例から入ったもの（値どうしの比較・等価判定、`list_dir` の revision 0.20 以下の
+  整列キーの描画）を消し、後続の列の fuel-bulk-charge-b3 を消す。残る既知の例は「網羅ではない」と添えて残し、「全数」「残りは〜だけ」の
+  ような、表の外に未課金が無いと読める文は書かない。chunk 境界の行の (2) を上の「範囲外」のとおり事実を確かめて直す。
+  [脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行を、残りの範囲に合わせて直す。
+- **想定の変更規模**: `src/` 約 110〜190 行（`values_equal` の Str・error 値・Dict の key 約 20〜30、`compare_budgeted` の Str・Dict の key
+  約 10〜15、`SortKeys` の comparator と止まり方 約 15〜25、`list_dir` の整列の一本化と払う量の受け渡し（`FsDispatch` の field、両 engine の
+  支払い） 約 25〜45、版と既定値 約 10、doc 約 30〜60）。tree と VM の課金を同じスライスで入れ（§14.1）、触る仕組みは比較・等価判定の
+  fuel の課金 1 つ（共有の比較関数と `bulk_step`・`dispatch_fs` の中に置き、両 engine は `list_dir` の支払いだけを足す）、受入基準 5。
+  §14.1 の tree と VM の両方に当てる変更の上限（2000 行）に十分収まる。1000 行を超える見込みになったら、実装に入る前に止めて報告する。
+- **触る trust boundary と脅威**: B4（host adapter と OS の間）。`list_dir` の adapter が返した名前の整列の比較を fuel に数える（adapter の
+  呼び出し・entry の検査・response bytes の課金・監査の triple は変えない）。B2（capability dispatcher）の認可の判定と拒否の error は変えない。
+  脅威は TM-005（loop・callback・host call の連打で CPU を占有する）で、script が長い Str・Dict の key・error 値を比べる回数を増やして
+  fuel に現れない CPU を使う経路を閉じ、TM-AT-05 の「fuel N−1/N は完了、N+1 は `BudgetExceeded`」が本スライスの範囲で成り立つことを
+  FBCb3-AT-01〜04 で確かめる。B1（parser・linker）・B3（host function registry）・B5（audit sink）は触らない（source・登録 host function・
+  監査の serialize を範囲に入れていない）。
+
+**設計時の注記**（main `7319c16` で確かめた。実装で読み違えやすい点）:
+
+- `values_equal` は worklist で走査し、List・Dict の node のペアを visited で枝刈りする。Str の課金はスカラーの枝で払うので、枝刈りされた
+  共有 backing の List・Dict の中の Str は払わない（REV-001 の今の規則。Q4 の「共有 backing」は Str どうしの `Rc::ptr_eq` の近道だけを指す）。
+- `compare_budgeted` の Str は今 `_ =>` の枝（`Self::compare`）で決まるので、Str の組を `_ =>` の前に取り出す。Error・Fn の帯は内容を見ない
+  ので払わない（`values_equal` の error 値の等価判定は内容を見るので払う。2 つの関数の違いはそのまま）。
+- `list_dir` の整列は `dispatch_filesystem_capability`（`src/builtin_core.rs:2178`）の中で行われ、`dispatch_fs`（`:2050`）は `FsDispatch`
+  （`:2138`）を返す。払う量は整列の中で数えて `FsDispatch` に持たせ、`fs_result` が `Ok` のときだけ両 engine が払う（error・拒否では
+  整列しないので 0）。
+- Rust の安定整列（`sort_by`）の比較の回数と組は入力と標準ライブラリの版で決まる（`sort` の revision 0.21 以降の `compare_budgeted` と
+  同じ前提）。テストは要素 2 つ（比較 1 回）で値を固定し、それより多い要素では両 engine と 2 つの revision の一致だけを確かめる。
+
+**判断の記録**: 設計 PR の判断の候補（Q1〜Q4）の判断役の選択をここに書く（未記入）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
