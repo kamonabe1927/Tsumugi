@@ -338,7 +338,7 @@ impl FuelSchedule {
 /// execution 作成時の設定エラー（§3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    /// `heap_accounting_revision` が受理しない版（現状は 1 以外）。値は指定された版。
+    /// `heap_accounting_revision` が受理しない版（現状は [`HEAP_ACCOUNTING_REVISION`]（3）以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
     /// `fuel_accounting_revision` が受理しない版（現状は 6 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
@@ -563,7 +563,7 @@ impl BudgetConfig {
 
     /// config の妥当性を検証する（§3）。execution 作成前に呼ぶ。
     ///
-    /// - `heap_accounting_revision` が 1 以外なら拒否（先に検査する）。
+    /// - `heap_accounting_revision` が [`HEAP_ACCOUNTING_REVISION`]（3）以外なら拒否（先に検査する）。
     /// - `fuel_accounting_revision` が 6 以外なら拒否。
     /// - deadline が `clock` と別 domain なら拒否。
     /// - deadline が `clock.now()` 以前なら拒否。
@@ -854,7 +854,7 @@ pub struct CumulativeRequest {
 pub struct AllocationId(pub u64);
 
 /// §5.1 の論理サイズ表。allocator・platform・Rust compiler に依存しない固定値を
-/// `HEAP_ACCOUNTING_REVISION = 2` として返す純関数群。
+/// 現在の版（[`HEAP_ACCOUNTING_REVISION`]、3）として返す純関数群。
 ///
 /// header 定数は byte 長・要素数から独立しており、object の種別だけで決まる。
 /// payload（String body の byte 長、collection の要素数、Dict key の byte 長など）は

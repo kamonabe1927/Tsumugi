@@ -237,7 +237,8 @@ impl Evaluator {
     ) -> Result<Option<Value>, TsumugiError> {
         // filesystem host call（14 個すべて）の count + request bytes（書き込み内容）を、境界へ
         // 入る（副作用が始まる）前に課金する（§6.1、REV-015 Slice 2、fix-fs-builtin-host-call-charge）。
-        // write/append 以外は request 0 byte。監査の triple を出すのは 4 つだけ。
+        // write/append 以外は request 0 byte。監査の triple も 14 個すべてが出す
+        // （`builtin_core::emits_host_call_triple`、audit-fs-builtin-scope）。
         let is_host_call = crate::builtin_core::is_host_call_builtin(name);
         let emits_triple = crate::builtin_core::emits_host_call_triple(name);
         // request byte 数は課金と、Phase 6 の host-call lifecycle 監査（HostCallStarted /
