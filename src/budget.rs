@@ -1958,30 +1958,52 @@ impl BudgetLedger {
         Ok(())
     }
 
-    /// `input` 系 host call 1 回を課金する（§6.1 / §7、REV-015 Slice 2、I-O accounting）。
+    /// `input` の count の側を課金する（§6.1 / §7、fix-context-host-call-charge）。
+    ///
+    /// §6.1「`input_calls` は dispatch 開始時、`host_calls` は capability 判定の前」に従い、
+    /// host call attempt の直後・`resolve_input`（capability 判定と stdin の読み取り）の前に
+    /// 呼ぶ。未 grant・host error の `input` もここで数える。次を 1 個の atomic reservation
+    /// として扱い（§7）、§7.2 の固定優先順位で先頭 1 件を primary な [`BudgetExceeded`] とする。
+    ///
+    /// - `InputCalls` += 1
+    /// - `HostCalls` += 1
+    ///
+    /// 受け取った payload の byte の側は [`Self::charge_input_bytes`] で別に課金する
+    /// （filesystem builtin の request / response の分け方と同じ形）。
+    pub fn charge_input_call(&mut self, phase: ExecutionPhase) -> Result<(), ControlStop> {
+        let requests = [
+            CumulativeRequest {
+                resource: BudgetResource::InputCalls,
+                amount: 1,
+            },
+            CumulativeRequest {
+                resource: BudgetResource::HostCalls,
+                amount: 1,
+            },
+        ];
+        self.reserve_all(&requests, phase)?;
+        self.commit(BudgetResource::InputCalls, 1, 1);
+        self.commit(BudgetResource::HostCalls, 1, 1);
+        Ok(())
+    }
+
+    /// `input` の byte の側を課金する（§6.1 / §7、REV-015 Slice 2、I-O accounting）。
     ///
     /// `payload_bytes` は host 境界で実際に受け取った UTF-8 payload の byte 長で、Rust
-    /// object の capacity や transport header は含めない（§6.1）。§6.1 のとおり stdio は
-    /// host call でもあるため、input 固有 counter に加えて host call counter へも課金する。
-    /// input は host へ渡す request payload を持たないため `host_request_bytes` は 0 とし、
-    /// 受け取った payload を `input_bytes` / `host_response_bytes` / `host_call_bytes` へ
-    /// 課金する。
+    /// object の capacity や transport header は含めない（§6.1）。input は host へ渡す
+    /// request payload を持たないため `host_request_bytes` は 0 とし、受け取った payload を
+    /// `input_bytes` / `host_response_bytes` / `host_call_bytes` へ課金する。count は
+    /// [`Self::charge_input_call`] が `resolve_input` の前に払い済みなので、ここでは増やさない。
     ///
     /// 次を 1 個の atomic reservation として扱う（§7）。どれか 1 つでも上限を超える場合は
     /// 何も reserve せず、§7.2 の固定優先順位で先頭 1 件を primary な [`BudgetExceeded`]
     /// として返す。cancel / deadline は [`Self::reserve_all`] が charge 前に確認する。
     ///
     /// - `Fuel` += `ceil(payload_bytes / 64)`（UTF-8 payload、版 `4` から。fuel-bulk-charge-b）
-    /// - `InputCalls` += 1
     /// - `InputBytes` += `payload_bytes`
-    /// - `HostCalls` += 1
     /// - `HostResponseBytes` += `payload_bytes`
     /// - `HostCallBytes` += `payload_bytes`
-    ///
-    /// 呼び出し側は §6.1「dispatch 開始時に count を課金」の順序に合わせ、payload byte 長が
-    /// 確定してからこのメソッドを 1 回呼ぶ（count と bytes を同じ atomic reservation で
-    /// まとめて課金する）。既定上限では観測挙動を変えない。
-    pub fn charge_input(
+    pub fn charge_input_bytes(
         &mut self,
         payload_bytes: u64,
         phase: ExecutionPhase,
@@ -1993,16 +2015,8 @@ impl BudgetLedger {
                 amount: fuel,
             },
             CumulativeRequest {
-                resource: BudgetResource::InputCalls,
-                amount: 1,
-            },
-            CumulativeRequest {
                 resource: BudgetResource::InputBytes,
                 amount: payload_bytes,
-            },
-            CumulativeRequest {
-                resource: BudgetResource::HostCalls,
-                amount: 1,
             },
             CumulativeRequest {
                 resource: BudgetResource::HostResponseBytes,
@@ -2015,9 +2029,7 @@ impl BudgetLedger {
         ];
         self.reserve_all(&requests, phase)?;
         self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::InputCalls, 1, 1);
         self.commit(BudgetResource::InputBytes, payload_bytes, payload_bytes);
-        self.commit(BudgetResource::HostCalls, 1, 1);
         self.commit(
             BudgetResource::HostResponseBytes,
             payload_bytes,
@@ -2942,6 +2954,32 @@ pub fn control_stop_to_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `input` の count の側と byte の側を続けて課金する（呼び出し側が 2 回に分けて呼ぶ形）。
+    fn charge_input_both(l: &mut BudgetLedger, payload_bytes: u64) -> Result<(), ControlStop> {
+        l.charge_input_call(ExecutionPhase::Run)?;
+        l.charge_input_bytes(payload_bytes, ExecutionPhase::Run)
+    }
+
+    /// fix-context-host-call-charge: count の側だけでは byte を課金せず、byte の側は count を増やさない。
+    #[test]
+    fn charge_input_call_counts_without_bytes_and_bytes_do_not_count() {
+        let mut l = ledger(io_config());
+        l.charge_input_call(ExecutionPhase::Run).unwrap();
+        let u = l.usage().committed;
+        assert_eq!((u.input_calls, u.host_calls), (1, 1));
+        assert_eq!(
+            (u.input_bytes, u.host_response_bytes, u.host_call_bytes),
+            (0, 0, 0)
+        );
+        l.charge_input_bytes(5, ExecutionPhase::Run).unwrap();
+        let u = l.usage().committed;
+        assert_eq!((u.input_calls, u.host_calls), (1, 1));
+        assert_eq!(
+            (u.input_bytes, u.host_response_bytes, u.host_call_bytes),
+            (5, 5, 5)
+        );
+    }
 
     /// テスト用に、全上限が 0 の config を fake clock 由来の遠い未来 deadline で作る。
     fn zero_config() -> BudgetConfig {
@@ -3941,10 +3979,7 @@ mod tests {
             fuel_after(&|l| l.charge_utf8_scan(130, ExecutionPhase::Run).unwrap()),
             3
         );
-        assert_eq!(
-            fuel_after(&|l| l.charge_input(64, ExecutionPhase::Run).unwrap()),
-            1
-        );
+        assert_eq!(fuel_after(&|l| charge_input_both(l, 64).unwrap()), 1);
         assert_eq!(
             fuel_after(&|l| l.charge_output(65, ExecutionPhase::Run).unwrap()),
             2
@@ -3999,7 +4034,7 @@ mod tests {
     #[test]
     fn charge_input_co_charges_input_and_host_counters() {
         let mut l = ledger(io_config());
-        l.charge_input(5, ExecutionPhase::Run).unwrap();
+        charge_input_both(&mut l, 5).unwrap();
         let u = l.usage().committed;
         assert_eq!(u.input_calls, 1);
         assert_eq!(u.input_bytes, 5);
@@ -4029,9 +4064,9 @@ mod tests {
         let mut config = io_config();
         config.max_input_calls = 2;
         let mut l = ledger(config);
-        l.charge_input(0, ExecutionPhase::Run).unwrap();
-        l.charge_input(0, ExecutionPhase::Run).unwrap();
-        let err = l.charge_input(0, ExecutionPhase::Run).unwrap_err();
+        charge_input_both(&mut l, 0).unwrap();
+        charge_input_both(&mut l, 0).unwrap();
+        let err = charge_input_both(&mut l, 0).unwrap_err();
         match err {
             ControlStop::BudgetExceeded(e) => {
                 assert_eq!(e.resource, BudgetResource::InputCalls);
@@ -4046,7 +4081,7 @@ mod tests {
         let mut config = io_config();
         config.max_input_bytes = 4;
         let mut l = ledger(config);
-        let err = l.charge_input(5, ExecutionPhase::Run).unwrap_err();
+        let err = charge_input_both(&mut l, 5).unwrap_err();
         match err {
             ControlStop::BudgetExceeded(e) => {
                 assert_eq!(e.resource, BudgetResource::InputBytes);
@@ -4180,7 +4215,7 @@ mod tests {
         let config = io_config();
         let mut l = BudgetLedger::new(config, token.clone());
         token.cancel();
-        let err = l.charge_input(0, ExecutionPhase::Run).unwrap_err();
+        let err = charge_input_both(&mut l, 0).unwrap_err();
         assert!(matches!(err, ControlStop::Cancelled));
         // cancel で何も課金しない。
         assert_eq!(l.usage().committed.input_calls, 0);
