@@ -596,8 +596,10 @@ impl TotalOrder {
     /// の fuel を課金する。これにより共有 DAG（1 つの List 値を多数の位置から参照して論理
     /// サイズが指数化した値）の比較も、走査課金が有限に積み上がり budget 超過で停止する
     /// （manifesto 原則: ホストの安定性）。sort の 0.21 経路がソート比較ごとにこれを呼ぶ。
-    /// charge table の per-element 課金（値は不変）を比較走査へ適用するもので、新しい課金概念は
-    /// 導入しない。
+    ///
+    /// 版 `7` から（fuel-bulk-charge-b3 の Q1 = A）、Str の組と Dict の key の組の比較 1 回
+    /// ごとに `charge_str_compare`（`ceil(min(左, 右の byte 長) / 64)`）も払う（共有 backing
+    /// の Str でも同じ値、Q4 = A）。Fn・Error の帯は内容を見ないので払わない。
     pub fn compare_budgeted(
         a: &Value,
         b: &Value,
@@ -638,6 +640,8 @@ impl TotalOrder {
                     match (ix.next(), iy.next()) {
                         (Some((kx, vx)), Some((ky, vy))) => {
                             budget.charge_fuel(1, phase)?;
+                            // key の組の比較の走査（版 `7` から。fuel-bulk-charge-b3 の Q1 = A）。
+                            budget.charge_str_compare(kx.len(), ky.len(), phase)?;
                             match kx.as_str().cmp(ky.as_str()) {
                                 Ordering::Equal => {}
                                 non_eq => return Ok(non_eq),
@@ -653,7 +657,14 @@ impl TotalOrder {
                     }
                 }
             }
-            // 非 collection 帯（スカラ・Str・Fn・Error）は再帰しないので課金なしで決着する。
+            // Str の比較 1 回の走査は、比べる前に `ceil(min(左, 右の byte 長) / 64)` を払う
+            // （版 `7` から。fuel-bulk-charge-b3 の Q1 = A。共有 backing でも同じ値、Q4 = A）。
+            (Value::Str(x), Value::Str(y)) => {
+                budget.charge_str_compare(x.as_str().len(), y.as_str().len(), phase)?;
+                Ok(x.as_str().cmp(y.as_str()))
+            }
+            // 非 collection 帯（スカラ・Fn・Error）は再帰も走査もしないので課金なしで決着する
+            // （Fn・Error の帯は内容を見ない）。
             _ => Ok(Self::compare(a, b)),
         }
     }

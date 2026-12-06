@@ -279,6 +279,8 @@ impl Evaluator {
         // REV-001: to_str / join は値を表示して文字列化するため、budget-aware な
         // render_display 経由（fuel + per-item byte 上限）で有限化する。budget を
         // 持てない builtin_core::dispatch へ入れず、境界で先に intercept する。
+        // `list_dir` の整列の価格（fuel-bulk-charge-b3）。filesystem builtin のときだけ dispatch_fs が決める。
+        let mut list_dir_sort_fuel: u64 = 0;
         let result = if name == "to_str" {
             Some(crate::builtin_core::builtin_to_str_budgeted(
                 &evaluated,
@@ -330,6 +332,7 @@ impl Evaluator {
                 line,
             );
             // Phase 6 R-1: dispatch_fs が返す canonical label（Deny は None）を triple へ渡す。
+            list_dir_sort_fuel = dispatched_fs.list_dir_sort_fuel;
             let fs_label = dispatched_fs.label;
             let fs_destination_label = dispatched_fs.destination_label;
             let fs_result = dispatched_fs.outcome;
@@ -376,6 +379,10 @@ impl Evaluator {
                         crate::builtin_core::host_call_response_bytes(name, &value);
                     self.budget
                         .charge_host_response_bytes(response_bytes, ExecutionPhase::Run)
+                        .map_err(|stop| self.control_stop_to_error(stop, line))?;
+                    // `list_dir` の整列の価格（版 `7` から。fuel-bulk-charge-b3、VM と同じ位置）。
+                    self.budget
+                        .charge_fuel_amount(list_dir_sort_fuel, ExecutionPhase::Run)
                         .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 }
                 // builtin が生成した untracked collection を tracked 化しつつ heap

@@ -771,27 +771,14 @@ pub fn bulk_step(
         }
         BulkPhase::SortCompare { list } => {
             // REV-017: 全順序 TotalOrder で値どうしを直接比較する（描画キーを作らない）。
-            // `sort_by` の comparator は失敗を返せないため、最初に起きた `ControlStop` を捕捉して
-            // 以降は `Equal` を返し、ソート後に取り出して error へ写す。安定ソート（sort_by は
-            // stable）で同順位要素は元順序を保つ。
-            use std::cmp::Ordering;
-            let mut stop: Option<crate::budget::ControlStop> = None;
-            let mut sorted: Vec<Value> = (***list).clone();
-            sorted.sort_by(|a, b| {
-                if stop.is_some() {
-                    return Ordering::Equal;
-                }
-                match crate::value::TotalOrder::compare_budgeted(a, b, budget, phase) {
-                    Ok(ord) => ord,
-                    Err(s) => {
-                        stop = Some(s);
-                        Ordering::Equal
-                    }
-                }
-            });
-            if let Some(s) = stop {
-                return Err(to_error(s));
-            }
+            // 失敗を返せる自前の安定マージソート（`stable_merge_sort_by`）で整列し、最初の
+            // `ControlStop` でその場で整列をやめて error へ写す（fuel-bulk-charge-b3、#705-Q1 = A）。
+            // 同順位要素は元順序を保つ。
+            let sorted: Vec<Value> = (***list).clone();
+            let sorted = stable_merge_sort_by(sorted, &mut |a: &Value, b: &Value| {
+                crate::value::TotalOrder::compare_budgeted(a, b, budget, phase)
+            })
+            .map_err(to_error)?;
             Value::List(Tracked::constant(sorted))
         }
         BulkPhase::SortKeys { list, next, keyed } => {
@@ -806,10 +793,16 @@ pub fn bulk_step(
             if *next < list.len() {
                 return Ok(BulkStep::Continue);
             }
-            // 安定ソート（sort_by は stable）。キーが同じ要素は元の順序を保ち、
-            // sort_by_key(to_string) と完全に同一の並びになる。
-            let mut keyed = std::mem::take(keyed);
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            // 安定ソート（`stable_merge_sort_by`）。キーが同じ要素は元の順序を保ち、
+            // sort_by_key(to_string) と同一の並びになる。比較 1 回ごとに、比べる前に 2 つの
+            // 描画キーの `ceil(min(左, 右の byte 長) / 64)` を払う（版 `7` から。fuel-bulk-charge-b3）。
+            let keyed = std::mem::take(keyed);
+            let keyed =
+                stable_merge_sort_by(keyed, &mut |a: &(String, Value), b: &(String, Value)| {
+                    budget.charge_str_compare(a.0.len(), b.0.len(), phase)?;
+                    Ok(a.0.cmp(&b.0))
+                })
+                .map_err(to_error)?;
             let sorted: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
             Value::List(Tracked::constant(sorted))
         }
@@ -2298,11 +2291,47 @@ pub fn dispatch_fs(
         None => fs_syntax_before_grant(name, args, legacy_fs_syntax, line)
             .and_then(|()| Err(TsumugiError::filesystem_denied(line))),
     };
+    // `list_dir` の整列の価格（fuel-bulk-charge-b3、#703-Q1 = A）。整列の後の並びだけで数える。
+    // error・拒否では整列しないので 0。
+    let list_dir_sort_fuel = match (name, &outcome) {
+        ("list_dir", Ok(Value::List(names))) => list_dir_sort_fuel(names),
+        _ => 0,
+    };
     FsDispatch {
         outcome,
         label,
         destination_label,
+        list_dir_sort_fuel,
     }
+}
+
+/// `list_dir` の整列の fuel（§4.1、版 `7` から。fuel-bulk-charge-b3 の needs-design issue #703 の判断 Q1 = A）。
+///
+/// 整列の後の並びを `s_1, …, s_n` として
+/// `(Σ_{i=1}^{n-1} ceil(min(len(s_i), len(s_{i+1})) / 64)) × ceil(log2 n)`（n ≤ 1 なら 0。len は byte 長）を返す。
+/// 隣り合う組ごとの値は Str の比較 1 回の値（[`crate::budget::FuelSchedule::str_compare`]）と同じ式である。
+/// **価格であって比較の実回数の上限ではない**: 整列後の並び（返った名前の列をコードポイント順に並べたもの）
+/// だけで決まり、adapter が返した順にも std の整列の比較回数にも依らない。実際の比較との差は名前の数の上限で
+/// 抑えられた §4.2 の有界な超過である。比較の comparator の中では数えない。和と積は飽和演算。
+pub fn list_dir_sort_fuel(sorted: &[Value]) -> u64 {
+    let n = sorted.len();
+    if n <= 1 {
+        return 0;
+    }
+    let mut pairs: u64 = 0;
+    for pair in sorted.windows(2) {
+        let len = |v: &Value| match v {
+            Value::Str(s) => s.as_str().len(),
+            _ => 0,
+        };
+        pairs = pairs.saturating_add(crate::budget::FuelSchedule::str_compare(
+            len(&pair[0]),
+            len(&pair[1]),
+        ));
+    }
+    // ceil(log2 n)（n ≥ 2）。
+    let log2_ceil = u64::from(usize::BITS - (n - 1).leading_zeros());
+    pairs.saturating_mul(log2_ceil)
 }
 
 /// 未 grant のときの arity・型・path 形式の検査（adapter/OS を呼ばない、§8.5）。
@@ -2367,6 +2396,9 @@ pub struct FsDispatch {
     /// `rename` の移動先の canonical resource label。`rename` が Allow のときだけ `Some`
     /// （移動元は `label`）。他の builtin と Deny では常に `None`。
     pub destination_label: Option<String>,
+    /// `list_dir` が成功したときの整列の価格（[`list_dir_sort_fuel`]、版 `7` から）。両 engine が
+    /// `charge_host_response_bytes` の直後・`track_result` の前に 1 回で払う。他の builtin・error・拒否では 0。
+    pub list_dir_sort_fuel: u64,
 }
 
 /// routing 後の [`FilesystemTarget`] を canonical resource label 文字列へ組む（§9.1 / R-1 スライス）。
@@ -2636,11 +2668,12 @@ fn dispatch_filesystem_capability_labeled(
             // なので実効順序はコードポイント順で両 revision 同一だが、キー経路を全順序へ
             // 寄せて backend 差・将来の型拡張差を作らない（§17.8.4）。整列はエラーにならな
             // かった名前集合に対してのみ行う（REV-009 の per-entry 処理は不変）。
-            if revision >= crate::embedding::LanguageRevision::V0_21 {
-                names.sort_by(crate::value::TotalOrder::compare);
-            } else {
-                names.sort_by_key(|v| v.to_string());
-            }
+            // 両 revision で同じ比較（Str のコードポイント順）で整列する。revision 0.20 以下の
+            // `sort_by_key(to_string)` は比較ごとに 2 つの名前を描画するだけで並びは同じなので
+            // やめた（fuel-bulk-charge-b3 の Q3 = A）。払う量は整列の後の並びで決まる価格
+            // （[`list_dir_sort_fuel`]、`dispatch_fs` で数える）で、比較の回数に依らない。
+            let _ = revision;
+            names.sort_by(crate::value::TotalOrder::compare);
             Ok(Value::List(Tracked::constant(names)))
         }
         "file_size" => {
@@ -2982,6 +3015,50 @@ pub fn str_scan_bytes(name: &str, args: &[Value]) -> Option<u64> {
         _ => return None,
     };
     Some(bytes)
+}
+
+/// `sort` の整列に使う、失敗を返せる自前の安定マージソート（fuel-bulk-charge-b3、needs-design issue #705 の
+/// 判断 Q1 = A）。`SortCompare`（revision 0.21 以降）と `SortKeys`（revision 0.20 以下）の両方がこれで整列する。
+///
+/// 手順（比較の回数と組を決め、fuel の値の一部になる。変えるときは `fuel_accounting_revision` を上げる。§3.1）:
+///
+/// - 要素数 n が 1 以下なら比較せずに返す。
+/// - それ以外は前半 `n / 2`（切り捨て）個と後半の残りに分け、前半・後半の順に再帰で整列してから merge する。
+/// - merge は左（前半）と右（後半）の先頭を `cmp(左, 右)` で比べ、`Greater` のときだけ右を取り、それ以外
+///   （`Less`・`Equal`）は左を取る（安定）。片方が尽きたら残りを比較せずに続ける。
+///
+/// 比較の回数は `n × ceil(log2 n)` 以下で、std の整列の実装（toolchain の版）に依らない。再帰の深さは
+/// `ceil(log2 n)` 以下で、要素の値の入れ子の深さに依らない。要素は clone せず move する（`T` に `Clone` を
+/// 求めない。`Vec::split_off` と merge 先の `Vec` の間で要素を動かす）。比較関数が最初に `Err` を返した
+/// ところで整列をやめてその `Err` を返す（以降の比較をしない）。途中の並びは返さない。
+pub fn stable_merge_sort_by<T, E>(
+    items: Vec<T>,
+    cmp: &mut dyn FnMut(&T, &T) -> Result<std::cmp::Ordering, E>,
+) -> Result<Vec<T>, E> {
+    let n = items.len();
+    if n <= 1 {
+        return Ok(items);
+    }
+    let mut left = items;
+    let right = left.split_off(n / 2);
+    let left = stable_merge_sort_by(left, cmp)?;
+    let right = stable_merge_sort_by(right, cmp)?;
+    let mut merged = Vec::with_capacity(n);
+    let mut li = left.into_iter().peekable();
+    let mut ri = right.into_iter().peekable();
+    loop {
+        let take_right = match (li.peek(), ri.peek()) {
+            (Some(l), Some(r)) => cmp(l, r)? == std::cmp::Ordering::Greater,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => break,
+        };
+        let next = if take_right { ri.next() } else { li.next() };
+        if let Some(item) = next {
+            merged.push(item);
+        }
+    }
+    Ok(merged)
 }
 
 /// [`str_scan_bytes`] の走査の fuel を払う（tree・VM の builtin 境界と bulk の開始の段で共有する）。

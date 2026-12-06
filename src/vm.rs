@@ -4157,6 +4157,8 @@ impl Vm {
         // と同じ論理位置・同じ共有ロジック）。未 grant（filesystem() が None）なら dispatch_fs が
         // adapter/OS call 0 で単一の sandbox denial を返す。ambient std::fs fallback へは落ちない。
         let language_revision = self.language_revision();
+        // `list_dir` の整列の価格（fuel-bulk-charge-b3）。filesystem builtin のときだけ dispatch_fs が決める。
+        let mut list_dir_sort_fuel: u64 = 0;
         let fs_capability_result = if crate::builtin_core::is_filesystem_builtin(name) {
             let dispatched_fs = crate::builtin_core::dispatch_fs(
                 name,
@@ -4167,6 +4169,7 @@ impl Vm {
                 language_revision,
                 line,
             );
+            list_dir_sort_fuel = dispatched_fs.list_dir_sort_fuel;
             let fs_result = dispatched_fs.outcome;
             // Phase 6（§7.2/§8、audit-vm-triple-a）: tree の builtin.rs と同じ位置・同じ共有関数で
             // host-call lifecycle triple を buffer へ積む。deny・host error でも triple を積んでから
@@ -4265,6 +4268,17 @@ impl Vm {
                 let response_bytes = crate::builtin_core::host_call_response_bytes(name, &result);
                 self.budget
                     .charge_host_response_bytes(response_bytes, ExecutionPhase::Run)
+                    .map_err(|stop| {
+                        Self::control_stop_to_error(
+                            &self.budget,
+                            &self.last_budget_resource,
+                            stop,
+                            line,
+                        )
+                    })?;
+                // `list_dir` の整列の価格（版 `7` から。fuel-bulk-charge-b3、tree と同じ位置）。
+                self.budget
+                    .charge_fuel_amount(list_dir_sort_fuel, ExecutionPhase::Run)
                     .map_err(|stop| {
                         Self::control_stop_to_error(
                             &self.budget,

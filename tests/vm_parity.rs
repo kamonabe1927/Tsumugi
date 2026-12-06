@@ -119,6 +119,8 @@ fn take_output(sink: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
 enum Mode {
     /// 1 入力の単発実行（tree は `Evaluator::run`、VM は `Vm::with_budget(...).run()`）。
     Single,
+    /// [`Mode::Single`] を言語の revision 0.20 で流す（fuel-bulk-charge-b3 の `sort` の 2 つの revision）。
+    SingleV020,
     /// REPL の 1 session（tree は `run_repl_submission`、VM は `compile_repl_line` / `run_repl_chunk`）。
     Repl,
     /// 埋め込み API の `Engine::run` で 1 つの `EmbeddingContext` を使い回す（vm-engine-run-route）。
@@ -288,7 +290,7 @@ fn run_tree(mode: Mode, inputs: &[String]) -> Run {
         _ => capabilities,
     };
     match mode {
-        Mode::Single => {
+        Mode::Single | Mode::SingleV020 => {
             let source = &inputs[0];
             let program = match parse(source) {
                 Ok(program) => program,
@@ -296,6 +298,9 @@ fn run_tree(mode: Mode, inputs: &[String]) -> Run {
             };
             let mut evaluator = Evaluator::with_budget(config());
             evaluator.set_capabilities(capabilities);
+            if mode == Mode::SingleV020 {
+                evaluator.set_language_revision(tsumugi::LanguageRevision::V0_20);
+            }
             let result = evaluator.run(&program, source.len() as u64);
             Run::Steps(vec![Step {
                 result,
@@ -343,7 +348,7 @@ fn run_vm(mode: Mode, inputs: &[String]) -> Run {
         _ => capabilities,
     };
     match mode {
-        Mode::Single => {
+        Mode::Single | Mode::SingleV020 => {
             let source = &inputs[0];
             let program = match parse(source) {
                 Ok(program) => program,
@@ -363,6 +368,9 @@ fn run_vm(mode: Mode, inputs: &[String]) -> Run {
             };
             let mut vm = Vm::with_budget(chunk, config());
             vm.set_capabilities(capabilities);
+            if mode == Mode::SingleV020 {
+                vm.set_language_revision(tsumugi::LanguageRevision::V0_20);
+            }
             let result = match vm.charge_link_graph(source.len() as u64, &program, &[]) {
                 Err(error) => Err(error),
                 Ok(_tokens) => match compile_error {
@@ -3057,6 +3065,110 @@ fn fbcb2_at_04_dict_key_fuel_matches_known_diffs() {
         }
     });
     assert_gate("fbcb2/", fuel_bulk_charge_b2_cases);
+}
+
+// -----------------------------------------------------------------------------
+// 値どうしの比較・等価判定の中の Str・Dict の key・error 値の文字列と `sort` の fuel（fuel-bulk-charge-b3、FBCb3-AT-04）
+// -----------------------------------------------------------------------------
+
+fn fuel_bulk_charge_b3_cases() -> Vec<Case> {
+    let s64 = "a".repeat(64);
+    let s65 = "b".repeat(65);
+    let case = |name: &str, mode: Mode, source: String| Case {
+        name: format!("fbcb3/{name}"),
+        mode,
+        inputs: vec![source],
+        baseline: None,
+    };
+    // 要素 64 個の Str の List（`sort` の比較の途中を含む）。
+    let str_list = format!(
+        "let p = \"{s65}\"\nlet ys = []\nfor i in range(0, 64)\n  push(ys, p + to_str((i * 37) % 64))\nend\n"
+    );
+    vec![
+        // Str の `==` / `!=`（同じ長さ・違う長さ・共有 backing）。
+        case(
+            "str_eq",
+            Mode::Single,
+            format!(
+                "let a = \"{s64}\"\nlet b = \"{s65}\"\nlet c = a\nlet d = \"{s64}\"\nprint(a == b)\nprint(a != b)\nprint(a == c)\nprint(a == d)\nprint(b != \"x\")\n"
+            ),
+        ),
+        // Dict どうしの `==` / `!=`（key と値の Str）。
+        case(
+            "dict_eq",
+            Mode::Single,
+            format!(
+                "let k = \"{s65}\"\nlet d1 = {{k: \"{s64}\", \"z\": [1, \"q\"]}}\nlet d2 = {{k: \"{s64}\", \"z\": [1, \"q\"]}}\nlet d3 = {{k: 1}}\nprint(d1 == d2)\nprint(d1 != d3)\n"
+            ),
+        ),
+        // error 値どうしの `==` / `!=`。
+        case(
+            "error_eq",
+            Mode::Single,
+            "let e1 = 0\nlet e2 = 0\nlet e3 = 0\ntry\n  let z = undefined_one\ncatch e\n  e1 = e\nend\ntry\n  let z = undefined_one\ncatch e\n  e2 = e\nend\ntry\n  let z = to_int(\"x\")\ncatch e\n  e3 = e\nend\nprint(e1 == e2)\nprint(e1 != e3)\n"
+                .to_string(),
+        ),
+        // List の `contains`（Str・Dict の要素。見つかる場合と見つからない場合）。
+        case(
+            "contains",
+            Mode::Single,
+            format!(
+                "let l = [\"{s64}\", {{\"{s65}\": 1}}, \"x\", 3]\nprint(contains(l, \"x\"))\nprint(contains(l, \"{s65}\"))\nprint(contains(l, {{\"{s65}\": 1}}))\n"
+            ),
+        ),
+        // `sort`（revision 0.21 以降）: Str・Dict・List の要素、要素 64 個。
+        case(
+            "sort_v021",
+            Mode::Single,
+            format!(
+                "{str_list}let s = sort(ys)\nprint(s[0])\nprint(s[63])\nprint(sort([{{\"{s65}\": 2}}, {{\"{s65}\": 1}}]))\nprint(sort([[\"b\", 1], [\"a\", 2], [\"b\", 0]]))\n"
+            ),
+        ),
+        // `sort`（revision 0.20 以下）: 描画キーの比較。
+        case(
+            "sort_v020",
+            Mode::SingleV020,
+            format!("{str_list}let s = sort(ys)\nprint(s[0])\nprint(s[63])\nprint(sort([3, \"a\", 1.5, null]))\n"),
+        ),
+    ]
+}
+
+/// FBCb3-AT-04: Str・Dict・error 値の `==` / `!=`、`contains`、`sort`（2 つの revision）のケースで、値・出力・fuel・
+/// budget の各カウンタ・heap の軸が tree と VM で一致する（`KNOWN_DIFFS` は 0 件のまま）。
+#[test]
+fn fbcb3_at_04_comparison_fuel_matches_known_diffs() {
+    assert!(KNOWN_DIFFS.is_empty());
+    let cases = fuel_bulk_charge_b3_cases();
+    for name in [
+        "fbcb3/str_eq",
+        "fbcb3/dict_eq",
+        "fbcb3/error_eq",
+        "fbcb3/contains",
+        "fbcb3/sort_v021",
+        "fbcb3/sort_v020",
+    ] {
+        assert!(cases.iter().any(|c| c.name == name), "{name}");
+    }
+    // どのケースも error で揃っているのではなく、どちらの engine でも成功する。
+    with_stack(|| {
+        for case in fuel_bulk_charge_b3_cases() {
+            for run in [
+                run_tree(case.mode, &case.inputs),
+                run_vm(case.mode, &case.inputs),
+            ] {
+                let Run::Steps(steps) = run else {
+                    panic!("{}: 経路が無い", case.name)
+                };
+                assert!(
+                    steps[0].result.is_ok(),
+                    "{}: {:?}",
+                    case.name,
+                    steps[0].result
+                );
+            }
+        }
+    });
+    assert_gate("fbcb3/", fuel_bulk_charge_b3_cases);
 }
 
 /// DRK-AT-04: index 代入で作った Dict の既存の key の上書きと、重複した key を含む Dict リテラルで、
