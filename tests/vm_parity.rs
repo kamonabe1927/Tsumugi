@@ -3108,7 +3108,7 @@ fn fuel_bulk_charge_b3_cases() -> Vec<Case> {
             "let e1 = 0\nlet e2 = 0\nlet e3 = 0\ntry\n  let z = undefined_one\ncatch e\n  e1 = e\nend\ntry\n  let z = undefined_one\ncatch e\n  e2 = e\nend\ntry\n  let z = to_int(\"x\")\ncatch e\n  e3 = e\nend\nprint(e1 == e2)\nprint(e1 != e3)\n"
                 .to_string(),
         ),
-        // List の `contains`（Str・Dict・error 値の要素。見つかる場合と見つからない場合）。
+        // List の `contains`（Str・Dict の要素。見つかる場合と見つからない場合）。
         case(
             "contains",
             Mode::Single,
