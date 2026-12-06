@@ -2694,6 +2694,18 @@ impl BudgetLedger {
         self.accumulator.borrow_mut().flush_before_host_call()
     }
 
+    /// 確定済み `BudgetCharged` を持つかを切り替える（監査を通さない実行は `false`。
+    /// audit-host-boundary-scope）。
+    pub(crate) fn set_audit_emission(&mut self, enabled: bool) {
+        self.accumulator.borrow_mut().set_emit_finalized(enabled);
+    }
+
+    /// 確定済みの `BudgetCharged` の件数（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn audit_finalized_len(&self) -> usize {
+        self.accumulator.borrow().finalized_len()
+    }
+
     /// 確定済み（256-charge cut 済み・未 drain）`BudgetCharged` が audit drain queue に占める
     /// 推定 byte 数（Phase 6 B-2、§10.2）。進行中の未確定集約は数えない。
     pub(crate) fn audit_finalized_charge_bytes(&self, envelope_overhead: u64) -> u64 {

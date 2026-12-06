@@ -16,7 +16,7 @@ use tsumugi::EmbeddingOutcome;
 
 /// EHX-AT-01: stdout・`Completed`・監査 event の種類の列が固定の期待と一致する。
 /// 登録した host function の呼び出しの event（`HostCallStarted`・`HostCallFinished`）が出るかは
-/// 今の実装に任せ、期待には含めない（host boundary の監査は audit-host-boundary-scope の範囲）。
+/// 今の実装に任せ、期待には含めない（登録 host function の監査は audit-host-function-scope の範囲）。
 #[test]
 fn ehx_at_01_example_runs_and_reports_stdout_outcome_and_audit_events() {
     let report = embed_host::run_example();
@@ -31,12 +31,13 @@ fn ehx_at_01_example_runs_and_reports_stdout_outcome_and_audit_events() {
         .first_events
         .iter()
         .copied()
-        .filter(|kind| !kind.starts_with("HostCall"))
+        .filter(|kind| !kind.starts_with("HostCall") && *kind != "CapabilityDecision")
         .collect();
     let mut expected = vec!["ExecutionStarted"];
     // fix-heap-charge-audit-notify で heap の確保も `HeapBytes` の `BudgetCharged` に通知するようになり、
-    // HeapBytes の行が 1 件増えた（8 → 9）。
-    expected.extend(std::iter::repeat_n("BudgetCharged", 9));
+    // HeapBytes の行が 1 件増えた（8 → 9）。audit-host-boundary-scope で `print` の host call の開始前にも
+    // flush が入り、BudgetCharged が 1 件増えた（9 → 10。`print` の triple は上の filter で除く）。
+    expected.extend(std::iter::repeat_n("BudgetCharged", 10));
     expected.push("Terminal");
     assert_eq!(kinds, expected);
     assert_eq!(report.first_events.first(), Some(&"ExecutionStarted"));

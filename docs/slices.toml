@@ -1222,7 +1222,7 @@ order      = 66
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "print / input / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目。env は判断 Q1=A（PR #700）で fix-env-key-audit-bytes へ移した）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boundary-scope 実装スライス（`print` / `input` / `env` / `now` / `exit` で host-call triple を出す）" }
@@ -1230,6 +1230,7 @@ acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a", "fix-context-host-call-charge"]
 issues     = [690, 694]
 design_pr  = 700
+impl_pr    = 702
 order      = 67
 
 # audit-host-boundary-scope（設計 PR #695、head 5469bf8）の審査の引き継ぎ（loop-guard §4.3、PR #695 のコメント。原則 1・3）。audit-host-boundary-scope の

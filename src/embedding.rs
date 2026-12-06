@@ -2899,6 +2899,7 @@ impl Engine {
         };
         // audit drain queue の per-execution 上限を張る（Phase 6 B-2、§10.2）。install
         // （据え直し）が計器を外した後に、この実行の envelope 固定部と共に設定する。
+        context.evaluator.enable_audit_emission();
         context.evaluator.set_audit_queue(
             self.audit_budget.max_pending_bytes,
             crate::audit::queue_envelope_overhead_bytes(&delivery.language_revision),
@@ -3025,6 +3026,7 @@ impl Engine {
             return AuditDrive::Terminal(pre_cancel);
         }
         // audit drain queue の per-execution 上限を張る（tree の `set_audit_queue` と同じ位置）。
+        state.vm.enable_audit_emission();
         state.vm.set_audit_queue(
             self.audit_budget.max_pending_bytes,
             crate::audit::queue_envelope_overhead_bytes(&delivery.language_revision),
@@ -5358,11 +5360,18 @@ mod tests {
         for (i, env) in envelopes.iter().enumerate() {
             assert_eq!(env.sequence as usize, i, "sequence は 0 始まり gap なし");
         }
-        // 中間はすべて BudgetCharged（§8: Started と Terminal の間）。
+        // 中間は BudgetCharged と host call の triple（§8: Started と Terminal の間。`exit` など
+        // fs 以外の host call も audit-host-boundary-scope で triple を出す）。
         for env in &envelopes[1..envelopes.len() - 1] {
             assert!(
-                matches!(env.event, crate::audit::AuditEvent::BudgetCharged { .. }),
-                "中間 event は BudgetCharged のはず: {:?}",
+                matches!(
+                    env.event,
+                    crate::audit::AuditEvent::BudgetCharged { .. }
+                        | crate::audit::AuditEvent::HostCallStarted { .. }
+                        | crate::audit::AuditEvent::CapabilityDecision { .. }
+                        | crate::audit::AuditEvent::HostCallFinished { .. }
+                ),
+                "中間 event は BudgetCharged / host call のはず: {:?}",
                 env.event
             );
         }
@@ -5996,6 +6005,92 @@ mod tests {
     // --- C4: Stdin / Stdout（input / print capability、CAP-AT-07 / CAP-AT-08）---
 
     use std::sync::Mutex;
+
+    /// AHB-AT-02（監査を通さない実行は監査の buffer と accumulator の確定済みに積まない。
+    /// audit-host-boundary-scope、issue #690 の Q1〜Q3=A）。CLI の shim（`run_for_cli`・
+    /// `run_for_repl`）を通した tree と VM の経路で、context builtin（Allow と未 grant。`env` を含む）・fs builtin・
+    /// host call 前の flush を起こす呼び出しをそれぞれ 1,000 回以上行っても、`audit_events` は空で
+    /// accumulator の確定済みは 0 件。host call を含まず charge を 256 回より多く起こす script でも同じ。
+    /// 同じ script の stdout・fuel は、監査付きの `run` と一致する。
+    const AHB_UNAUDITED_SCRIPT: &str = "let i = 0\nlet s = 0\n\
+        while i < 1100\n\
+          let t = now()\n\
+          print(\"x\")\n\
+          try\n  input()\ncatch e\n  s = s + 1\nend\n\
+          try\n  env(\"K\")\ncatch e\n  s = s + 1\nend\n\
+          try\n  exit(1)\ncatch e\n  s = s + 1\nend\n\
+          try\n  read_file(\"@data/missing.txt\")\ncatch e\n  s = s + 1\nend\n\
+          i = i + 1\n\
+        end\n";
+    const AHB_CHARGE_ONLY_SCRIPT: &str =
+        "let i = 0\nlet s = \"\"\nwhile i < 1000\n  s = \"ab\" + \"cd\"\n  i = i + 1\nend\n";
+
+    fn ahb_grants(sink: Arc<Mutex<Vec<u8>>>) -> crate::capability::CapabilitySet {
+        use crate::capability::FixedClock;
+        use std::time::{Duration, UNIX_EPOCH};
+        crate::capability::CapabilitySet::builder()
+            .clock(Arc::new(FixedClock::new(
+                NonZeroU128::new(1).unwrap(),
+                UNIX_EPOCH + Duration::from_secs(1),
+            )))
+            .unwrap()
+            .stdout(Arc::new(CapturingOutput {
+                policy_id: NonZeroU128::new(1).unwrap(),
+                sink,
+            }))
+            .unwrap()
+            .build()
+    }
+
+    #[test]
+    fn ahb_at_02_unaudited_runs_do_not_buffer_audit_events() {
+        let tree_engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let vm_engine = vm_engine_builder().build().unwrap();
+        for (name, engine) in [("tree", &tree_engine), ("vm", &vm_engine)] {
+            for script in [AHB_UNAUDITED_SCRIPT, AHB_CHARGE_ONLY_SCRIPT] {
+                let mut fuels = Vec::new();
+                let mut outputs = Vec::new();
+                for route in ["cli", "repl", "audited"] {
+                    let sink = Arc::new(Mutex::new(Vec::new()));
+                    let mut ctx = ExecutionContext::new(engine);
+                    let linked = compile_link(engine, "m", script);
+                    let request = standard_request().with_capabilities(ahb_grants(sink.clone()));
+                    let outcome = match route {
+                        "cli" => engine.run_for_cli(&linked, &mut ctx, request),
+                        "repl" => engine.run_for_repl(&linked, &mut ctx, request),
+                        _ => match engine.run_audited(&linked, &mut ctx, request) {
+                            AuditedOutcome::Outcome(outcome) => *outcome,
+                            other => panic!("{name}: {other:?}"),
+                        },
+                    };
+                    assert!(
+                        matches!(outcome, ExecutionOutcome::Completed { .. }),
+                        "{name}/{route}: {outcome:?}"
+                    );
+                    if route != "audited" {
+                        let counts = match ctx.vm.as_ref() {
+                            Some(state) => state.vm.audit_buffered_counts(),
+                            None => ctx.evaluator.audit_buffered_counts(),
+                        };
+                        assert_eq!(counts, (0, 0), "{name}/{route}: 監査の buffer が空でない");
+                    }
+                    fuels.push(ctx.budget_usage().committed.fuel);
+                    outputs.push(sink.lock().unwrap().clone());
+                }
+                assert!(
+                    fuels.windows(2).all(|w| w[0] == w[1]),
+                    "{name}: fuel が経路で違う {fuels:?}"
+                );
+                assert!(
+                    outputs.windows(2).all(|w| w[0] == w[1]),
+                    "{name}: stdout が経路で違う"
+                );
+            }
+        }
+    }
 
     /// 書き込まれた bytes を蓄積する観測用 Output double（FixedClock の stdout 版）。
     pub(super) struct CapturingOutput {
@@ -9749,6 +9844,8 @@ let y = 2
         let mut tree = crate::eval::Evaluator::new();
         let mut vm = crate::vm::Vm::new_repl();
         assert_eq!(vm.audit_queue_bytes(), None, "計器の無い VM");
+        tree.enable_audit_emission();
+        vm.enable_audit_emission();
         tree.set_audit_queue(u64::MAX, overhead);
         vm.set_audit_queue(u64::MAX, overhead);
         // 同じ yield/resume の手順（共有の AuditYieldPairs）で buffer へ積む。
