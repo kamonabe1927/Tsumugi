@@ -1867,6 +1867,230 @@ pub(crate) fn fs_host_call_triple(
     )
 }
 
+/// fs 以外の context builtin 4 つ（`print` / `input` / `now` / `exit`）の host call 1 件の
+/// 入力（[`context_host_call_triple`]、`audit-host-boundary-scope`）。`env` は判断 Q1 = A（PR #700）で
+/// fix-env-key-audit-bytes へ移したので、ここでは扱わない。
+pub(crate) struct ContextHostCall<'a> {
+    /// builtin 名（4 つのどれか）。
+    pub(crate) name: &'a str,
+    /// その capability の authority が grant されているか（`stdout()` など）。
+    pub(crate) granted: bool,
+    /// `print` が書き込む payload（引数を描画して空白で結んだ文字列）。
+    pub(crate) print_payload: Option<&'a str>,
+    /// `exit` の引数の code（引数なしは `None`）。
+    pub(crate) exit_code: Option<i64>,
+    /// event の `request_bytes`。
+    pub(crate) request_bytes: u64,
+}
+
+/// fs 以外の context builtin 4 つの host call 1 件を監査 lifecycle triple へ分類して組む
+/// （`audit-host-boundary-scope`、§5・§7.2・§8 規則3・§9.1）。tree と VM が同じ位置で呼ぶ共有関数で、
+/// fs の [`host_call_triple_with_bodies`] とは別にして fs の分類には触らない。
+///
+/// `result` は `resolve_*` の結果（`print` / `exit` は成功なら `Ok(Null)`。`input` は入力の byte の課金と
+/// 結果の copy の fuel までを含める）。decision は authority の有無で決め、Allow の `Err` は kind
+/// によらず `HostError`。`exit` の範囲外の code（`argument`）は authority の有無にかかわらず Deny。
+pub(crate) fn context_host_call_triple(
+    id: u64,
+    call: &ContextHostCall<'_>,
+    result: &Result<Value, TsumugiError>,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 3] {
+    use crate::audit::cbor::{ChildRef, SeqRef, measure, utf8_len};
+    use crate::audit::{
+        AuditDirection, AuditEvent, AuditField, AuditFieldClass, AuditFieldKey, AuditPayload,
+        AuditScalar, AuditValue, CapabilityDecisionKind, EffectStatus, HostCallOutcome,
+        fold_body_field,
+    };
+    use crate::error::ErrorKind;
+    use std::collections::BTreeMap;
+
+    let name = call.name;
+    let capability = match name {
+        "print" => "stdout",
+        "input" => "stdin",
+        "now" => "clock",
+        _ => "process_exit",
+    };
+    let is_print = name == "print";
+
+    // decision / outcome / effect_status / error_code / rule_id（Q3 = A・Q4 = A）。
+    let kind_str = |error: &TsumugiError| error.kind().map(|kind| kind.as_str().to_string());
+    let (decision, outcome, effect_status, error_code, rule_id) = match result {
+        Ok(_) => (
+            CapabilityDecisionKind::Allow,
+            HostCallOutcome::Success,
+            if is_print {
+                EffectStatus::Committed
+            } else {
+                EffectStatus::None
+            },
+            None,
+            "capability-granted",
+        ),
+        Err(error) if name == "exit" && error.kind() == Some(ErrorKind::Argument) => (
+            CapabilityDecisionKind::Deny,
+            HostCallOutcome::Denied,
+            EffectStatus::None,
+            kind_str(error),
+            "invalid-argument",
+        ),
+        Err(error) if call.granted => (
+            CapabilityDecisionKind::Allow,
+            HostCallOutcome::HostError,
+            if is_print {
+                EffectStatus::Unknown
+            } else {
+                EffectStatus::None
+            },
+            kind_str(error),
+            "capability-granted",
+        ),
+        Err(error) => (
+            CapabilityDecisionKind::Deny,
+            HostCallOutcome::Denied,
+            EffectStatus::None,
+            kind_str(error),
+            "deny-by-default",
+        ),
+    };
+
+    let key = |direction: AuditDirection, field: &str| AuditFieldKey {
+        operation: name.to_string(),
+        direction,
+        field: field.to_string(),
+    };
+    // Body の field。値は Reveal 条件を満たすときだけ組む（既定 policy では複製しない）。
+    let body_field = |direction: AuditDirection,
+                      field: &str,
+                      original_bytes: u64,
+                      value: &dyn Fn() -> Option<AuditValue>|
+     -> AuditField {
+        let key = key(direction, field);
+        let value = if policy.allows_body_reveal(&key, original_bytes) {
+            value()
+        } else {
+            None
+        };
+        fold_body_field(policy, Some(&key), original_bytes, value)
+    };
+    let utf8 = |s: &str| AuditValue::Scalar(AuditScalar::Utf8(s.to_string()));
+
+    // request: body と arguments（要素 0〜1 個）。
+    let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    let mut argument_elements: Vec<AuditField> = Vec::new();
+    let (request_body, arguments_original_bytes) = match (name, call.print_payload) {
+        ("print", Some(payload)) => {
+            let original = utf8_len(payload);
+            argument_elements.push(body_field(AuditDirection::Request, "0", original, &|| {
+                Some(utf8(payload))
+            }));
+            (
+                body_field(AuditDirection::Request, "body", original, &|| {
+                    Some(utf8(payload))
+                }),
+                measure(&SeqRef(&[ChildRef::Text(AuditFieldClass::Body, payload)])),
+            )
+        }
+        _ => {
+            let arguments_original_bytes = if let (true, Some(code)) =
+                (name == "exit", call.exit_code)
+            {
+                let value = AuditValue::Scalar(AuditScalar::Int(code));
+                let original = measure(&value);
+                argument_elements.push(body_field(AuditDirection::Request, "0", original, &|| {
+                    Some(AuditValue::Scalar(AuditScalar::Int(code)))
+                }));
+                measure(&SeqRef(&[AuditField::Revealed {
+                    class: AuditFieldClass::Body,
+                    value,
+                    original_bytes: original,
+                }]))
+            } else {
+                measure(&SeqRef::<ChildRef<'_>>(&[]))
+            };
+            (
+                body_field(AuditDirection::Request, "body", 0, &|| None),
+                arguments_original_bytes,
+            )
+        }
+    };
+    request_fields.insert("body".to_string(), request_body);
+    request_fields.insert(
+        "arguments".to_string(),
+        AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value: AuditValue::Sequence(argument_elements),
+            original_bytes: arguments_original_bytes,
+        },
+    );
+    request_fields.insert("function".to_string(), identifier_field(policy, name));
+
+    // resource: capability・action・rule_id。
+    let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    resource_fields.insert(
+        "capability".to_string(),
+        identifier_field(policy, capability),
+    );
+    resource_fields.insert("action".to_string(), identifier_field(policy, name));
+    resource_fields.insert("rule_id".to_string(), identifier_field(policy, rule_id));
+
+    // response: 値は `input` の行・`now` の `Int` だけ（Q2 = A）。
+    let response_value = match (name, result) {
+        ("input", Ok(Value::Str(s))) => Some(utf8(s.as_str())),
+        ("input", Ok(Value::Null)) => Some(AuditValue::Scalar(AuditScalar::Null)),
+        ("now", Ok(Value::Int(n))) => Some(AuditValue::Scalar(AuditScalar::Int(*n))),
+        _ => None,
+    };
+    let response_original_bytes = response_value.as_ref().map_or(0, measure);
+    let response_body = body_field(
+        AuditDirection::Response,
+        "body",
+        response_original_bytes,
+        &|| response_value.clone(),
+    );
+    let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    response_fields.insert("body".to_string(), response_body);
+    let response_bytes = match (name, result) {
+        ("input", Ok(Value::Str(s))) => s.len() as u64,
+        _ => 0,
+    };
+
+    [
+        AuditEvent::HostCallStarted {
+            operation_id: id,
+            call_id: id,
+            function: name.to_string(),
+            request: AuditPayload {
+                fields: request_fields,
+            },
+            request_bytes: call.request_bytes,
+        },
+        AuditEvent::CapabilityDecision {
+            operation_id: id,
+            call_id: Some(id),
+            capability: capability.to_string(),
+            action: name.to_string(),
+            resource: AuditPayload {
+                fields: resource_fields,
+            },
+            decision,
+            rule_id: rule_id.to_string(),
+        },
+        AuditEvent::HostCallFinished {
+            operation_id: id,
+            call_id: id,
+            outcome,
+            response: AuditPayload {
+                fields: response_fields,
+            },
+            response_bytes,
+            error_code,
+            effect_status,
+        },
+    ]
+}
+
 // C10: ambient fs builtin（read_file/read_lines/write_file/append_file ほか 14 名）の
 // `sandbox::check_path` + 生 `std::fs` 実装は削除した。fs builtin は tree/VM の dispatch 境界で
 // 必ず capability 経路（[`dispatch_fs`] → [`dispatch_filesystem_capability`]）を通る。
@@ -4087,5 +4311,126 @@ mod bulk_chunk_tests {
         assert_same("sort", &[ints(600)], LanguageRevision::CURRENT, 700);
         assert_same("sort", &[nested(600)], LanguageRevision::V0_20, 300);
         assert_same("sort", &[Value::Int(1)], LanguageRevision::CURRENT, 10);
+    }
+}
+
+/// AHB-AT-04 の単体（audit-host-boundary-scope）: `print` / `input` / `now` の triple の body は既定 policy で
+/// `Omitted { class: Body }` になり、値は strict CBOR で encode した byte 列に現れない。allow-list と上限を
+/// 満たすときだけ `Revealed` になり、上限を `original_bytes` より 1 小さくすると `Omitted` に戻る。
+#[cfg(test)]
+mod ahb_at_04_context_triple_tests {
+    use super::*;
+    use crate::audit::cbor::encode_to_vec;
+    use crate::audit::{
+        AuditDirection, AuditEvent, AuditField, AuditFieldClass, AuditFieldKey, RedactionMode,
+        RedactionPolicy,
+    };
+
+    const NEEDLE: &str = "needle-0123456789abcdef";
+
+    fn reveal(operation: &str, direction: AuditDirection, limit: u64) -> RedactionPolicy {
+        RedactionPolicy {
+            body_mode: RedactionMode::Reveal,
+            reveal_body_fields: [AuditFieldKey {
+                operation: operation.to_string(),
+                direction,
+                field: "body".to_string(),
+            }]
+            .into_iter()
+            .collect(),
+            max_revealed_body_bytes: limit,
+            ..RedactionPolicy::default()
+        }
+    }
+
+    fn call(name: &'static str, print_payload: Option<&'static str>) -> ContextHostCall<'static> {
+        ContextHostCall {
+            name,
+            granted: true,
+            print_payload,
+            exit_code: None,
+            request_bytes: 0,
+        }
+    }
+
+    fn encoded(triple: &[AuditEvent; 3]) -> Vec<u8> {
+        triple
+            .iter()
+            .flat_map(|event| encode_to_vec(event).expect("strict CBOR で encode できる"))
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn request_body(triple: &[AuditEvent; 3]) -> &AuditField {
+        match &triple[0] {
+            AuditEvent::HostCallStarted { request, .. } => &request.fields["body"],
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn response_body(triple: &[AuditEvent; 3]) -> &AuditField {
+        match &triple[2] {
+            AuditEvent::HostCallFinished { response, .. } => &response.fields["body"],
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn omitted_bytes(field: &AuditField) -> u64 {
+        match field {
+            AuditField::Omitted {
+                class: AuditFieldClass::Body,
+                original_bytes,
+            } => *original_bytes,
+            other => panic!("Omitted {{ class: Body }} のはず: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn print_request_body_reveal_boundary() {
+        let call = call("print", Some(NEEDLE));
+        let ok = Ok(Value::Null);
+        let triple = context_host_call_triple(0, &call, &ok, &RedactionPolicy::default());
+        let original = omitted_bytes(request_body(&triple));
+        assert_eq!(original, crate::audit::cbor::utf8_len(NEEDLE));
+        assert!(!contains(&encoded(&triple), NEEDLE.as_bytes()));
+        let policy = reveal("print", AuditDirection::Request, original);
+        let triple = context_host_call_triple(0, &call, &ok, &policy);
+        assert!(matches!(request_body(&triple), AuditField::Revealed { .. }));
+        assert!(contains(&encoded(&triple), NEEDLE.as_bytes()));
+        let policy = reveal("print", AuditDirection::Request, original - 1);
+        let triple = context_host_call_triple(0, &call, &ok, &policy);
+        assert_eq!(omitted_bytes(request_body(&triple)), original);
+        assert!(!contains(&encoded(&triple), NEEDLE.as_bytes()));
+    }
+
+    #[test]
+    fn input_and_now_response_body_default_omitted() {
+        let input = call("input", None);
+        let line = Ok(Value::str_constant(NEEDLE.to_string()));
+        let triple = context_host_call_triple(0, &input, &line, &RedactionPolicy::default());
+        let original = omitted_bytes(response_body(&triple));
+        assert_eq!(original, crate::audit::cbor::utf8_len(NEEDLE));
+        assert_eq!(omitted_bytes(request_body(&triple)), 0);
+        assert!(!contains(&encoded(&triple), NEEDLE.as_bytes()));
+        let policy = reveal("input", AuditDirection::Response, original);
+        let triple = context_host_call_triple(0, &input, &line, &policy);
+        assert!(contains(&encoded(&triple), NEEDLE.as_bytes()));
+
+        let now = call("now", None);
+        let value = Ok(Value::Int(1_700_000_000));
+        let triple = context_host_call_triple(0, &now, &value, &RedactionPolicy::default());
+        let original = omitted_bytes(response_body(&triple));
+        let policy = reveal("now", AuditDirection::Response, original);
+        let triple = context_host_call_triple(0, &now, &value, &policy);
+        assert!(matches!(
+            response_body(&triple),
+            AuditField::Revealed { .. }
+        ));
+        let policy = reveal("now", AuditDirection::Response, original - 1);
+        let triple = context_host_call_triple(0, &now, &value, &policy);
+        assert_eq!(omitted_bytes(response_body(&triple)), original);
     }
 }

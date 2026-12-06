@@ -1208,3 +1208,699 @@ try\n    remove(\"@data/missing\")\ncatch e\n    let n = 1\nend\n";
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+// -----------------------------------------------------------------------------
+// audit-host-boundary-scope（AHB-AT-01..03）: print / input / now / exit が host-call triple を出す。
+// `env` は判断 Q1 = A（PR #700）で fix-env-key-audit-bytes へ移したので、triple を出さないことを確かめる。
+// tree と VM の両方で同じ観測になる。AHB-AT-04 は tests/audit_redaction.rs、AHB-AT-05（差分テスト）は
+// tests/vm_parity.rs。
+// -----------------------------------------------------------------------------
+
+mod ahb {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+    use tsumugi::capability::{FixedClock, InputLine};
+    use tsumugi::{
+        AdapterError, AuditFieldClass, AuditScalar, AuditValue, DataClassification,
+        EnvironmentSnapshot, EnvironmentValue, Input, Output, ProcessExit, RedactionPolicy,
+    };
+
+    const NOW_SECS: u64 = 1_700_000_000;
+
+    fn pid() -> NonZeroU128 {
+        NonZeroU128::new(5).expect("non-zero")
+    }
+
+    pub struct Capture(pub Mutex<Vec<u8>>);
+    impl Output for Capture {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    struct FailOutput;
+    impl Output for FailOutput {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn write_all(&self, _: &[u8]) -> Result<(), AdapterError> {
+            Err(AdapterError::Host("broken pipe".to_string()))
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    /// 決まった行を返し、尽きたら EOF を返す。
+    struct Lines(Mutex<Vec<String>>);
+    impl Input for Lines {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn read_line(&self) -> Result<InputLine, AdapterError> {
+            let mut lines = self.0.lock().expect("lock");
+            if lines.is_empty() {
+                Ok(InputLine::Eof)
+            } else {
+                Ok(InputLine::Line(lines.remove(0)))
+            }
+        }
+    }
+
+    struct FailInput;
+    impl Input for FailInput {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid()
+        }
+        fn read_line(&self) -> Result<InputLine, AdapterError> {
+            Err(AdapterError::Host("closed".to_string()))
+        }
+    }
+
+    /// authority のうち grant するもの（`env` は triple を出さないことの確かめに使う）。
+    #[derive(Clone, Copy, Default)]
+    pub struct Grant {
+        pub stdout: bool,
+        pub stdin: bool,
+        pub env: bool,
+        pub clock: bool,
+        pub exit: bool,
+        pub fail_stdout: bool,
+        pub fail_stdin: bool,
+    }
+
+    pub const ALL: Grant = Grant {
+        stdout: true,
+        stdin: true,
+        env: true,
+        clock: true,
+        exit: true,
+        fail_stdout: false,
+        fail_stdin: false,
+    };
+
+    fn caps(grant: Grant) -> CapabilitySet {
+        let mut builder = CapabilitySet::builder();
+        if grant.stdout {
+            let out: Arc<dyn Output> = if grant.fail_stdout {
+                Arc::new(FailOutput)
+            } else {
+                Arc::new(Capture(Mutex::new(Vec::new())))
+            };
+            builder = builder.stdout(out).expect("stdout");
+        }
+        if grant.stdin {
+            let input: Arc<dyn Input> = if grant.fail_stdin {
+                Arc::new(FailInput)
+            } else {
+                Arc::new(Lines(Mutex::new(vec!["abcdef".to_string()])))
+            };
+            builder = builder.stdin(input).expect("stdin");
+        }
+        if grant.env {
+            let snapshot = EnvironmentSnapshot::from_entries([
+                (
+                    "PUB".to_string(),
+                    EnvironmentValue::new("pub-value", DataClassification::Public).expect("v"),
+                ),
+                (
+                    "SEC".to_string(),
+                    EnvironmentValue::new("s3cr3t-token", DataClassification::Secret).expect("v"),
+                ),
+            ])
+            .expect("snapshot");
+            builder = builder.environment(snapshot).expect("env");
+        }
+        if grant.clock {
+            let clock = FixedClock::new(
+                pid(),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(NOW_SECS),
+            );
+            builder = builder.clock(Arc::new(clock)).expect("clock");
+        }
+        if grant.exit {
+            builder = builder.process_exit(ProcessExit::new(pid())).expect("exit");
+        }
+        builder.build()
+    }
+
+    pub struct Run {
+        pub envelopes: Vec<AuditEnvelope>,
+        pub exited: Option<u8>,
+    }
+
+    pub fn run(
+        backend: Backend,
+        text: &str,
+        grant: Grant,
+        policy: Option<RedactionPolicy>,
+        tweak: impl FnOnce(&mut BudgetConfig),
+    ) -> Run {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let mut builder = EmbeddingEngine::builder()
+            .config(EngineConfig {
+                backend,
+                language_revision: LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>);
+        if let Some(policy) = policy {
+            builder = builder.audit_redaction_policy_for_test(policy);
+        }
+        let engine = builder.build().expect("build");
+        let text: &'static str = Box::leak(text.to_string().into_boxed_str());
+        let script = link_source(&engine, "m", text);
+        let linked = engine.link(&script, link_request()).expect("link");
+        let mut ctx = EmbeddingContext::new(&engine);
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
+        tweak(&mut budget);
+        let request = EmbeddingRequest::new(budget, clock)
+            .expect("same domain")
+            .with_execution_id(ExecutionId::new(9u128.try_into().expect("nonzero")))
+            .with_capabilities(caps(grant));
+        let audited = engine.run_audited(&linked, &mut ctx, request);
+        let exited = match audited.outcome() {
+            Some(EmbeddingOutcome::Exited { code, .. }) => Some(*code),
+            _ => None,
+        };
+        Run {
+            envelopes: sink.snapshot(),
+            exited,
+        }
+    }
+
+    pub fn id(grant_all: Grant, backend: Backend, text: &'static str) -> Run {
+        run(backend, text, grant_all, None, |_| {})
+    }
+
+    struct Decision<'a> {
+        capability: &'a str,
+        action: &'a str,
+        rule_id: &'a str,
+        decision: CapabilityDecisionKind,
+        resource: &'a AuditPayload,
+    }
+
+    fn decision_of<'a>(t: &[&'a AuditEvent; 3]) -> Decision<'a> {
+        match t[1] {
+            AuditEvent::CapabilityDecision {
+                capability,
+                action,
+                rule_id,
+                decision,
+                resource,
+                ..
+            } => Decision {
+                capability,
+                action,
+                rule_id,
+                decision: *decision,
+                resource,
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ids(t: &[&AuditEvent; 3]) -> (u64, u64) {
+        match (t[0], t[1], t[2]) {
+            (
+                AuditEvent::HostCallStarted {
+                    operation_id: a,
+                    call_id: b,
+                    ..
+                },
+                AuditEvent::CapabilityDecision {
+                    operation_id: c,
+                    call_id: Some(d),
+                    ..
+                },
+                AuditEvent::HostCallFinished {
+                    operation_id: e,
+                    call_id: f,
+                    ..
+                },
+            ) => {
+                assert!(a == c && c == e && b == d && d == f && a == b, "ID 相関");
+                (*a, *b)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn field<'a>(payload: &'a AuditPayload, name: &str) -> &'a AuditField {
+        payload.fields.get(name).unwrap_or_else(|| panic!("{name}"))
+    }
+
+    fn ident(payload: &AuditPayload, name: &str) -> String {
+        match field(payload, name) {
+            AuditField::Revealed {
+                value: AuditValue::Scalar(AuditScalar::Utf8(s)),
+                ..
+            } => s.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn arguments(request: &AuditPayload) -> (&Vec<AuditField>, u64) {
+        match field(request, "arguments") {
+            AuditField::Revealed {
+                class,
+                value: AuditValue::Sequence(items),
+                original_bytes,
+            } => {
+                assert_eq!(*class, AuditFieldClass::Public);
+                (items, *original_bytes)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn body_class(f: &AuditField) -> AuditFieldClass {
+        match f {
+            AuditField::Revealed { class, .. } | AuditField::Omitted { class, .. } => *class,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// AHB-AT-01: 4 つを Allow で呼ぶ。Environment を grant した `env("PUB")` は triple を出さない。
+    #[test]
+    fn ahb_at_01_allow_triples() {
+        for backend in BACKENDS {
+            let text =
+                "print(\"hi\", 1)\nlet l = input()\nlet k = env(\"PUB\")\nlet n = now()\nexit(3)\n";
+            let r = id(ALL, backend, text);
+            assert_eq!(r.exited, Some(3));
+            let ts = triples(&r.envelopes);
+            assert_eq!(ts.len(), 4, "{backend:?}: env は triple を出さない");
+            let expected = [
+                ("print", "stdout", EffectStatus::Committed),
+                ("input", "stdin", EffectStatus::None),
+                ("now", "clock", EffectStatus::None),
+                ("exit", "process_exit", EffectStatus::None),
+            ];
+            for (i, (t, (name, cap, effect))) in ts.iter().zip(expected).enumerate() {
+                assert_eq!(ids(t), (i as u64, i as u64), "operation_id は 0 から単調");
+                let (function, request, request_bytes) = started(t);
+                assert_eq!(function, name);
+                let d = decision_of(t);
+                assert_eq!(
+                    (d.capability, d.action, d.rule_id, d.decision),
+                    (
+                        cap,
+                        name,
+                        "capability-granted",
+                        CapabilityDecisionKind::Allow
+                    )
+                );
+                assert_eq!(ident(d.resource, "capability"), cap);
+                assert_eq!(ident(d.resource, "rule_id"), "capability-granted");
+                let (outcome, status, code, response_bytes) = finished(t);
+                assert_eq!(outcome, HostCallOutcome::Success);
+                assert_eq!((status, code), (effect, None));
+                // request_bytes / response_bytes
+                assert_eq!(
+                    request_bytes,
+                    if name == "print" {
+                        "hi 1".len() as u64 + 1
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(response_bytes, if name == "input" { 6 } else { 0 });
+                // arguments の要素数と class
+                let (items, _) = arguments(request);
+                let (n, class) = match name {
+                    "print" | "exit" => (1, Some(AuditFieldClass::Body)),
+                    _ => (0, None),
+                };
+                assert_eq!(items.len(), n, "{name}");
+                if let Some(class) = class {
+                    assert_eq!(body_class(&items[0]), class, "{name}");
+                }
+                assert_eq!(ident(request, "function"), name);
+                assert_eq!(ident(d.resource, "action"), name);
+                assert!(!d.resource.fields.contains_key("key"));
+            }
+            // §7.3: 各 HostCallStarted の直前までに、それより前の消費の BudgetCharged が出ている。
+            for (i, e) in r.envelopes.iter().enumerate() {
+                if matches!(e.event, AuditEvent::HostCallStarted { .. }) {
+                    assert!(
+                        is_charged(&r.envelopes[i - 1]),
+                        "{backend:?}: Started の直前は BudgetCharged"
+                    );
+                }
+            }
+            // exit の triple は Terminal（Exited）より前。
+            let last = r.envelopes.len() - 1;
+            assert!(matches!(
+                r.envelopes[last].event,
+                AuditEvent::Terminal {
+                    outcome: TerminalOutcome::Exited(3),
+                    host_effects_may_remain: true,
+                    ..
+                }
+            ));
+            let finished_exit = r
+                .envelopes
+                .iter()
+                .rposition(|e| matches!(e.event, AuditEvent::HostCallFinished { .. }))
+                .expect("finished");
+            assert!(finished_exit < last);
+            // print を含まない実行の flag は false。
+            let r = id(
+                ALL,
+                backend,
+                "let l = input()\nlet k = env(\"PUB\")\nlet n = now()\n",
+            );
+            assert_eq!(
+                triples(&r.envelopes).len(),
+                2,
+                "{backend:?}: env は triple を出さない"
+            );
+            assert!(!terminal_may_remain(&r.envelopes), "{backend:?}");
+            // Environment を grant した env("K") だけの実行は HostCallStarted を出さない。
+            let r = id(
+                ALL,
+                backend,
+                "let k = env(\"PUB\")\nlet m = env(\"NONE\")\n",
+            );
+            assert_eq!(host_call_events(&r.envelopes).len(), 0, "{backend:?}");
+        }
+    }
+
+    const UNGRANTED: &str = "try\n    print(\"a\")\ncatch e\n    let a = 1\nend\n\
+try\n    input()\ncatch e\n    let a = 1\nend\n\
+try\n    env(\"PUB\")\ncatch e\n    let a = 1\nend\n\
+try\n    now()\ncatch e\n    let a = 1\nend\n\
+try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
+
+    /// AHB-AT-02: Deny と、triple を出さない呼び出し。
+    #[test]
+    fn ahb_at_02_deny_and_no_triple() {
+        for backend in BACKENDS {
+            let r = id(Grant::default(), backend, UNGRANTED);
+            let ts = triples(&r.envelopes);
+            // 未 grant の env は triple を出さない（fix-env-key-audit-bytes へ移した）。
+            assert_eq!(ts.len(), 4, "{backend:?}");
+            let names: Vec<&str> = ts.iter().map(|t| started(t).0).collect();
+            assert_eq!(names, ["print", "input", "now", "exit"], "{backend:?}");
+            for t in &ts {
+                let d = decision_of(t);
+                assert_eq!(d.decision, CapabilityDecisionKind::Deny);
+                assert_eq!(d.rule_id, "deny-by-default");
+                let (outcome, status, code, _) = finished(t);
+                assert_eq!(outcome, HostCallOutcome::Denied);
+                assert_eq!(status, EffectStatus::None);
+                assert_eq!(code.as_deref(), Some("capability"));
+            }
+            assert!(!terminal_may_remain(&r.envelopes));
+            // 範囲外の code の exit は、authority の有無にかかわらず Deny / argument。
+            for grant in [
+                Grant::default(),
+                Grant {
+                    exit: true,
+                    ..Grant::default()
+                },
+            ] {
+                let r = id(
+                    grant,
+                    backend,
+                    "try\n    exit(300)\ncatch e\n    let a = 1\nend\n",
+                );
+                let ts = triples(&r.envelopes);
+                assert_eq!(ts.len(), 1);
+                let d = decision_of(&ts[0]);
+                assert_eq!(d.decision, CapabilityDecisionKind::Deny);
+                assert_eq!(d.rule_id, "invalid-argument");
+                let (outcome, status, code, _) = finished(&ts[0]);
+                assert_eq!(
+                    (outcome, status, code.as_deref()),
+                    (
+                        HostCallOutcome::Denied,
+                        EffectStatus::None,
+                        Some("argument")
+                    )
+                );
+            }
+            // env の引数が Str でない呼び出しは triple を出さない。
+            let r = id(
+                ALL,
+                backend,
+                "try\n    env(1)\ncatch e\n    let a = 1\nend\n",
+            );
+            assert_eq!(triples(&r.envelopes).len(), 0);
+            // host call attempt の課金で止まる呼び出しは triple を出さない（fuel を 1 ずつ変える）。
+            for fuel in 1..=400u64 {
+                let r = run(backend, "print(\"x\")\n", ALL, None, |b| {
+                    b.total_fuel = fuel
+                });
+                let completed = matches!(
+                    r.envelopes.last().map(|e| &e.event),
+                    Some(AuditEvent::Terminal {
+                        outcome: TerminalOutcome::Completed,
+                        ..
+                    })
+                );
+                assert_eq!(
+                    triples(&r.envelopes).len(),
+                    usize::from(completed),
+                    "{backend:?} fuel={fuel}"
+                );
+            }
+        }
+    }
+
+    /// AHB-AT-03: host error と、Allow の後の失敗。
+    #[test]
+    fn ahb_at_03_host_error() {
+        for backend in BACKENDS {
+            let r = id(
+                Grant {
+                    fail_stdout: true,
+                    ..ALL
+                },
+                backend,
+                "try\n    print(\"a\")\ncatch e\n    let a = 1\nend\n",
+            );
+            let ts = triples(&r.envelopes);
+            assert_eq!(ts.len(), 1);
+            let d = decision_of(&ts[0]);
+            assert_eq!(d.decision, CapabilityDecisionKind::Allow);
+            let (outcome, status, code, _) = finished(&ts[0]);
+            assert_eq!(
+                (outcome, status, code.as_deref()),
+                (
+                    HostCallOutcome::HostError,
+                    EffectStatus::Unknown,
+                    Some("host")
+                )
+            );
+            assert!(terminal_may_remain(&r.envelopes), "{backend:?}");
+            let r = id(
+                Grant {
+                    fail_stdin: true,
+                    ..ALL
+                },
+                backend,
+                "try\n    input()\ncatch e\n    let a = 1\nend\n",
+            );
+            let ts = triples(&r.envelopes);
+            assert_eq!(ts.len(), 1);
+            let (outcome, status, code, _) = finished(&ts[0]);
+            assert_eq!(
+                (outcome, status, code.as_deref()),
+                (HostCallOutcome::HostError, EffectStatus::None, Some("host"))
+            );
+            assert!(!terminal_may_remain(&r.envelopes));
+            // 入力の byte の上限を超える行（"abcdef" は 6 byte）。
+            let r = run(backend, "let l = input()\n", ALL, None, |b| {
+                b.max_input_bytes = 5
+            });
+            let ts = triples(&r.envelopes);
+            assert_eq!(ts.len(), 1, "{backend:?}");
+            let d = decision_of(&ts[0]);
+            assert_eq!(d.decision, CapabilityDecisionKind::Allow);
+            let (outcome, status, code, _) = finished(&ts[0]);
+            assert_eq!(
+                (outcome, status),
+                (HostCallOutcome::HostError, EffectStatus::None)
+            );
+            // 入力の byte の上限超過は IoLimit で止まる。error_code はその kind の文字列。
+            assert_eq!(
+                code.as_deref(),
+                Some(tsumugi::error::ErrorKind::IoLimit.as_str()),
+                "{backend:?}"
+            );
+        }
+    }
+
+    /// fuel の停止（`BudgetExceeded(Fuel)`）が error 値になるときの kind の文字列。
+    const FUEL_ERROR_KIND: &str = "limit";
+
+    /// Terminal の outcome と usage。
+    fn terminal(envelopes: &[AuditEnvelope]) -> (TerminalOutcome, tsumugi::budget::BudgetUsage) {
+        match &envelopes.last().expect("non-empty").event {
+            AuditEvent::Terminal { outcome, usage, .. } => (outcome.clone(), *usage),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn started_count(envelopes: &[AuditEnvelope]) -> usize {
+        envelopes
+            .iter()
+            .filter(|e| matches!(e.event, AuditEvent::HostCallStarted { .. }))
+            .count()
+    }
+
+    /// 関数本体の中で `try` / `catch` で囲んだ `call` を 100 回まわす script。
+    fn loop_in_fn(call: &str) -> String {
+        format!(
+            "fn work()\n  let i = 0\n  while i < 100\n    try\n      {call}\n    catch e\n      let a = 1\n    end\n    i = i + 1\n  end\nend\nwork()\n"
+        )
+    }
+
+    /// AHB-AT-02（issue #694・PR #700 の読み足し）: 関数本体の中の繰り返しは `max_host_calls` で
+    /// `BudgetExceeded(HostCalls)` で止まり、配送された `HostCallStarted` は `max_host_calls` 以下。
+    /// count で止まった最後の呼び出しは triple を出さない。`env` は triple を出さない。
+    #[test]
+    fn ahb_at_02_loop_in_fn_bounded_by_host_calls() {
+        const MAX: u64 = 20;
+        let clock_only = Grant {
+            clock: true,
+            ..Grant::default()
+        };
+        let env_only = Grant {
+            env: true,
+            ..Grant::default()
+        };
+        // (呼び出し, grant, triple を出すか)
+        let cases: [(&str, Grant, bool); 6] = [
+            ("now()", Grant::default(), true),
+            ("now()", clock_only, true),
+            ("exit(256)", Grant::default(), true),
+            ("input()", Grant::default(), true),
+            ("env(\"K\")", Grant::default(), false),
+            ("env(\"NONE\")", env_only, false),
+        ];
+        for backend in BACKENDS {
+            for (call, grant, emits) in cases {
+                let r = run(backend, &loop_in_fn(call), grant, None, |b| {
+                    b.max_host_calls = MAX
+                });
+                let (outcome, usage) = terminal(&r.envelopes);
+                assert_eq!(
+                    outcome,
+                    TerminalOutcome::BudgetExceeded(tsumugi::BudgetResource::HostCalls),
+                    "{backend:?} {call}"
+                );
+                assert_eq!(usage.committed.host_calls, MAX, "{backend:?} {call}");
+                let started = started_count(&r.envelopes);
+                assert!(started as u64 <= MAX, "{backend:?} {call}: {started}");
+                // count で止まった（MAX + 1 回目の）呼び出しは triple を出さない。
+                let expected = if emits { MAX as usize } else { 0 };
+                assert_eq!(started, expected, "{backend:?} {call}");
+                assert_eq!(triples(&r.envelopes).len(), expected, "{backend:?} {call}");
+            }
+        }
+    }
+
+    /// AHB-AT-02（PR #700 の読み足し）: `env` の key の fuel で止まる呼び出しは triple を出さず、
+    /// `host_calls` も増えない。
+    #[test]
+    fn ahb_at_02_env_key_fuel_stop_has_no_triple() {
+        // key は 12,800 byte（key の fuel は ceil(12800 / 64) = 200）。
+        let key = "k".repeat(12_800);
+        let text = format!("let r = env(\"{key}\")\n");
+        let env_only = Grant {
+            env: true,
+            ..Grant::default()
+        };
+        for backend in BACKENDS {
+            let attempt = |fuel: u64| {
+                let r = run(backend, &text, env_only, None, |b| b.total_fuel = fuel);
+                let (outcome, usage) = terminal(&r.envelopes);
+                (outcome, usage, started_count(&r.envelopes))
+            };
+            // 完走する最小の fuel を二分探索で求める。
+            let (mut lo, mut hi) = (1u64, 1u64 << 20);
+            assert_eq!(attempt(hi).0, TerminalOutcome::Completed, "{backend:?}");
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if attempt(mid).0 == TerminalOutcome::Completed {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let (_, usage, started) = attempt(lo);
+            assert_eq!(
+                (usage.committed.host_calls, started),
+                (1, 0),
+                "{backend:?}: 完走しても triple なし"
+            );
+            // key の fuel（200）の途中に当たる total_fuel では、count より前で止まる。
+            let (outcome, usage, started) = attempt(lo - 100);
+            assert_eq!(
+                outcome,
+                TerminalOutcome::BudgetExceeded(tsumugi::BudgetResource::Fuel),
+                "{backend:?}"
+            );
+            assert_eq!(
+                usage.committed.host_calls, 0,
+                "{backend:?}: count より前で止まる"
+            );
+            assert_eq!(started, 0, "{backend:?}");
+        }
+    }
+
+    /// AHB-AT-03（issue #694 の読み足し）: `input` の結果の copy の fuel で尽きた呼び出しは
+    /// Allow / `HostError` / `error_code` が fuel の停止の kind の文字列になる。
+    #[test]
+    fn ahb_at_03_input_copy_fuel_host_error() {
+        for backend in BACKENDS {
+            let mut seen = 0;
+            for fuel in 1..=400u64 {
+                let r = run(backend, "let l = input()\n", ALL, None, |b| {
+                    b.total_fuel = fuel
+                });
+                let ts = triples(&r.envelopes);
+                if ts.is_empty() {
+                    continue;
+                }
+                let (outcome, status, code, _) = finished(&ts[0]);
+                if outcome != HostCallOutcome::HostError {
+                    continue;
+                }
+                // triple を出した後で fuel が尽きた実行。copy の fuel で尽きている。
+                seen += 1;
+                assert_eq!(decision_of(&ts[0]).decision, CapabilityDecisionKind::Allow);
+                assert_eq!(status, EffectStatus::None);
+                assert_eq!(
+                    terminal(&r.envelopes).0,
+                    TerminalOutcome::BudgetExceeded(tsumugi::BudgetResource::Fuel),
+                    "{backend:?} fuel={fuel}"
+                );
+                assert_eq!(
+                    code.as_deref(),
+                    Some(FUEL_ERROR_KIND),
+                    "{backend:?} fuel={fuel}"
+                );
+            }
+            assert!(
+                seen >= 1,
+                "{backend:?}: copy の fuel で尽きる total_fuel がある"
+            );
+        }
+    }
+}

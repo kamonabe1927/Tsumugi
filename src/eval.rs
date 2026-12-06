@@ -638,6 +638,10 @@ pub struct Evaluator {
     /// に反するため、1 本にまとめている（Phase 6 B-2 で修正）。sink 無し経路は drain しないため
     /// emission ゼロ・byte-for-byte 不変（§1.1 opt-in）。push は意味論・課金・外部効果へ影響しない。
     audit_events: Vec<crate::audit::AuditEvent>,
+    /// 監査付き facade が実行ごとに立てる。`false`（既定）の実行は監査の buffer へ event を積まず、
+    /// accumulator も確定済みを持たない（CLI・sink 無しの経路。audit-host-boundary-scope）。計器
+    /// （`audit_queue`）の有無とは別の値で、据え直しで `false` に戻る。
+    audit_emission_enabled: bool,
     /// `effect_status` が `Committed` / `Unknown` の `HostCallFinished` を積んだか（§13 AUD-024、
     /// Terminal の `host_effects_may_remain` の元）。drain しても戻さず、execution ごとに戻す。
     host_effects_may_remain: bool,
@@ -716,7 +720,9 @@ impl Evaluator {
 
     /// 明示 `BudgetConfig` で評価器を作る（埋め込み host 向け）。
     pub fn with_budget(config: BudgetConfig) -> Self {
-        let budget = BudgetLedger::with_config(config);
+        let mut budget = BudgetLedger::with_config(config);
+        // 監査を通さない既定（facade が `enable_audit_emission` で立てる）。
+        budget.set_audit_emission(false);
         let mut env = Env::new();
         // cell 生成時の captured cell 課金のため、budget の heap 台帳を Env へ配る
         // （REV-015 PR-c）。
@@ -753,6 +759,7 @@ impl Evaluator {
             // yield/resume lifecycle 監査（Phase 6）。execution ごとに 0 始まり。
             yield_pairs: crate::audit::AuditYieldPairs::default(),
             audit_events: Vec::new(),
+            audit_emission_enabled: false,
             host_effects_may_remain: false,
             yield_for_host_call: false,
             resumed_host_call: None,
@@ -1341,8 +1348,24 @@ impl Evaluator {
         if let Some(meter) = self.audit_queue.as_ref() {
             meter.shrink_to_fit(&mut event);
         }
+        // 監査を通さない実行は drain されないので積まない（audit-host-boundary-scope）。
+        if !self.audit_emission_enabled {
+            return;
+        }
         self.audit_queue_admit(&event);
         self.audit_events.push(event);
+    }
+
+    /// 監査の buffer の件数と、accumulator の確定済みの件数（テスト用。監査を通さない実行で 0 のまま）。
+    #[cfg(test)]
+    pub(crate) fn audit_buffered_counts(&self) -> (usize, usize) {
+        (self.audit_events.len(), self.budget.audit_finalized_len())
+    }
+
+    /// 監査付き facade が、この実行の event を drain して journal へ流すと宣言する。据え直しの後に呼ぶ。
+    pub(crate) fn enable_audit_emission(&mut self) {
+        self.audit_emission_enabled = true;
+        self.budget.set_audit_emission(true);
     }
 
     /// accumulator を flush して確定した `BudgetCharged` を `audit_events` へ移す（§8 規則7）。
@@ -1377,6 +1400,8 @@ impl Evaluator {
 
     /// audit drain queue 計器を外す（sink 無し経路と同じ「計上・判定なし」へ戻す）。
     fn clear_audit_queue(&mut self) {
+        self.audit_emission_enabled = false;
+        self.budget.set_audit_emission(false);
         self.audit_queue = None;
         self.audit_queue_progress = false;
         self.yield_for_audit_queue = false;
@@ -7034,6 +7059,7 @@ mod tests {
         fn admit_and_release_use_encoder_length() {
             let overhead = queue_envelope_overhead_bytes("0.21");
             let mut eval = Evaluator::new();
+            eval.enable_audit_emission();
             eval.set_audit_queue(u64::MAX, overhead);
             assert_eq!(eval.audit_queue_bytes(), Some(0));
             let event = started(0);
@@ -7053,8 +7079,13 @@ mod tests {
         fn exceeded_requires_progress_in_slice() {
             // 前進保証: 上限 0 でも、この slice で 1 文も進めていなければ yield しない。
             let mut eval = Evaluator::new();
+            eval.enable_audit_emission();
             eval.set_audit_queue(0, queue_envelope_overhead_bytes("0.21"));
             eval.push_host_call_events([started(0)]);
+            assert!(
+                eval.audit_queue_bytes().expect("queue 有効") > 0,
+                "event が実際に積まれている"
+            );
             assert!(!eval.audit_queue_exceeded(), "進捗なしでは判定しない");
             eval.audit_queue_progress = true;
             assert!(eval.audit_queue_exceeded(), "進捗ありで上限以上なら yield");

@@ -88,6 +88,18 @@ impl Output for CaptureOutput {
     }
 }
 
+/// 常に "line" を返す stdin（監査の軸の `context` のケース用）。
+struct CannedInput;
+
+impl tsumugi::Input for CannedInput {
+    fn policy_id(&self) -> NonZeroU128 {
+        NonZeroU128::new(2).expect("non-zero")
+    }
+    fn read_line(&self) -> Result<tsumugi::capability::InputLine, AdapterError> {
+        Ok(tsumugi::capability::InputLine::Line("line".to_string()))
+    }
+}
+
 /// stdout だけを grant した capability set と、書かれた byte 列の置き場所。
 fn capture_capabilities() -> (CapabilitySet, Arc<Mutex<Vec<u8>>>) {
     let sink = Arc::new(Mutex::new(Vec::new()));
@@ -4293,6 +4305,9 @@ struct AuditCase {
     /// stdout（出力を捨てる [`CaptureOutput`]）を grant するか（fix-heap-charge-audit-notify の HCN-AT-05。
     /// `print` を使う script 用）。
     stdout: bool,
+    /// `input`・`env`・`now`・`exit` の authority（stdout を含む）を grant するか
+    /// （audit-host-boundary-scope の AHB-AT-05）。
+    context: bool,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -4457,10 +4472,45 @@ fn run_audited_case(
                 .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
                 .expect("fs grant");
         }
-        if case.stdout {
+        if case.stdout || case.context {
             builder = builder
                 .stdout(Arc::new(CaptureOutput(Arc::new(Mutex::new(Vec::new())))))
                 .expect("stdout grant");
+        }
+        if case.context {
+            builder = builder
+                .stdin(Arc::new(CannedInput))
+                .expect("stdin grant")
+                .environment(
+                    tsumugi::EnvironmentSnapshot::from_entries([
+                        (
+                            "PUB".to_string(),
+                            tsumugi::EnvironmentValue::new(
+                                "pub-value",
+                                tsumugi::DataClassification::Public,
+                            )
+                            .expect("env value"),
+                        ),
+                        (
+                            "SEC".to_string(),
+                            tsumugi::EnvironmentValue::new(
+                                "secret-value",
+                                tsumugi::DataClassification::Secret,
+                            )
+                            .expect("env value"),
+                        ),
+                    ])
+                    .expect("snapshot"),
+                )
+                .expect("env grant")
+                .clock(Arc::new(tsumugi::capability::FixedClock::new(
+                    policy(5),
+                    std::time::SystemTime::UNIX_EPOCH
+                        + std::time::Duration::from_secs(1_700_000_000),
+                )))
+                .expect("clock grant")
+                .process_exit(tsumugi::ProcessExit::new(policy(6)))
+                .expect("exit grant");
         }
         if case.import {
             let pid = policy(7);
@@ -4708,6 +4758,7 @@ fn audit_case(
         fuel: None,
         redaction: None,
         stdout: false,
+        context: false,
     }
 }
 
@@ -4756,6 +4807,12 @@ fn slice_fuel_case_name(name: &str, slice_fuel: u64, limit: Option<u64>) -> Stri
         None => format!("slice_{name}_{slice_fuel}_qdefault"),
     }
 }
+
+/// AHB-AT-05: context builtin を Allow で呼ぶ（`exit` は別のケース）。`env` は tree と VM とも triple を出さないことの一致を見る。
+const AUDIT_CTX_ALLOW_SOURCE: &str = "print(\"hi\", 1)\nlet l = input()\nlet a = env(\"PUB\")\nlet b = env(\"SEC\")\nlet c = env(\"NONE\")\nlet n = now()\nprint(l, a, n)\n";
+
+/// AHB-AT-05: context builtin を未 grant で呼ぶ（catch する）。範囲外の code の `exit` と、`env` の型エラー（triple なし）を含む。
+const AUDIT_CTX_DENY_SOURCE: &str = "try\n    print(\"a\")\ncatch e\n    let x = 1\nend\ntry\n    input()\ncatch e\n    let x = 1\nend\ntry\n    env(\"PUB\")\ncatch e\n    let x = 1\nend\ntry\n    env(1)\ncatch e\n    let x = 1\nend\ntry\n    now()\ncatch e\n    let x = 1\nend\ntry\n    exit(300)\ncatch e\n    let x = 1\nend\ntry\n    exit(1)\ncatch e\n    let x = 1\nend\n";
 
 /// 監査の軸のケース（ケース名 `audit/<名前>`）。
 fn audit_cases() -> Vec<AuditCase> {
@@ -4835,6 +4892,46 @@ fn audit_cases() -> Vec<AuditCase> {
             then(ack(14), PendingThenAck { pending_times: 1 }),
             None,
         ),
+        // audit-host-boundary-scope（AHB-AT-05）: print / input / now / exit（env は tree と VM とも triple を出さないことの一致）。
+        AuditCase {
+            context: true,
+            ..audit_case(
+                "ctx_allow",
+                AUDIT_CTX_ALLOW_SOURCE,
+                AuditGrant::None,
+                Vec::new(),
+                None,
+            )
+        },
+        AuditCase {
+            context: true,
+            ..audit_case(
+                "ctx_exit",
+                "print(\"a\")\nlet n = now()\nexit(7)\nprint(\"unreachable\")\n",
+                AuditGrant::None,
+                Vec::new(),
+                None,
+            )
+        },
+        audit_case(
+            "ctx_deny_ungranted",
+            AUDIT_CTX_DENY_SOURCE,
+            AuditGrant::None,
+            Vec::new(),
+            None,
+        ),
+        // print を繰り返して sink が途中で Pending を 1 回返す（ack(8) は ExecutionStarted・source の
+        // BudgetCharged・最初の print の triple あたりまで。位置は tree と VM で同じになる）。
+        AuditCase {
+            context: true,
+            ..audit_case(
+                "ctx_pending_print",
+                "let i = 0\nwhile i < 4\n    print(i)\n    i = i + 1\nend\n",
+                AuditGrant::None,
+                then(ack(8), PendingThenAck { pending_times: 1 }),
+                None,
+            )
+        },
         audit_case(
             "no_host_call",
             "let i = 0\nwhile i < 3\n    i = i + 1\nend\nlet s = upper(\"ab\")\n",
