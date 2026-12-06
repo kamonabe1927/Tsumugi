@@ -59,15 +59,21 @@ enum Grant {
     All,
     /// Stdin だけ grant し、読み取りは host error になる。
     FailingInput,
+    /// Stdin だけ grant し、行を持たない（最初の読み取りが EOF になる）。
+    EmptyInput,
 }
 
 fn capabilities(grant: Grant, reads: &Arc<AtomicU64>) -> CapabilitySet {
     match grant {
         Grant::None => CapabilitySet::empty(),
-        Grant::All | Grant::FailingInput => {
+        Grant::All | Grant::FailingInput | Grant::EmptyInput => {
             let input = CountingInput {
                 reads: Arc::clone(reads),
-                lines: vec!["hello".to_string(); 64],
+                lines: if grant == Grant::EmptyInput {
+                    Vec::new()
+                } else {
+                    vec!["hello".to_string(); 64]
+                },
                 fail: grant == Grant::FailingInput,
             };
             let mut builder = CapabilitySet::builder()
@@ -245,6 +251,18 @@ fn chc_at_03_input_count_and_bytes() {
         assert_eq!(c.host_response_bytes, 10, "[{mode}]");
         assert_eq!(c.host_call_bytes, 10, "[{mode}]");
         assert_eq!(c.host_request_bytes, 0, "[{mode}]");
+
+        // EOF: count は 1 増え、byte は 0（EOF は 0 byte として課金される）。
+        let out = run("input()\n", config(), Grant::EmptyInput, use_vm);
+        out.result.unwrap_or_else(|e| panic!("[{mode}] EOF: {e}"));
+        assert_eq!(out.reads, 1, "[{mode}] EOF");
+        let c = out.usage.committed;
+        assert_eq!((c.input_calls, c.host_calls), (1, 1), "[{mode}] EOF");
+        assert_eq!(
+            (c.input_bytes, c.host_response_bytes, c.host_call_bytes),
+            (0, 0, 0),
+            "[{mode}] EOF"
+        );
 
         // 未 grant と host error: count は増え、byte は増えない。
         for grant in [Grant::None, Grant::FailingInput] {
