@@ -1207,17 +1207,23 @@ order      = 66
 # 設計の回で ready に戻す（spec の小節はこの PR で揃えてあるので、状態の変更と design_pr だけでよい）。受入基準の ID は変えず AHB-AT-02・03 に読み足した。
 # design_pr をその PR にした（前の設計 PR は #686・#691）。fuel-bulk-charge-b2 への申し送り（上）は小節の「審査の疑いによる設計し直し（issue #694）」の項に書いた。
 # 見積もり（設計し直し後）: src/ は issue #690 の後のまま約 600〜650 行（数える変更は fix のスライスにある）、触る仕組みは監査の buffer への積み込み 1 つ、受入基準 5。
+# fix-context-host-call-charge が実装 PR #699 で done になった後の設計 PR #700（main 5958833）で todo → ready にした。tree・VM の各 5 箇所で
+# resolve_* の前に HostCalls を数えること（env は #695 の Q1=B のとおり attempt → key の fuel → count）を resolve_* の呼び出しの grep で確かめ、
+# #693 の疑いの根は件数について解消したと spec の小節の「依存の done の後の確かめ直し」の項に書いた。AHB-AT-02 に env・exit・input の
+# 関数本体の中の繰り返しと env の key の fuel で止まる呼び出しを読み足した（ID は変えない）。design_pr をその PR にした（前の設計 PR は #686・#691・#695）。
+# env の key の 1 件あたりの byte（fix-env-key-audit-bytes）をこのスライスより先に直すかは、その PR の判断の候補にした。
+# 見積もり: 変わらない（src/ 約 600〜650 行、触る仕組みは監査の buffer への積み込み 1 つ、受入基準 5）。
 [[slice]]
 id         = "audit-host-boundary-scope"
 title      = "print / input / env / now / exit で host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 1 本目）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-boundary-scope 実装スライス（`print` / `input` / `env` / `now` / `exit` で host-call triple を出す）" }
 acceptance = ["AHB-AT-01..05"]
 depends_on = ["R-1a", "fix-context-host-call-charge"]
 issues     = [690, 694]
-design_pr  = 695
+design_pr  = 700
 order      = 67
 
 # audit-host-boundary-scope（設計 PR #695、head 5469bf8）の審査の引き継ぎ（loop-guard §4.3、PR #695 のコメント。原則 1・3）。audit-host-boundary-scope の
