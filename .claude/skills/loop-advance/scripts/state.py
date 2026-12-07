@@ -40,7 +40,7 @@ GEMINI_MAX_PER_PR = 2  # 1 本の PR で確かめる Gemini のコメントの�
 JST = timezone(timedelta(hours=9))
 RUNNING_STALE = timedelta(hours=2)
 MERGE_WAIT = timedelta(minutes=90)  # loop-guard §6 の 6
-DAILY_MERGES = {"impl": 9, "design": 12}  # loop-guard §7（種類ごと。loop:revert は数えない）
+DAILY_MERGES = {"impl": 5, "design": 6}  # loop-guard §7（種類ごと。loop:revert は数えない）
 GATE_DOUBT_TITLE = re.compile(r"^\[needs-design\] (.+?): manifesto 疑い")  # loop-guard §4.3 の issue のタイトル
 GATE_DOUBT_REVIEW_AT = 3  # 同じスライス・D-N の疑いがこの件数（その issue を含む）で前提の見直し（loop-guard §4.3）
 GATE_DOUBT_LIMIT = 4  # この件数で blocked。lineage のあるスライスは GATE_DOUBT_REVIEW_AT で blocked（loop-guard §4.3）
