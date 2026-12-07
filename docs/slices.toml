@@ -2622,11 +2622,12 @@ order      = 38
 # 外す・外さない（外さないなら残る条件）は spec に無い判断なので、設計役が判断の候補を出し、判断役が決める（#707 P-2、§6.7 の「終わり」）。
 # order は P-1 の phase0-tm-at-12-gate〔38〕の次で、P-5 の fix-run-foreign-engine-mismatch（旧 39）より前に置いた。空きが無いため、
 #   旧 39〜117 を 1 つずつ後ろへ付け直した（相対順は変えない。対応は PR 本文）。
+# parent は "Phase 5 残" にした。"VM parity" にすると §6.7 のフェーズ（12/3 に終了）が字義上再開し、§6.2 の絞り込み等が切り替わるため（判断役が選択（PR #712）、Q1=A）。
 [[slice]]
 id         = "vm-experimental-exit-decision"
 title      = "VM の experimental を外すかを判断にかけ、determinism-and-audit §2.1・ロードマップの VM parity の行に記録する（loop-runbook §6.7 の終わり、issue #525、週次計画 #707 P-2）"
 status     = "todo"
-parent     = "VM parity"
+parent     = "Phase 5 残"
 order      = 39
 
 # ── issue #547 の 3: ロードマップの ⬜・🟡 の項目のうち、todo・ready・blocked のスライスが無いものの placeholder ──
