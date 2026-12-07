@@ -2649,6 +2649,10 @@ order      = 43
 # 見積もり: src/ 0〜150 行（テストが主）。触る仕組み: Engine API の単体・結合テスト（同じ context の同時 start の拒否〔borrow か ContextBusy〕、compile 時の resolver/OS/callback 0
 #   と link 時の script/stdio 0、Ready の drop が命令 0 で context を再利用できること、root hash の golden の SHA-256 の値）、docs/phase-gates.toml の 4 行の tests。受入基準 4〜5 本の見込み。
 # EMB-AT-04 の ContextBusy は StartError に無い variant（embedding-api の逸脱一覧の StartError の行）なので、borrow での拒否をどう確かめるか（compile-fail のテストなど）は設計で選ぶ。
+# EMB-AT-06 の context 再利用は fix-handle-execution-cancel-token（HCT-AT-01）が前提。今の main では非 terminal の handle の Drop が context で共有する cancel token を
+#   cancel し（src/engine.rs の ExecutionHandle の Drop、tests/engine_api.rs の her_at_03）、同じ context の次の execution が Cancelled になる。切り分け（行の open に残す、
+#   後続に分けるなど）は設計で決める。「Ready drop」をどの状態の drop として確かめるか（create_execution・start の直後は Created・Linked）も設計で spec と照らして決める
+#   （Gemini の G1。判断役が選択（PR #715 の Q1=C）。depends_on・範囲・order は変えない）。
 # order は phase1-emb-gate-cli-args-exit〔43〕の次。
 [[slice]]
 id         = "phase1-emb-gate-engine-lifecycle"
