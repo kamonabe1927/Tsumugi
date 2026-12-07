@@ -1454,7 +1454,7 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
     （`grep -rn "threat-model" tests/*.rs` で探した。ほかのファイルはコメントで名前を出すだけ）。§9 に行を足しても、Phase 0 の節の本文は変わらない。
   - `docs/threat-model.md` の今の記述: §6 の最後の段落（129 行）が「**Tsumugi単体はsecurity boundaryではない**。敵対的scriptは別process、非root、最小mount、cgroup…と組み合わせる」と書くが、
     組み合わせる主体（host）を書かない。§8 の 1（145 行）が「Tsumugiだけで敵対的codeを完全隔離すること」、7（151 行）が「host、audit backend、dependency、import source、外部serviceそのものの正当性」を保証しない性質に挙げる。
-    §9 の表（156〜168 行）の `supply chain` の行の host の列が「lockfile、署名、review、更新」、§10 の TM-012 の行（188 行）の Mitigation が「lockfile/署名/reviewはhost責任」である。
+    §9 の表（156〜169 行）の `supply chain` の行の host の列が「lockfile、署名、review、更新」、§10 の TM-012 の行（188 行）の Mitigation が「lockfile/署名/reviewはhost責任」である。
     §9 の表には OS 隔離そのものの行が無く、CPU・memory・stack の行の host の列が「OS hard limitを設定」「process memory limit設定」「適切なthread/別process」、filesystem の行が mount・namespace の隔離を
     OS / container の列に置く。非 root・最小 mount・network namespace を host が構成することを書いた箇所は無い（Q3 の材料）。§12 の Phase 0 は「OS隔離guideの完了は別途必要」とするが、その guide の文書は無い。
   - 逸脱一覧との関係: threat-model の逸脱一覧に TM-012・TM-AT-12 の行は無く、照合済みの節にも入っていない（逸脱一覧の上の段落）。本スライスは逸脱一覧の行を足さず消さない。
