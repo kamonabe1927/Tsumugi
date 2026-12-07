@@ -2653,6 +2653,9 @@ order      = 43
 #   cancel し（src/engine.rs の ExecutionHandle の Drop、tests/engine_api.rs の her_at_03）、同じ context の次の execution が Cancelled になる。切り分け（行の open に残す、
 #   後続に分けるなど）は設計で決める。「Ready drop」をどの状態の drop として確かめるか（create_execution・start の直後は Created・Linked）も設計で spec と照らして決める
 #   （Gemini の G1。判断役が選択（PR #715 の Q1=C）。depends_on・範囲・order は変えない）。
+# Engine は E10 の統合前で 2 つある: alpha facade の engine::Engine（create_execution・start、src/engine.rs）と embedding::Engine（compile・link・run・run_audited。
+#   start は無く、run の &mut ExecutionContext の借用と context.running の検査〔src/embedding.rs の run〕で再入を拒む）。EMB-AT-04〜06 をどちらの Engine で確かめるかは
+#   E10 の前なので設計で spec と照らして決める（Gemini の G1）。
 # order は phase1-emb-gate-cli-args-exit〔43〕の次。
 [[slice]]
 id         = "phase1-emb-gate-engine-lifecycle"
@@ -2666,7 +2669,9 @@ order      = 44
 # 見積もり: src/ 0〜400 行（テストが主。List/Dict の書き換え・captured cell・function・module marker の rollback や frame clean をテストで確かめ、落ちれば実装を直す）。
 #   触る仕組み: src/embedding.rs の e4_* の単体テストの近く、transaction journal（embedding-api §10 規則 3・5）、docs/phase-gates.toml の 2 行の tests。受入基準 3〜5 本の見込み。
 # EMB-AT-08 の原文は Exited（Phase 2）・完了済み外部 I/O の audit 記録・tree/VM の一致（E9 の VM backend adapter）を含み、原文は Phase で分けて書いていない（PR #573・#580 の Q1=A）。
-#   今の main で満たせない部分（VM backend adapter など）を行の open に残すか、後続のスライスへ分けるかは設計で決める。§14.1 を超える見込みなら設計役が分割案を付けて返す。
+#   Engine::run の VM 経路（vm-engine-run-route、src/embedding.rs の run・run_vm_transactional、embedding-api の逸脱一覧）は main にあるので、tree/VM の一致をどこまで
+#   今確かめられるか、E9 の残り（compile の backend・CLI の VM 経路など）に当たる部分を行の open に残すか後続のスライスへ分けるかは設計で決める（Gemini の G2）。
+#   §14.1 を超える見込みなら設計役が分割案を付けて返す。
 # order は phase1-emb-gate-engine-lifecycle〔44〕の次。
 [[slice]]
 id         = "phase1-emb-gate-rollback"
