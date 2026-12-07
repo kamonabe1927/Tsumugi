@@ -1,6 +1,6 @@
 # Tsumugi — 検証・リリース・運用設計
 
-最終更新: 2026-12-04
+最終更新: 2026-12-07
 設計ステータス: **実装仕様確定・部分実装**
 
 本文書の §1〜§19 は **到達目標の確定仕様**であり、現在の実装状態ではない。現在の実装が目標からどう逸脱しているか・どこが未実装かは、
@@ -1382,6 +1382,81 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
   [開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないが、tree と VM に同じ入力を流すテストなので §14.1 の差分テストの規則には沿う。
 - **触る trust boundary と脅威**: B1（lexer/parser/linker の入力検証境界）に、生成した入力を通すテストを足す。TM-007・TM-015・TM-017 に対して、TM-AT-07（深さの境界が構造化 error）・TM-AT-15（panic で host が落ちない）・
   TM-AT-17（tree と VM の一致）を、生成した入力の範囲で確かめる（RSD-AT-04）。実行時の境界の挙動は変えない。capability は stdout だけを grant する（B2 の明示の付与のまま）。
+
+### phase0-tm-at-12-gate 実装スライス（Phase 0 の gate の TM-AT-12〔host 部分〕の行を、文書の記述を確かめる契約テストで満たす）
+
+週次計画 #707 の P-1（「まだ無いスライス」の TM-AT-12 の行を満たす、または扱いを決めるスライス。#709 で `todo` に切った）から設計した。目標は §19 と
+[脅威モデル](threat-model.md) §11 Phase 0 の「**TM-AT-12（host部分）:** dependency lock、review、OS隔離がTsumugi保証外のhost責任として明記される。」である。
+`docs/phase-gates.toml` の Phase 0 の TM-AT-12 の行は `tests = []` で `open` も無く、`note` が host 部分を「文書の項目でテストの対象外」としている。
+§19.2 の「満たした」は「`tests` が空でなく `open` が空」なので、この行は今の書き方のままでは満たした側に数えられる道が無く、Phase 0 の残りが 0 にならない。
+本スライスは、行の満たし方（判断の候補 Q1）・§19 への記録の範囲（Q2）・「OS隔離」の要素の扱い（Q3）を決め、決まった形で行を満たす。
+下の実装範囲・受入基準は、各 Q の推奨案（Q1=A・Q2=A・Q3=B）で書いた。判断役が別の案を選んだら、その案に合わせてこの小節を直してから `ready` をマージする。
+
+- **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。原文は Phase 0 の見出しの下で「host部分」と名指ししているので、
+  範囲を host 部分に絞ってよい〔phase-gates-a の決定記録（判断役が選択（PR #580）、Q1=A）〕）:
+  - (a) dependency lock が host 責任として明記される
+  - (b) review が host 責任として明記される
+  - (c) OS 隔離が host 責任として明記される
+  - (d) (a)〜(c) が Tsumugi の保証外として明記される
+- **実装範囲**:
+  1. `tests/threat_model_traceability.rs` に、`docs/threat-model.md` を読んで要素 (a)〜(d) の記述が決まった節にあることを確かめるテスト
+     `tm_at_12_host_part_is_stated_as_host_responsibility` を足す。要素ごとに、どの見出しの節のどの記述を見るかを固定し、1 つでも無ければ要素の名前と節を出して失敗する。
+     見る箇所（Q3=B のとき）:
+     - (a)・(b): §9「責任分界」の表の `supply chain` の行の host の列に `lockfile` と `review` がある。§10 の TM-012 の行の Mitigation に `lockfile/署名/reviewはhost責任` がある。
+     - (c): §9 の表に足す `OS隔離` の行（実装範囲 3）の host の列が、別 process・非 root・最小 mount・cgroup 等の資源制限を host が構成することを書いている（行の有無と、host の列の
+       `別process`・`cgroup` の語を見る）。
+     - (d): §8「保証しない性質」の番号付きの項目に `Tsumugiだけで敵対的codeを完全隔離すること` と、`dependency` を含む項目（今の 7）がある。§6 の本文に `Tsumugi単体はsecurity boundaryではない` がある。§9 の `OS隔離` の行の Tsumugi の列が「保証しない」と書いている。
+     表の行は、先頭のセルの文字列で探す（行の順番や列の位置の変化で黙って通らないよう、ヘッダの列名 `host`・`Tsumugi` で列を決める）。
+  2. 同じファイルの対応表 `TABLE` の TM-AT-12 の行に、1 のテストを足す。`Coverage` は `Partial` のままにし、理由の文を「host 部分（Phase 0）は 1 のテストが文書の記述を確かめる。
+     engine 部分（Phase 1）を原文の要素ごとに突き合わせたかは本スライスの範囲外」の趣旨に直す（engine 部分の 4 つのテストは変えない）。
+  3. （Q3=B のとき）[脅威モデル](threat-model.md) §9 の表の `supply chain` の行の後ろに、`OS隔離` の行を 1 行足す。中身は §6 の最後の段落と §8 の 1 を責任分界の形に書き直したもので、新しい保証・非保証を足さない:
+     `| OS隔離 | 敵対的scriptを別process・非root・最小mount・cgroupまたは同等のCPU/memory制限・OS deadline・必要ならnetwork namespaceと組み合わせて動かす構成を選び、設定する | 保証しない（sandbox・path check・budget・capabilityはdefense-in-depth。§6・§8の1） | process・filesystem・network・資源の隔離を強制する |`
+     本書の「最終更新」を実装の日付にする。
+  4. `docs/phase-gates.toml` の Phase 0 の TM-AT-12 の行の `tests` に 1 のテストを置き、`note` を「host 部分（dependency lock・review・OS 隔離が Tsumugi 保証外の host 責任と明記されること）を、
+     threat-model の §6・§8・§9・§10 の記述を確かめる契約テストで満たす。engine 部分は Phase 1 の節にあり、対応は tests/threat_model_traceability.rs」の趣旨に直す。`open` は置かない。
+  5. （Q2=A のとき）本書 §19.2 の「満たした」の直前に、文書の記述を求める受入 ID の行の満たし方の決定記録を置く（判断役が選んだ内容。この設計 PR で反映する）。
+- **範囲外**:
+  - TM-AT-12 の engine 部分（threat-model §11 Phase 1）の要素ごとの突き合わせと、Phase 1 の gate に TM-AT-12 の行を足すかどうか（ロードマップの Phase 1 の「完了 gate」列は embedding-api だけを挙げる）。
+  - Phase 0 の `[[unnumbered]]` の 2 行（「release documentation から参照できる」「孤立 ID がない」）と、それに受入 ID を振ること。`SECURITY.md`・`README` の文言。
+  - threat-model §12 の「OS隔離guideの完了は別途必要」の OS 隔離 guide（文書が無い。本スライスは責任分界の明記だけを扱い、guide を作らない）。
+  - TM-AT-07 の行（fix-closure-capture-chain-stack が `open`）。Phase 2〜7 の行（phase-gates-b・c）。
+  - 文書の記述の中身が正しいか（host 責任の分け方そのもの）の判定。テストは記述があることだけを見る。分け方の変更は threat-model §13 の変更管理による。
+  - 探し方の限界: テストは決まった節の決まった語を文字列で探す。別の言い回しで同じことを書いた箇所や、§9 以外の節の記述は見ない。語を消すと失敗するが、語を残したまま意味を変える書き換えは検出しない（レビュー役が差分を読む）。
+- **受入基準（phase0-tm-at-12-gate）**:
+  - **TMG-AT-01**（要素ごとの記述の検査）: `tm_at_12_host_part_is_stated_as_host_responsibility` が今の文書（Q3=B なら実装範囲 3 の行を足したあと）で通り、要素 (a)〜(d) の見る箇所の
+    語を 1 つずつ一時的に消すと、そのたびにその要素の名前を出して失敗する。確かめ方: 実装 PR で見る箇所ごとに一時的に消して失敗を確かめ、結果（消した箇所と失敗の文）を PR 本文に書く
+    （phase-gates-a の PGT-AT-01 と同じ確かめ方）。
+  - **TMG-AT-02**（gate の行）: `docs/phase-gates.toml` の Phase 0 の TM-AT-12 の行の `tests` が 1 のテストだけで、`open` が無い。`cargo test --test phase_gates_contract -- --nocapture` の
+    Phase 0 の行の「満たした」が実装前（設計時点 `満たした 0 / 全 2`）より 1 増え、`phase_gates_follow_field_definitions` が通る。確かめ方: 実装前後の出力を PR 本文に貼る。
+    PR 本文に、要素 (a)〜(d) ごとに見る箇所（節と語）を並べた対応表を書き、レビュー役が threat-model §11 の原文と突き合わせる（phase-gates-a の PGT-AT-04 と同じ形）。
+  - **TMG-AT-03**（対応表と既存テスト）: `tests/threat_model_traceability.rs` の `table_lists_every_acceptance_id_in_section_11_exactly_once`・`every_listed_test_exists` と、
+    `cargo test`（`slices_contract`・`phase_gates_contract` を含む）がすべて通る。対応表の TM-AT-12 の行に 1 のテストがあり、理由の文が「テストの対象外」を含まない。確かめ方: CI と差分。
+- **想定の変更規模**: `src/` の差分は 0 行。`tests/threat_model_traceability.rs` +60〜120 行（表のセルを列名で読む小さな関数と、要素ごとの検査）。`docs/phase-gates.toml` 1 行の書き換え、
+  `docs/threat-model.md` §9 の表に 1 行（Q3=B）。触る仕組みは文書の契約テスト 1 つ、受入基準は 3 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+  言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威**: 実行時の境界の挙動はどれも変えない（`src/` の差分 0）。文書の側では、B6（process/container/OS の境界）を host が構成する責任と、TM-012（改竄 import・依存 crate・
+  host adapter の更新。受入 TM-AT-12）の host の責任（lockfile・review）が明記されていることを、TMG-AT-01 で確かめる。§9 に足す行（Q3=B）は §6・§8 の 1 の書き直しで、
+  保証を緩めず責任分界を変えない（threat-model §13 の変更管理に当たる「責任分界の変更」ではない）。
+- **設計時点の事実**（main ef3cb1c）:
+  - `docs/phase-gates.toml:40-45` の TM-AT-12 の行は `tests = []`、`open` 無し、`note` が host 部分を「文書の項目でテストの対象外」とする。
+    `cargo test --test phase_gates_contract -- --nocapture` の出力は `Phase 0: 満たした 0 / 全 2（残り 2。ID 未採番 2）`（TM-AT-07 は `open` に fix-closure-capture-chain-stack〔`todo`〕がある）。
+  - `tests/phase_gates_contract.rs` の §19.3 の 3 の検査（`check_test`）は、`tests` の項目が `tests/` か `src/` の下の `.rs` で `fn <関数名>` を含むことだけを見る。
+    `tests/threat_model_traceability.rs` に足すテストはこれを満たす。数の出力（`print_counts`）は数で失敗しない（`phase_gates_follow_field_definitions`）ので、満たした数が増えても既存テストの期待値は変わらない。
+    `pgt_at_01_shape_violations_are_reported`・`pgt_at_02_test_and_open_links_are_checked`・`counts_distinguish_satisfied_open_and_empty` は埋め込みの文字列を使い、`docs/phase-gates.toml` を読まないので変わらない。
+  - `tests/threat_model_traceability.rs` の TM-AT-12 の行（`TABLE` の Phase 0 の 2 行目）は `Coverage::Partial`（理由: host 部分は文書の項目でテストの対象外）で、engine 部分の 4 テスト
+    （`src/embedding.rs` の `compile_produces_source_hash_over_raw_bytes` ほか）を挙げる。`every_listed_test_exists` は `Partial` に「テストが空でない・理由が空でない」を求めるので、
+    実装範囲 2 で `Partial` のままテストを 1 つ足しても通る。`ids_in_section_11` は §11 の TM-AT の ID だけを読み、§9 の表の行が増えても変わらない（`table_lists_every_acceptance_id_in_section_11_exactly_once` は変わらない）。
+  - `tests/` で `docs/threat-model.md` を読むのは `tests/threat_model_traceability.rs`（§11）と、`tests/phase_gates_contract.rs`（`source` の見出し `Phase 0` の存在と、節の本文に `TM-AT-12` が現れること）だけである
+    （`grep -rn "threat-model" tests/*.rs` で探した。ほかのファイルはコメントで名前を出すだけ）。§9 に行を足しても、Phase 0 の節の本文は変わらない。
+  - `docs/threat-model.md` の今の記述: §6 の最後の段落（129 行）が「**Tsumugi単体はsecurity boundaryではない**。敵対的scriptは別process、非root、最小mount、cgroup…と組み合わせる」と書くが、
+    組み合わせる主体（host）を書かない。§8 の 1（145 行）が「Tsumugiだけで敵対的codeを完全隔離すること」、7（151 行）が「host、audit backend、dependency、import source、外部serviceそのものの正当性」を保証しない性質に挙げる。
+    §9 の表（156〜168 行）の `supply chain` の行の host の列が「lockfile、署名、review、更新」、§10 の TM-012 の行（188 行）の Mitigation が「lockfile/署名/reviewはhost責任」である。
+    §9 の表には OS 隔離そのものの行が無く、CPU・memory・stack の行の host の列が「OS hard limitを設定」「process memory limit設定」「適切なthread/別process」、filesystem の行が mount・namespace の隔離を
+    OS / container の列に置く。非 root・最小 mount・network namespace を host が構成することを書いた箇所は無い（Q3 の材料）。§12 の Phase 0 は「OS隔離guideの完了は別途必要」とするが、その guide の文書は無い。
+  - 逸脱一覧との関係: threat-model の逸脱一覧に TM-012・TM-AT-12 の行は無く、照合済みの節にも入っていない（逸脱一覧の上の段落）。本スライスは逸脱一覧の行を足さず消さない。
+    本書の逸脱一覧の §19 の行（Phase 2〜7 の行が無い）は変わらない。
+
+**判断の候補（設計 PR で判断役が選ぶ）**: Q1（行の満たし方）・Q2（§19 への記録の範囲）・Q3（OS 隔離の要素）。選択肢と推奨案は設計 PR の本文にある。選ばれた内容と理由は、この小節（と Q2 の選択によっては §19.2）に決定記録として書く。
 
 ## 17. 最終受入基準
 
