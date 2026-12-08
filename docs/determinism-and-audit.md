@@ -4192,7 +4192,7 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
 - **触る trust boundary と脅威**: 推奨案では実行時の境界の挙動を変えない（`src/` の差分 0）。関わる脅威は [脅威モデル](threat-model.md) §10 の TM-017（backend 差を使って認可・評価順・error・副作用順を変える。Mitigation「treeを規範、VMはexperimental」）で、
   受入は §11 の TM-AT-17。推奨案は VM を stable backend として公開しないまま（VXD-AT-01）なので、TM-017 の Mitigation を保つ。Q1 の B・C は TM-AT-17 を満たす前に VM を公開する側に動くので、選ぶなら B1（入力）・B2（認可）・B3（host function）・B5（監査）の各境界を VM で確かめる受入基準が要る。
 
-判断の候補（この PR に書く。手順書 §7.2）:
+判断の候補（PR #719 に書いた。手順書 §7.2。候補 https://github.com/kamonabe1927/Tsumugi/pull/719#issuecomment-7515490354 ）:
 
 - **Q1**: §2.1 の VM の `experimental` を外すか。A（推奨）: 外さない。§2.1 の 3 条件を変えず、満たしていない要素を未実装範囲の 1 行に集める。B: 外す（§2.1 の条件を今の到達点まで緩め、印のコードを外す）。
   C: 一部だけ外す（host function・監査・pause/resume を使わない実行に限って production にする段を §2.1 に足す）。
