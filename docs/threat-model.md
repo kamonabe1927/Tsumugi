@@ -1,6 +1,6 @@
 # Tsumugi — 脅威モデル
 
-最終更新: 2026-11-22
+最終更新: 2026-12-08
 設計ステータス: **実装仕様確定・実装進行中**
 
 本文書の §1〜§13 は **到達目標の確定仕様**であり、現在の実装状態ではない。現在の実装が目標からどう逸脱しているかは、下の
@@ -166,6 +166,7 @@ Phase 0〜2の受入完了時、次を保証する。
 | audit | sink保護・retention | Phase 2でschema/redactionを固定し、Phase 6でevent/sequenceを発行 | log storage ACL |
 | host function | 安全なcallback実装 | arity/grant/cost/redaction/panic捕捉 | native codeの最終隔離 |
 | supply chain | lockfile、署名、review、更新 | revision/hash公開 | package/image verification |
+| OS隔離 | 敵対的scriptは別process、非root、最小mount、cgroupまたは同等のCPU/memory制限、OS deadline、必要ならnetwork namespaceと組み合わせる（§6） | sandbox、path check、step limit、capability modelはdefense-in-depthであり、security boundaryではない（§6・§8の1） | 敵対的scriptに対する強制的なCPU、memory、process、filesystemのsecurity boundaryになり得る（§6のB6） |
 | terminal outcome処理 | outcomeを必ず処理 | 全正常・制御失敗を構造化 | process deathは別channelで通知 |
 
 ## 10. 脅威一覧
