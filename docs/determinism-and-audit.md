@@ -4150,8 +4150,11 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
     これらを確かめるテストは `src/embedding.rs:4372` の `vm_experimental_requires_opt_in` と `tests/cli_vm_warning.rs:52` の `cvw_at_01_vm_file_warns_once_before_script` ほか。警告の文字列は `tests/` の 8 ファイルが同じ値で持つ（`grep -rn "experimental な VM backend" tests`）。
   - §2.1 の条件のうち、main で満たしていないもの（逸脱一覧・未実装範囲の行と、コードで確かめた）:
     - (1) の audit: `normalize_for_conformance` が未実装（本書の未実装範囲 56 行）。VM の監査付き実行の `HeapBytes` の `BudgetCharged` と Terminal・`Yielded`・`Resumed` の heap の `usage` が tree と一致しない（本書の逸脱一覧 26 行）。
+      fuel・audit の一致を確かめる頑健性テストも欠ける: `tests/random_input_robustness.rs` は、[検証・リリース・運用仕様](verification-release-operations.md) §5.4 が VM パリティのフェーズの終わりのあとに加えるとする
+      fuel・budget の各カウンタ・heap の軸の比較と、監査付き実行と REPL の入力の列を含まない（同書の逸脱一覧 48 行。robustness-seed-b で足す。`slices.toml` で `todo`・order 143）。
     - (3) の limit 境界・pause/resume・fuzz gate: 本書の未実装範囲 55 行（「VM 適合 gate のうち audit 以外の残り」）が「残りは、limit 境界（各上限の N と N−1）の網羅、pause/resume、fuzz gate」と書く。
-      scheduler の engine（`src/engine.rs`）には `Vm`・`Backend` の参照が無く（grep）、VM は handle の経路（pause/resume・cancel）を持たない。リポジトリに fuzz の crate・ディレクトリは無い。
+      scheduler の engine（`src/engine.rs`）には `Vm`・`Backend` の参照が無く（grep）、VM は handle の経路（pause/resume・cancel）を持たない。リポジトリに fuzz の crate・ディレクトリは無い
+      （[検証・リリース・運用仕様](verification-release-operations.md) の逸脱一覧 49 行。`fuzz/` が無く、§5.2 の `vm` target も無い。`ci.yml` に `fuzz-smoke` job も無い）。
     - (3) の record/replay: tree・VM とも未実装（本書の未実装範囲 53 行）。
     - 公開の経路の差: VM には登録 host function を呼ぶ経路が無く、build が同時設定を拒否する（[組み込みAPI仕様](embedding-api.md) の逸脱一覧 38 行、[Capability Model仕様](capability-model.md) の逸脱一覧 30 行）。
       CLI の VM の経路は Engine API を通らない（[組み込みAPI仕様](embedding-api.md) の逸脱一覧 39 行）。VM の式レベル continuation が無い（[実行予算・協調実行仕様](execution-control.md) の未実装範囲 65 行、備考「Slice 6（VM が experimental の間）」）。
@@ -4164,7 +4167,8 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
 
 - **実装範囲**（推奨案 Q1=A・Q2=A・Q3=A の形）:
   1. 本書冒頭の未実装範囲の「VM 適合 gate のうち audit 以外の残り」の行を、§2.1 の 3 条件ごとに「満たしていない要素」を並べる行に書き直す（行の名前は「VM の `experimental` を外す条件（§2.1）のうち満たしていないもの」の趣旨にする）。
-     書く要素は設計時点の事実の「満たしていないもの」の 5 つの項目で、要素ごとに正本の行（本書・他の spec の逸脱一覧と未実装範囲の行）を指し、中身を再掲しない。満たした部分（既知の差分一覧 0 件の matrix・fixture・REPL 継続・`Engine::run` の context の比較）は 1 文で書く。
+     書く要素は設計時点の事実の「満たしていないもの」の 5 つの項目で、要素ごとに正本の行（本書・他の spec の逸脱一覧と未実装範囲の行。
+     (1) の頑健性テストの軸と (3) の fuzz gate は [検証・リリース・運用仕様](verification-release-operations.md) の逸脱一覧 48・49 行も）を指し、中身を再掲しない。満たした部分（既知の差分一覧 0 件の matrix・fixture・REPL 継続・`Engine::run` の context の比較）は 1 文で書く。
      (2) の AUD 項目は「tree と VM の対で数える gate は確かめていない」と書き、満たしたと書かない。備考の列は「Slice 6（VM conformance）。experimental は外さない（vm-experimental-exit-decision の決定記録）」の趣旨にする。
   2. [ロードマップ](roadmap.md)「ステータス一覧」の `VM parity` の行を ✅ にし（Q2=A）、一行概要を「tree と VM の観測結果の差をなくすフェーズ（手順書 §6.7、issue #525）。フェーズのスライスはすべて done で既知の差分一覧は 0 件。
      VM の `experimental` は外さず、外す条件の残りは [決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲」の趣旨にする。`Phase 5 残` の行は変えない。
@@ -4179,8 +4183,9 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
   - 満たしていない条件を満たすスライスを `slices.toml` に足すこと（PM の分割、手順書 §10）。足すときに `parent = "VM parity"` にしないことは PR #712 の Q1=A の理由（フェーズを再開させない）と同じだが、本スライスでは決めない。
   - (2) の AUD 項目の gate があるかの調査と、TM-AT-17 を `docs/phase-gates.toml` の行にすること。
   - 手順書 §6.7 の文言（「終わった後は §14.1 の…規則で進める」はそのまま当たる）。
-  - 探し方の限界: 「満たしていないもの」は、本書・embedding-api・capability-model・execution-control の逸脱一覧と未実装範囲で VM・`experimental` の語を探した行と、`src/` の grep から集めた。
-    language-spec・semantic-decisions・verification-release-operations の行は語で探して VM の公開を止める行を見つけなかったが、別の言い回しで書かれた行は残りうる。実装の契約テストは語を探すだけで、語を残したまま意味を変える書き換えは検出しない（レビュー役が差分を読む）。
+  - 探し方の限界: 「満たしていないもの」は、本書・embedding-api・capability-model・execution-control・verification-release-operations の逸脱一覧と未実装範囲で VM・`experimental` の語を探した行と、`src/` の grep から集めた。
+    verification-release-operations の逸脱一覧 48・49 行はレビュー（PR #719）の指摘で足した（48 行は `VM` の語を含むが設計時に拾い漏らし、49 行は `VM` の語を含まず §2.1 (3) の `fuzz` の語で当たる）。
+    language-spec・semantic-decisions の行は語で探して VM の公開を止める行を見つけなかったが、§2.1 の 3 条件の要素の語（`fuzz` のように `VM` を含まない語）で書かれた行や、別の言い回しで書かれた行は残りうる。実装の契約テストは語を探すだけで、語を残したまま意味を変える書き換えは検出しない（レビュー役が差分を読む）。
 - **受入基準（vm-experimental-exit-decision）**:
   - **VXD-AT-01**（`experimental` の印が残る）: `src/` の差分が 0 行で、`vm_experimental_requires_opt_in`（`src/embedding.rs`）と `cvw_at_01_vm_file_warns_once_before_script`・`cvw_at_01_vm_stdin_warns_once`（`tests/cli_vm_warning.rs`）が変えずに通る。
     確かめ方: `git diff --numstat origin/main...HEAD -- src/` が空であることと CI。
