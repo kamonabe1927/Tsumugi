@@ -302,7 +302,7 @@ src/
 ├── opcode.rs     # バイトコード命令セット
 ├── chunk.rs      # 命令列 + 定数テーブル
 ├── compiler.rs   # コンパイラ（AST → Chunk、builtin判定はregistryから導出）
-├── verifier.rs   # bytecode検証（VerifiedChunk、V1〜V11の検査でVM入口を検証済みchunkへ限定）
+├── verifier.rs   # bytecode検証（VerifiedChunk、V1〜V13の検査でVM入口を検証済みchunkへ限定）
 ├── vm.rs         # スタックマシン VM + コンテキスト依存の組み込み関数
 │
 │  --- 実行時ガードレール（両実行系で共有） ---

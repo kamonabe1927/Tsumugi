@@ -1860,7 +1860,7 @@ impl ExecutionRequest {
     /// 呼び、clock domain 不一致を [`BudgetConfigError::ForeignClock`](crate::budget::ConfigError::ForeignClock)、
     /// `heap_accounting_revision != HEAP_ACCOUNTING_REVISION`（現在は 3）を
     /// [`BudgetConfigError::UnsupportedHeapAccountingRevision`](crate::budget::ConfigError::UnsupportedHeapAccountingRevision)、
-    /// `fuel_accounting_revision != 1` を
+    /// `fuel_accounting_revision != FUEL_ACCOUNTING_REVISION`（現在は 7）を
     /// [`BudgetConfigError::UnsupportedFuelAccountingRevision`](crate::budget::ConfigError::UnsupportedFuelAccountingRevision)、
     /// deadline が作成時点以前なら
     /// [`BudgetConfigError::DeadlineNotInFuture`](crate::budget::ConfigError::DeadlineNotInFuture)
