@@ -2668,7 +2668,8 @@ order      = 39
 #   旧 39〜117 を 1 つずつ後ろへ付け直した（相対順は変えない。対応は PR 本文）。
 # parent は "Phase 5 残" にした。"VM parity" にすると §6.7 のフェーズ（12/3 に終了）が字義上再開し、§6.2 の絞り込み等が切り替わるため（判断役が選択（PR #712）、Q1=A）。
 # 設計: 外すかを判断の候補（Q1〜Q3）にかけ、推奨案（外さない。満たしていない §2.1 の条件を未実装範囲の 1 行に集め、ロードマップの VM parity を ✅ にし、契約テストで確かめる）の形で小節を書いた。
-#   見積もり: src/ 0 行、tests/vm_experimental_exit.rs +60〜120 行、受入基準 3。判断役が別の案を選べば小節を書き直す。
+#   見積もり: src/ 0 行、tests/vm_experimental_exit.rs +60〜120 行、受入基準 3。
+#   判断役が推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #719）。決定記録は spec の小節の末尾）。
 [[slice]]
 id         = "vm-experimental-exit-decision"
 title      = "VM の experimental を外すかを判断にかけ、determinism-and-audit §2.1・ロードマップの VM parity の行に記録する（loop-runbook §6.7 の終わり、issue #525、週次計画 #707 P-2）"
