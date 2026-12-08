@@ -2678,7 +2678,7 @@ parent     = "Phase 5 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "vm-experimental-exit-decision 実装スライス（VM の `experimental` を外すかを判断にかけ、結果を未実装範囲とロードマップの VM parity の行に揃える）" }
 acceptance = ["VXD-AT-01..03"]
 design_pr  = 719
-impl_pr    = 720
+impl_pr    = 721
 order      = 40
 
 # 週次計画 #707 の P-5 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」のうち EMB-AT-15・EMB-AT-16 の行を満たすテストを足すスライス。
