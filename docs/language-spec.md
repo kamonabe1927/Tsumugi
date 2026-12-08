@@ -2,7 +2,7 @@
 
 バージョン: 0.21
 
-最終更新: 2026-11-24
+最終更新: 2026-12-09
 
 この番号は言語仕様のrevisionであり、Cargo package / REPLの実装バージョン `0.1.0` とは独立して管理する。
 
@@ -27,10 +27,11 @@
 
 ### 逸脱一覧（目標仕様に対する現在の逸脱）
 
-本書の本文は目標の仕様であり、現在の実装との差（逸脱）はこの表にだけ書く（[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）。表にある挙動へ依存するコードは移植可能とみなさない。解消した行は削除する。ツリーウォーク版と `--vm` 版の差、および本書の規範との差は、整合点検（loop:drift #382）で確かめた範囲で表に無かった。その後に issue #358 で見つかった `for` の反復列の差を表に足し（解消済み）、issue #399 の `path_join` の途中の長さの差を足した。loop:drift #395 の D-90 で、issue #393 のステップ上限の行番号の差を足した（解消済み）。issue #365 で見つかった `--vm` 版の `for` の隠しローカルの差を足した（解消済み）。loop:drift #475 の D-142 で、debug build の `--vm` 版で builtin の callback を通る再帰が深度上限の手前で host を abort させる差を足した。loop:drift #487 の D-143 で、fix-repl-import-gate（PR #446）で解消済みの REPL の import の行を削除した。loop:drift #610 の D-162 で、audit-vm-slice-fuel-b1（PR #597）で解消済みの `--vm` 版の callback を通る再帰の行を削除した（下の決定記録）。
+本書の本文は目標の仕様であり、現在の実装との差（逸脱）はこの表にだけ書く（[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）。表にある挙動へ依存するコードは移植可能とみなさない。解消した行は削除する。ツリーウォーク版と `--vm` 版の差、および本書の規範との差は、整合点検（loop:drift #382）で確かめた範囲で表に無かった。その後に issue #358 で見つかった `for` の反復列の差を表に足し（解消済み）、issue #399 の `path_join` の途中の長さの差を足した。loop:drift #395 の D-90 で、issue #393 のステップ上限の行番号の差を足した（解消済み）。issue #365 で見つかった `--vm` 版の `for` の隠しローカルの差を足した（解消済み）。loop:drift #475 の D-142 で、debug build の `--vm` 版で builtin の callback を通る再帰が深度上限の手前で host を abort させる差を足した。loop:drift #487 の D-143 で、fix-repl-import-gate（PR #446）で解消済みの REPL の import の行を削除した。loop:drift #610 の D-162 で、audit-vm-slice-fuel-b1（PR #597）で解消済みの `--vm` 版の callback を通る再帰の行を削除した（下の決定記録）。loop:drift #720 の D-184 で、ツリーウォーク版の user 関数の再帰が深度上限の手前で host を abort させる入力の行を足した（変わるシードの頑健性テストの失敗。開発ループ手順書 §12.3 のとおり `すり抜け` の印が無いので fix スライスは足さず、abort は表で受けられないので `#[ignore]` のテストから指す）。
 
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
+| ツリーウォーク版で、user 関数の再帰が深度上限 128 に届く前に host の stack を使い切り、構造化 error にならずにプロセスごと abort する入力がある。`tests/random_input_robustness.rs` の `d184_tree_recursion_in_print_argument_does_not_abort`（`#[ignore]`。`cargo test --test random_input_robustness -- --ignored d184_` で再現）の入力で、28 行目の `print(g(g(3, q), f(q)))` の `g` の再帰が、テストの実行（`Evaluator::with_budget(BudgetConfig::for_legacy(..))` を CLI と同じ 8MB のスレッドで走らせる）では `fatal runtime error: stack overflow`（SIGABRT）になる。同じ入力を `--vm` 版で走らせると構造化 error を返し、debug build の CLI（tree・`--vm` とも）では「28行目: スタックオーバーフロー: 再帰が深すぎます (上限: 128)」（exit 1）で止まる。テストと CLI の差の原因（予算の設定の違いか、stack の余裕のぎりぎりか）は未特定（loop:drift #720 の D-184。CI と同じ debug build で確かめた） | コールフレーム深度制限 | —（発生スライスは未特定。直すスライスは無い） |
 
 この表は loop:drift #382 の D-82 を受けて、それまでの箇条書きの「現在の既知非適合」（詳細の参照先をロードマップとしていた）から移した。表に載せたのは、整合点検の輪番で tree・VM とも今も成り立つことを確かめた REPL の import の 1 行だけである。逸脱一覧の形に移す案（Q1=A）は判断役が選択した（issue #382）。理由: spec の実装状態の正本を各 spec の逸脱一覧 1 つとする [ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」に合わせ、同ガイドの移行の規則（輪番で事実を確かめたものから寄せる）どおりに移す。参照先だったロードマップには該当する節も ID も無く、状態の正本が読み手に分からなかった（[マニフェスト](manifesto.md) 原則 9）。採らなかった案B（次に本書に触れる done の実装 PR まで今の形のままにする）は、その PR がいつ来るか決まっておらず、その間ロードマップと本書に状態が分かれたままになるため採らない。
 
