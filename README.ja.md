@@ -27,7 +27,7 @@ Tsumugiは、プログラミング言語処理系への理解を深めるため�
 - **実行予算・協調実行（Phase 3/4）:** fuel・collection・文字列・source/import 本数などの包括 budget と deadline・cancel は tree/VM の両方で動く。yield/resume・協調スケジューラ・cooperative host call は部分実装。
 - **実行時監査（Phase 6）:** 組み込みAPIで audit sink を設定した場合だけ（opt-in）、schema v1 の audit event を出す。対応は tree backend のみで、VM backend との併用は構成時に拒否される。CLI は audit を出さない。
 
-`--vm`は処理系比較のための実験的backendで、未捕捉エラー後のREPL状態にデフォルト実行系との既知の差が残る。現在利用できる観測仕様は[言語仕様](docs/language-spec.md)、現行アーキテクチャは[設計ドキュメント](docs/design.md)を正本とする。
+`--vm`は処理系比較のための実験的backendである（未捕捉エラー後のREPL状態は、両実行系とも入力開始時点へ戻す。[設計ドキュメント](docs/design.md)のAUD-024）。現在利用できる観測仕様は[言語仕様](docs/language-spec.md)、現行アーキテクチャは[設計ドキュメント](docs/design.md)を正本とする。
 
 組み込みのステップ上限やcapabilityによる制限はdefense-in-depthであり、非信頼コードを隔離するsecurity sandboxではない。CLIは`tsumugi [オプション] [SCRIPT [ARGS...]]`の形でスクリプト引数を受け取り、`args()`から参照できる（`SCRIPT`が`-`なら標準入力からソースを読む。AUD-018 E8a）。オプションの一覧は `tsumugi --help` で確認できる。Cargo package / REPLの`0.1.0`と[言語仕様](docs/language-spec.md)の`0.21`は、それぞれ実装版と仕様revisionを表す独立した番号として管理している。
 
@@ -302,7 +302,7 @@ src/
 ├── opcode.rs     # バイトコード命令セット
 ├── chunk.rs      # 命令列 + 定数テーブル
 ├── compiler.rs   # コンパイラ（AST → Chunk、builtin判定はregistryから導出）
-├── verifier.rs   # bytecode検証（VerifiedChunk、V1〜V9の検査でVM入口を検証済みchunkへ限定）
+├── verifier.rs   # bytecode検証（VerifiedChunk、V1〜V11の検査でVM入口を検証済みchunkへ限定）
 ├── vm.rs         # スタックマシン VM + コンテキスト依存の組み込み関数
 │
 │  --- 実行時ガードレール（両実行系で共有） ---

@@ -137,7 +137,7 @@ pub fn verify_or_internal_error(chunk: Chunk) -> Result<VerifiedChunk, crate::er
 
 /// `Chunk` を検証して `VerifiedChunk` へ昇格させる（REV-006）。
 ///
-/// 関数プロトタイプを含め chunk 木の全 code に対して V1〜V9 を検査する。検査は一度だけ行い、
+/// 関数プロトタイプを含め chunk 木の全 code に対して V1〜V11 を検査する。検査は一度だけ行い、
 /// 成功なら `VerifiedChunk`、失敗なら最初の違反を `ChunkVerifyError` で返す。
 pub fn verify(chunk: Chunk) -> Result<VerifiedChunk, ChunkVerifyError> {
     // top-level chunk は upvalue を持たない。
@@ -490,7 +490,7 @@ mod tests {
         assert!(verify(chunk).is_ok());
     }
 
-    /// V1〜V9 を通る正規 compiler 出力（if/while/for/関数/closure/try/f-string/builtin）。
+    /// V1〜V11 を通る正規 compiler 出力（if/while/for/関数/closure/try/f-string/builtin）。
     #[test]
     fn accepts_normal_compiler_output() {
         let source = r#"
