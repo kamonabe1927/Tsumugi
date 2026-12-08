@@ -4133,6 +4133,7 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
 [開発ループ手順書](loop-runbook.md) §6.7 の「終わり」は、フェーズ（tree と VM の差分をなくすフェーズ。issue #525）が終わったときの設計 PR で、本書 §2.1 の VM の `experimental` を外すかを判断の候補にすると定める。
 本小節はその設計 PR である。外す・外さない（外さないなら残る条件）は spec に無い判断なので、設計役は選ばずに判断の候補（下の Q1〜Q3）を出し、判断役が選ぶ。
 下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #719）。小節末尾の決定記録）。
+実装範囲 2 の `Phase 5 残` の行の扱いは、レビュー（Gemini G2）を受けて出した Q4 で判断役が B を選んだ形で書いた（同じ決定記録）。
 
 - **設計時点の事実**（main `16896ec`）:
   - 目標の章: §2.1（92 行）は「VMは全適合gateを通るまで`experimental`」、105〜109 行は VM を embedding API の production 選択肢・record 作成 backend・監査保証対象にする条件を 3 つ挙げる。
@@ -4178,7 +4179,8 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
      (1)・(2) の Dict リテラルの key の型検査の位置は [実行予算・協調実行仕様](execution-control.md) の逸脱一覧 51 行も、公開の経路の差は [組み込みAPI仕様](embedding-api.md) の逸脱一覧 37 行も）を指し、中身を再掲しない。満たした部分（既知の差分一覧 0 件の matrix・fixture・REPL 継続・`Engine::run` の context の比較）は 1 文で書く。
      (2) の AUD 項目は「tree と VM の対で数える gate は確かめていない」と書き、満たしたと書かない。備考の列は「Slice 6（VM conformance）。experimental は外さない（vm-experimental-exit-decision の決定記録）」の趣旨にする。
   2. [ロードマップ](roadmap.md)「ステータス一覧」の `VM parity` の行を ✅ にし（Q2=A）、一行概要を「tree と VM の観測結果の差をなくすフェーズ（手順書 §6.7、issue #525）。フェーズのスライスはすべて done で既知の差分一覧は 0 件。
-     VM の `experimental` は外さず、外す条件の残りは [決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲」の趣旨にする。`Phase 5 残` の行は変えない。
+     VM の `experimental` は外さず、外す条件の残りは [決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲」の趣旨にする。
+     `Phase 5 残` の行（62 行）は状態を変えず（🟡 のまま）、一行概要の残りに挙げた `VM parity` の語だけを「VM conformance（`experimental` を外す条件の残り）」の趣旨に言い換える（Q4=B）。
   3. `tests/vm_experimental_exit.rs` を足し（Q3=A）、次の 2 つの契約テストを置く:
      - `vxd_at_02_remaining_conditions_are_recorded`: `docs/determinism-and-audit.md` の §2.1 の 3 条件の行（105〜109 行の箇条書き）がそのままあることと、未実装範囲の表に 1 の行があり、その行が要素の語
        （`normalize_for_conformance`・`limit 境界`・`pause/resume`・`record/replay`・`fuzz`・`host function`・`AUD-019`・`Dict リテラル`）を含むことを確かめる。1 つでも無ければ、無い語を出して失敗する。表の行は先頭のセルの文字列で探す。
@@ -4201,7 +4203,7 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
   - **VXD-AT-02**（残る条件の記録）: `vxd_at_02_remaining_conditions_are_recorded` が通り、要素の語を 1 つずつ一時的に消すとそのたびにその語を出して失敗する。確かめ方: 実装 PR で語ごとに一時的に消して失敗を確かめ、消した語と失敗の文を PR 本文に書く
     （phase0-tm-at-12-gate の TMG-AT-01 と同じ確かめ方）。レビュー役は、書き直した行が設計時点の事実の 6 つの項目をすべて指し、(2) の AUD 項目を満たしたと書いていないことを差分で確かめる。
   - **VXD-AT-03**（ロードマップとの整合）: `vxd_at_03_roadmap_row_matches_decision` と `cargo test --test slices_contract` が通る。確かめ方: CI と差分。
-- **想定の変更規模**: `src/` の差分 0 行。`tests/vm_experimental_exit.rs` +60〜120 行（表の行を先頭のセルと列名で読む小さな関数と 2 つのテスト）、本書の未実装範囲の 1 行の書き直し、ロードマップの 1 行。
+- **想定の変更規模**: `src/` の差分 0 行。`tests/vm_experimental_exit.rs` +60〜120 行（表の行を先頭のセルと列名で読む小さな関数と 2 つのテスト）、本書の未実装範囲の 1 行の書き直し、ロードマップの 2 行（`VM parity` の行と、`Phase 5 残` の行の一行概要の語（Q4=B））。
   触る仕組みは文書の契約テスト 1 つ、受入基準 3 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
 - **触る trust boundary と脅威**: 推奨案では実行時の境界の挙動を変えない（`src/` の差分 0）。関わる脅威は [脅威モデル](threat-model.md) §10 の TM-017（backend 差を使って認可・評価順・error・副作用順を変える。Mitigation「treeを規範、VMはexperimental」）で、
   受入は §11 の TM-AT-17。同じ線を [検証・リリース・運用仕様](verification-release-operations.md) の §6.4（471〜485 行）と VRO-AT-09（1500 行）も引く。推奨案は VM を stable backend として公開しないまま（VXD-AT-01）なので、TM-017 の Mitigation を保つ。Q1 の B・C は TM-AT-17 を満たす前に VM を公開する側に動くので、選ぶなら B1（入力）・B2（認可）・B3（host function）・B5（監査）の各境界を VM で確かめる受入基準が要る。
@@ -4234,6 +4236,16 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
     PR #716 の Q1=A（TM-AT-12 の記述を要素ごとに確かめる契約テスト）と同じ形で、この行だけの決定であり一般の規則にしない（PR #716 の Q2=B と揃う）。テストが語の有無だけを見て意味の書き換えを検出しないことは、
     範囲外の「探し方の限界」のとおりレビュー役の差分の確認と合わせる。採らなかった案: B（テストを置かない）は、実装は小さいが受入基準が文書の差分だけになり、マージ後に条件の行が欠けても検出する仕組みが無い。
     小ささの利点は `tests/` の 60〜120 行ぶんで、検証を落とす理由として弱い。
+  - Q4=B（`VM parity` の行が ✅ になったあとの `Phase 5 残` の行の一行概要の `VM parity` の語）: 判断役が選択（PR #719）。レビュー（Gemini のコメント https://github.com/kamonabe1927/Tsumugi/pull/719#issuecomment-7521991630 ）の G2 から出した候補。
+    候補 https://github.com/kamonabe1927/Tsumugi/pull/719#issuecomment-7528557862 、決定 https://github.com/kamonabe1927/Tsumugi/pull/719#issuecomment-7528585035 。
+    実装 PR で `Phase 5 残` の一行概要の「VM parity」の語を「VM conformance（`experimental` を外す条件の残り）」の趣旨に言い換え、状態は 🟡 のままにする（実装範囲 2。ロードマップはこの設計 PR では変えない）。
+    理由: `docs/roadmap.md:62` は残りを「Slice 2〜6（HostBoundary/FakeHost・VM parity・…）」と挙げるので、実装範囲 2 で `:64` の `VM parity` を ✅ にすると、現在の到達点の正本であるステータス一覧の中で、✅ の行の ID と同じ語が 🟡 の行の残りに並ぶ
+    （[マニフェスト](manifesto.md)「現在地の扱い」、[ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」）。Q2=A は「行が表すのはフェーズ」「✅ が『VM が production になった』と読まれないよう」としており、
+    終わったフェーズ（`VM parity`）と残る条件（§2.1 の卒業条件）を語で分けるのは同じ向きである。言い換え先の語は本書に既にある（§14 の見出し「Slice 6: VM conformance」、未実装範囲の備考「Slice 6（VM conformance）」）ので新しい用語を足さない。
+    `Phase 5 残` が 🟡 のまま残りを持つこと（Q2=A）と、状態の正本が未実装範囲であることは変わらない。`tests/slices_contract.rs:261-265` は ID 列だけを見、VXD-AT-03 は `VM parity` の行だけを見るので、受入基準とテストは変わらない
+    （原則 8 の小ささ、原則 9、優先順位の表「再現可能な検証 ＞ 根拠のない性能・安全性の主張」）。
+    採らなかった案: A（そのままにする）は差分は最小だが、✅ の ID と同じ語を 🟡 の行の残りとして残し、「VM parity は終わったのか残っているのか」の読み分けを読み手に任せ（「現在地の扱い」に弱く反しうる）、
+    Q2=A の条件を `:64` の一行概要だけで支えることになる。B が同じ規模で反しないので A を選ぶ理由が無い。
 
 ## 15. 受入基準
 
