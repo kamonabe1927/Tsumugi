@@ -4181,7 +4181,7 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
      VM の `experimental` は外さず、外す条件の残りは [決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲」の趣旨にする。`Phase 5 残` の行は変えない。
   3. `tests/vm_experimental_exit.rs` を足し（Q3=A）、次の 2 つの契約テストを置く:
      - `vxd_at_02_remaining_conditions_are_recorded`: `docs/determinism-and-audit.md` の §2.1 の 3 条件の行（105〜109 行の箇条書き）がそのままあることと、未実装範囲の表に 1 の行があり、その行が要素の語
-       （`normalize_for_conformance`・`limit 境界`・`pause/resume`・`record/replay`・`fuzz`・`host function`・`AUD-019`）を含むことを確かめる。1 つでも無ければ、無い語を出して失敗する。表の行は先頭のセルの文字列で探す。
+       （`normalize_for_conformance`・`limit 境界`・`pause/resume`・`record/replay`・`fuzz`・`host function`・`AUD-019`・`Dict リテラル`）を含むことを確かめる。1 つでも無ければ、無い語を出して失敗する。表の行は先頭のセルの文字列で探す。
      - `vxd_at_03_roadmap_row_matches_decision`: `docs/roadmap.md` の「ステータス一覧」の `VM parity` の行の状態の列が ✅ で、一行概要が `experimental` と `determinism-and-audit.md` を含むことを確かめる（列はヘッダの列名で決める）。
   4. `slices.toml` の `status = "done"`・`impl_pr`。
 - **範囲外**:
