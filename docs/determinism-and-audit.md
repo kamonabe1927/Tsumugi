@@ -4142,6 +4142,8 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
     §14 Slice 6 の 2 つ目の項目（2777 行）は「既知非適合が0件になったcommitでのみexperimental flagを外す」、§15.5 の最後の項目は「差分が1件でもあるbuildではVM production featureを有効化できないCI gateを置く」、
     §16 は Phase 5 の完了を「treeが唯一のproduction backend」かつ「VMのproduction化に差分0件gateが設定された時点」とする。[脅威モデル](threat-model.md) §10 の TM-017（194 行）の Mitigation は「treeを規範、VMはexperimental」、
     §11 Phase 1 の TM-AT-17（216 行）は「差が1件でもあるVMをstable backendとして公開しない」。
+    [検証・リリース・運用仕様](verification-release-operations.md) §6.4（Backend conformance、471〜485 行）は VM を表の全行が 0 差分になるまで `experimental` とし、その known deviations の行（483 行）は各 spec の逸脱一覧にある既知非適合 0 件を求める。
+    同書 §17 の VRO-AT-09（1500 行）は「treeが規範backend。VMは差分0までexperimentalを強制」とする。
   - フェーズの終わり: `slices.toml` の `parent = "VM parity"` のスライス（vm-parity-diff-a・b、vm-engine-run-route、audit-vm-slice-fuel-a・b1・b2a・b2b、vm-parity-for-iter-peak-heap、vm-parity-repl-error-fuel、
     vm-parity-binding-slot-heap、vm-parity-binding-journal-heap、fix-audit-vm-heap-queue-kd5、audit-vm-block-end-boundary、fix-vm-heap-scope-charge-cost）と audit-vm-triple-a・b・c はすべて `done`。
     `tests/vm_parity.rs:2723` の `KNOWN_DIFFS` は空の配列（`&[]`）で、同じファイルのテストが `KNOWN_DIFFS.is_empty()` を確かめる（2945 行）。探し方: `slices.toml` を `tomllib` で読み、`parent` と `id` の接頭辞 `audit-vm` で数えた。
@@ -4159,6 +4161,10 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
     - 公開の経路の差: VM には登録 host function を呼ぶ経路が無く、build が同時設定を拒否する（[組み込みAPI仕様](embedding-api.md) の逸脱一覧 38 行、[Capability Model仕様](capability-model.md) の逸脱一覧 30 行）。
       CLI の VM の経路は Engine API を通らない（[組み込みAPI仕様](embedding-api.md) の逸脱一覧 39 行）。VM の式レベル continuation が無い（[実行予算・協調実行仕様](execution-control.md) の未実装範囲 65 行、備考「Slice 6（VM が experimental の間）」）。
       host function の呼び出しの式の yield 可能点が tree とずれうる（本書の逸脱一覧 27 行。host function が VM に届かない間は観測できない）。同じ source が VM では compile の heap で止まりうる（本書の逸脱一覧 40 行）。
+      `Engine::compile` は `Backend` を見ず `CompileDiagnosticCode::Backend` を返さず、EMB-AT-17 の VM 側（CLI）が未実装（[組み込みAPI仕様](embedding-api.md) の逸脱一覧 37 行。延期先は E9 の残り）。
+    - (1) の error・side effect・fuel と (2) の既知非適合: Dict リテラルの key が `Str` でないときの型検査の位置が tree と VM で違い、エラーで止まったときの committed fuel（`let d = {"a": 1, 2: 3}` は tree 6 / VM 7）、
+      副作用（`{2: print("side")}` は VM だけ先に出力する）、エラーの種別（`{2: 1 / 0}` は tree が `type`、VM がゼロ除算）が一致しない（[実行予算・協調実行仕様](execution-control.md) の逸脱一覧 51 行）。
+      `tests/vm_parity.rs` の `KNOWN_DIFFS` には載っていない。後続の fix-vm-dict-key-check-order（`slices.toml` で `todo`・order 122。`parent = "REV-001"` なので上のフェーズの終わりの数には入らない）で直す。
     - (2) の AUD 項目: `tests/` と `src/` で AUD-016・017・019・024・048 の語を探すと、`tests/integration.rs` ほかに現れる。それらを tree と VM の対で流して既知非適合を数える gate（§15.5 の 4 つ目の項目の「AUD-019/024/048の専用fixture」）があるかは、設計時点で確かめていない（探し方は語の grep の 1 種類だけ）。
   - ロードマップ: 「ステータス一覧」の `VM parity` の行（`docs/roadmap.md:64`）は 🟡 で、一行概要は「…差をなくすフェーズ…網羅的な差分テストと既知の差分一覧の CI gate から始め、一覧の項目を減らす」。`Phase 5 残` の行（62 行）は 🟡 で、残りに「VM parity」を挙げる。
     `tests/slices_contract.rs:261-265` は `parent` がステータス一覧の ID 列にあることを状態によらず確かめるので、`parent = "VM parity"` の `done` のスライスがある限り `VM parity` の行は消せない。
@@ -4167,8 +4173,9 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
 
 - **実装範囲**（推奨案 Q1=A・Q2=A・Q3=A の形）:
   1. 本書冒頭の未実装範囲の「VM 適合 gate のうち audit 以外の残り」の行を、§2.1 の 3 条件ごとに「満たしていない要素」を並べる行に書き直す（行の名前は「VM の `experimental` を外す条件（§2.1）のうち満たしていないもの」の趣旨にする）。
-     書く要素は設計時点の事実の「満たしていないもの」の 5 つの項目で、要素ごとに正本の行（本書・他の spec の逸脱一覧と未実装範囲の行。
-     (1) の頑健性テストの軸と (3) の fuzz gate は [検証・リリース・運用仕様](verification-release-operations.md) の逸脱一覧 48・49 行も）を指し、中身を再掲しない。満たした部分（既知の差分一覧 0 件の matrix・fixture・REPL 継続・`Engine::run` の context の比較）は 1 文で書く。
+     書く要素は設計時点の事実の「満たしていないもの」の 6 つの項目で、要素ごとに正本の行（本書・他の spec の逸脱一覧と未実装範囲の行。
+     (1) の頑健性テストの軸と (3) の fuzz gate は [検証・リリース・運用仕様](verification-release-operations.md) の逸脱一覧 48・49 行も、
+     (1)・(2) の Dict リテラルの key の型検査の位置は [実行予算・協調実行仕様](execution-control.md) の逸脱一覧 51 行も、公開の経路の差は [組み込みAPI仕様](embedding-api.md) の逸脱一覧 37 行も）を指し、中身を再掲しない。満たした部分（既知の差分一覧 0 件の matrix・fixture・REPL 継続・`Engine::run` の context の比較）は 1 文で書く。
      (2) の AUD 項目は「tree と VM の対で数える gate は確かめていない」と書き、満たしたと書かない。備考の列は「Slice 6（VM conformance）。experimental は外さない（vm-experimental-exit-decision の決定記録）」の趣旨にする。
   2. [ロードマップ](roadmap.md)「ステータス一覧」の `VM parity` の行を ✅ にし（Q2=A）、一行概要を「tree と VM の観測結果の差をなくすフェーズ（手順書 §6.7、issue #525）。フェーズのスライスはすべて done で既知の差分一覧は 0 件。
      VM の `experimental` は外さず、外す条件の残りは [決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲」の趣旨にする。`Phase 5 残` の行は変えない。
@@ -4185,17 +4192,19 @@ done PR で行う逸脱一覧の更新（上の「done PR で行う逸脱一覧�
   - 手順書 §6.7 の文言（「終わった後は §14.1 の…規則で進める」はそのまま当たる）。
   - 探し方の限界: 「満たしていないもの」は、本書・embedding-api・capability-model・execution-control・verification-release-operations の逸脱一覧と未実装範囲で VM・`experimental` の語を探した行と、`src/` の grep から集めた。
     verification-release-operations の逸脱一覧 48・49 行はレビュー（PR #719）の指摘で足した（48 行は `VM` の語を含むが設計時に拾い漏らし、49 行は `VM` の語を含まず §2.1 (3) の `fuzz` の語で当たる）。
+    同じレビューの指摘で、[実行予算・協調実行仕様](execution-control.md) の逸脱一覧 51 行（Dict リテラルの key の型検査の位置）と [組み込みAPI仕様](embedding-api.md) の逸脱一覧 37 行（`Engine::compile` と EMB-AT-17 の VM 側）も足した。
+    どちらも `VM` の語を含むが設計時に拾い漏らした。
     language-spec・semantic-decisions の行は語で探して VM の公開を止める行を見つけなかったが、§2.1 の 3 条件の要素の語（`fuzz` のように `VM` を含まない語）で書かれた行や、別の言い回しで書かれた行は残りうる。実装の契約テストは語を探すだけで、語を残したまま意味を変える書き換えは検出しない（レビュー役が差分を読む）。
 - **受入基準（vm-experimental-exit-decision）**:
   - **VXD-AT-01**（`experimental` の印が残る）: `src/` の差分が 0 行で、`vm_experimental_requires_opt_in`（`src/embedding.rs`）と `cvw_at_01_vm_file_warns_once_before_script`・`cvw_at_01_vm_stdin_warns_once`（`tests/cli_vm_warning.rs`）が変えずに通る。
     確かめ方: `git diff --numstat origin/main...HEAD -- src/` が空であることと CI。
   - **VXD-AT-02**（残る条件の記録）: `vxd_at_02_remaining_conditions_are_recorded` が通り、要素の語を 1 つずつ一時的に消すとそのたびにその語を出して失敗する。確かめ方: 実装 PR で語ごとに一時的に消して失敗を確かめ、消した語と失敗の文を PR 本文に書く
-    （phase0-tm-at-12-gate の TMG-AT-01 と同じ確かめ方）。レビュー役は、書き直した行が設計時点の事実の 5 つの項目をすべて指し、(2) の AUD 項目を満たしたと書いていないことを差分で確かめる。
+    （phase0-tm-at-12-gate の TMG-AT-01 と同じ確かめ方）。レビュー役は、書き直した行が設計時点の事実の 6 つの項目をすべて指し、(2) の AUD 項目を満たしたと書いていないことを差分で確かめる。
   - **VXD-AT-03**（ロードマップとの整合）: `vxd_at_03_roadmap_row_matches_decision` と `cargo test --test slices_contract` が通る。確かめ方: CI と差分。
 - **想定の変更規模**: `src/` の差分 0 行。`tests/vm_experimental_exit.rs` +60〜120 行（表の行を先頭のセルと列名で読む小さな関数と 2 つのテスト）、本書の未実装範囲の 1 行の書き直し、ロードマップの 1 行。
   触る仕組みは文書の契約テスト 1 つ、受入基準 3 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
 - **触る trust boundary と脅威**: 推奨案では実行時の境界の挙動を変えない（`src/` の差分 0）。関わる脅威は [脅威モデル](threat-model.md) §10 の TM-017（backend 差を使って認可・評価順・error・副作用順を変える。Mitigation「treeを規範、VMはexperimental」）で、
-  受入は §11 の TM-AT-17。推奨案は VM を stable backend として公開しないまま（VXD-AT-01）なので、TM-017 の Mitigation を保つ。Q1 の B・C は TM-AT-17 を満たす前に VM を公開する側に動くので、選ぶなら B1（入力）・B2（認可）・B3（host function）・B5（監査）の各境界を VM で確かめる受入基準が要る。
+  受入は §11 の TM-AT-17。同じ線を [検証・リリース・運用仕様](verification-release-operations.md) の §6.4（471〜485 行）と VRO-AT-09（1500 行）も引く。推奨案は VM を stable backend として公開しないまま（VXD-AT-01）なので、TM-017 の Mitigation を保つ。Q1 の B・C は TM-AT-17 を満たす前に VM を公開する側に動くので、選ぶなら B1（入力）・B2（認可）・B3（host function）・B5（監査）の各境界を VM で確かめる受入基準が要る。
 
 判断の候補（PR #719 に書いた。手順書 §7.2。候補 https://github.com/kamonabe1927/Tsumugi/pull/719#issuecomment-7515490354 ）:
 
