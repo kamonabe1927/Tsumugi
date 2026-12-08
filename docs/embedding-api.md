@@ -21,7 +21,7 @@
 監査 builder の差は [決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧にある。
 loop:drift #352 の D-62〜D-65・D-67・D-68 で、§5 の link 時の課金、§9 の foreign engine の拒否と `ExecutionRequest` の Send/Sync、§12 の VM 経路（E9 の残り）、REPL の budget、§3・§8 の `HostErrorCode` の 7 行を足し、§12 と §15 EMB-AT-05 に残っていた実装状態の注記を表へ移した（2026-11-10 の整合点検で事実を確かめた差）。
 loop:drift #429 の D-129〜D-135 で、REPL の budget の行（D-129）と Backend の行（D-132）を書き直し、`Engine::run` の監査失敗の写像（D-130）・§3 の `EngineConfig` の field（D-133）・CLI の REPL の Lexer/Parser の直接呼び出し（D-134）の 3 行を足し、§16 に残っていた REPL の現在状態（D-131）を逸脱一覧への参照にした（2026-11-19 の整合点検で事実を確かめた差）。
-REPL の budget の行は fix-repl-submission-budget（PR #497）で削除した。§12「REPLのbudget」と §16 に残っていたその行への参照は loop:drift #503 の D-149 で消した。
+REPL の budget の行は fix-repl-submission-budget（PR #497）で削除した。ずれの修正 PR #718（loop:drift #711）の審査の引き継ぎで、§5 の link の途中の deadline の行を足した。§12「REPLのbudget」と §16 に残っていたその行への参照は loop:drift #503 の D-149 で消した。
 §6 が正本を [実行予算・協調実行仕様](execution-control.md) §3 に置く `ExecutionRequest` の差（loop:drift #288 の D-15）と、
 同仕様 §9.1 の handle API の差（D-16）は、同仕様の逸脱一覧にある。
 
@@ -41,6 +41,7 @@ REPL の budget の行は fix-repl-submission-budget（PR #497）で削除した
 | `EngineConfig`（`src/embedding.rs`）が目標の `backend`・`language_revision` に加えて pub field の `audit_sink`・`audit_slice_fuel` を持ち、`EngineBuilder::audit_slice_fuel` が `#[doc(hidden)]` なしで公開されている。目標は §3 のとおり `EngineConfig` は 2 field だけで、`audit_sink` は builder に置き、`audit_slice_fuel` は embedder 向けの契約にしない（[実行予算・協調実行仕様](execution-control.md) のテスト専用フックの項は「テスト専用の内部 surface」とする）。fix スライス fix-engine-config-audit-fields で直す。loop:drift #429 D-133 | §3 | A-1（`audit_sink`）、D3（`audit_slice_fuel`） |
 | CLI の REPL（`src/main.rs`、tree・VM の両 REPL loop が使う）は、継続入力の判定（`is_incomplete`）で `Lexer` を、EOF の診断（`finish_repl_at_eof`）で `Lexer`・`Parser` を直接呼ぶ。目標は §12 の「parser/compiler/evaluator/VMを直接呼ばない」。fix スライス fix-cli-repl-compile-diagnostics で、EOF の診断を `Engine::compile` の `CompileErrors` から出すようにする（継続判定のトークン走査を許すかはその設計で決める）。loop:drift #429 D-134 | §12 | E7（tree REPL の Engine API 統合） |
 | `HostErrorCode::new`（`src/embedding.rs`）は NUL を含まない文字種の違反（`"A"`・`"1a"`）にも `ConfigError::IdentifierContainsNul` を返す。目標は §8 のとおり `ConfigError::InvalidDescriptor { field: "host_error_code", code: "invalid_identifier" }`。fix スライス fix-host-error-code-invalid-descriptor で直す。loop:drift #352 D-68 | §3・§8 | 既存の挙動（loop:drift #352 D-68 で確認） |
+| `Engine::link`（`src/embedding.rs`）が link の途中で deadline を判定しない。§5 は `LinkRequest` の deadline に `BudgetConfig.deadline` を使うとし、[実行予算・協調実行仕様](execution-control.md) §9.1 も link 中の deadline を terminal にするが、`LinkRequest` は clock を持たず、import の解決のループ（`src/embedding.rs` の link の import の走査）と module source を chunk で読む `read_module_source` のループが見るのは cancellation だけである。`LinkError::DeadlineExceeded` になるのは、resolver・source（adapter）が `CapabilityCallContext` の `deadline` を見て `ControlStop::DeadlineExceeded` を返したときだけ（`adapter_error_to_link_error`）で、deadline を見ない resolver が相手だと deadline を過ぎても link が続く（コードを読んで確かめた。実行での再現はしていない）。[Capability Model仕様](capability-model.md) の逸脱一覧の長さ 0 の `ModuleChunk::Bytes` の行（loop:drift #711 D-178）が範囲の外に置いた差で、ずれの修正 PR #718 の審査の引き継ぎで足した。fix スライス fix-link-deadline-check で直す（clock の持たせ方と判定の地点はその設計で決める） | §5 | 既存の挙動（PR #718 の審査で確認） |
 
 ## 1. 目的と規範範囲
 

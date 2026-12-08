@@ -24,7 +24,7 @@ Tsumugiは、言語処理系の開発を入り口から理解するための個�
 
 これらは目標であり、現在のalpha実装に対する保証ではない。Phase 1 の最初の縦切りとして、`src/engine.rs` はツリーウォーク用の `Engine`、パース済み `CompiledScript`、状態保持用 `ExecutionContext`、`ExecutionOutcome` を crate root から公開する。compile は構文解析までで、import は context に依存するため、execute開始時に最初のscript文を実行する前に全件を解決する。この `Engine` の経路（scheduler の handle 経路）は初回 poll の Link フェーズで context の `module_resolver` により link し、REPL と CLI の file・stdin の実行も tree・VM とも、次段落の埋め込みAPIの link（resolver capability）が確かめた graph から展開する（[Capability Model仕様](capability-model.md)第10節）。実行は caller の同一スレッドで同期的に行われるため、context は十分なスタックを持つスレッド内で生成・利用する必要がある。
 
-埋め込みAPI（`src/embedding.rs`。crate rootでは `EmbeddingEngine` / `EmbeddingOutcome` などとして公開）は、実行単位のdeny-by-defaultな `CapabilitySet`（`src/capability.rs`。`ExecutionRequest` の既定は全authorityを拒否する `CapabilitySet::empty`）、論理サイズによるlive heap上限（`BudgetResource::HeapBytes`、超過は `ErrorKind::HeapLimit`）を含む実行予算（`BudgetConfig`、`src/budget.rs`）、host I/Oを注入するcapability adapter（`Input` / `Output` / `Clock` / filesystem / host function）、協調キャンセル（`CancellationToken`、`ErrorKind::Cancelled`）とdeadline（`ErrorKind::DeadlineExceeded`）、`exit()` を構造化terminalとして返す `ExecutionOutcome::Exited` を実装している。従来の環境変数（`TSUMUGI_SANDBOX`・`TSUMUGI_ENV_ALLOW`・`TSUMUGI_MAX_*`）による制限は、CLIが起動時に読む互換入口（legacy profileのcapability構築と上限の上書き。[実行予算・協調実行仕様](execution-control.md)第13節）に残る。VM（`Backend::VmExperimental`）は埋め込みAPIのrun経路にまだ統合されていない（[組み込みAPI仕様](embedding-api.md)のE9）。領域ごとの逸脱・未実装範囲は各領域別正本の逸脱一覧、現在地と実現順序は[ロードマップ](roadmap.md)で管理する。
+埋め込みAPI（`src/embedding.rs`。crate rootでは `EmbeddingEngine` / `EmbeddingOutcome` などとして公開）は、実行単位のdeny-by-defaultな `CapabilitySet`（`src/capability.rs`。`ExecutionRequest` の既定は全authorityを拒否する `CapabilitySet::empty`）、論理サイズによるlive heap上限（`BudgetResource::HeapBytes`、超過は `ErrorKind::HeapLimit`）を含む実行予算（`BudgetConfig`、`src/budget.rs`）、host I/Oを注入するcapability adapter（`Input` / `Output` / `Clock` / filesystem / host function）、協調キャンセル（`CancellationToken`、`ErrorKind::Cancelled`）とdeadline（`ErrorKind::DeadlineExceeded`）、`exit()` を構造化terminalとして返す `ExecutionOutcome::Exited` を実装している。従来の環境変数（`TSUMUGI_SANDBOX`・`TSUMUGI_ENV_ALLOW`・`TSUMUGI_MAX_*`）による制限は、CLIが起動時に読む互換入口（legacy profileのcapability構築と上限の上書き。[実行予算・協調実行仕様](execution-control.md)第13節）に残る。VM（`Backend::VmExperimental`）の engine の context は埋め込みAPIのrun経路でVMで実行する（vm-engine-run-route）。E9の残り（compile側のbackend、登録host function、CLIのVM側）は[組み込みAPI仕様](embedding-api.md)の逸脱一覧が持つ。領域ごとの逸脱・未実装範囲は各領域別正本の逸脱一覧、現在地と実現順序は[ロードマップ](roadmap.md)で管理する。
 
 ## 日時変換の停止性
 
@@ -555,7 +555,7 @@ Parserはプログラム直下とblock内の文を区別し、block内のimport�
 | `src/opcode.rs` | OpCode enum — VM が実行する命令の種類 |
 | `src/chunk.rs` | Chunk — 命令列（`Vec<OpCode>`）+ 定数テーブル（`Vec<Value>`）+ 行番号 |
 | `src/compiler.rs` | Compiler — AST を走査して Chunk を生成する |
-| `src/verifier.rs` | VerifiedChunk — Chunk を V1〜V9 で検証し、VM 入口を検証済み chunk に限定する（REV-006） |
+| `src/verifier.rs` | VerifiedChunk — Chunk を V1〜V13 で検証し、VM 入口を検証済み chunk に限定する（REV-006） |
 | `src/vm.rs` | Vm — VerifiedChunk をスタックマシンとして実行する |
 | `src/builtin_core.rs` | 組み込み関数の共通ロジック — VM/ツリーウォーク両方から呼ばれる |
 | `src/builtin_registry.rs` | 単一 BuiltinSpec registry — language-visible builtin 名・arity・context/pure 分類の正本（AUD-049） |
@@ -696,7 +696,7 @@ builtin_core.rs
 | `TSUMUGI_MAX_STEPS` / `TSUMUGI_MAX_COLLECTION_SIZE` ほか`TSUMUGI_MAX_*` | `BudgetConfig`の各上限（CLIのみ・非推奨） | CLIが起動時に1回読み、同名の上限へ設定して非推奨の警告を出す |
 | `MAX_USER_CALL_DEPTH = 128` | ユーザー関数のcall frame（root除く） | 129個目の直前で`StackOverflow` |
 | `MAX_AST_DEPTH = 256` | Parser生成物と公開AST | Parser生成時とCompiler/Evaluator入口で拒否 |
-| `MAX_IMPORT_DEPTH = 128` | rootを除くactive import chain | 129段目を`Import`エラーで拒否 |
+| `MAX_IMPORT_DEPTH = 128` | rootを除くactive import chain | 129段目をlink時に`LinkError::DepthExceeded`で拒否（scheduler の handle 経路では`import.depth`の`TsumugiError`を載せたterminalの`LinkError`） |
 
 ### コールフレーム深度制限
 
