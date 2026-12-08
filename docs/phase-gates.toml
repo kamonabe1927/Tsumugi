@@ -41,8 +41,8 @@ note   = "closure の capture の連鎖の破棄は、脅威モデルの逸脱�
 phase  = 0
 id     = "TM-AT-12"
 source = { doc = "docs/threat-model.md", section = "Phase 0" }
-tests  = []
-note   = "host 部分（dependency lock・review・OS 隔離が host 責任と明記されること）は文書の項目でテストの対象外。engine 部分は Phase 1 の節にあり、対応は tests/threat_model_traceability.rs"
+tests  = ["tests/threat_model_traceability.rs::tm_at_12_host_part_is_stated_as_host_responsibility"]
+note   = "host 部分（dependency lock・review・OS 隔離が Tsumugi 保証外の host 責任と明記されること）を、threat-model の §6・§8・§9・§10 の記述を確かめる契約テストで満たす。engine 部分は Phase 1 の節にあり、対応は tests/threat_model_traceability.rs"
 
 # ── Phase 1（組み込みAPI 第14〜15節 E1〜E6・E8a、EMB-AT-01〜09・13・15〜17）──
 # E1〜E6 の完了条件は受入 ID が無い文章なので [[unnumbered]] に置く。E8a の完了条件（EMB-AT-15/16/17 の Phase 1 範囲、AUD-018）は

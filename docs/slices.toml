@@ -2613,11 +2613,12 @@ order      = 126
 [[slice]]
 id         = "phase0-tm-at-12-gate"
 title      = "Phase 0 の gate の TM-AT-12（host 部分）の行を満たす形を決め、phase-gates.toml と verification-release-operations §19 に記録する（threat-model §11、週次計画 #707 P-1）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase0-tm-at-12-gate 実装スライス（Phase 0 の gate の TM-AT-12〔host 部分〕の行を、文書の記述を確かめる契約テストで満たす）" }
 acceptance = ["TMG-AT-01..03"]
 design_pr  = 716
+impl_pr    = 717
 depends_on = ["phase-gates-a"]
 order      = 38
 

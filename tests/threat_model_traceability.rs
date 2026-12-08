@@ -49,9 +49,10 @@ const TABLE: &[Row] = &[
     (
         "TM-AT-12",
         Coverage::Partial(
-            "host 部分（dependency lock・review・OS 隔離が host 責任と明記されること）は文書の項目で、テストの対象外",
+            "host 部分（Phase 0）は tm_at_12_host_part_is_stated_as_host_responsibility が文書の記述を確かめる。engine 部分（Phase 1）を原文の要素ごとに突き合わせたかは本表の範囲外",
         ),
         &[
+            "tests/threat_model_traceability.rs::tm_at_12_host_part_is_stated_as_host_responsibility",
             "src/embedding.rs::compile_produces_source_hash_over_raw_bytes",
             "src/embedding.rs::source_hash_changes_with_one_byte_diff",
             "src/embedding.rs::import_graph_is_populated_and_hash_deterministic",
@@ -398,4 +399,169 @@ fn every_listed_test_exists() {
             );
         }
     }
+}
+
+/// `## <heading>` で始まる節の本文を返す（次の `\n## ` の手前まで）。
+fn section<'a>(text: &'a str, heading: &str) -> Option<&'a str> {
+    let start = text.find(&format!("\n## {heading}"))? + 1;
+    let rest = &text[start..];
+    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3);
+    Some(&rest[..end])
+}
+
+/// 表の行のセルを返す。先頭のセルが `first` と一致する行を探す。
+fn table_cells(section: &str, first: &str) -> Option<Vec<String>> {
+    section.lines().find_map(|line| {
+        let cells = split_row(line)?;
+        (cells.first().map(String::as_str) == Some(first)).then_some(cells)
+    })
+}
+
+fn split_row(line: &str) -> Option<Vec<String>> {
+    let line = line.trim();
+    let inner = line.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(|c| c.trim().to_string()).collect())
+}
+
+/// 表のヘッダの列名から、`first` の行の、その列のセルを返す。
+fn table_cell(section: &str, first: &str, column: &str) -> Option<String> {
+    let header = section.lines().find_map(|line| {
+        let cells = split_row(line)?;
+        cells.iter().any(|c| c == column).then_some(cells)
+    })?;
+    let index = header.iter().position(|c| c == column)?;
+    table_cells(section, first)?.get(index).cloned()
+}
+
+/// TM-AT-12（host 部分）の要素 (a)〜(d) の記述を `docs/threat-model.md` の本文から探し、
+/// 見つからなかった要素を「要素の名前: 見る節と語」の形で返す。
+fn tm_at_12_host_part_missing(text: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    let s6 = section(text, "6. Trust boundary").unwrap_or("");
+    let s8 = section(text, "8. 保証しない性質").unwrap_or("");
+    let s9 = section(text, "9. 責任分界").unwrap_or("");
+    let s10 = section(text, "10. 脅威一覧").unwrap_or("");
+    let mut need = |ok: bool, what: &str| {
+        if !ok {
+            missing.push(what.to_string());
+        }
+    };
+    // (a) dependency lock・(b) review
+    let supply = table_cell(s9, "supply chain", "host").unwrap_or_default();
+    need(
+        supply.contains("lockfile"),
+        "(a) dependency lock が host 責任: §9 の表の supply chain の行の host の列に `lockfile` がありません",
+    );
+    need(
+        supply.contains("review"),
+        "(b) review が host 責任: §9 の表の supply chain の行の host の列に `review` がありません",
+    );
+    let mitigation = table_cell(s10, "TM-012", "Mitigation").unwrap_or_default();
+    need(
+        mitigation.contains("lockfile/署名/reviewはhost責任"),
+        "(a)(b) lock と review が host 責任: §10 の TM-012 の行の Mitigation に `lockfile/署名/reviewはhost責任` がありません",
+    );
+    // (c) OS 隔離
+    let os_host = table_cell(s9, "OS隔離", "host");
+    need(
+        os_host
+            .as_deref()
+            .is_some_and(|c| c.contains("別process") && c.contains("cgroup")),
+        "(c) OS 隔離が host 責任: §9 の表の OS隔離 の行の host の列に `別process` と `cgroup` がありません",
+    );
+    // (d) Tsumugi の保証外
+    need(
+        s8.lines().any(|l| {
+            l.starts_with(|c: char| c.is_ascii_digit())
+                && l.contains("Tsumugiだけで敵対的codeを完全隔離すること")
+        }),
+        "(d) 保証外: §8 の番号付きの項目に `Tsumugiだけで敵対的codeを完全隔離すること` がありません",
+    );
+    need(
+        s8.lines()
+            .any(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.contains("dependency")),
+        "(d) 保証外: §8 の番号付きの項目に `dependency` を含むものがありません",
+    );
+    need(
+        s6.contains("Tsumugi単体はsecurity boundaryではない"),
+        "(d) 保証外: §6 の本文に `Tsumugi単体はsecurity boundaryではない` がありません",
+    );
+    need(
+        table_cell(s9, "OS隔離", "Tsumugi")
+            .is_some_and(|c| c.contains("security boundaryではない")),
+        "(d) 保証外: §9 の表の OS隔離 の行の Tsumugi の列に `security boundaryではない` がありません",
+    );
+    missing
+}
+
+fn threat_model_text() -> String {
+    std::fs::read_to_string(root().join("docs/threat-model.md"))
+        .expect("docs/threat-model.md を読めません")
+}
+
+/// TM-AT-12（host 部分）: dependency lock・review・OS 隔離が Tsumugi 保証外の host 責任として明記される。
+#[test]
+fn tm_at_12_host_part_is_stated_as_host_responsibility() {
+    let missing = tm_at_12_host_part_missing(&threat_model_text());
+    assert!(
+        missing.is_empty(),
+        "TM-AT-12（host 部分）の記述が threat-model.md にありません:\n{}",
+        missing.join("\n")
+    );
+}
+
+/// 見る箇所の語を 1 つずつ消すと、その要素の名前を出して失敗する（TMG-AT-01 の確かめ方を常設したもの）。
+#[test]
+fn tm_at_12_host_part_check_reports_each_removed_word() {
+    let text = threat_model_text();
+    let cases: &[(&str, &str, &str)] = &[
+        // (消す語を含む行の目印, 消す語, 失敗に出る要素)
+        ("| supply chain |", "lockfile", "(a)"),
+        ("| supply chain |", "review", "(b)"),
+        ("| TM-012 |", "lockfile/署名/reviewはhost責任", "(a)(b)"),
+        ("| OS隔離 |", "cgroup", "(c)"),
+        ("| OS隔離 |", "別process", "(c)"),
+        (
+            "1. Tsumugiだけで",
+            "Tsumugiだけで敵対的codeを完全隔離すること",
+            "(d)",
+        ),
+        ("7. host、audit", "dependency", "(d)"),
+        (
+            "**Tsumugi単体は",
+            "Tsumugi単体はsecurity boundaryではない",
+            "(d)",
+        ),
+    ];
+    for (marker, word, element) in cases {
+        let mutated: String = text
+            .lines()
+            .map(|l| {
+                if l.contains(marker) {
+                    l.replacen(word, "", 1)
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(
+            mutated,
+            text.replace("\r", "").trim_end(),
+            "{marker}: 行が見つかりません"
+        );
+        let missing = tm_at_12_host_part_missing(&mutated);
+        assert!(
+            missing.iter().any(|m| m.starts_with(element)),
+            "{marker} から `{word}` を消しても {element} が失敗しません: {missing:?}"
+        );
+    }
+    // OS隔離 の行の Tsumugi の列
+    let mutated = text.replace("security boundaryではない（§6・§8の1）", "（§6・§8の1）");
+    assert!(
+        tm_at_12_host_part_missing(&mutated)
+            .iter()
+            .any(|m| m.starts_with("(d)")),
+        "OS隔離 の行の Tsumugi の列の語を消しても (d) が失敗しません"
+    );
 }
