@@ -2696,11 +2696,12 @@ order      = 40
 [[slice]]
 id         = "phase1-emb-gate-cli-args-exit"
 title      = "Phase 1 の gate の EMB-AT-15・EMB-AT-16 の行を満たす CLI のテストを足し、phase-gates.toml に記録する（embedding-api §15、週次計画 #707 P-5）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-cli-args-exit 実装スライス（Phase 1 の gate の EMB-AT-15・EMB-AT-16 の行に、CLI の引数の転送と exit code の写像を subprocess で確かめるテストを置く）" }
 acceptance = ["ECA-AT-01..05"]
 design_pr  = 723
+impl_pr    = 725
 depends_on = ["phase-gates-a"]
 order      = 44
 

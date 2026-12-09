@@ -1305,4 +1305,43 @@ mod cli_tests {
         );
         assert!(!sink.is_empty(), "公開の入口は監査 event を出す");
     }
+
+    /// phase1-emb-gate-cli-args-exit ECA-AT-02（EMB-AT-15 の (f)、tree 側）。
+    ///
+    /// 出荷する CLI の tree が呼ぶ [`execute_tree_source`] に引数を渡すと、`args()` がその値を返す。
+    /// テスト process の argv は `args()` に現れないので、引数は Engine API の
+    /// `ExecutionRequest.arguments`（`with_arguments`）だけを通って届く。
+    #[test]
+    fn eca_at_02_tree_cli_forwards_arguments_through_execution_request() {
+        let engine = cli_engine();
+        let budget_env = LegacyBudgetEnv { values: Vec::new() };
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let cases: [(&[&str], &str); 4] = [
+            (&[], "[]\n"),
+            (&["one"], "[\"one\"]\n"),
+            (
+                &["alpha", "beta", "gamma"],
+                "[\"alpha\", \"beta\", \"gamma\"]\n",
+            ),
+            (&["--", "--vm", "-"], "[\"--\", \"--vm\", \"-\"]\n"),
+        ];
+        for (arguments, expected) in cases {
+            let outcome = execute_tree_source(
+                &engine,
+                "print(args())\n",
+                "args.tsg",
+                arguments.iter().map(|a| a.to_string()).collect(),
+                capturing_frozen(&stdout),
+                &budget_env,
+                Arc::clone(&clock),
+            );
+            assert!(
+                matches!(&outcome, TreeSourceRun::Finished(outcome)
+                    if matches!(**outcome, EmbeddingOutcome::Completed { .. })),
+                "{arguments:?}: 完了する"
+            );
+            assert_eq!(take_stdout(&stdout), expected, "{arguments:?}: args() の値");
+        }
+    }
 }

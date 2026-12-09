@@ -111,6 +111,26 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").trim_end().to_string()
 }
 
+/// `tsumugi --help` / usage error 末尾の usage 本文（cli-capability-flags §7.1 の golden。
+/// バイナリ crate の `USAGE` は統合テストから参照できないため、同じ本文を置く）。
+const USAGE_TEXT: &str = "\
+使い方: tsumugi [オプション] [スクリプト [引数...]]
+
+オプション:
+  --vm                        experimental なバイトコード VM で実行する
+  --profile safe|legacy       capability profile を選ぶ（既定: safe）
+  --allow-env KEY             環境変数 KEY を公開する（複数指定可）
+  --allow-clock               now() を許可する
+  --allow-script-stdin        input() を許可する
+  --allow-exit                exit() を許可する
+  --deny-stdout               print の標準出力を拒否する
+  --fs-root NAME=PATH         ファイルシステム root を mount する（--fs-op と対にする）
+  --fs-op NAME=OP[,OP...]     mount NAME に操作を許可する（read|write|create|delete|metadata|list）
+  --allow-import-root NAME=PATH  import root を mount し module_resolver を許可する
+  --help                      この使い方を表示する
+  --version                   バージョンを表示する
+  --                          以降をオプションとして解釈しない";
+
 /// 期待テキストと実出力を比較する。
 ///
 /// 既定は完全一致。期待側の `{*}` だけはワイルドカードとして扱い、
@@ -3601,6 +3621,336 @@ fn dash_reads_source_from_stdin_with_args() {
 
     assert_eq!(outputs[0], "one\ntwo", "stdin script の args() が不正");
     assert_eq!(outputs[0], outputs[1], "tree/VM で args() が一致しません");
+}
+
+// =============================================================
+// phase1-emb-gate-cli-args-exit: Phase 1 の gate の EMB-AT-15・EMB-AT-16（embedding-api §15）
+// =============================================================
+
+/// CLI を 1 回起動した結果（exit code・正規化した stdout・`--vm` の warning を除いた stderr）。
+struct CliRun {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    elapsed: std::time::Duration,
+}
+
+/// `tsumugi [--vm] <args...>` を起動する。`stdin` を渡すとその bytes を書いて閉じる。
+fn run_cli(
+    use_vm: bool,
+    args: &[&std::ffi::OsStr],
+    envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+    timeout: std::time::Duration,
+    context: &str,
+) -> CliRun {
+    use std::io::Write as _;
+
+    let mut command = Command::new(tsumugi_bin());
+    if use_vm {
+        command.arg("--vm");
+    }
+    command
+        .args(args)
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let started = std::time::Instant::now();
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("{context}: 起動に失敗: {error}"));
+    if let Some(bytes) = stdin {
+        let mut pipe = child.stdin.take().expect("stdin");
+        pipe.write_all(bytes)
+            .unwrap_or_else(|error| panic!("{context}: stdin へ書けません: {error}"));
+    }
+    // 制限時間を超えたら `wait_with_timeout` が子 process を kill して wait し、テストを失敗させる。
+    let output = wait_with_timeout(child, timeout, context);
+    CliRun {
+        code: output.status.code(),
+        stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
+        stderr: normalize(&stderr_without_vm_warning(&output.stderr)),
+        elapsed: started.elapsed(),
+    }
+}
+
+fn os(arg: &str) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(arg)
+}
+
+/// ECA-AT-01（EMB-AT-15 の (a)〜(e)）: 引数 0・1・複数・`--`・stdin・非 UTF-8 が `args()` と exit code に
+/// 写る。tree と `--vm` の両方で exit code・stdout・stderr を完全一致で確かめる。
+#[test]
+fn eca_at_01_cli_arguments_reach_args_in_both_engines() {
+    let dir = TestDir::new("eca-at-01");
+    let script = dir.path.join("s.tsg");
+    std::fs::write(&script, "print(args())\n").expect("スクリプトの作成に失敗");
+    let script = script.to_str().expect("utf8 path").to_string();
+
+    for use_vm in [false, true] {
+        let mode = if use_vm { "VM" } else { "tree" };
+        // (引数列, stdin, 期待する stdout)
+        type ArgCase<'a> = (Vec<&'a str>, Option<&'a [u8]>, &'a str);
+        let cases: Vec<ArgCase<'_>> = vec![
+            // (a) 0 個
+            (vec![&script], None, "[]"),
+            // (b) 1 個
+            (vec![&script, "one"], None, "[\"one\"]"),
+            // (c) 複数
+            (
+                vec![&script, "alpha", "beta", "gamma"],
+                None,
+                "[\"alpha\", \"beta\", \"gamma\"]",
+            ),
+            // (d) SCRIPT の前の `--` は option 解析を終え、次の token を SCRIPT にする
+            (vec!["--", &script, "--help"], None, "[\"--help\"]"),
+            // (d) SCRIPT の後ろの `--` は再解釈されず引数になる
+            (
+                vec![&script, "--", "--vm", "-"],
+                None,
+                "[\"--\", \"--vm\", \"-\"]",
+            ),
+            // stdin の script と 2 個
+            (
+                vec!["-", "one", "two"],
+                Some(b"print(args())\n".as_slice()),
+                "[\"one\", \"two\"]",
+            ),
+        ];
+        for (args, stdin, expected) in cases {
+            let os_args: Vec<&std::ffi::OsStr> = args.iter().map(|a| os(a)).collect();
+            let context = format!("eca_at_01 [{mode}] {args:?}");
+            let run = run_cli(use_vm, &os_args, &[], stdin, DEFAULT_TIMEOUT, &context);
+            assert_eq!(run.code, Some(0), "{context}: exit code");
+            assert_eq!(run.stdout, expected, "{context}: stdout");
+            assert_eq!(run.stderr, "", "{context}: stderr");
+        }
+    }
+}
+
+/// ECA-AT-01 の (e): 非 UTF-8 の token は SCRIPT の位置でも script 引数の位置でも、script 開始前に
+/// stderr へ診断して exit 1（§12 の結果表の UTF-8 の行）。
+#[cfg(unix)]
+#[test]
+fn eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = TestDir::new("eca-at-01-non-utf8");
+    let script = dir.path.join("s.tsg");
+    std::fs::write(&script, "print(1)\n").expect("スクリプトの作成に失敗");
+    let invalid = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+
+    for use_vm in [false, true] {
+        let mode = if use_vm { "VM" } else { "tree" };
+        let positions: [(&str, Vec<&std::ffi::OsStr>); 2] = [
+            ("SCRIPT の位置", vec![invalid]),
+            ("script 引数の位置", vec![script.as_os_str(), invalid]),
+        ];
+        for (label, args) in positions {
+            let context = format!("eca_at_01 non-utf8 [{mode}] {label}");
+            let run = run_cli(use_vm, &args, &[], None, DEFAULT_TIMEOUT, &context);
+            assert_eq!(run.code, Some(1), "{context}: exit code");
+            assert_eq!(run.stdout, "", "{context}: script が始まっていない");
+            assert_eq!(
+                run.stderr, "エラー: コマンドライン引数はUTF-8で指定してください",
+                "{context}: stderr"
+            );
+        }
+    }
+}
+
+/// ECA-AT-03（EMB-AT-16 の、今の CLI で起こせる outcome と結果表の下 2 行）: 入力ごとの exit code を
+/// `Some(N)` で、stdout と stderr を完全一致（OS の文言だけ `{*}`）で確かめる。tree と `--vm` の両方。
+#[test]
+fn eca_at_03_cli_exit_codes_match_outcome_mapping() {
+    let dir = TestDir::new("eca-at-03");
+    let write = |name: &str, source: &str| -> String {
+        let path = dir.path.join(name);
+        std::fs::write(&path, source).expect("スクリプトの作成に失敗");
+        path.to_str().expect("utf8 path").to_string()
+    };
+    let completed = write("completed.tsg", "print(1)\n");
+    let exited = write("exited.tsg", "exit(7)\n");
+    let runtime = write("runtime.tsg", "print(1 / 0)\n");
+    let budget = write("budget.tsg", "let i = 0\nwhile true\n  i = i + 1\nend\n");
+    let import = write("import.tsg", "import \"./nope.tsg\"\n");
+    let compile = write("compile.tsg", "let =\n");
+    let missing = dir
+        .path
+        .join("missing.tsg")
+        .to_str()
+        .expect("utf8")
+        .to_string();
+    let import_root = format!("m={}", dir.as_str());
+    let steps_warning = "警告: 環境変数 TSUMUGI_MAX_STEPS による実行予算の上書きは非推奨であり、将来のバージョンで削除されます";
+
+    struct Case {
+        label: &'static str,
+        args: Vec<String>,
+        envs: Vec<(&'static str, &'static str)>,
+        stdin: Option<&'static [u8]>,
+        code: i32,
+        stdout: &'static str,
+        stderr: String,
+    }
+    let cases = vec![
+        Case {
+            label: "Completed",
+            args: vec![completed],
+            envs: vec![],
+            stdin: None,
+            code: 0,
+            stdout: "1",
+            stderr: String::new(),
+        },
+        Case {
+            label: "Exited",
+            args: vec!["--allow-exit".into(), exited],
+            envs: vec![],
+            stdin: None,
+            code: 7,
+            stdout: "",
+            stderr: String::new(),
+        },
+        Case {
+            label: "RuntimeError",
+            args: vec![runtime],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: "1行目: ゼロ除算".into(),
+        },
+        Case {
+            label: "BudgetExceeded",
+            args: vec![budget],
+            envs: vec![("TSUMUGI_MAX_STEPS", "1000")],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: format!("{steps_warning}\n3行目: ステップ上限に達しました (上限: 1000)"),
+        },
+        Case {
+            label: "Denied",
+            args: vec![import.clone()],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: "エラー: import がありますが module resolver が許可されていません。`--allow-import-root NAME=PATH` で import root を指定してください。".into(),
+        },
+        Case {
+            label: "LinkError",
+            args: vec!["--allow-import-root".into(), import_root, import],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: "import 解決エラー: invalid_import_specifier".into(),
+        },
+        Case {
+            label: "compile error",
+            args: vec![compile],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: "1行目: let の後に識別子が必要です。got: Assign".into(),
+        },
+        Case {
+            label: "CLI usage error",
+            args: vec!["--no-such-option".into()],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: format!("エラー: 不明なオプションです: --no-such-option\n{USAGE_TEXT}"),
+        },
+        Case {
+            label: "file read error",
+            args: vec![missing.clone()],
+            envs: vec![],
+            stdin: None,
+            code: 1,
+            stdout: "",
+            stderr: format!("エラー: ファイルを開けません: {missing} ({{*}})"),
+        },
+        Case {
+            label: "stdin read error",
+            args: vec!["-".into()],
+            envs: vec![],
+            stdin: Some(&[0xff, 0xfe]),
+            code: 1,
+            stdout: "",
+            stderr: "エラー: 標準入力から読み取れません: {*}".into(),
+        },
+    ];
+
+    for use_vm in [false, true] {
+        let mode = if use_vm { "VM" } else { "tree" };
+        for case in &cases {
+            let context = format!("eca_at_03 [{mode}] {}", case.label);
+            let os_args: Vec<&std::ffi::OsStr> = case.args.iter().map(|a| os(a)).collect();
+            let run = run_cli(
+                use_vm,
+                &os_args,
+                &case.envs,
+                case.stdin,
+                DEFAULT_TIMEOUT,
+                &context,
+            );
+            assert_eq!(run.code, Some(case.code), "{context}: exit code");
+            assert_eq!(run.stdout, case.stdout, "{context}: stdout");
+            assert!(
+                matches_expected(&run.stderr, &case.stderr),
+                "{context}: stderr\n--- 実際 ---\n{}\n--- 期待 ---\n{}",
+                run.stderr,
+                case.stderr
+            );
+        }
+    }
+}
+
+/// ECA-AT-04（Q2=A、EMB-AT-16 の `DeadlineExceeded`）: tree の CLI は `BudgetConfig::standard` の
+/// 30 秒の deadline で止まり exit 1。待つ上限は 90 秒で、超えたら `wait_with_timeout` が子 process を
+/// kill して wait し、テストを失敗させる。`--vm` は deadline を持たない（cli-vm-engine-route の範囲）ので
+/// tree だけ。
+#[test]
+fn eca_at_04_tree_cli_deadline_exceeded_exits_one() {
+    let dir = TestDir::new("eca-at-04");
+    let script = dir.path.join("loop.tsg");
+    std::fs::write(&script, "let i = 0\nwhile true\n  i = i + 1\nend\n")
+        .expect("スクリプトの作成に失敗");
+    let script = script.to_str().expect("utf8 path").to_string();
+    let context = "eca_at_04 [tree] DeadlineExceeded";
+
+    let run = run_cli(
+        false,
+        &[os(&script)],
+        &[("TSUMUGI_MAX_STEPS", "18000000000000000000")],
+        None,
+        std::time::Duration::from_secs(90),
+        context,
+    );
+    assert_eq!(run.code, Some(1), "{context}: exit code");
+    assert_eq!(run.stdout, "", "{context}: stdout");
+    assert_eq!(
+        run.stderr,
+        "警告: 環境変数 TSUMUGI_MAX_STEPS による実行予算の上書きは非推奨であり、将来のバージョンで削除されます\n実行 deadline を超過しました",
+        "{context}: stderr"
+    );
+    assert!(
+        run.elapsed >= std::time::Duration::from_secs(30),
+        "{context}: 30 秒の deadline より前に止まりました: {:?}",
+        run.elapsed
+    );
 }
 
 // =============================================================
