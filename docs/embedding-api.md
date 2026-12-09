@@ -1232,7 +1232,7 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
 
 本スライスは、原文の要素のうち今の CLI で確かめられるものをすべて subprocess（と、Engine API を通ることについては bin の単体テスト）で確かめ、行の `tests` に置く。
 今の CLI で確かめられない要素（下の判断の候補 Q1・Q3）は、推奨案の形で後続の `todo` スライスに分け、行の `open` に置く。推奨案のとおりなら、本スライスのあとも 2 行は「満たした」に数えない
-（残りの要素が `open` で見える）。小節は推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役が別の案を選んだら、その反映の commit で小節・`slices.toml`・受入基準を直す。
+（残りの要素が `open` で見える）。小節は推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #723）。小節末尾の決定記録）。
 
 - **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-15 の Phase は 1 だけ、EMB-AT-16 は「1〜3」で原文は Phase で分けて書いていないので、
   Phase で範囲を絞らない〔PR #573・#580 の Q1=A〕）:
@@ -1262,7 +1262,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
      変えたことにせず止まる。
   4. `tests/integration.rs` に subprocess のテスト `eca_at_04_tree_cli_deadline_exceeded_exits_one` を足す（Q2=A）。tree だけで、`TSUMUGI_MAX_STEPS=18000000000000000000` と無限 `while` の
      script を起動し、CLI の既定の deadline（`BudgetConfig::standard` の 30 秒）で止まって exit code が `Some(1)`、stderr が非推奨の警告と `実行 deadline を超過しました` だけ、経過時間が
-     30 秒以上であることを確かめる。待つ上限は `DEFAULT_TIMEOUT`（30 秒）でなく 90 秒にする。`--vm` は deadline を持たない（下の「設計時点の事実」）ので、このテストは tree だけにする。
+     30 秒以上であることを確かめる。待つ上限は `DEFAULT_TIMEOUT`（30 秒）でなく 90 秒にし、90 秒を超えても子 process が終わらなければ、テストがその子 process を止め（kill して wait する）て失敗する
+     （止まらない子 process を残さず、CI を待たせ続けない。Q2=A の決定記録）。`--vm` は deadline を持たない（下の「設計時点の事実」）ので、このテストは tree だけにする。
   5. `docs/phase-gates.toml` の Phase 1 の 2 行を直す:
      - EMB-AT-15: `tests` に 1・2 のテストを置き、`open` に `cli-vm-engine-route`（Q3=A で足す後続）を置く。`note` を「(a)〜(e) は tree と VM の subprocess、(f) は tree の bin の単体テストで確かめる。
        VM の CLI は Engine API を通らず `Vm::set_script_args` で引数を渡す（本書の逸脱一覧の CLI の VM 経路の行）ので、(f) の VM 側は open のスライスで満たす」の趣旨にする。
@@ -1285,7 +1286,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
     一時的に外すと失敗することを確かめ、結果を PR 本文に書く。
   - **ECA-AT-03**（exit code の subprocess）: 実装範囲 3 のテストが tree と VM で通り、入力ごとの exit code が §12 の結果表の file/stdin mode の列と一致する。確かめ方: `cargo test --test integration eca_at_03`。
     PR 本文に、outcome ごとの入力・期待の exit code・§12 の表の行の対応表を書き、レビュー役が §12 の原文と突き合わせる。
-  - **ECA-AT-04**（DeadlineExceeded、tree）: 実装範囲 4 のテストが通る。確かめ方: `cargo test --test integration eca_at_04`（約 30 秒）。
+  - **ECA-AT-04**（DeadlineExceeded、tree）: 実装範囲 4 のテストが通り、待つ上限 90 秒を超えたら子 process を止めて失敗する形になっている。確かめ方: `cargo test --test integration eca_at_04`（約 30 秒）と、
+    レビュー役がテストの待ち方（上限を超えたときに子 process を kill して失敗すること）を差分で確かめる。
   - **ECA-AT-05**（gate の行）: `docs/phase-gates.toml` の 2 行が実装範囲 5 のとおりで、`cargo test --test phase_gates_contract -- --nocapture` が通り、Phase 1 の行が設計時点
     （`満たした 2 / 全 13`）と同じである（2 行とも `open` があるので「満たした」は増えない）。確かめ方: 実装前後の出力を PR 本文に貼り、要素 (a)〜(f)・EMB-AT-16 の outcome ごとに確かめるテストを並べた
     対応表を書く（phase-gates-a の PGT-AT-04 と同じ形）。
@@ -1332,6 +1334,30 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
   - Q2. tree の `DeadlineExceeded`（30 秒の既定の deadline でしか起こせない）を本スライスで確かめるか。推奨 A: 約 30 秒のテスト 1 本で確かめる。
   - Q3. EMB-AT-15 の「Engine API の `ExecutionRequest.arguments` へ転送される」を VM の CLI にも求めるか。推奨 A: 求める（§16 の Phase 1 が tree/VM 両経路を挙げる）。tree は本スライスで確かめ、VM は
     後続 `cli-vm-engine-route` に分けて `open` に置く。
+
+- **決定記録（判断役が選択（PR #723）、Q1=A・Q2=A・Q3=A。判断 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7549657690 ）:**
+  - Q1=A（CLI に起こす入力が無い `Cancelled`・`InternalFailure`）: 今の CLI で起こせる outcome をすべて subprocess で確かめ、`Cancelled`（130）・`InternalFailure`（70）は後続
+    `phase1-emb-gate-cli-exit-unreachable` に分けて EMB-AT-16 の行の `open` に置く。本スライスのあとも EMB-AT-16 は残りに数える（スライスの title の「満たす」より範囲が狭くなることを承知で選んだ）。
+    理由: `exit_code_for_outcome`（main の `src/main.rs:409-442`）は `Cancelled`→130・`InternalFailure`→70 を扱い、PR #559 の Q1=A の理由も EMB-AT-16 の「実装済み outcome」にこの 2 つを挙げる。
+    A は subprocess で確かめていない写像を「満たした」に数えない（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」、「現在地の扱い」）。
+    [検証・リリース・運用設計](verification-release-operations.md) §19.2 は `tests` があっても `open` があるものを残りに数えるので、bin の単体テスト（`cancelled_outcome_maps_to_exit_130`・
+    `internal_failure_outcome_maps_to_exit_70`）を `tests` に並べても数は増えない。起こし方（故障注入の入口など）は原則 2・8 に触れうるので、本スライスで急がず後続の設計で選択肢を出す形が小さい（原則 8）。
+    採らなかった案: B（130・70 を bin の単体テストで足りるとして行を満たしたに数える）は、`InternalFailure` は写像のコードがあるのに subprocess で確かめないまま満たしたに数え、PR #559 の Q1=A とも合わない
+    （原則 9・「現在地の扱い」に反しうる）。C（出荷する CLI に test 用の入口〔環境変数など〕を足して subprocess で起こす）は、process env の ambient な読み取りを足し、production 0 行の見積もりと
+    [開発ループ手順書](loop-runbook.md) §14.1 も超えうる（原則 2・8 に反しうる）。D（後続を足さずテストだけ置く）は、マニフェストには反しないが、足したテストが gate の行から辿れず、残りの担い手が
+    `slices.toml` に現れない。設計 PR で後続の `todo` を足すのは設計役の範囲内で、A のほうが未解決事項を追える（原則 9）。
+  - Q2=A（tree の `DeadlineExceeded`）: 本スライスで約 30 秒のテスト 1 本（実装範囲 4、ECA-AT-04）で確かめる。設計で守ること: 待つ上限は 90 秒で、超えたらテストが子 process を止めて失敗する
+    （実装範囲 4 に書いた）。理由: tree の CLI は `BudgetConfig::standard` の 30 秒の deadline を持ち（設計時点の観測）、`DeadlineExceeded`→exit 1 は EMB-AT-16 の「実装済み outcome」の 1 つである。
+    今確かめられる要素を確かめずに残す理由がマニフェストにも spec にも無い（原則 9）。約 30 秒の CI 時間はホストの安定性（原則 1）に関わらないテスト側のコストである。
+    採らなかった案: B（後続へ回す）は、マニフェストには反しないが、今確かめられる要素を後続へ回し、行の `open` の理由が増える。
+  - Q3=A（EMB-AT-15 の Engine API 経由の転送を VM の CLI にも求めるか）: 求める。tree は本スライスで確かめ（実装範囲 2、ECA-AT-02）、VM は後続 `cli-vm-engine-route` に分けて EMB-AT-15 の行の `open` に置く。
+    本スライスのあとも EMB-AT-15 は残りに数える。`cli-vm-engine-route` の範囲と大きさ（§14.1 を超えるなら分ける）はその設計で決める。
+    理由: §16 の Phase 1 は「E8aでCLIのtree/VM両経路をEngine APIだけへ統合し、基本引数転送を行う」と書き、§15 の EMB-AT-15 の Phase は 1 だけで、tree だけと読める分け方が原文に無い。
+    今の CLI の VM 経路は `Vm::set_script_args`（`src/main.rs:1039`）で引数を渡し Engine API を通らない（本書の逸脱一覧の CLI の VM 経路の行）。A は確かめていない要素を満たしたに数えず
+    （原則 9・「現在地の扱い」）、backend ごとに入口が違う状態を直す担い手が `slices.toml` に現れる（原則 5、優先順位の表「一貫した意味論」）。本スライスは `lineage` を持たないので、
+    後続を分けることは [ループの守り](loop-guard.md) §4.3 の制限に当たらない。
+    採らなかった案: B（§2 の「tree規範backend」を根拠に tree だけで満たしたに数える）は、§2 の語は §16 が両経路を挙げることを打ち消さず、VM の CLI が Engine API を通らないまま満たしたに数える
+    （原則 9・「現在地の扱い」に反しうる）。C（VM 側を求めるが後続を足さない）は、マニフェストには反しないが、VM の CLI を Engine API へ載せる担い手が現れず、tree の (a)〜(f) を確かめたテストも行から辿れない。
 
 ## 15. 受入基準
 

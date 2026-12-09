@@ -2692,6 +2692,7 @@ order      = 40
 #   推奨案（Q1=A・Q2=A・Q3=A）の形で小節を書いた。CLI で起こせない Cancelled・InternalFailure（Q1）と VM の CLI の Engine API 経由の転送・deadline（Q3）は
 #   後続の todo（phase1-emb-gate-cli-exit-unreachable・cli-vm-engine-route）に分け、行の open に置く。推奨案のとおりなら 2 行は本スライスのあとも満たしたに数えない。
 #   見積もり: src/ 0 行（#[cfg(test)] を除く）、テスト +180〜320 行、docs/phase-gates.toml 2 行、受入基準 5。
+#   判断役が推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #723）。決定記録は spec の小節の末尾。Q2 は待つ上限 90 秒を超えたら子 process を止めて失敗する形）。
 [[slice]]
 id         = "phase1-emb-gate-cli-args-exit"
 title      = "Phase 1 の gate の EMB-AT-15・EMB-AT-16 の行を満たす CLI のテストを足し、phase-gates.toml に記録する（embedding-api §15、週次計画 #707 P-5）"
