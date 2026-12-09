@@ -2759,7 +2759,7 @@ order      = 45
 # 144 → 145、phase1-emb-gate-cli-exit-unreachable 145 → 146、cli-vm-engine-route 146 → 147。見積もり: tests/ambient_acc
 # ess_audit.rs +20〜60 行（パターンと unit）、src/ は 0 行の見込み。触る仕組みは ambient の静的検査 1 つ、受入基準は設計で決める（3 以内）。
 # 引き継ぎ（2 件目）: PR #724 の審査（https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7564023492）。loop-guard §4.3、原則 2・9。
-#   PATTERNS（tests/ambient_access_audit.rs:51-139）の fs の key は std::fs だけを照合し、std::path::Path／PathBuf のメソッド（exists・try_exists・is_file・
+#   PATTERNS（tests/ambient_access_audit.rs:51-140）の fs の key は std::fs だけを照合し、std::path::Path／PathBuf のメソッド（exists・try_exists・is_file・
 #   is_dir・is_symlink・metadata・symlink_metadata・read_dir・read_link・canonicalize）と std::os::unix::fs を、net の key は std::net だけを照合し
 #   std::os::unix::net を検出しない。1 件目（stdio のマクロ）と同じ検査・同じ原因（照合の文字列を列挙で決めている）なので、別の todo を足さず
 #   このスライスの範囲を広げて 1 本にし、id を fix-ambient-audit-stdio-macros から fix-ambient-audit-pattern-gaps に、title を中身に合わせて改めた
