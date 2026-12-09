@@ -1387,7 +1387,7 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
 `docs/phase-gates.toml` の Phase 1 の 4 行はどれも `tests = []` で、`note` が足りない部分を書いている。
 
 本スライスは、原文の要素をすべて確かめるテストを置き、今の実装で満たせない要素（EMB-AT-06 の「context再利用可」）は既存の `todo` を行の `open` に置く。
-小節は判断の候補（下の Q1〜Q3）の推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #724）。小節末尾の決定記録）。本スライスのあと EMB-AT-04・05・13 の 3 行は「満たした」に数え、EMB-AT-06 は `open` が残るので残りに数える。
+小節は判断の候補（下の Q1〜Q3）の推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #724）。小節末尾の決定記録）。本スライスのあと EMB-AT-04・13 の 2 行は「満たした」に数え、EMB-AT-05・06 は `open` が残るので残りに数える（EMB-AT-05 の `open` は `fix-ambient-audit-stdio-macros`。下の「審査の引き継ぎ」）。
 
 - **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-05・13 は原文が「Phase 2で」と分けて書く部分を Phase 2 の要素として範囲外にし、EMB-AT-09・13 の行の `note` と同じ読み方をする）:
   - EMB-AT-04: (a) 同じ context で 2 つ目の start（`start`・`create_execution`）を、1 つ目の handle が生きている間に呼べないこと（borrow による拒否）。(b) (a) の拒否が型の不一致などの別の理由でないこと（1 つ目の handle を drop したあとの 2 つ目は通る）。
