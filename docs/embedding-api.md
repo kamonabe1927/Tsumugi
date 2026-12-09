@@ -1240,7 +1240,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
     (e) 非 UTF-8（script 開始前に stderr へ診断し exit 1。§12）、(f) (a)〜(d) の引数が Engine API の `ExecutionRequest.arguments` を通って `args()` に届くこと。CLI は tree と VM の両方（§16 の Phase 1 の E8a）。
   - EMB-AT-16: 今の実装にある outcome ごとの exit code（§12 の結果表の file/stdin mode の列）を subprocess で完全一致に確かめる。outcome は `src/main.rs` の `exit_code_for_outcome` が扱う
     `Completed`（0）・`Exited`（code）・`RuntimeError`（1）・`BudgetExceeded`（1）・`DeadlineExceeded`（1）・`Cancelled`（130）・`InternalFailure`（70）と、CLI が `Engine::link` の `LinkError` で受ける
-    `Denied`・`LinkError`（1）、結果表の下 2 行（CLI usage / UTF-8 / file read error・compile error。1）。`AuditFailure`・`HostError`（terminal）・`RecordFailure`・`ReplayMismatch` は
+    `Denied`・`LinkError`（1）、結果表の下 2 行（CLI usage / UTF-8 / file / stdin read error・compile error。1）。UTF-8 は argv の非 UTF-8 を EMB-AT-15 の (e) と同じテスト（実装範囲 1）で
+    `Some(1)` の完全一致で確かめ、stdin read error は stdin の非 UTF-8 入力で確かめる（実装範囲 3）。`AuditFailure`・`HostError`（terminal）・`RecordFailure`・`ReplayMismatch` は
     `ExecutionOutcome` に variant が無い（本書の逸脱一覧の 1 行目）ので「実装済み」に入らない。
 - **実装範囲**:
   1. `tests/integration.rs` に subprocess のテスト `eca_at_01_cli_arguments_reach_args_in_both_engines` を足す（EMB-AT-15 の (a)〜(e)）。tree と `--vm` の両方で、`print(args())` の script を次の形で起動し、
@@ -1258,7 +1259,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
      exit code を `Some(N)` で、stdout と stderr を完全一致で確かめる（OS が決める文言を含む行だけは既存の `matches_expected` の `{*}` で逃がす）:
      `Completed`（`print(1)` → 0）、`Exited`（`--allow-exit` と `exit(7)` → 7）、`RuntimeError`（`print(1 / 0)` → 1）、`BudgetExceeded`（`TSUMUGI_MAX_STEPS=1000` と無限 `while` → 1。
      stderr は非推奨の警告と `2行目: ステップ上限に達しました (上限: 1000)`）、`Denied`（`--allow-import-root` なしの `import` → 1）、`LinkError`（`--allow-import-root` ありで解決できない
-     import → 1）、compile error（`let =` → 1）、CLI usage error（未知の option → 1）、file read error（無い file → 1）。期待の文言は設計時点の観測（下の「設計時点の事実」）で、実装で変わっていたら
+     import → 1）、compile error（`let =` → 1）、CLI usage error（未知の option → 1）、file read error（無い file → 1）、stdin read error（`tsumugi -` の stdin に非 UTF-8 の bytes `[0xff, 0xfe]` を渡す → 1。stdout は空、
+     stderr は `エラー: 標準入力から読み取れません: {*}`〔`:` の後ろは OS・std が決める文言なので `{*}` で逃がす〕）。期待の文言は設計時点の観測（下の「設計時点の事実」）で、実装で変わっていたら
      変えたことにせず止まる。
   4. `tests/integration.rs` に subprocess のテスト `eca_at_04_tree_cli_deadline_exceeded_exits_one` を足す（Q2=A）。tree だけで、`TSUMUGI_MAX_STEPS=18000000000000000000` と無限 `while` の
      script を起動し、CLI の既定の deadline（`BudgetConfig::standard` の 30 秒）で止まって exit code が `Some(1)`、stderr が非推奨の警告と `実行 deadline を超過しました` だけ、経過時間が
@@ -1267,7 +1269,7 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
   5. `docs/phase-gates.toml` の Phase 1 の 2 行を直す:
      - EMB-AT-15: `tests` に 1・2 のテストを置き、`open` に `cli-vm-engine-route`（Q3=A で足す後続）を置く。`note` を「(a)〜(e) は tree と VM の subprocess、(f) は tree の bin の単体テストで確かめる。
        VM の CLI は Engine API を通らず `Vm::set_script_args` で引数を渡す（本書の逸脱一覧の CLI の VM 経路の行）ので、(f) の VM 側は open のスライスで満たす」の趣旨にする。
-     - EMB-AT-16: `tests` に 3・4 のテストと、既存の `tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile`・`src/main.rs::cancelled_outcome_maps_to_exit_130`・
+     - EMB-AT-16: `tests` に 3・4 のテストと、結果表の UTF-8 の行を確かめる 1 のテスト（(e)）と、既存の `tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile`・`src/main.rs::cancelled_outcome_maps_to_exit_130`・
        `src/main.rs::internal_failure_outcome_maps_to_exit_70` を置き、`open` に `phase1-emb-gate-cli-exit-unreachable`（Q1=A で足す後続）と `cli-vm-engine-route` を置く。`note` を
        「`Cancelled`（130）・`InternalFailure`（70）は今の CLI に subprocess で起こす入力が無く、写像は bin の単体テストだけが確かめる（open の 1 つめ）。`--vm` の CLI は deadline を持たず
        `DeadlineExceeded` を出さない（open の 2 つめ）」の趣旨にする。
@@ -1289,8 +1291,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
   - **ECA-AT-04**（DeadlineExceeded、tree）: 実装範囲 4 のテストが通り、待つ上限 90 秒を超えたら子 process を止めて失敗する形になっている。確かめ方: `cargo test --test integration eca_at_04`（約 30 秒）と、
     レビュー役がテストの待ち方（上限を超えたときに子 process を kill して失敗すること）を差分で確かめる。
   - **ECA-AT-05**（gate の行）: `docs/phase-gates.toml` の 2 行が実装範囲 5 のとおりで、`cargo test --test phase_gates_contract -- --nocapture` が通り、Phase 1 の行が設計時点
-    （`満たした 2 / 全 13`）と同じである（2 行とも `open` があるので「満たした」は増えない）。確かめ方: 実装前後の出力を PR 本文に貼り、要素 (a)〜(f)・EMB-AT-16 の outcome ごとに確かめるテストを並べた
-    対応表を書く（phase-gates-a の PGT-AT-04 と同じ形）。
+    （`満たした 2 / 全 13`）と同じである（2 行とも `open` があるので「満たした」は増えない）。確かめ方: 実装前後の出力を PR 本文に貼り、要素 (a)〜(f)・EMB-AT-16 の outcome と結果表の下 2 行の要素（CLI usage・UTF-8・file read error・stdin read error・compile error）ごとに
+    確かめるテストを並べた対応表を書く（phase-gates-a の PGT-AT-04 と同じ形）。UTF-8 の行は ECA-AT-01 の (e)（実装範囲 1 のテスト）を指す。
 - **想定の変更規模**: `src/` の差分は 0 行（`#[cfg(test)]` を除く。2 の単体テストは `src/main.rs` の `#[cfg(test)]` に +30〜60 行）。`tests/integration.rs` +150〜260 行、`docs/phase-gates.toml` 2 行の書き換え。
   触る仕組みは CLI の subprocess テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則
   （同じスライスに両方を入れる）は当たらない。テストは今の CLI で起こせるものを tree と VM の両方で確かめる。
@@ -1317,6 +1319,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
   - 観測（tree・VM とも同じ）: `print(1 / 0)` は stderr `1行目: ゼロ除算`・exit 1。`TSUMUGI_MAX_STEPS=1000` と無限 `while` は stderr が非推奨の警告と `2行目: ステップ上限に達しました (上限: 1000)`・exit 1。
     `--allow-import-root` なしの `import "./nope.tsg"` は `エラー: import がありますが module resolver が許可されていません。…`・exit 1。`--allow-import-root m=<dir>` ありの同じ import は
     `import 解決エラー: invalid_import_specifier`・exit 1。`let = ` は `1行目: let の後に識別子が必要です。got: Assign`・exit 1。無い file は `エラー: ファイルを開けません: missing.tsg (<OS の文言>)`・exit 1。
+    stdin の非 UTF-8（`printf '\xff\xfe' | tsumugi -`）は `src/main.rs:259` の `read_stdin_source` が `エラー: 標準入力から読み取れません: stream did not contain valid UTF-8`（263 行）を出して exit 1、stdout 空
+    （`--vm` は warning 1 行のあとに同じ行）。
   - `DeadlineExceeded`: tree の CLI は `BudgetConfig::standard`（`src/budget.rs:408`、30 秒の deadline）を `LegacyBudgetEnv::budget`（`src/main.rs:206-212`）で使い、`TSUMUGI_MAX_*` は deadline を変えない。
     観測: `TSUMUGI_MAX_STEPS=18000000000000000000` と無限 `while` で、tree は 30 秒で stderr `実行 deadline を超過しました`・exit 1。`--vm` は `vm_budget`（214〜220 行、`for_legacy` で clock なし）を使い、
     40 秒の時点でまだ走っていた（`timeout` で止めた）。`exit_code_for_outcome` の `DeadlineExceeded` の腕のコメント（424 行）「CLI は deadline clock を注入しないため通常この経路には到達しない」はこの観測と合わない。
