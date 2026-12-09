@@ -1387,7 +1387,7 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
 `docs/phase-gates.toml` の Phase 1 の 4 行はどれも `tests = []` で、`note` が足りない部分を書いている。
 
 本スライスは、原文の要素をすべて確かめるテストを置き、今の実装で満たせない要素（EMB-AT-06 の「context再利用可」）は既存の `todo` を行の `open` に置く。
-小節は判断の候補（下の Q1〜Q3）の推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #724）。小節末尾の決定記録）。本スライスのあと EMB-AT-04・13 の 2 行は「満たした」に数え、EMB-AT-05・06 は `open` が残るので残りに数える（EMB-AT-05 の `open` は `fix-ambient-audit-stdio-macros`。下の「審査の引き継ぎ」）。
+小節は判断の候補（下の Q1〜Q3）の推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #724）。小節末尾の決定記録）。本スライスのあと EMB-AT-04・13 の 2 行は「満たした」に数え、EMB-AT-05・06 は `open` が残るので残りに数える（EMB-AT-05 の `open` は `fix-ambient-audit-pattern-gaps`。下の「審査の引き継ぎ」）。
 
 - **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-05・13 は原文が「Phase 2で」と分けて書く部分を Phase 2 の要素として範囲外にし、EMB-AT-09・13 の行の `note` と同じ読み方をする）:
   - EMB-AT-04: (a) 同じ context で 2 つ目の start（`start`・`create_execution`）を、1 つ目の handle が生きている間に呼べないこと（borrow による拒否）。(b) (a) の拒否が型の不一致などの別の理由でないこと（1 つ目の handle を drop したあとの 2 つ目は通る）。
@@ -1407,7 +1407,7 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
      - 準備: 呼び出し回数を数える host function を 1 つ登録した registry を `EngineBuilder::host_functions` で engine に渡す（backend は既定の tree）。呼び出し回数を数える `CountingResolver`（既存）、書き込みを集める `Output` の fake を用意する。
        import 先の module は top-level に `print` を持つ。root は `import`・`print`・host function の呼び出し・`read_file`・`env`・`now` を含み、`retain_source = true` で compile する。
      - compile のあと: resolver・host function・`Output` の呼び出しがどれも 0。`compile` は `CapabilitySet` を受け取らないので、OS に届く道は ambient なものだけで、それは既存の `tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access` が production の全コードで許可リスト外 0 と固定している（このテストも行の `tests` に置く）。
-       ただし同テストの `stdio` の key は `io::stdin`・`io::stdout`・`io::stderr` の文字列だけを見て、`println!`・`eprintln!`・`print!`・`eprint!`・`dbg!` のマクロによる stdio の直接利用を検出しない（下の「審査の引き継ぎ」）。この取りこぼしが残るあいだ、compile 時の stdio 0 は検査で固定されていないので、EMB-AT-05 の行は `open` に `fix-ambient-audit-stdio-macros` を置いて満たしたに数えない（実装範囲 5）。
+       ただし同テストの `PATTERNS` は照合の文字列を列挙しているので、`stdio` の key は `println!`・`eprintln!`・`print!`・`eprint!`・`dbg!` のマクロを、`fs` の key は `std::path::Path`／`PathBuf` のメソッド（`exists`・`metadata`・`read_dir` など）と `std::os::<platform>::fs` を、`net` の key は `std::os::unix::net` を検出しない（下の「審査の引き継ぎ」）。この取りこぼしが残るあいだ、compile 時の stdio・filesystem・network 0 は検査で固定されていないので、EMB-AT-05 の行は `open` に `fix-ambient-audit-pattern-gaps` を置いて満たしたに数えない（実装範囲 5）。
      - link（resolver・stdout の `Output`・host function を grant した `CapabilitySet` の `LinkRequest`）のあと: resolver の呼び出しは 1 以上（counter が効いていることの確認）で、host function・`Output` の呼び出しは 0（import 先と root の `print` も host function も link では走らない）。
      - run（同じ grant の `ExecutionRequest`）のあと: `Output` に import 先と root の `print` の出力があり、host function の呼び出しが 1。resolver の呼び出しは link のあとから増えない。
        `read_file`・`env`・`now` は grant しないので run で catch 可能な capability error になる。root はそれらを `try`/`catch` で囲み、run は `Completed` で終わる形にする（実装役は「compile・link の間に呼ばれない」ことが観測できれば script の形を変えてよい。変えたら PR 本文に書く）。
@@ -1421,8 +1421,8 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
      golden は実装の `hash::sha256` で作らず、hex の文字列の定数で書く（設計時点に `sha256sum` で求めた値。実装で一致しなければ hash の実装を疑い、期待値を書き換えずに止まる）。
   5. `docs/phase-gates.toml` の Phase 1 の 4 行を直す:
      - EMB-AT-04: `tests` に `src/engine.rs::emb_at_04_same_context_start_is_rejected_by_borrow`。`note` を「scheduler の `Engine`（start と handle を持つ方）で、同じ context の 2 つ目の start・create_execution が borrow で compile できないことを compile_fail の doctest と対の通常の doctest で確かめる（`cargo test --doc emb_at_04`）。facade の `run` は同期で start に当たる入口が無い。`ContextBusy` は `StartError` に無い（本書の逸脱一覧）が、原文は borrow による拒否で足りる。E10 の統合後の付け替えは E10 の設計で行う」の趣旨にする。
-     - EMB-AT-05: `tests` に 2 のテスト・既存の `src/embedding.rs::emb_at_05_run_does_not_call_resolver`（import なしの root の run）・`src/embedding.rs::ilg_at_02a_run_uses_in_memory_module_without_resolver_calls`（import を含む root の run）・`tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`、`open` に `fix-ambient-audit-stdio-macros`。`note` を要素ごとの対応と「Phase 2 の部分（link 時の resolver capability での解決・未 grant の `Denied`）は範囲外」「compile 時の OS 0 が拠る ambient の静的検査は stdio のマクロ（`println!` など）を検出しない（capability-model の逸脱一覧）ので、それを直す open のスライスで満たす」の趣旨にする。
-       実装の時点で `fix-ambient-audit-stdio-macros` が `done` なら `open` に置かない（EMB-AT-06 の `open` と同じ扱い）。
+     - EMB-AT-05: `tests` に 2 のテスト・既存の `src/embedding.rs::emb_at_05_run_does_not_call_resolver`（import なしの root の run）・`src/embedding.rs::ilg_at_02a_run_uses_in_memory_module_without_resolver_calls`（import を含む root の run）・`tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`、`open` に `fix-ambient-audit-pattern-gaps`。`note` を要素ごとの対応と「Phase 2 の部分（link 時の resolver capability での解決・未 grant の `Denied`）は範囲外」「compile 時の OS 0 が拠る ambient の静的検査は照合の文字列にない形（stdio のマクロ、`Path` のメソッドと `std::os` の filesystem・network など）を検出しない（capability-model の逸脱一覧）ので、それを直す open のスライスで満たす」の趣旨にする。
+       実装の時点で `fix-ambient-audit-pattern-gaps` が `done` なら `open` に置かない（EMB-AT-06 の `open` と同じ扱い）。
      - EMB-AT-06: `tests` に 3 の 2 つのテスト、`open` に `fix-handle-execution-cancel-token`。`note` を「poll していない `Created`・`Linked` の handle の drop が命令 0 であることを確かめる。drop のあとの同じ context の次の execution は、context で共有する cancel token が cancel されて `Cancelled` になる（execution-control の逸脱一覧、issue #363）ので、再利用は open のスライス（HCT-AT-01 が同じ形を確かめる）で満たす」の趣旨にする。
        `note` には、execution-control §9.2 の目標の `Ready`（link 済みで run-turn queue にいる状態）と、本スライスがテストで当てる poll 前の `Created`・`Linked` は同じ状態ではなく、
        原文の「Ready drop」を「まだ命令を走らせていない handle の drop」と読み替えて poll 前の `Created`・`Linked` で確かめていること（今の main で公開 state の `Ready` になるのは host call の完了を受け取ったときだけで、命令 0 と両立しないため）も書く（Q3=A の決定記録）。
@@ -1454,7 +1454,7 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
   - facade の run: `src/embedding.rs:2272-2311` の `run` は `context: &mut ExecutionContext` を取り、`context.running`（1970 行）で再入を `InternalFailure` にする。同期で戻るので start に当たる入口は無い。
   - `StartError`（`src/scheduler.rs`）に `ContextBusy` は無い（本書の逸脱一覧の `StartError` の行と同じ事実）。
   - facade の compile: `src/embedding.rs:1175-1251` の `compile`・`compile_inner` は `Source` と `CompileOptions` だけを取り、lex・parse・hash だけを行う（`CapabilitySet`・resolver・host registry を使わない）。
-    `tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`（271 行）が production の ambient な OS 呼び出しを許可リスト外 0 に固定している。ただし `stdio` の key（64-69 行）の照合は `io::stdin`・`io::stdout`・`io::stderr` だけで、stdio のマクロを検出しない（下の「審査の引き継ぎ」）。compile の間の resolver・host function・stdio の呼び出しが 0 であることを数えて確かめるテストは無い。
+    `tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`（271 行）が production の ambient な OS 呼び出しを許可リスト外 0 に固定している。ただし `PATTERNS`（51-139 行）は照合の文字列を列挙しており、`stdio` の key（64-69 行）は stdio のマクロを、`fs` の key（58-63 行）は `Path`／`PathBuf` のメソッドと `std::os::<platform>::fs` を、`net` の key（85-90 行）は `std::os::unix::net` を検出しない（下の「審査の引き継ぎ」）。compile の間の resolver・host function・stdio の呼び出しが 0 であることを数えて確かめるテストは無い。
   - facade の link: `src/embedding.rs:1262` の `link` は `LinkRequest`（`CapabilitySet` を持つ）を取り、`ExecutionContext` を取らない。import があれば resolver を呼ぶ（`cap_at_16_import_with_resolver_resolves_at_link`、`src/embedding.rs:7492`、resolver 1 回）。
     link の間に stdout・host function が呼ばれないことを数えて確かめるテストは無い。
   - facade の run の resolver 0: `emb_at_05_run_does_not_call_resolver`（`src/embedding.rs:7764`）は import なしの root だけで、link の resolver も 0。import を含む root の run の resolver 0 は `ilg_at_02a_run_uses_in_memory_module_without_resolver_calls`（7855 行。link で 1、run のあとも 1）が確かめる。
@@ -1467,9 +1467,12 @@ EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1�
   - gate の行: `docs/phase-gates.toml:105-124・147-152` の 4 行は `tests = []`・`open` 無し。`cargo test --test phase_gates_contract -- --nocapture` は `Phase 1: 満たした 2 / 全 13（残り 11。ID 未採番 6）`。
   - 実装で期待値が変わりうる既存テスト: 無い。本スライスはテスト・doctest と `docs/phase-gates.toml` だけを足し、`src/` の production を変えない。上に挙げた既存テストはどれも変えない。受入基準どうしは、どれも新しいテストを足すだけで既存の期待値に触れないので両立する。
 
-- **審査の引き継ぎ**（PR #724 の審査 https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7563721057 。loop-guard §4.3、原則 2・9）:
-  - `tests/ambient_access_audit.rs` の `stdio` の key（64-69 行）は `io::stdin`・`io::stdout`・`io::stderr` の文字列だけを照合し、`println!`・`eprintln!`・`print!`・`eprint!`・`dbg!` のマクロによる stdio の直接利用を検出しない。同ファイル冒頭の「限界」にも spec にも書かれていなかった。EMB-AT-05 の compile 時の OS 0 はこの検査に拠るので、取りこぼしは EMB-AT-05 の行に残る。
-  - 事実は [Capability Model仕様](capability-model.md) の逸脱一覧の CAP-AT-27 の静的検査の行に書いた（main 9e945cd の時点で lib の production コードにマクロの該当は無く、差は今後のマクロの呼びを検査が止めないこと）。直すのは後続のスライス `fix-ambient-audit-stdio-macros`（`todo`、`lineage = "phase1-emb-gate-engine-lifecycle"`）。本スライスは `tests/ambient_access_audit.rs` を変えず、EMB-AT-05 の行の `open` にそのスライスを置く（実装範囲 5）。
+- **審査の引き継ぎ**（PR #724 の審査。loop-guard §4.3、原則 2・9。同じ原因〔`tests/ambient_access_audit.rs` の `PATTERNS`（51-139 行）が key ごとの照合の文字列を列挙で決めている〕の 2 件）:
+  - 1 件目（https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7563721057 ）: `stdio` の key（64-69 行）は `io::stdin`・`io::stdout`・`io::stderr` の文字列だけを照合し、`println!`・`eprintln!`・`print!`・`eprint!`・`dbg!` のマクロによる stdio の直接利用を検出しない。
+  - 2 件目（https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7564023492 ）: `fs` の key（58-63 行）は `std::fs` だけを照合し、`std::path::Path`／`PathBuf` のメソッド（`exists`・`try_exists`・`is_file`・`is_dir`・`is_symlink`・`metadata`・`symlink_metadata`・`read_dir`・`read_link`・`canonicalize`）による filesystem の利用と `std::os::unix::fs` を検出しない。`net` の key（85-90 行）は `std::net` だけを照合し、`std::os::unix::net` を検出しない。
+  - 2 件目を受けて、同じ原因の取りこぼしがほかの key に無いかを設計役が grep で探し（`std::os::`・`thread::(scope|yield_now|available_parallelism|current)`・`from_raw_fd` など。探し方は capability-model の逸脱一覧の行に書いた）、`std::os::windows::fs` などほかの platform の `fs`、`process` の key が見ない `std::os::unix::process::parent_id`、`thread` の系の key が見ない `std::thread::scope` を同じ記録に含めた。`std::thread::current`・`available_parallelism` は manifesto-check-ambient-surface の実装範囲 4 で検出しないと決めたもので含めない。照合の文字列を列挙する作りなので、ほかの形（別名・再 export・外部 crate を通した呼び）が残りうることは同ファイル冒頭の「限界」のとおりである。
+  - いずれも同ファイル冒頭の「限界」にも capability-model の manifesto-check-ambient-surface 小節の「検査の限界」にも書かれていなかった。EMB-AT-05 の compile 時の OS 0 はこの検査に拠るので、取りこぼしは EMB-AT-05 の行に残る。
+  - 事実は [Capability Model仕様](capability-model.md) の逸脱一覧の CAP-AT-27 の静的検査の行に 1 行で書いた（main 9e945cd の時点で lib の production コードに許可の外の該当は無く、差は今後の呼びを検査が止めないこと）。直すのは後続のスライス `fix-ambient-audit-pattern-gaps`（`todo`、`lineage = "phase1-emb-gate-engine-lifecycle"`。1 件目で足した `fix-ambient-audit-stdio-macros` を、同じ検査・同じ原因なので範囲を広げて改名した）。本スライスは `tests/ambient_access_audit.rs` を変えず、EMB-AT-05 の行の `open` にそのスライスを置く（実装範囲 5）。
 
 - **判断の候補**（設計 PR で判断役にかける。選ばれた内容はここへ決定記録として書く）:
   - Q1. E10 の前で Engine が 2 つあるとき、4 行をどちらで確かめるか。推奨 A: 原文の操作を持つほうで確かめる（EMB-AT-04・06 は scheduler、EMB-AT-05・13 は facade）。
