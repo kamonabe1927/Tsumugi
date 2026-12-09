@@ -1123,6 +1123,116 @@ fn known_divergence_step_limit_line_after_caught_error() {
     });
 }
 
+/// loop:drift #720 の D-184 の入力（シード 20261209・`random_valid_programs_never_panic_and_engines_agree`・
+/// `program#66`）。28 行目の `print(g(g(3, q), f(q)))` で `g` が自分を再帰で呼ぶ。
+const D184_SOURCE: &str = r#"let a = 1
+let b = 2
+let c = "t"
+let xs = [1, 2, 3]
+let d = {"k": 1}
+let s = "abc"
+fn f(p)
+  return p
+end
+fn g(p, q)
+  return p + q
+end
+fn mk(p)
+  return fn(q) p + q end
+end
+let k = fn(q) q + a end
+try
+  for b in s
+    while d
+      s[k(g)] = starts_with(-2.5, join(xs, a))
+    end
+    print({"k": k}["k"]((1 % 0.0)))
+  end
+catch e
+  print(e)
+end
+fn g(p, q)
+  print(g(g(3, q), f(q)))
+  fn f(p, q)
+    a[contains(s, f(d))] = f
+    try
+      d = 0
+      let xs = not {"k": mk(b)}["k"]([c])
+    catch e
+      d = (fn(p) null end)
+    end
+    if (fn(p) xs end)
+      d[f] = ""
+      return b
+      print(9223372036854775807)
+    else
+      xs[c] = (path_join(xs, 2) and -xs)
+      print(-1)
+    end
+  end
+  for b in (true or g()[(b < f"{a}-{c}")])
+    try
+      s[c] = k(-1)
+      a[a] = not -b
+    catch e
+      d[(fn(p) c[p] end)] = {"k": f}["k"]([g, f][1](-2.5))
+      d[lower({"k": f}["k"](q))] = g
+    end
+    d[({"k": k}["z"](f) % [f, g][1](-2.5))] = upper(null[a])
+    for a in 1
+      d[{"k0": mk(255)(g), "k1": k(9223372036854775807), "k2": {}}] = ""
+      xs[((a + f) * -2.5)] = a
+    end
+  end
+end
+if c
+  s = [[k(-1), not "x", 2], [f, mk(a)][1](g(xs, a)), "x"]
+elif xs
+  s = type(g)
+  if "x"
+    for s in c
+      a = (([2, g, f] == [g, f][1](a)) <= g)
+      print(mk(c)({"k": f}["k"](k(f))))
+    end
+    while f"{a}-{c}"
+      print({"k0": k(g(2, s)), "k1": {"k": f}["k"](xs)[[g, f][0](b)], "k2": g})
+      s[(fn(p) b end)] = s
+      xs = 1000000000000.5
+    end
+  elif true
+    try
+      let a = 1000000000000.5
+      s[a] = min(f, ("" * d))
+    catch e
+      print([g, f][0](min(c, f"{a}-{c}")))
+      print([])
+    end
+  end
+end
+try
+  let b = a
+catch e
+  print(e)
+end
+try
+  print([1, false, f"{a}-{c}"])
+catch e
+  print(e)
+end
+"#;
+
+/// D-184: tree の実行が、CLI と同じ 8MB のスレッドで user 関数の深度上限（128）に届く前に host の stack を
+/// 使い切り、プロセスごと abort する（`fatal runtime error: stack overflow`。VM は同じ入力で構造化 error を返す）。
+/// abort は `catch_unwind` でも `REGRESSION_CASES` の表でも受けられないので `#[ignore]` にし、言語仕様
+/// （`docs/language-spec.md`）の逸脱一覧の行から指す（verification-release-operations §5.4、開発ループ手順書 §12.3）。
+/// 直したら `#[ignore]` を外す（tree と VM が一致し、panic しないことを `check_case` で確かめる）。
+/// 再現: `cargo test --test random_input_robustness -- --ignored d184_`
+#[test]
+#[ignore = "D-184: tree が user 関数の深度上限の手前で stack overflow の abort になる（言語仕様の逸脱一覧）"]
+fn d184_tree_recursion_in_print_argument_does_not_abort() {
+    with_cli_stack(|| check_case("D-184", D184_SOURCE));
+}
+
 /// 回帰ケースの判定そのものの確かめ。「既知の失敗」の行は、同じ形で起きているときだけ通り、
 /// 一致するようになったら（直ったら）落ちる。
 #[test]
