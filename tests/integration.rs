@@ -111,6 +111,26 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").trim_end().to_string()
 }
 
+/// `tsumugi --help` / usage error 末尾の usage 本文（cli-capability-flags §7.1 の golden。
+/// バイナリ crate の `USAGE` は統合テストから参照できないため、同じ本文を置く）。
+const USAGE_TEXT: &str = "\
+使い方: tsumugi [オプション] [スクリプト [引数...]]
+
+オプション:
+  --vm                        experimental なバイトコード VM で実行する
+  --profile safe|legacy       capability profile を選ぶ（既定: safe）
+  --allow-env KEY             環境変数 KEY を公開する（複数指定可）
+  --allow-clock               now() を許可する
+  --allow-script-stdin        input() を許可する
+  --allow-exit                exit() を許可する
+  --deny-stdout               print の標準出力を拒否する
+  --fs-root NAME=PATH         ファイルシステム root を mount する（--fs-op と対にする）
+  --fs-op NAME=OP[,OP...]     mount NAME に操作を許可する（read|write|create|delete|metadata|list）
+  --allow-import-root NAME=PATH  import root を mount し module_resolver を許可する
+  --help                      この使い方を表示する
+  --version                   バージョンを表示する
+  --                          以降をオプションとして解釈しない";
+
 /// 期待テキストと実出力を比較する。
 ///
 /// 既定は完全一致。期待側の `{*}` だけはワイルドカードとして扱い、
@@ -3851,7 +3871,7 @@ fn eca_at_03_cli_exit_codes_match_outcome_mapping() {
             stdin: None,
             code: 1,
             stdout: "",
-            stderr: "エラー: 不明なオプションです: --no-such-option\n使い方: {*}".into(),
+            stderr: format!("エラー: 不明なオプションです: --no-such-option\n{USAGE_TEXT}"),
         },
         Case {
             label: "file read error",
