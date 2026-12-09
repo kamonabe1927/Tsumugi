@@ -1222,6 +1222,162 @@ EMB-AT-01 は「importなしpublic exampleがlow-level moduleなしでcompile→
   監査 event に載せる値は descriptor の audit の値の扱いに従う（R-1 の既存の redaction の受入試験のまま）。この例のために受入基準を増やさない。
 - **後のスライスによる固定値の更新（経緯の記録。小節の上の本文はこのスライスの時点の記録のまま）**: [決定性と監査](determinism-and-audit.md) の fix-heap-charge-audit-notify（heap の確保・解放を全経路で `BudgetCharged` の accumulator へ通知する）で、EHX-AT-01 の `tests/embed_host_example.rs` が固定する監査 event の種類の列の `BudgetCharged` の件数を、heap の確保の通知で HeapBytes の行が増える分だけ直す（ほかの種類・順と、stdout・outcome の期待は変えない）。判断役が選択（issue #662、Q1=A）。更新前後の値は、そのスライスの実装 PR 本文とテストのコメントに残る。
 
+### phase1-emb-gate-cli-args-exit 実装スライス（Phase 1 の gate の EMB-AT-15・EMB-AT-16 の行に、CLI の引数の転送と exit code の写像を subprocess で確かめるテストを置く）
+
+週次計画 #707 の P-5（「まだ無いスライス」のうち EMB-AT-15・EMB-AT-16 の行を満たすテストを足すスライス。PM が分割で `todo` に切った）から設計した。
+目標は §12（CLI grammar・script 引数・結果表の exit code）と §15 の EMB-AT-15「CLI引数0/1/複数/`--`/非UTF-8がAUD-018契約どおりで、Engine APIの`ExecutionRequest.arguments`へ転送される」・
+EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検証」、§16 の Phase 1「E8aでCLIのtree/VM両経路をEngine APIだけへ統合し、基本引数転送を行う」である。
+`docs/phase-gates.toml` の Phase 1 の 2 行はどちらも `tests = []` で、`note` が足りない部分（EMB-AT-15 は引数 1 個のテストが無いこと、EMB-AT-16 は `Exited` 以外の outcome の subprocess の
+完全一致検証が無いこと。PR #559 の Q1=A）を書いている。
+
+本スライスは、原文の要素のうち今の CLI で確かめられるものをすべて subprocess（と、Engine API を通ることについては bin の単体テスト）で確かめ、行の `tests` に置く。
+今の CLI で確かめられない要素（下の判断の候補 Q1・Q3）は、推奨案の形で後続の `todo` スライスに分け、行の `open` に置く。推奨案のとおりなら、本スライスのあとも 2 行は「満たした」に数えない
+（残りの要素が `open` で見える）。小節は推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #723）。小節末尾の決定記録）。
+レビューで出た Q4（後続 `cli-vm-engine-route` の `depends_on`）も、判断役が推奨案どおり Q4=A を選んだ（判断役が選択（PR #723）。小節末尾の決定記録）。
+
+- **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-15 の Phase は 1 だけ、EMB-AT-16 は「1〜3」で原文は Phase で分けて書いていないので、
+  Phase で範囲を絞らない〔PR #573・#580 の Q1=A〕）:
+  - EMB-AT-15: (a) 引数 0 個、(b) 1 個、(c) 複数、(d) `--`（SCRIPT の前の `--` が option 解析を終え次の token を SCRIPT にすること、SCRIPT の後ろの `--` が再解釈されず引数になること）、
+    (e) 非 UTF-8（script 開始前に stderr へ診断し exit 1。§12）、(f) (a)〜(d) の引数が Engine API の `ExecutionRequest.arguments` を通って `args()` に届くこと。CLI は tree と VM の両方（§16 の Phase 1 の E8a）。
+  - EMB-AT-16: 今の実装にある outcome ごとの exit code（§12 の結果表の file/stdin mode の列）を subprocess で完全一致に確かめる。outcome は `src/main.rs` の `exit_code_for_outcome` が扱う
+    `Completed`（0）・`Exited`（code）・`RuntimeError`（1）・`BudgetExceeded`（1）・`DeadlineExceeded`（1）・`Cancelled`（130）・`InternalFailure`（70）と、CLI が `Engine::link` の `LinkError` で受ける
+    `Denied`・`LinkError`（1）、結果表の下 2 行（CLI usage / UTF-8 / file / stdin read error・compile error。1）。UTF-8 は argv の非 UTF-8 を EMB-AT-15 の (e) と同じテスト（実装範囲 1）で
+    `Some(1)` の完全一致で確かめ、stdin read error は stdin の非 UTF-8 入力で確かめる（実装範囲 3）。`AuditFailure`・`HostError`（terminal）・`RecordFailure`・`ReplayMismatch` は
+    `ExecutionOutcome` に variant が無い（本書の逸脱一覧の 1 行目）ので「実装済み」に入らない。
+- **実装範囲**:
+  1. `tests/integration.rs` に subprocess のテスト `eca_at_01_cli_arguments_reach_args_in_both_engines` を足す（EMB-AT-15 の (a)〜(e)）。tree と `--vm` の両方で、`print(args())` の script を次の形で起動し、
+     exit code・stdout・stderr（`stderr_without_vm_warning` で `--vm` の warning を除く）を完全一致で確かめる:
+     - (a) `tsumugi s.tsg` → `[]`、(b) `tsumugi s.tsg one` → `["one"]`、(c) `tsumugi s.tsg alpha beta gamma` → 3 要素、(d) `tsumugi -- s.tsg --help` → `["--help"]` と
+       `tsumugi s.tsg -- --vm -` → `["--", "--vm", "-"]`、stdin の `tsumugi - one two` → `["one", "two"]`。どれも exit 0・stderr 空。
+     - (e)（`#[cfg(unix)]`）: 非 UTF-8 の token（`[0xff, 0xfe]`）を SCRIPT の位置に置いたときと、SCRIPT の後ろ（script 引数の位置）に置いたときの 2 通りで、exit code が `Some(1)`、
+       stderr が `エラー: コマンドライン引数はUTF-8で指定してください` だけ、stdout が空（script が始まっていない）。
+     既存の `args_*`・`tokens_after_script_are_passed_verbatim`・`dash_reads_source_from_stdin_with_args`・`rejects_non_utf8_argument_without_host_panic` は変えない（重なる部分があってよい）。
+  2. `src/main.rs` の `#[cfg(test)] mod cli_tests` に単体テスト `eca_at_02_tree_cli_forwards_arguments_through_execution_request` を足す（EMB-AT-15 の (f) の tree 側）。出荷する CLI の tree が呼ぶ
+     `execute_tree_source` に、既存の `capturing_frozen`（stdout を集める）・`FakeClock`・`cli_engine()` を渡し、引数 0 個・1 個・複数・`["--", "--vm", "-"]` で `print(args())` を流して、
+     集めた stdout が渡した引数と一致し、outcome が `Completed` であることを確かめる。`execute_tree_source` が `args()` へ値を渡す道は `EmbeddingRequest::with_arguments` だけで、テストの
+     process の argv（cargo test の引数）は `args()` に現れないので、CLI の tree が process argv でなく Engine API の `ExecutionRequest.arguments` を通すことの裏付けになる。
+  3. `tests/integration.rs` に subprocess のテスト `eca_at_03_cli_exit_codes_match_outcome_mapping` を足す（EMB-AT-16 の、今の CLI で起こせる outcome）。tree と `--vm` の両方で、次の入力ごとに
+     exit code を `Some(N)` で、stdout と stderr を完全一致で確かめる（OS が決める文言を含む行だけは既存の `matches_expected` の `{*}` で逃がす）:
+     `Completed`（`print(1)` → 0）、`Exited`（`--allow-exit` と `exit(7)` → 7）、`RuntimeError`（`print(1 / 0)` → 1）、`BudgetExceeded`（`TSUMUGI_MAX_STEPS=1000` と無限 `while` → 1。
+     stderr は非推奨の警告と `2行目: ステップ上限に達しました (上限: 1000)`）、`Denied`（`--allow-import-root` なしの `import` → 1）、`LinkError`（`--allow-import-root` ありで解決できない
+     import → 1）、compile error（`let =` → 1）、CLI usage error（未知の option → 1）、file read error（無い file → 1）、stdin read error（`tsumugi -` の stdin に非 UTF-8 の bytes `[0xff, 0xfe]` を渡す → 1。stdout は空、
+     stderr は `エラー: 標準入力から読み取れません: {*}`〔`:` の後ろは OS・std が決める文言なので `{*}` で逃がす〕）。期待の文言は設計時点の観測（下の「設計時点の事実」）で、実装で変わっていたら
+     変えたことにせず止まる。
+  4. `tests/integration.rs` に subprocess のテスト `eca_at_04_tree_cli_deadline_exceeded_exits_one` を足す（Q2=A）。tree だけで、`TSUMUGI_MAX_STEPS=18000000000000000000` と無限 `while` の
+     script を起動し、CLI の既定の deadline（`BudgetConfig::standard` の 30 秒）で止まって exit code が `Some(1)`、stderr が非推奨の警告と `実行 deadline を超過しました` だけ、経過時間が
+     30 秒以上であることを確かめる。待つ上限は `DEFAULT_TIMEOUT`（30 秒）でなく 90 秒にし、90 秒を超えても子 process が終わらなければ、テストがその子 process を止め（kill して wait する）て失敗する
+     （止まらない子 process を残さず、CI を待たせ続けない。Q2=A の決定記録）。`--vm` は deadline を持たない（下の「設計時点の事実」）ので、このテストは tree だけにする。
+  5. `docs/phase-gates.toml` の Phase 1 の 2 行を直す:
+     - EMB-AT-15: `tests` に 1・2 のテストを置き、`open` に `cli-vm-engine-route`（Q3=A で足す後続）を置く。`note` を「(a)〜(e) は tree と VM の subprocess、(f) は tree の bin の単体テストで確かめる。
+       VM の CLI は Engine API を通らず `Vm::set_script_args` で引数を渡す（本書の逸脱一覧の CLI の VM 経路の行）ので、(f) の VM 側は open のスライスで満たす」の趣旨にする。
+     - EMB-AT-16: `tests` に 3・4 のテストと、結果表の UTF-8 の行を確かめる 1 のテスト（(e)）と、既存の `tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile`・`src/main.rs::cancelled_outcome_maps_to_exit_130`・
+       `src/main.rs::internal_failure_outcome_maps_to_exit_70` を置き、`open` に `phase1-emb-gate-cli-exit-unreachable`（Q1=A で足す後続）と `cli-vm-engine-route` を置く。`note` を
+       「`Cancelled`（130）・`InternalFailure`（70）は今の CLI に subprocess で起こす入力が無く、写像は bin の単体テストだけが確かめる（open の 1 つめ）。`--vm` の CLI は deadline を持たず
+       `DeadlineExceeded` を出さない（open の 2 つめ）」の趣旨にする。
+- **範囲外**:
+  - `Cancelled`・`InternalFailure` を subprocess で起こす方法（CLI への故障注入の入口、写像の lib への移動など）と、その範囲の読み方。後続 `phase1-emb-gate-cli-exit-unreachable` の設計で決める（Q1=A）。
+  - CLI の VM file/stdin を Engine API へ載せること（E9 の残り。本書の逸脱一覧の CLI の VM 経路の行）。後続 `cli-vm-engine-route` で行う（Q3=A）。VM の CLI の deadline もそこに入る。
+  - REPL（§12 の結果表の REPL の列。EMB-AT-16 の原文は exit mapping で、REPL の「次入力へ」の写像は exit code に現れない。REPL の `Exited`・`InternalFailure` の session 終了は既存テストのまま）。
+  - EMB-AT-17 の行（`open` は fix-cli-repl-compile-diagnostics）。本スライスで足す後続を EMB-AT-17 の `open` に足すかは、後続の設計か整合点検で決める。
+  - `src/main.rs` の `exit_code_for_outcome` の `DeadlineExceeded` の腕のコメント（「CLI は deadline clock を注入しないため通常この経路には到達しない」）は今の実装と合わない
+    （下の「設計時点の事実」）。挙動は変えないので、直すかは実装役の判断に任せる（直すならコメントだけ）。
+  - 探し方の限界: EMB-AT-15・16 を確かめる既存テストは、`tests/` と `src/` を `args()`・`status.code()`・`exit_code_for_outcome` の語で grep して探した（下の「設計時点の事実」）。
+    別の語で同じことを確かめるテストがあっても見落としうるが、本スライスは新しいテストを置くので、行の `tests` の正しさには効かない。
+- **受入基準（phase1-emb-gate-cli-args-exit）**:
+  - **ECA-AT-01**（引数の subprocess）: 実装範囲 1 のテストが tree と VM で通る。確かめ方: `cargo test --test integration eca_at_01`。
+  - **ECA-AT-02**（Engine API を通る転送、tree）: 実装範囲 2 のテストが通る。確かめ方: `cargo test --bin tsumugi eca_at_02`。実装 PR で `execute_tree_source` の `.with_arguments(script_args)` を
+    一時的に外すと失敗することを確かめ、結果を PR 本文に書く。
+  - **ECA-AT-03**（exit code の subprocess）: 実装範囲 3 のテストが tree と VM で通り、入力ごとの exit code が §12 の結果表の file/stdin mode の列と一致する。確かめ方: `cargo test --test integration eca_at_03`。
+    PR 本文に、outcome ごとの入力・期待の exit code・§12 の表の行の対応表を書き、レビュー役が §12 の原文と突き合わせる。
+  - **ECA-AT-04**（DeadlineExceeded、tree）: 実装範囲 4 のテストが通り、待つ上限 90 秒を超えたら子 process を止めて失敗する形になっている。確かめ方: `cargo test --test integration eca_at_04`（約 30 秒）と、
+    レビュー役がテストの待ち方（上限を超えたときに子 process を kill して失敗すること）を差分で確かめる。
+  - **ECA-AT-05**（gate の行）: `docs/phase-gates.toml` の 2 行が実装範囲 5 のとおりで、`cargo test --test phase_gates_contract -- --nocapture` が通り、Phase 1 の行が設計時点
+    （`満たした 2 / 全 13`）と同じである（2 行とも `open` があるので「満たした」は増えない）。確かめ方: 実装前後の出力を PR 本文に貼り、要素 (a)〜(f)・EMB-AT-16 の outcome と結果表の下 2 行の要素（CLI usage・UTF-8・file read error・stdin read error・compile error）ごとに
+    確かめるテストを並べた対応表を書く（phase-gates-a の PGT-AT-04 と同じ形）。UTF-8 の行は ECA-AT-01 の (e)（実装範囲 1 のテスト）を指す。
+- **想定の変更規模**: `src/` の差分は 0 行（`#[cfg(test)]` を除く。2 の単体テストは `src/main.rs` の `#[cfg(test)]` に +30〜60 行）。`tests/integration.rs` +150〜260 行、`docs/phase-gates.toml` 2 行の書き換え。
+  触る仕組みは CLI の subprocess テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則
+  （同じスライスに両方を入れる）は当たらない。テストは今の CLI で起こせるものを tree と VM の両方で確かめる。
+- **触る trust boundary と脅威**: 実行時の境界の挙動はどれも変えない（`src/` の production の差分 0）。テストで確かめるのは、process argv を script が ambient に読まず、CLI が組んだ
+  `ExecutionRequest` の引数だけが `args()` に届くこと（TM-001 の argv、TM-AT-01 の既存の受入試験に加える裏付け）と、script の終わり方が CLI の exit code に写り host の process が panic しないこと
+  （TM-015。受入 TM-AT-15 の既存の試験のまま）。B1（非 UTF-8 の入力を script 開始前に拒む）を ECA-AT-01 の (e) で確かめる。VM の CLI が Engine API を通らないこと（TM-017 の backend 差の
+  受け皿）は今の逸脱のままで、後続 `cli-vm-engine-route` に分ける。このために受入基準を増やさない。
+- **設計時点の事実**（main 674a080。`cargo build` した `target/debug/tsumugi` を実際に起動して確かめたものは「観測」と書く）:
+  - 非 UTF-8 の argv: `src/main.rs:82-92` が `args_os` の全 token を UTF-8 に直し、1 つでも直せなければ `エラー: コマンドライン引数はUTF-8で指定してください` を出して exit 1 にする。SCRIPT の後ろに置いても同じ
+    （観測: `tsumugi a.tsg $'\xff'` と `--vm` 付きで exit 1、stdout 空）。既存の `tests/integration.rs::rejects_non_utf8_argument_without_host_panic`（2952 行）は SCRIPT の位置だけで、exit code を
+    `!success()` で見る（`Some(1)` の完全一致でない）。
+  - tree の引数の道: `src/main.rs:347` の `execute_tree_source` が `EmbeddingRequest::new(..).with_arguments(script_args)`（388 行）で request に載せ、`engine.run_for_cli` に渡す。
+    `src/embedding.rs:3418` が `request.arguments` を evaluator の `set_script_args` に渡す。VM の CLI は `src/main.rs:1039` の `vm.set_script_args(script_args)` で `Vm` へ直接渡し、Engine API の
+    request を通らない（本書の逸脱一覧の CLI の VM 経路の行と同じ事実）。
+  - 既存の引数のテスト（`tests/integration.rs`）: `args_returns_script_arguments_in_both_engines`（3527 行、3 個）・`args_is_empty_without_script_arguments`（3538 行、0 個）・
+    `tokens_after_script_are_passed_verbatim`（3549 行、SCRIPT の後ろの `--vm`・`--`・`-`）・`dash_reads_source_from_stdin_with_args`（3564 行、stdin と 2 個）。引数 1 個と、SCRIPT の前の `--` を
+    subprocess で確かめるテストは無い（SCRIPT の前の `--` は `src/cli_capability.rs:1016` の `double_dash_ends_option_parsing` が `parse_cli` の単体で見るだけ）。観測: `tsumugi a.tsg one` は `["one"]`、
+    `tsumugi -- a.tsg --help` は `["--help"]`、どちらも tree・VM で exit 0。
+  - exit code の写像: `src/main.rs:409-441` の `exit_code_for_outcome` が `Completed` 0・`Exited` code・`RuntimeError`/`BudgetExceeded`/`DeadlineExceeded` 1・`Cancelled` 130・`InternalFailure` 70・
+    それ以外 70。compile error と link error（`Denied` を含む）は `run_source`（313〜321 行）が exit 1。VM の CLI（`run_source_vm`、770〜797 行）は `exit()` を code、それ以外の error を 1 にし、
+    `exit_code_for_outcome` を通らない。bin の単体テスト `completed_outcome_maps_to_exit_zero`（1119 行）・`runtime_error_outcome_maps_to_exit_one`（1129 行）・`cancelled_outcome_maps_to_exit_130`（1138 行）・
+    `internal_failure_outcome_maps_to_exit_70`（1149 行）は関数を直接呼ぶだけで subprocess ではない。subprocess で exit code を見る既存テストは `tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile`
+    （519 行、`Exited` の 0・42・255）と、fixture・個別のテストの `Some(1)` の確かめ（`tests/integration.rs:642` ほか。どれも特定の言語挙動のためのもので、outcome ごとの写像としてまとめたものは無い）。
+  - 観測（tree・VM とも同じ）: `print(1 / 0)` は stderr `1行目: ゼロ除算`・exit 1。`TSUMUGI_MAX_STEPS=1000` と無限 `while` は stderr が非推奨の警告と `2行目: ステップ上限に達しました (上限: 1000)`・exit 1。
+    `--allow-import-root` なしの `import "./nope.tsg"` は `エラー: import がありますが module resolver が許可されていません。…`・exit 1。`--allow-import-root m=<dir>` ありの同じ import は
+    `import 解決エラー: invalid_import_specifier`・exit 1。`let = ` は `1行目: let の後に識別子が必要です。got: Assign`・exit 1。無い file は `エラー: ファイルを開けません: missing.tsg (<OS の文言>)`・exit 1。
+    stdin の非 UTF-8（`printf '\xff\xfe' | tsumugi -`）は `src/main.rs:259` の `read_stdin_source` が `エラー: 標準入力から読み取れません: stream did not contain valid UTF-8`（263 行）を出して exit 1、stdout 空
+    （`--vm` は warning 1 行のあとに同じ行）。
+  - `DeadlineExceeded`: tree の CLI は `BudgetConfig::standard`（`src/budget.rs:408`、30 秒の deadline）を `LegacyBudgetEnv::budget`（`src/main.rs:206-212`）で使い、`TSUMUGI_MAX_*` は deadline を変えない。
+    観測: `TSUMUGI_MAX_STEPS=18000000000000000000` と無限 `while` で、tree は 30 秒で stderr `実行 deadline を超過しました`・exit 1。`--vm` は `vm_budget`（214〜220 行、`for_legacy` で clock なし）を使い、
+    40 秒の時点でまだ走っていた（`timeout` で止めた）。`exit_code_for_outcome` の `DeadlineExceeded` の腕のコメント（424 行）「CLI は deadline clock を注入しないため通常この経路には到達しない」はこの観測と合わない。
+    VM の CLI が deadline を持たないことは、本書の逸脱一覧の CLI の VM 経路の行（Engine API を通らない）の結果で、別の行は足さない。
+  - `Cancelled`・`InternalFailure`: CLI は `CancellationToken` を作るが cancel する道（signal の処理など）を持たない（`src/main.rs` に signal の処理は無い。`grep -n "signal\|ctrlc" src/main.rs` で 0 件）。
+    `InternalFailure` は `run_for_cli` の中の panic の捕捉で出るが、CLI に panic を起こす入力は知られていない（起こす入力があれば不具合として直すもの）。§12 は CLI の cancel の起こし方を定めない。
+  - gate の行: `docs/phase-gates.toml:156-168` の EMB-AT-15・EMB-AT-16 は `tests = []`・`open` 無し。`cargo test --test phase_gates_contract -- --nocapture` は `Phase 1: 満たした 2 / 全 13（残り 11。ID 未採番 6）`。
+    `tests/phase_gates_contract.rs` の `check_test` は `tests/` か `src/` の `.rs` に `fn <関数名>` があることだけを見るので、`src/main.rs` の単体テストを `tests` に置ける。`open` の id は `slices.toml` にあり
+    `done` でないことを見るので、後続の 2 本はこの設計 PR で `todo` として足す。
+  - 実装で期待値が変わりうる既存テスト: 無い。本スライスはテストと `docs/phase-gates.toml` だけを足し、`src/` の production を変えない。`phase_gates_follow_field_definitions` は数で失敗しない。
+
+- **判断の候補**（設計 PR で判断役にかける。選ばれた内容はここへ決定記録として書く）:
+  - Q1. EMB-AT-16 のうち、今の CLI に subprocess で起こす入力が無い `Cancelled`（130）・`InternalFailure`（70）をどう扱うか。推奨 A: 起こせる outcome をすべて subprocess で確かめ、
+    130・70 は後続 `phase1-emb-gate-cli-exit-unreachable` に分けて `open` に置く（行は満たしたに数えない）。
+  - Q2. tree の `DeadlineExceeded`（30 秒の既定の deadline でしか起こせない）を本スライスで確かめるか。推奨 A: 約 30 秒のテスト 1 本で確かめる。
+  - Q3. EMB-AT-15 の「Engine API の `ExecutionRequest.arguments` へ転送される」を VM の CLI にも求めるか。推奨 A: 求める（§16 の Phase 1 が tree/VM 両経路を挙げる）。tree は本スライスで確かめ、VM は
+    後続 `cli-vm-engine-route` に分けて `open` に置く。
+  - Q4（設計 PR のレビュー〔Gemini G1〕で出た候補）. 後続 `cli-vm-engine-route` に本スライスへの `depends_on` を付けるか。推奨 A: `depends_on = ["phase1-emb-gate-cli-args-exit"]` を足し、
+    兄弟の `phase1-emb-gate-cli-exit-unreachable` と形をそろえる。
+
+- **決定記録（判断役が選択（PR #723）、Q1=A・Q2=A・Q3=A。判断 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7549657690 ）:**
+  - Q1=A（CLI に起こす入力が無い `Cancelled`・`InternalFailure`）: 今の CLI で起こせる outcome をすべて subprocess で確かめ、`Cancelled`（130）・`InternalFailure`（70）は後続
+    `phase1-emb-gate-cli-exit-unreachable` に分けて EMB-AT-16 の行の `open` に置く。本スライスのあとも EMB-AT-16 は残りに数える（スライスの title の「満たす」より範囲が狭くなることを承知で選んだ）。
+    理由: `exit_code_for_outcome`（main の `src/main.rs:409-442`）は `Cancelled`→130・`InternalFailure`→70 を扱い、PR #559 の Q1=A の理由も EMB-AT-16 の「実装済み outcome」にこの 2 つを挙げる。
+    A は subprocess で確かめていない写像を「満たした」に数えない（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」、「現在地の扱い」）。
+    [検証・リリース・運用設計](verification-release-operations.md) §19.2 は `tests` があっても `open` があるものを残りに数えるので、bin の単体テスト（`cancelled_outcome_maps_to_exit_130`・
+    `internal_failure_outcome_maps_to_exit_70`）を `tests` に並べても数は増えない。起こし方（故障注入の入口など）は原則 2・8 に触れうるので、本スライスで急がず後続の設計で選択肢を出す形が小さい（原則 8）。
+    採らなかった案: B（130・70 を bin の単体テストで足りるとして行を満たしたに数える）は、`InternalFailure` は写像のコードがあるのに subprocess で確かめないまま満たしたに数え、PR #559 の Q1=A とも合わない
+    （原則 9・「現在地の扱い」に反しうる）。C（出荷する CLI に test 用の入口〔環境変数など〕を足して subprocess で起こす）は、process env の ambient な読み取りを足し、production 0 行の見積もりと
+    [開発ループ手順書](loop-runbook.md) §14.1 も超えうる（原則 2・8 に反しうる）。D（後続を足さずテストだけ置く）は、マニフェストには反しないが、足したテストが gate の行から辿れず、残りの担い手が
+    `slices.toml` に現れない。設計 PR で後続の `todo` を足すのは設計役の範囲内で、A のほうが未解決事項を追える（原則 9）。
+  - Q2=A（tree の `DeadlineExceeded`）: 本スライスで約 30 秒のテスト 1 本（実装範囲 4、ECA-AT-04）で確かめる。設計で守ること: 待つ上限は 90 秒で、超えたらテストが子 process を止めて失敗する
+    （実装範囲 4 に書いた）。理由: tree の CLI は `BudgetConfig::standard` の 30 秒の deadline を持ち（設計時点の観測）、`DeadlineExceeded`→exit 1 は EMB-AT-16 の「実装済み outcome」の 1 つである。
+    今確かめられる要素を確かめずに残す理由がマニフェストにも spec にも無い（原則 9）。約 30 秒の CI 時間はホストの安定性（原則 1）に関わらないテスト側のコストである。
+    採らなかった案: B（後続へ回す）は、マニフェストには反しないが、今確かめられる要素を後続へ回し、行の `open` の理由が増える。
+  - Q3=A（EMB-AT-15 の Engine API 経由の転送を VM の CLI にも求めるか）: 求める。tree は本スライスで確かめ（実装範囲 2、ECA-AT-02）、VM は後続 `cli-vm-engine-route` に分けて EMB-AT-15 の行の `open` に置く。
+    本スライスのあとも EMB-AT-15 は残りに数える。`cli-vm-engine-route` の範囲と大きさ（§14.1 を超えるなら分ける）はその設計で決める。
+    理由: §16 の Phase 1 は「E8aでCLIのtree/VM両経路をEngine APIだけへ統合し、基本引数転送を行う」と書き、§15 の EMB-AT-15 の Phase は 1 だけで、tree だけと読める分け方が原文に無い。
+    今の CLI の VM 経路は `Vm::set_script_args`（`src/main.rs:1039`）で引数を渡し Engine API を通らない（本書の逸脱一覧の CLI の VM 経路の行）。A は確かめていない要素を満たしたに数えず
+    （原則 9・「現在地の扱い」）、backend ごとに入口が違う状態を直す担い手が `slices.toml` に現れる（原則 5、優先順位の表「一貫した意味論」）。本スライスは `lineage` を持たないので、
+    後続を分けることは [ループの守り](loop-guard.md) §4.3 の制限に当たらない。
+    採らなかった案: B（§2 の「tree規範backend」を根拠に tree だけで満たしたに数える）は、§2 の語は §16 が両経路を挙げることを打ち消さず、VM の CLI が Engine API を通らないまま満たしたに数える
+    （原則 9・「現在地の扱い」に反しうる）。C（VM 側を求めるが後続を足さない）は、マニフェストには反しないが、VM の CLI を Engine API へ載せる担い手が現れず、tree の (a)〜(f) を確かめたテストも行から辿れない。
+
+- **決定記録（判断役が選択（PR #723）、Q4=A。判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7556077102 〔Gemini G1 由来〕、判断 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7556107068 ）:**
+  - Q4=A（後続 `cli-vm-engine-route` の `depends_on`）: `docs/slices.toml` の `cli-vm-engine-route` に `depends_on = ["phase1-emb-gate-cli-args-exit"]` を足す。設計で守ること: 足すのは
+    `cli-vm-engine-route` の `depends_on` とこの決定記録だけで、本スライスの実装範囲・受入基準は変えない。
+    理由: 実装範囲 5 と ECA-AT-05 は EMB-AT-15・16 の両方の行の `open` に `cli-vm-engine-route` を置くと定め、`tests/phase_gates_contract.rs:206-211` は `open` に `done` のスライスがあると失敗する。
+    後続が先に `done` になると ECA-AT-05 のとおりに書いた `docs/phase-gates.toml` が契約テストで落ちるので、「本スライスが行の `open` に載せてから後続が `done` になる」順の依存は実在する。
+    A はそれを `slices.toml` に 1 行で書き、`slices_contract` の依存の検査（`ready`・`done` で効く。`tests/slices_contract.rs:246-254`）で順を機械に守らせる。兄弟の
+    `phase1-emb-gate-cli-exit-unreachable`（同じ `lineage`、`depends_on` あり）と形がそろい、依存を付けない意図が読めない状態を消す（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。
+    変更は最小（原則 8）。後続が本スライスを待つことになるが、本スライスが `blocked` で止まっても [開発ループ手順書](loop-runbook.md) §6.2「絞り込みを外すとき」で全体は止まらず、
+    長く寝る場合は [ループの守り](loop-guard.md) §4.5 の依存の組み直しで見直せる。
+    採らなかった案: B（依存は付けず、後続が先に `done` になったら `open` に載せない但し書きを spec の 3 か所と受入基準に足す）は、マニフェストには反しないが、完了の順で gate の行の形が変わる
+    条件分岐が増え、A より大きく確かめにくい（原則 8・9）。C（変えない）は、ECA-AT-05 と後続の順の食い違いの芽を記録なしで残す（原則 9 に反しうる）。
+
 ## 15. 受入基準
 
 | ID | Phase | 基準 |
