@@ -1,5 +1,7 @@
 //! VM の `experimental` を外すかの決定（vm-experimental-exit-decision、VXD-AT-02・VXD-AT-03）の契約テスト。
 //!
+//! VXD-AT-01（`docs/determinism-and-audit.md` の VXD-AT-01）は、このファイルでは確かめない。`src/` の差分が 0 行であることと、既存テスト（`src/embedding.rs` の該当テスト、`tests/cli_vm_warning.rs`）が変えずに通ることで確かめる。
+//!
 //! 決定は「外さない」。外す条件のうち満たしていない要素は、
 //! `docs/determinism-and-audit.md` の未実装範囲の 1 行だけが持つ。後の PR がその行を書き換えて
 //! 要素を黙って落としても何も落ちないことを防ぐため、要素の語が残っていることを確かめる。
