@@ -1378,6 +1378,95 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
     採らなかった案: B（依存は付けず、後続が先に `done` になったら `open` に載せない但し書きを spec の 3 か所と受入基準に足す）は、マニフェストには反しないが、完了の順で gate の行の形が変わる
     条件分岐が増え、A より大きく確かめにくい（原則 8・9）。C（変えない）は、ECA-AT-05 と後続の順の食い違いの芽を記録なしで残す（原則 9 に反しうる）。
 
+### phase1-emb-gate-engine-lifecycle 実装スライス（Phase 1 の gate の EMB-AT-04・05・06・13 の行に、同じ context の同時 start の拒否・段階ごとの呼び出し 0・handle の drop・root hash の golden を確かめるテストを置く）
+
+週次計画 #707 の P-5（「まだ無いスライス」のうち EMB-AT-04・EMB-AT-05・EMB-AT-06・EMB-AT-13 の行を満たすテストを足すスライス。PM が分割で `todo` に切った）から設計した。
+目標は §15 の EMB-AT-04「同contextの同時startをborrowまたはContextBusyで拒否」・EMB-AT-05「compile時resolver/OS/callback 0、link時script/stdio 0、run時resolver 0。Phase 2でimportはlink時にresolver capabilityで解決（resolver未grantは terminal `Denied`）」・
+EMB-AT-06「Ready dropは命令0、context再利用可」・EMB-AT-13「Phase 1でroot hash、Phase 2でimport graph hashのgolden bytes/SHA-256を固定し1 byte変更で差が出る」と、§4（`compile` は import 先・filesystem・environment・clock・stdio・host function を呼ばない。
+`SourceHash` は UTF-8 bytes そのものの SHA-256）・§9（`ExecutionContext` は同時実行不可）・§10（段階ごとの許可と禁止、規則 2 の nonterminal の drop）である。
+`docs/phase-gates.toml` の Phase 1 の 4 行はどれも `tests = []` で、`note` が足りない部分を書いている。
+
+本スライスは、原文の要素をすべて確かめるテストを置き、今の実装で満たせない要素（EMB-AT-06 の「context再利用可」）は既存の `todo` を行の `open` に置く。
+小節は判断の候補（下の Q1〜Q3）の推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。推奨案のとおりなら、本スライスのあと EMB-AT-04・05・13 の 3 行は「満たした」に数え、EMB-AT-06 は `open` が残るので残りに数える。
+
+- **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-05・13 は原文が「Phase 2で」と分けて書く部分を Phase 2 の要素として範囲外にし、EMB-AT-09・13 の行の `note` と同じ読み方をする）:
+  - EMB-AT-04: (a) 同じ context で 2 つ目の start（`start`・`create_execution`）を、1 つ目の handle が生きている間に呼べないこと（borrow による拒否）。(b) (a) の拒否が型の不一致などの別の理由でないこと（1 つ目の handle を drop したあとの 2 つ目は通る）。
+  - EMB-AT-05（Phase 1 の部分）: (a) compile の間に resolver・OS（filesystem・environment・clock・stdio）・host callback の呼び出しが 0、(b) link の間に script の命令（root と import 先の top-level の文）・stdio の呼び出しが 0、(c) run の間に resolver の呼び出しが 0（import なしの root と、import を含む root の両方）。
+  - EMB-AT-06: (a) Ready に当たる、まだ poll していない handle を drop したとき script の命令が 0、(b) その context を次の execution で再利用できる（次の execution が `Completed` に達する）。
+  - EMB-AT-13（Phase 1 の部分）: (a) root の `SourceHash` が固定の 32 bytes（golden の SHA-256）と一致する、(b) 1 byte の変更で値が変わり、変わった先も golden と一致する。
+- **どの Engine で確かめるか**（Q1=A）: E10 の前なので Engine は 2 つある（`src/engine.rs` の scheduler の `Engine`〔crate root の `Engine`。`create_execution`・`start`・`ExecutionHandle`〕と、`src/embedding.rs` の facade の `Engine`〔crate root の `EmbeddingEngine`。`compile`・`link`・`run`〕）。
+  原文の操作を持つほうで確かめる: EMB-AT-04・06（start・handle・drop）は scheduler の `Engine`、EMB-AT-05・13（compile・link・run の段階と `SourceHash`）は facade の `Engine`。facade の `run` は同期で、`&mut ExecutionContext` を terminal まで借りるので start に当たる入口が無い。
+  E10 で 2 つが統合されたときのテストの付け替えは E10 の設計で行う（範囲外）。
+- **実装範囲**:
+  1. EMB-AT-04: `src/engine.rs` に、doctest だけを持つ関数 `emb_at_04_same_context_start_is_rejected_by_borrow`（`#[cfg(doctest)]`、本体は空）を置き、その doc comment に doctest を 2 つ書く（Q2=A）。
+     - `compile_fail` の doctest: crate root の `Engine`・`ExecutionContext`・`ExecutionRequest` で、同じ `context` から `create_execution` で handle h1 を作り、h1 を生かしたまま同じ `context` で `start`（もう 1 つは `create_execution`。doctest を分けてよい）を呼び、そのあと h1 を使う。
+       E0499（`&mut` の二重の借用）で compile できない。
+     - 通常の doctest（対）: 同じ形で、h1 を drop してから 2 つ目を作る。compile できて実行できる。`compile_fail` が「型が見えない」「名前が違う」などで落ちたのではなく、借用で落ちたことをこの対で示す（`src/audit.rs` の R-AT-07 の doctest と同じ形）。
+       h1 は poll しない（下の 3 の issue #363 の挙動に当たらないため。2 つ目は作るだけで poll しなくてよい）。
+  2. EMB-AT-05: `src/embedding.rs` の `#[cfg(test)]` に単体テスト `emb_at_05_compile_and_link_call_no_resolver_stdio_or_callback` を足す。
+     - 準備: 呼び出し回数を数える host function を 1 つ登録した registry を `EngineBuilder::host_functions` で engine に渡す（backend は既定の tree）。呼び出し回数を数える `CountingResolver`（既存）、書き込みを集める `Output` の fake を用意する。
+       import 先の module は top-level に `print` を持つ。root は `import`・`print`・host function の呼び出し・`read_file`・`env`・`now` を含み、`retain_source = true` で compile する。
+     - compile のあと: resolver・host function・`Output` の呼び出しがどれも 0。`compile` は `CapabilitySet` を受け取らないので、OS に届く道は ambient なものだけで、それは既存の `tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access` が production の全コードで 0 と固定している（このテストも行の `tests` に置く）。
+     - link（resolver・stdout の `Output`・host function を grant した `CapabilitySet` の `LinkRequest`）のあと: resolver の呼び出しは 1 以上（counter が効いていることの確認）で、host function・`Output` の呼び出しは 0（import 先と root の `print` も host function も link では走らない）。
+     - run（同じ grant の `ExecutionRequest`）のあと: `Output` に import 先と root の `print` の出力があり、host function の呼び出しが 1。resolver の呼び出しは link のあとから増えない。
+       `read_file`・`env`・`now` は grant しないので run で catch 可能な capability error になる。root はそれらを `try`/`catch` で囲み、run は `Completed` で終わる形にする（実装役は「compile・link の間に呼ばれない」ことが観測できれば script の形を変えてよい。変えたら PR 本文に書く）。
+  3. EMB-AT-06: `tests/engine_api.rs` に統合テスト `emb_at_06_unpolled_handle_drop_runs_no_instruction` を足す（Q3=A）。
+     scheduler の `Engine` で、呼び出し回数を数える同期の host function を登録・grant した新しい `ExecutionContext`（`set_host_registry`・`set_capabilities`）に、host function を呼ぶ script（`h()` と `let a = 1`）の handle を
+     (i) `create_execution` で作り（`Created`）、(ii) `start` で作り（`Linked`）、それぞれ poll せずに drop する。どちらも host function の呼び出しが 0 で、drop の前の `handle.usage()` の fuel が 0 である。
+     binding が増えないことは `src/engine.rs` の `#[cfg(test)]` に同じ形の単体テスト `emb_at_06_unpolled_handle_drop_leaves_no_binding`（evaluator の binding を直接読む。`her_at_03_*` と同じ読み方）で確かめる。
+     次の execution の再利用（要素 (b)）は確かめない。今の main では drop が context で共有する cancel token を cancel し、次の execution が `Cancelled` になる（下の「設計時点の事実」）。この挙動を期待値に固定するテストも書かない。
+  4. EMB-AT-13: `src/embedding.rs` の `#[cfg(test)]` に単体テスト `emb_at_13_root_hash_matches_golden_sha256` を足す。`"let x = 1\n"` の `source_hash()` が golden の
+     `a6d869f64914396740b41915370a7accd650a69d77fc76f82e37f415531fe3a8`、1 byte 変えた `"let x = 2\n"` が `4e0db713e0698c61d60f10736132d2e12aea89addb42bbea132c9d35c1bc4d93` と一致し、2 つが違うことを確かめる。
+     golden は実装の `hash::sha256` で作らず、hex の文字列の定数で書く（設計時点に `sha256sum` で求めた値。実装で一致しなければ hash の実装を疑い、期待値を書き換えずに止まる）。
+  5. `docs/phase-gates.toml` の Phase 1 の 4 行を直す:
+     - EMB-AT-04: `tests` に `src/engine.rs::emb_at_04_same_context_start_is_rejected_by_borrow`。`note` を「scheduler の `Engine`（start と handle を持つ方）で、同じ context の 2 つ目の start・create_execution が borrow で compile できないことを compile_fail の doctest と対の通常の doctest で確かめる（`cargo test --doc emb_at_04`）。facade の `run` は同期で start に当たる入口が無い。`ContextBusy` は `StartError` に無い（本書の逸脱一覧）が、原文は borrow による拒否で足りる。E10 の統合後の付け替えは E10 の設計で行う」の趣旨にする。
+     - EMB-AT-05: `tests` に 2 のテスト・既存の `src/embedding.rs::emb_at_05_run_does_not_call_resolver`（import なしの root の run）・`src/embedding.rs::ilg_at_02a_run_uses_in_memory_module_without_resolver_calls`（import を含む root の run）・`tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`。`note` を要素ごとの対応と「Phase 2 の部分（link 時の resolver capability での解決・未 grant の `Denied`）は範囲外」の趣旨にする。
+     - EMB-AT-06: `tests` に 3 の 2 つのテスト、`open` に `fix-handle-execution-cancel-token`。`note` を「poll していない `Created`・`Linked` の handle の drop が命令 0 であることを確かめる。drop のあとの同じ context の次の execution は、context で共有する cancel token が cancel されて `Cancelled` になる（execution-control の逸脱一覧、issue #363）ので、再利用は open のスライス（HCT-AT-01 が同じ形を確かめる）で満たす」の趣旨にする。
+       実装の時点で `fix-handle-execution-cancel-token` が `done` なら `open` に置かず（`tests/phase_gates_contract.rs` は `open` に `done` のスライスがあると失敗する）、その HCT-AT-01 のテストを `tests` に足し、PR 本文に書く。
+     - EMB-AT-13: `tests` に 4 のテストと既存の `src/embedding.rs::source_hash_changes_with_one_byte_diff`。`note` を「Phase 1 の root hash の部分。import graph hash（Phase 2 の部分）は範囲外」の趣旨にする。
+- **範囲外**:
+  - EMB-AT-06 の再利用を可能にする直し（execution ごとの cancel token）。`fix-handle-execution-cancel-token`（HCT-AT-01..04）で行う（Q3=A）。本スライスの `depends_on`・`order` は変えない（PR #715 の Q1=C）。
+  - `StartError::ContextBusy` を足すこと（本書の逸脱一覧の `StartError` の行。原文は borrow による拒否で足りる）。facade と scheduler の Engine の統合（E10）と、統合後のテストの付け替え。
+  - EMB-AT-05・13 の Phase 2 の部分（link 時の resolver capability での解決、未 grant の `Denied`、import graph hash の golden）。Phase 2 の gate の行はまだ `docs/phase-gates.toml` に無い（phase-gates-b・c）。既存の `cap_at_16_*`・`import_graph_is_populated_and_hash_deterministic` は変えない。
+  - VM（tree と VM の規則）: 本スライスは言語の挙動・課金・監査を変えず、確かめる操作（start・handle・compile・link・`SourceHash`）に backend の差は無い（facade の `compile` は backend を見ない。本書の逸脱一覧の Backend の行）。
+  - 探し方の限界: 4 行を確かめる既存テストは、`tests/` と `src/` を `emb_at_0`・`emb_at_13`・`source_hash`・`calls.load`・`drop(` の語で grep し、`src/engine.rs` と `tests/engine_api.rs` の drop のテストを読んで探した。別の語で同じことを確かめるテストがあっても見落としうるが、本スライスは新しいテストを置くので、行の `tests` の正しさには効かない。
+- **受入基準（phase1-emb-gate-engine-lifecycle）**:
+  - **EGL-AT-01**（同時 start の borrow）: 実装範囲 1 の 2 つの doctest が通る（`compile_fail` は compile できず、対の doctest は compile・実行できる）。確かめ方: `cargo test --doc emb_at_04`。実装 PR で、`compile_fail` の doctest の h1 の drop を 2 つ目の前へ動かすと「compile できてしまう」で失敗することを確かめ、結果を PR 本文に書く。
+  - **EGL-AT-02**（段階ごとの呼び出し 0）: 実装範囲 2 のテストが通る。確かめ方: `cargo test --lib emb_at_05`。PR 本文に要素 (a)〜(c) と確かめるテスト（既存を含む）の対応表を書く。
+  - **EGL-AT-03**（unpolled の handle の drop）: 実装範囲 3 の 2 つのテストが通る。確かめ方: `cargo test --test engine_api emb_at_06` と `cargo test --lib emb_at_06`。
+  - **EGL-AT-04**（root hash の golden）: 実装範囲 4 のテストが通り、golden が hex の定数で書かれている。確かめ方: `cargo test --lib emb_at_13` と、レビュー役が `printf 'let x = 1\n' | sha256sum` などで値を突き合わせる。
+  - **EGL-AT-05**（gate の行）: `docs/phase-gates.toml` の 4 行が実装範囲 5 のとおりで、`cargo test --test phase_gates_contract -- --nocapture` が通り、Phase 1 の行が `満たした 5 / 全 13`（設計時点は `満たした 2 / 全 13`。EMB-AT-04・05・13 が増え、EMB-AT-06 は `open` があるので増えない）になる。確かめ方: 実装前後の出力を PR 本文に貼り、4 行の要素ごとに確かめるテストを並べた対応表を書く（phase-gates-a の PGT-AT-04 と同じ形）。
+- **想定の変更規模**: `src/` の差分は 0 行（`#[cfg(test)]` と `#[cfg(doctest)]` の item を除く。`src/engine.rs` に doctest の item +25〜40 行と単体テスト +20〜40 行、`src/embedding.rs` の単体テスト +80〜150 行）。`tests/engine_api.rs` +50〜90 行、`docs/phase-gates.toml` 4 行の書き換え。
+  触る仕組みは Engine API の単体・結合テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威**: 実行時の境界の挙動はどれも変えない（`src/` の production の差分 0）。テストで確かめるのは、B1（lexer/parser/linker）の compile・link の段階で script・stdio・host callback が走らず、resolver が link の中だけで呼ばれること
+  （TM-024「全importはlink時にresolver capabilityだけを使う。runtime import禁止」、TM-013 の未 grant の host function を呼ばせないことの段階側。既存の受入試験 TM-AT-24・TM-AT-13 に加える裏付け）、
+  B3 の host callback が compile・link・poll していない handle の drop で呼ばれないこと、同じ context の同時実行が型で拒否されること（TM-014「同一contextへの再入禁止」。TM-AT-14 の既存の試験のまま）、root の source hash が固定されること
+  （TM-012「source/import hashとrevision固定」。TM-AT-12 の engine 部分の裏付け）である。context の再利用で前の execution の cancel が次へ漏れる差（TM-020）は既存の逸脱のままで、`fix-handle-execution-cancel-token` で扱う。このために受入基準を増やさない。
+- **設計時点の事実**（main 9e945cd）:
+  - scheduler の start: `src/engine.rs:104-122` の `create_execution` と `128-146` の `start` は `context: &'c mut ExecutionContext` を取り、`ExecutionHandle<'e, 's, 'c>` が保持する（`new_handle`、`src/engine.rs:148-191`）。
+    同じ context の 2 つ目は h1 が生きている間 E0499 になる。`compile_fail` の doctest は `src/audit.rs:306`・`344` に先例があり、`cargo test` が走らせる。`#[cfg(doctest)]` の非公開の空関数の doc comment の doctest が `cargo test --doc` で走り（`compile_fail` を含む）、
+    名前で絞れること（`src/lib.rs - emb_at_04_marker (line 5) - compile fail ... ok`）を、同じ形の小さな crate（`cargo new --lib`、Rust 1.97 の toolchain）で確かめた。`tests/phase_gates_contract.rs:249-264` の `check_test` は `<path>` に `fn <name>(` の文字列があることだけを見るので、この関数名を `tests` に置ける。
+  - facade の run: `src/embedding.rs:2272-2311` の `run` は `context: &mut ExecutionContext` を取り、`context.running`（1970 行）で再入を `InternalFailure` にする。同期で戻るので start に当たる入口は無い。
+  - `StartError`（`src/scheduler.rs`）に `ContextBusy` は無い（本書の逸脱一覧の `StartError` の行と同じ事実）。
+  - facade の compile: `src/embedding.rs:1175-1251` の `compile`・`compile_inner` は `Source` と `CompileOptions` だけを取り、lex・parse・hash だけを行う（`CapabilitySet`・resolver・host registry を使わない）。
+    `tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access`（271 行）が production の ambient な OS 呼び出しを許可リスト外 0 に固定している。compile の間の resolver・host function・stdio の呼び出しが 0 であることを数えて確かめるテストは無い。
+  - facade の link: `src/embedding.rs:1262` の `link` は `LinkRequest`（`CapabilitySet` を持つ）を取り、`ExecutionContext` を取らない。import があれば resolver を呼ぶ（`cap_at_16_import_with_resolver_resolves_at_link`、`src/embedding.rs:7492`、resolver 1 回）。
+    link の間に stdout・host function が呼ばれないことを数えて確かめるテストは無い。
+  - facade の run の resolver 0: `emb_at_05_run_does_not_call_resolver`（`src/embedding.rs:7764`）は import なしの root だけで、link の resolver も 0。import を含む root の run の resolver 0 は `ilg_at_02a_run_uses_in_memory_module_without_resolver_calls`（7855 行。link で 1、run のあとも 1）が確かめる。
+  - scheduler の drop: `src/engine.rs:1197-1222` の `Drop` は非 terminal なら `self.cancellation_token().cancel()`（context の評価器の token。execution-control の逸脱一覧の cancel token の行）、ticket の cancel、`abort_session` を行う。
+    `Created`・`Linked` の handle は poll するまで link も script の命令も行わない（`poll` の step 6 の `drive_one_slice` だけが進める。`src/engine.rs:680-790`、786 行）。公開 state の `Ready` になるのは host call の完了を受け取ったときだけ（763 行）で、それは命令を走らせたあとなので、要素 (a) の「Ready」には poll 前の `Created`・`Linked` を当てる（Q3=A）。
+    既存の drop のテスト（`tests/engine_api.rs::nonterminal_drop_cancels_and_rolls_back_without_blocking`〔1223 行、poll 後の Yielded〕、`her_at_03_nonterminal_drop_cancels_token`〔4095 行〕、`src/engine.rs` の `her_at_03_nonterminal_drop_rolls_back`〔1458 行〕・`her_at_03_admission_queued_drop_keeps_bindings`〔1531 行〕）は、cancel・rollback を見るもので、poll していない `Created`・`Linked` の handle の drop の命令 0 は見ていない。
+    drop のあとの同じ context の次の execution は `Cancelled` になる（execution-control の逸脱一覧の行、issue #363）。`fix-handle-execution-cancel-token` は `todo`（order 111、`depends_on` の `fix-handle-execution-rollback` は `done`）で、HCT-AT-01（execution-control の同名の小節）が `Created`・`Linked` の handle の drop のあとの同じ context の `Completed` を確かめる。
+  - root hash: `SourceHash::from_bytes(hash::sha256(source.text.as_bytes()))`（`compile_inner`）。既存の `golden_hashes_are_stable`（`src/embedding.rs:4931`）は `source_hash` を同じ実装の `hash::sha256` の結果と比べるだけで、`source_hash_changes_with_one_byte_diff`（4653 行）は 1 byte の差で値が変わることだけを見る。
+    `printf 'let x = 1\n' | sha256sum` は `a6d869f6…e3a8`、`printf 'let x = 2\n' | sha256sum` は `4e0db713…4d93`（実装範囲 4 の全桁）。
+  - gate の行: `docs/phase-gates.toml:105-124・147-152` の 4 行は `tests = []`・`open` 無し。`cargo test --test phase_gates_contract -- --nocapture` は `Phase 1: 満たした 2 / 全 13（残り 11。ID 未採番 6）`。
+  - 実装で期待値が変わりうる既存テスト: 無い。本スライスはテスト・doctest と `docs/phase-gates.toml` だけを足し、`src/` の production を変えない。上に挙げた既存テストはどれも変えない。受入基準どうしは、どれも新しいテストを足すだけで既存の期待値に触れないので両立する。
+
+- **判断の候補**（設計 PR で判断役にかける。選ばれた内容はここへ決定記録として書く）:
+  - Q1. E10 の前で Engine が 2 つあるとき、4 行をどちらで確かめるか。推奨 A: 原文の操作を持つほうで確かめる（EMB-AT-04・06 は scheduler、EMB-AT-05・13 は facade）。
+  - Q2. EMB-AT-04 の borrow による拒否を、`tests` の `<path>::<関数名>` の形でどう確かめるか。推奨 A: `#[cfg(doctest)]` の空関数に `compile_fail` と対の通常の doctest を書き、その関数名を `tests` に置く。
+  - Q3. EMB-AT-06 の「Ready drop」をどの状態の drop で確かめ、今の main で満たせない「context再利用可」をどう扱うか。推奨 A: poll していない `Created`・`Linked` の drop で命令 0 を確かめ、再利用は `fix-handle-execution-cancel-token` を行の `open` に置く（行は満たしたに数えない）。
+
 ## 15. 受入基準
 
 | ID | Phase | 基準 |

@@ -2716,11 +2716,18 @@ order      = 44
 #   start は無く、run の &mut ExecutionContext の借用と context.running の検査〔src/embedding.rs の run〕で再入を拒む）。EMB-AT-04〜06 をどちらの Engine で確かめるかは
 #   E10 の前なので設計で spec と照らして決める（Gemini の G1）。
 # order は phase1-emb-gate-cli-args-exit〔43〕の次。
+# 設計（main 9e945cd）: 原文の要素ごとにテストを置く。推奨案（Q1=A・Q2=A・Q3=A）の形で小節を書いた。EMB-AT-04・06 は start・handle を持つ scheduler の Engine、
+#   EMB-AT-05・13 は compile・link・SourceHash を持つ facade の Engine で確かめる（Q1）。EMB-AT-04 は #[cfg(doctest)] の空関数の compile_fail と対の doctest（Q2）。
+#   EMB-AT-06 は poll していない Created・Linked の drop の命令 0 を確かめ、再利用は fix-handle-execution-cancel-token を行の open に置く（Q3）。
+#   推奨案のとおりなら EMB-AT-04・05・13 は満たしたに数え、EMB-AT-06 は残る。見積もり: src/ 0 行（#[cfg(test)]・#[cfg(doctest)] を除く）、テスト +175〜320 行、
+#   docs/phase-gates.toml 4 行、受入基準 5。
 [[slice]]
 id         = "phase1-emb-gate-engine-lifecycle"
 title      = "Phase 1 の gate の EMB-AT-04・05・06・13 の行を満たす Engine API のテストを足し、phase-gates.toml に記録する（embedding-api §15、週次計画 #707 P-5）"
-status     = "todo"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-engine-lifecycle 実装スライス（Phase 1 の gate の EMB-AT-04・05・06・13 の行に、同じ context の同時 start の拒否・段階ごとの呼び出し 0・handle の drop・root hash の golden を確かめるテストを置く）" }
+acceptance = ["EGL-AT-01..05"]
 depends_on = ["phase-gates-a"]
 order      = 45
 
