@@ -1233,6 +1233,7 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
 本スライスは、原文の要素のうち今の CLI で確かめられるものをすべて subprocess（と、Engine API を通ることについては bin の単体テスト）で確かめ、行の `tests` に置く。
 今の CLI で確かめられない要素（下の判断の候補 Q1・Q3）は、推奨案の形で後続の `todo` スライスに分け、行の `open` に置く。推奨案のとおりなら、本スライスのあとも 2 行は「満たした」に数えない
 （残りの要素が `open` で見える）。小節は推奨案（Q1=A・Q2=A・Q3=A）の形で書いた。判断役は推奨案どおり Q1=A・Q2=A・Q3=A を選んだ（判断役が選択（PR #723）。小節末尾の決定記録）。
+レビューで出た Q4（後続 `cli-vm-engine-route` の `depends_on`）も、判断役が推奨案どおり Q4=A を選んだ（判断役が選択（PR #723）。小節末尾の決定記録）。
 
 - **受入 ID の原文の要素**（phase-gates-a の実装範囲 2 と同じく、原文を要素ごとに分ける。EMB-AT-15 の Phase は 1 だけ、EMB-AT-16 は「1〜3」で原文は Phase で分けて書いていないので、
   Phase で範囲を絞らない〔PR #573・#580 の Q1=A〕）:
@@ -1338,6 +1339,8 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
   - Q2. tree の `DeadlineExceeded`（30 秒の既定の deadline でしか起こせない）を本スライスで確かめるか。推奨 A: 約 30 秒のテスト 1 本で確かめる。
   - Q3. EMB-AT-15 の「Engine API の `ExecutionRequest.arguments` へ転送される」を VM の CLI にも求めるか。推奨 A: 求める（§16 の Phase 1 が tree/VM 両経路を挙げる）。tree は本スライスで確かめ、VM は
     後続 `cli-vm-engine-route` に分けて `open` に置く。
+  - Q4（設計 PR のレビュー〔Gemini G1〕で出た候補）. 後続 `cli-vm-engine-route` に本スライスへの `depends_on` を付けるか。推奨 A: `depends_on = ["phase1-emb-gate-cli-args-exit"]` を足し、
+    兄弟の `phase1-emb-gate-cli-exit-unreachable` と形をそろえる。
 
 - **決定記録（判断役が選択（PR #723）、Q1=A・Q2=A・Q3=A。判断 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7549657690 ）:**
   - Q1=A（CLI に起こす入力が無い `Cancelled`・`InternalFailure`）: 今の CLI で起こせる outcome をすべて subprocess で確かめ、`Cancelled`（130）・`InternalFailure`（70）は後続
@@ -1362,6 +1365,18 @@ EMB-AT-16「実装済みoutcomeのCLI exit mappingをsubprocess完全一致検�
     後続を分けることは [ループの守り](loop-guard.md) §4.3 の制限に当たらない。
     採らなかった案: B（§2 の「tree規範backend」を根拠に tree だけで満たしたに数える）は、§2 の語は §16 が両経路を挙げることを打ち消さず、VM の CLI が Engine API を通らないまま満たしたに数える
     （原則 9・「現在地の扱い」に反しうる）。C（VM 側を求めるが後続を足さない）は、マニフェストには反しないが、VM の CLI を Engine API へ載せる担い手が現れず、tree の (a)〜(f) を確かめたテストも行から辿れない。
+
+- **決定記録（判断役が選択（PR #723）、Q4=A。判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7556077102 〔Gemini G1 由来〕、判断 https://github.com/kamonabe1927/Tsumugi/pull/723#issuecomment-7556107068 ）:**
+  - Q4=A（後続 `cli-vm-engine-route` の `depends_on`）: `docs/slices.toml` の `cli-vm-engine-route` に `depends_on = ["phase1-emb-gate-cli-args-exit"]` を足す。設計で守ること: 足すのは
+    `cli-vm-engine-route` の `depends_on` とこの決定記録だけで、本スライスの実装範囲・受入基準は変えない。
+    理由: 実装範囲 5 と ECA-AT-05 は EMB-AT-15・16 の両方の行の `open` に `cli-vm-engine-route` を置くと定め、`tests/phase_gates_contract.rs:206-211` は `open` に `done` のスライスがあると失敗する。
+    後続が先に `done` になると ECA-AT-05 のとおりに書いた `docs/phase-gates.toml` が契約テストで落ちるので、「本スライスが行の `open` に載せてから後続が `done` になる」順の依存は実在する。
+    A はそれを `slices.toml` に 1 行で書き、`slices_contract` の依存の検査（`ready`・`done` で効く。`tests/slices_contract.rs:246-254`）で順を機械に守らせる。兄弟の
+    `phase1-emb-gate-cli-exit-unreachable`（同じ `lineage`、`depends_on` あり）と形がそろい、依存を付けない意図が読めない状態を消す（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。
+    変更は最小（原則 8）。後続が本スライスを待つことになるが、本スライスが `blocked` で止まっても [開発ループ手順書](loop-runbook.md) §6.2「絞り込みを外すとき」で全体は止まらず、
+    長く寝る場合は [ループの守り](loop-guard.md) §4.5 の依存の組み直しで見直せる。
+    採らなかった案: B（依存は付けず、後続が先に `done` になったら `open` に載せない但し書きを spec の 3 か所と受入基準に足す）は、マニフェストには反しないが、完了の順で gate の行の形が変わる
+    条件分岐が増え、A より大きく確かめにくい（原則 8・9）。C（変えない）は、ECA-AT-05 と後続の順の食い違いの芽を記録なしで残す（原則 9 に反しうる）。
 
 ## 15. 受入基準
 

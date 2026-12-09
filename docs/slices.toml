@@ -2930,6 +2930,7 @@ order      = 145
 #   §16 の Phase 1 の E8a（CLI の tree/VM 両経路を Engine API だけへ）、EMB-AT-15 の (f) と EMB-AT-16 の VM の DeadlineExceeded（VM の CLI は deadline を持たない）に当たる。VM REPL は範囲を設計で決める。
 # 見積もり: src/ 150〜500 行（CLI の VM 経路の置き換え。§14.1 の tree と VM の規則が当たるかは設計で決める）、受入基準 3〜5。§14.1 を超える見込みなら設計で分ける。
 # order は空きが無いため末尾。Phase 1 の gate の行の open に挙がるので、loop-runbook §6.2 の 6 の「Phase の gate を先に」で前に出る。
+# depends_on は判断 Q4=A（PR #723）。本スライスが EMB-AT-15・16 の行の open に載ってから done になる順を守る（open に done があると phase_gates_contract が落ちるため）。
 [[slice]]
 id         = "cli-vm-engine-route"
 title      = "CLI の VM file/stdin を Engine API（VmExperimental の engine の run_for_cli）へ載せる（embedding-api §12・§16 E8a・E9 の残り、EMB-AT-15・16 の VM 側）"
@@ -2937,4 +2938,5 @@ status     = "todo"
 parent     = "AUD-018"
 spec_slice = "E9"
 lineage    = "phase1-emb-gate-cli-args-exit"
+depends_on = ["phase1-emb-gate-cli-args-exit"]
 order      = 146
