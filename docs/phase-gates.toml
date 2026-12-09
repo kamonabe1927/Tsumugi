@@ -155,15 +155,17 @@ note   = "原文が「Phase 1で」と分けて書く root hash の部分だけ�
 phase  = 1
 id     = "EMB-AT-15"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "0 個（args_is_empty_without_script_arguments）・複数（args_returns_script_arguments_in_both_engines、dash_reads_source_from_stdin_with_args）・`--`（tokens_after_script_are_passed_verbatim）・非 UTF-8（rejects_non_utf8_argument_without_host_panic）の各テスト（いずれも tests/integration.rs）はあるが、引数 1 個だけのテストが無いので、範囲を全体として確かめるテストとして数えない"
+tests  = ["tests/integration.rs::eca_at_01_cli_arguments_reach_args_in_both_engines", "tests/integration.rs::eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts", "src/main.rs::eca_at_02_tree_cli_forwards_arguments_through_execution_request"]
+open   = ["cli-vm-engine-route"]
+note   = "(a) 0 個・(b) 1 個・(c) 複数・(d) `--`・(e) 非 UTF-8 は tree と VM の subprocess（tests/integration.rs）、(f) の Engine API の ExecutionRequest.arguments 経由の転送は tree の bin の単体テスト（src/main.rs）で確かめる。VM の CLI は Engine API を通らず Vm::set_script_args で引数を渡す（embedding-api の逸脱一覧の CLI の VM 経路の行）ので、(f) の VM 側は open のスライスで満たす"
 
 [[gate]]
 phase  = 1
 id     = "EMB-AT-16"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "allow_exit_propagates_exit_code_via_profile（tests/cli_safe_profile.rs）は Exited の写像だけを確かめる。exit_code_for_outcome の他の outcome（RuntimeError・BudgetExceeded・Cancelled・InternalFailure など）の subprocess 完全一致検証が無い（判断役が選択（PR #559）、Q1=A）"
+tests  = ["tests/integration.rs::eca_at_03_cli_exit_codes_match_outcome_mapping", "tests/integration.rs::eca_at_04_tree_cli_deadline_exceeded_exits_one", "tests/integration.rs::eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts", "tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile", "src/main.rs::cancelled_outcome_maps_to_exit_130", "src/main.rs::internal_failure_outcome_maps_to_exit_70"]
+open   = ["phase1-emb-gate-cli-exit-unreachable", "cli-vm-engine-route"]
+note   = "Completed・Exited・RuntimeError・BudgetExceeded・Denied・LinkError・compile error・CLI usage・UTF-8・file read error・stdin read error は subprocess の完全一致（tree と VM。DeadlineExceeded は tree だけ）で確かめる。Cancelled（130）・InternalFailure（70）は今の CLI に subprocess で起こす入力が無く、写像は bin の単体テストだけが確かめる（open の 1 つめ）。--vm の CLI は deadline を持たず DeadlineExceeded を出さない（open の 2 つめ）"
 
 [[gate]]
 phase  = 1
