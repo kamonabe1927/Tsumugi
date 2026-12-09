@@ -2771,9 +2771,22 @@ order      = 45
 #   照合の形（Path・PathBuf の型の取り込みと組にするか、メソッド名で照合して許可リストで受けるか）と限界の書き方は ready にする設計 PR で決める。
 #   大きさ（loop-runbook §14.1）: 触る仕組みは ambient の静的検査 1 つのまま、src/ は 0 行の見込み、受入基準は設計で決める（5 以内）。
 #   見積もりを tests/ambient_access_audit.rs +60〜160 行（パターン・許可リストの組・unit）に改める。
+# 引き継ぎ（3 件目）: PR #724 の審査（https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7564263387）。loop-guard §4.3、原則 2・9。
+#   env の key（tests/ambient_access_audit.rs:52-57）は std::env:: と use std::env だけを照合し、std::path::absolute（相対 path のとき current
+#   directory を読む自由関数）と std::backtrace::Backtrace::capture・force_capture（RUST_BACKTRACE・RUST_LIB_BACKTRACE と実行ファイルの debug 情報を
+#   読む）を検出しない（capability-model の逸脱一覧の行の (6)）。設計役が std の入口を探し直して、時間を区切って待つ std::sync::Condvar::wait_timeout・
+#   wait_timeout_while と std::sync::mpsc::Receiver::recv_timeout（monotonic clock を読む。原則 1・3 の側）も (7) として範囲に含めた
+#   （thread::sleep_until・recv_deadline は Rust 1.97 で unstable なので含めない）。main 9e945cd の src/ で (6)・(7) とも 0 件。
+#   同じ原因（照合の文字列を key ごとの名前の列挙で決めている）の 3 件目で、名前を列挙する照合では std の間接的な入口（別名・再 export・
+#   外部 crate、ここに挙げていない std の関数で env・clock・fs・net・process・stdio を読むもの）をすべて拾えるとは言えない。このスライスの
+#   設計で、列挙を広げる（(1)〜(7) を足す）か、許可する入口の側を列挙する形（OS に届く std の module・型の取り込みを許可リストのファイルの
+#   外では一律に違反とするなど）に変えるかを決め、どちらでも残る限界を同ファイル冒頭の「限界」と capability-model の同名小節に書く。
+#   大きさ（loop-runbook §14.1）: 触る仕組みは ambient の静的検査 1 つのまま、src/ は 0 行の見込み、受入基準は設計で決める（5 以内）。
+#   見積もりを tests/ambient_access_audit.rs（と tests/support/source_scan.rs）+80〜220 行に改める（許可する入口の側を列挙する形を選ぶと
+#   照合の作りの変更と許可リストの組の付け直しが入るため上限を上げた）。
 [[slice]]
 id         = "fix-ambient-audit-pattern-gaps"
-title      = "ambient の静的検査（tests/ambient_access_audit.rs）の照合の取りこぼし（stdio のマクロ、Path／PathBuf のメソッドと std::os の fs・net・process、std::thread::scope）を検出するようにする（capability-model §19 CAP-AT-27、PR #724 の審査の引き継ぎ）"
+title      = "ambient の静的検査（tests/ambient_access_audit.rs）の照合の取りこぼし（stdio のマクロ、Path／PathBuf のメソッドと std::os の fs・net・process、std::thread::scope、std::path::absolute・Backtrace::capture、時間を区切った待ち）を検出するようにする（capability-model §19 CAP-AT-27、PR #724 の審査の引き継ぎ）"
 status     = "todo"
 parent     = "AUD-022"
 lineage    = "phase1-emb-gate-engine-lifecycle"
