@@ -8,9 +8,11 @@
 //! 実行を伴う builtin（filesystem・exit・input など）で外部副作用を起こさないよう、
 //! 各呼び出しは arity 検査で先に失敗する引数個数を渡す。arity を強制できない
 //! 可変長の builtin（`print`・`path_join`）は `Execution` の区分で分ける。`Context` の
-//! 可変長（`print`）は grant の無い `ExecutionContext::new()` で `capability` error を求め、
-//! `PureCore` の可変長（`path_join`）は成功を許す。
+//! 可変長（`print`）は grant の無い `ExecutionContext::new()` で error を求め（`Ok` を通さない。
+//! grant が無いので今は `capability` になる）、`PureCore` の可変長（`path_join`）は成功を許す。
 //! 言語仕様の「組み込み関数」の表と registry の arity の一致も固定する（PRA-AT-02）。
+//! PRA-AT-04（挙動を変えない）は、既存の `tests/integration.rs`・`tests/vm_parity.rs`・
+//! `tests/differential.rs` が期待値を変えずに通ること（`cargo test`）で確かめる。
 
 use tsumugi::builtin_registry::{self, Arity, BuiltinId, Execution};
 use tsumugi::compiler::Compiler;
@@ -59,13 +61,16 @@ fn vm_compiler_accepts_every_public_builtin() {
 
 /// tree の実行系が全 public builtin を builtin として名前解決する
 /// （`未定義の関数` エラーにならない）。
+///
+/// PRA-AT-03: `print` を飛ばさずに通り、`Context` の可変長は `Ok` を通さず `Name` でない
+/// error になる（`cargo test --test builtin_registry_contract`）。
 #[test]
 fn tree_engine_resolves_every_public_builtin() {
     for spec in builtin_registry::PUBLIC_BUILTINS {
         let Some(arg_count) = rejecting_arg_count(spec.arity) else {
             // 可変長の builtin（print・path_join）は arity で弾けないので、registry の
             // 実行分類で分ける。Context の可変長は grant の無い ExecutionContext::new() で
-            // capability error になることを求める（Ok を通さない）。PureCore の可変長は
+            // error になることを求める（Ok を通さない。grant が無いので今は capability になる）。PureCore の可変長は
             // 成功か Name でない error を許す（PureCore は副作用が無いという意味ではない）。
             let source = format!("{}(\"a\", \"b\")\n", spec.name);
             let engine = Engine::new();
