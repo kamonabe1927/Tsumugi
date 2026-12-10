@@ -3053,4 +3053,5 @@ status     = "ready"
 parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-print-registry-arity 実装スライス（`print` の registry の arity を可変長にし、CLI の deadline の腕のコメントを事実に合わせる）" }
 acceptance = ["PRA-AT-01..04"]
+design_pr  = 734
 order      = 149
