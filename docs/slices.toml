@@ -3039,3 +3039,18 @@ spec_slice = "E9"
 lineage    = "phase1-emb-gate-cli-args-exit"
 depends_on = ["phase1-emb-gate-cli-args-exit"]
 order      = 148
+
+# issue #732（kamonabe の不具合の報告。仕分け「受け入れ」）から作るスライス。registry の print の arity（Exact(0)）を言語仕様の print(値, ...) に合わせて
+#   Variadic { min: 0 } にし、生成リファレンスを再生成し、言語仕様の組み込み関数の表と registry の arity の一致を見るテストを足して tree の名前解決のテストの print の除外を外す。
+#   あわせて src/main.rs の exit_code_for_outcome の DeadlineExceeded の腕のコメントを事実（tree は standard の 30 秒の deadline、--vm は deadline なし）に合わせる。
+# order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。設計時点（main 5b53a6e）に ready は 0 本なので、どの値でも既定を満たす。
+#   0〜148 は空きが無いので、付け直しをせず空きの最小の 149 に置いた（ready はこのスライスだけになり、§6.2 の 4 で次に実装される）。
+# 見積もり: src/ 1 行 + コメント 2〜4 行、テスト +50〜110 行、受入基準 4。
+[[slice]]
+id         = "fix-print-registry-arity"
+title      = "registry の print の arity を可変長（Variadic { min: 0 }）にして生成リファレンスと言語仕様の表に合わせ、CLI の DeadlineExceeded の腕のコメントを事実に合わせる（capability-model §17・CAP-AT-20、issue #732）"
+status     = "ready"
+parent     = "AUD-021"
+spec       = { doc = "docs/capability-model.md", section = "fix-print-registry-arity 実装スライス（`print` の registry の arity を可変長にし、CLI の deadline の腕のコメントを事実に合わせる）" }
+acceptance = ["PRA-AT-01..04"]
+order      = 149
