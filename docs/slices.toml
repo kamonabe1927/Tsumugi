@@ -2730,7 +2730,7 @@ parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-engine-lifecycle 実装スライス（Phase 1 の gate の EMB-AT-04・05・06・13 の行に、同じ context の同時 start の拒否・段階ごとの呼び出し 0・handle の drop・root hash の golden を確かめるテストを置く）" }
 acceptance = ["EGL-AT-01..05"]
 design_pr  = 724
-impl_pr    = 0
+impl_pr    = 727
 depends_on = ["phase-gates-a"]
 order      = 45
 
