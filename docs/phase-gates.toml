@@ -106,22 +106,24 @@ note   = "src/embedding.rs の link_rejects_foreign_engine は foreign CompiledS
 phase  = 1
 id     = "EMB-AT-04"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "同 context の同時 start を拒否するテストが無い"
+tests  = ["src/engine.rs::emb_at_04_same_context_start_is_rejected_by_borrow"]
+note   = "scheduler の Engine（start と handle を持つ方）で、同じ context の 2 つ目の start・create_execution が borrow で compile できないことを、compile_fail の doctest と対の通常の doctest で確かめる（cargo test --doc emb_at_04）。facade の run は同期で start に当たる入口が無い。StartError に ContextBusy は無い（embedding-api の逸脱一覧）が、原文は borrow による拒否で足りる。E10 の統合後の付け替えは E10 の設計で行う"
 
 [[gate]]
 phase  = 1
 id     = "EMB-AT-05"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "emb_at_05_run_does_not_call_resolver は import なし root の link・run の resolver 0 だけを確かめる。compile 時 resolver/OS/callback 0 と link 時 script/stdio 0 を確かめるテストが無い（判断役が選択（PR #559）、Q1=A）"
+tests  = ["src/embedding.rs::emb_at_05_compile_and_link_call_no_resolver_stdio_or_callback", "src/embedding.rs::emb_at_05_run_does_not_call_resolver", "src/embedding.rs::ilg_at_02a_run_uses_in_memory_module_without_resolver_calls", "tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access"]
+open   = ["fix-ambient-audit-pattern-gaps", "fix-host-unwind-panic-stderr"]
+note   = "Phase 1 の部分。(a) compile の間の resolver・host callback・stdout の呼び出し 0 と (b) link の間の script の命令・stdout・host callback 0 は emb_at_05_compile_and_link_call_no_resolver_stdio_or_callback、(c) run の resolver 0 は import なしの root が emb_at_05_run_does_not_call_resolver、import を含む root が ilg_at_02a_run_uses_in_memory_module_without_resolver_calls（上のテストの最後でも確かめる）。Phase 2 の部分（link 時の resolver capability での解決・未 grant の Denied）は範囲外。compile 時の OS 0 が拠る ambient の静的検査は、照合の文字列にない形（stdio のマクロ、Path のメソッドと std::os の filesystem・network、std::path::absolute・Backtrace::capture による environment など。名前の列挙なので列挙の外も残りうる）を検出しない（capability-model の逸脱一覧）ので、それを直す open のスライスで満たす。compile・link の中の unwind panic では std の既定の panic hook が payload を stderr へ書き RUST_BACKTRACE を読む（embedding-api の逸脱一覧）ので、それを直す open のスライスで満たす。core_has_no_direct_ambient_os_access が固定するのは許可リスト外 0 だけで、CapabilitySet を通らない許可リストの 3 組（budget.rs×Instant::now・embedding.rs×thread::park・host_pending.rs×thread::spawn）に compile が届かないことは、設計時点のコード読み（src/embedding.rs の compile・compile_inner）で確かめたもので、テストでは固定していない"
 
 [[gate]]
 phase  = 1
 id     = "EMB-AT-06"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "Ready drop が命令 0・context 再利用可であるテストが無い"
+tests  = ["tests/engine_api.rs::emb_at_06_unpolled_handle_drop_runs_no_instruction", "src/engine.rs::emb_at_06_unpolled_handle_drop_leaves_no_binding"]
+open   = ["fix-handle-execution-cancel-token"]
+note   = "poll していない Created・Linked の handle の drop が命令 0（host function の呼び出し 0・fuel 0・binding 不変）であることを確かめる。drop のあとの同じ context の次の execution は、context で共有する cancel token が cancel されて Cancelled になる（execution-control の逸脱一覧、issue #363）ので、再利用は open のスライス（HCT-AT-01 が同じ形を確かめる）で満たす。execution-control §9.2 の目標の Ready（link 済みで run-turn queue にいる状態）と、このテストが当てる poll 前の Created・Linked は同じ状態ではない。原文の「Ready drop」を「まだ命令を走らせていない handle の drop」と読み替えて poll 前の Created・Linked で確かめている（今の main で公開 state の Ready になるのは host call の完了を受け取ったときだけで、命令 0 と両立しない）"
 
 [[gate]]
 phase  = 1
@@ -148,8 +150,8 @@ note   = "原文が「Phase 1で」と分けて書く部分（Completed・Runtim
 phase  = 1
 id     = "EMB-AT-13"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-note   = "原文が「Phase 1で」と分けて書く root hash の部分だけを見る（import graph hash は「Phase 2で」の部分）。source_hash_changes_with_one_byte_diff（src/embedding.rs）は 1 byte の差で root の source_hash が変わることを確かめる。golden_hashes_are_stable は source_hash を同じ実装の hash::sha256 の結果と比べるだけで、root hash の SHA-256 を golden の値（固定の 32 bytes）として固定していない（sha256_known_vectors は SHA-256 の実装を既知のベクタで確かめるが、root hash の golden ではない）。golden の値を固定するテストが無い"
+tests  = ["src/embedding.rs::emb_at_13_root_hash_matches_golden_sha256", "src/embedding.rs::source_hash_changes_with_one_byte_diff"]
+note   = "Phase 1 の root hash の部分。golden の SHA-256 を hex の定数で固定し、1 byte の変更で値が変わり変わった先も golden と一致することを確かめる。import graph hash（Phase 2 の部分）は範囲外"
 
 [[gate]]
 phase  = 1

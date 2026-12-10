@@ -4328,3 +4328,85 @@ mod audit_sink_required {
         assert_eq!(vm.config().backend, Backend::VmExperimental);
     }
 }
+
+// =============================================================================
+// EMB-AT-06・EGL-AT-03（phase1-emb-gate-engine-lifecycle）: poll していない handle の drop は命令 0
+// （EGL-AT-05 の gate の 4 行は docs/phase-gates.toml と tests/phase_gates_contract.rs が確かめる）
+// =============================================================================
+
+/// 呼び出し回数を数える同期の host function `h`（引数 0 個、`Int(1)` を返す）。
+struct CountingHostFunction {
+    descriptor: tsumugi::HostFunctionDescriptor,
+    calls: Arc<AtomicUsize>,
+}
+
+impl tsumugi::HostFunction for CountingHostFunction {
+    fn descriptor(&self) -> &tsumugi::HostFunctionDescriptor {
+        &self.descriptor
+    }
+    fn call(&self, _arguments: &[Value]) -> Result<Value, tsumugi::HostCallError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Value::Int(1))
+    }
+}
+
+/// poll していない `Created`（`create_execution`）と `Linked`（`start`）の handle を drop しても、
+/// host function の呼び出しは 0 で、drop の前の fuel も 0（script の命令を走らせていない）。
+/// drop のあとの同じ context の再利用（EMB-AT-06 の (b)）は、今の main では context で共有する
+/// cancel token が cancel されて `Cancelled` になる（issue #363）ので確かめない。
+/// 再利用は `fix-handle-execution-cancel-token`（HCT-AT-01）で満たす。binding が増えないことは
+/// `src/engine.rs` の `emb_at_06_unpolled_handle_drop_leaves_no_binding` が確かめる。
+#[test]
+fn emb_at_06_unpolled_handle_drop_runs_no_instruction() {
+    let engine = Engine::new();
+    let script = engine.compile("let a = 1\nlet r = h()\n").unwrap();
+    let id = host_fn_id(1);
+    for use_start in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = HostFunctionRegistry::builder()
+            .register(Arc::new(CountingHostFunction {
+                descriptor: HostFunctionDescriptor {
+                    id,
+                    name: "h".to_string(),
+                    arity: tsumugi::HostArity::Exact(0),
+                    cost: tsumugi::HostCost::default(),
+                    argument_audit: Vec::new(),
+                    result_audit: tsumugi::AuditValuePolicy::Omit,
+                    may_block: false,
+                },
+                calls: Arc::clone(&calls),
+            }))
+            .expect("register")
+            .build()
+            .expect("build");
+        let mut ctx = ExecutionContext::new();
+        ctx.set_host_registry(Arc::new(registry));
+        ctx.set_capabilities(
+            CapabilitySet::builder()
+                .grant_host_function(id)
+                .expect("grant")
+                .build(),
+        );
+        {
+            let handle = if use_start {
+                engine.start(&script, &mut ctx, ExecutionRequest::new())
+            } else {
+                engine.create_execution(&script, &mut ctx, ExecutionRequest::new())
+            }
+            .expect("admit");
+            let expected = if use_start {
+                ExecutionState::Linked
+            } else {
+                ExecutionState::Created
+            };
+            assert_eq!(handle.state(), expected);
+            assert_eq!(handle.usage().committed.fuel, 0, "poll 前の fuel は 0");
+            // ここで poll せずに drop する。
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "poll していない handle の drop で host function は呼ばれない (use_start={use_start})"
+        );
+    }
+}
