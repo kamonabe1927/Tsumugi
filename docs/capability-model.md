@@ -1644,6 +1644,99 @@ tree（`src/builtin.rs`）と VM（`src/vm.rs`）はどちらもこの分岐を�
   `list_dir` の認可と結果の検査 1 つ（tree と VM は `dispatch_fs` を共有するので 1 つと数える）、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
   done にする実装 PR で、逸脱一覧の「`list_dir` の事前要求が `List` だけである」と「`list_dir` が adapter の返す `DirectoryEntry.name` を検査しない」の 2 行を削除する。
 
+### fix-print-registry-arity 実装スライス（`print` の registry の arity を可変長にし、CLI の deadline の腕のコメントを事実に合わせる）
+
+issue #732（kamonabe の不具合の報告。仕分け「受け入れ」、https://github.com/kamonabe1927/Tsumugi/issues/732#issuecomment-7578566019 ）を直す。目標は 2 つで、どちらも言語の挙動・公開 API・exit code を変えない。
+
+- **registry の arity（§17・§19 の CAP-AT-20）**: §17 は arity を単一 `BuiltinSpec` registry から導出し、CAP-AT-20 は catalog と generated docs の arity の一致を求め、
+  [次期意味論・実装決定](semantic-decisions.md) §13 の contract test は「正しいarity metadata」を検査するとしている。[言語仕様](language-spec.md)「組み込み関数」の表は
+  `print(値, ...)` を可変長（引数 0 個の `print()` は空行）と定めるが、registry の `print` は `arity: Exact(0)` で、生成リファレンス `docs/generated/builtins.md` の `print` の行も `0` になっている。
+- **CLI の deadline の腕のコメント**: `src/main.rs` の `exit_code_for_outcome` の `EmbeddingOutcome::DeadlineExceeded` の腕のコメントは「CLI は deadline clock を注入しないため通常この経路には到達しない」と書くが、
+  CLI の tree 経路は 30 秒の deadline で止まってこの腕に来る（[組み込みAPI仕様](embedding-api.md) の phase1-emb-gate-cli-args-exit 小節の範囲外と「設計時点の事実」がすでに食い違いを記録し、直すならコメントだけとしていた）。
+
+**設計時点の事実**（main `5b53a6e`。小節が前提にする今の実装の挙動ごとに、読んだ場所を書く）
+
+- registry: `src/builtin_registry.rs:335-339` の `print` の entry は `arity: Exact(0)`。`Arity` は `Exact`・`OneOf`・`Variadic { min }` の 3 種（`103-110` 行）で、可変長の既存の entry は `path_join` の `Variadic { min: 0 }`（`420` 行）だけ。
+  生成リファレンスは `render_reference`（`564-589` 行）が `Arity::describe`（`521-528` 行。`Variadic { min: 0 }` は `>=0`）で描き、`docs/generated/builtins.md:49` は `` | `print` | 0 | context | ``。
+- registry の arity は実行時の個数検査に使われていない: `src/` を `arity`・`accepts`・`PUBLIC_BUILTINS`・`lookup_public` で grep し、`builtin_registry::Arity` の値を読むのは
+  `describe`（生成リファレンス）と `#[cfg(test)]` の中（`src/builtin_registry.rs:591` 以降の `arity_is_well_formed`・`arity_accepts_behaves`）だけだった。ほかの `src/` の参照（`compiler.rs`・`vm.rs`・`builtin.rs`・`eval.rs`・`builtin_core.rs`・`host_function.rs`・`verifier.rs`）は
+  名前・`BuiltinId`・実行分類（`is_public_builtin`・`is_pure_core_builtin`・`is_context_builtin`・`id_of`・`name_of`・`is_registered`）だけを使う。`src/host_function.rs` の `Arity`（`accepts` を持つ）は host function の別の型である。
+  `print` の実行は個数を見ない: parser は `Token::Print` を引数の個数を問わず `Expr::Call` にし（`src/parser.rs:886-899`）、compiler は個数を operand にした `OpCode::Print(arg_count)` を出す（`src/compiler.rs:1287-1297`）。
+  tree は全引数を描いて `apply_print` に渡す（`src/builtin.rs:607-613`、poll 経路は `src/eval.rs:3099-3102`）。よって `Exact(0)` を `Variadic { min: 0 }` にしても tree・VM の挙動・fuel・出力は変わらない。
+- 言語仕様の表と registry の突き合わせ: `docs/language-spec.md` の「## 組み込み関数」の表（886〜940 行）の関数 54 個と registry の 54 個は名前が一対一に対応する。下の実装範囲 2 の読み方で表の書き方から arity を読むと、
+  食い違うのは `print`（表は `>=0`、registry は `0`）の 1 つだけだった（表の行を `` | `name(引数)` | `` の形で拾い、registry は `docs/generated/builtins.md` の行から読んで、設計役が script で全数を比べた。探し方はこの 1 種類で、表以外の節に書かれた個数の記述とは突き合わせていない）。
+- `tests/builtin_registry_contract.rs`:
+  - `tree_engine_resolves_every_public_builtin`（`60-117` 行）は `print` を飛ばす（`62-66` 行のコメント「print は引数個数を問わず出力するだけで、arity で弾けない」）。今は除外を外しても、`Exact(0)` のままで通る。
+    `rejecting_arg_count` が 1 を返して `print(1)` を実行するが、`ExecutionContext::new()` には Stdout の grant が無いので、`print(1)` は `resolve_print`（`src/builtin_core.rs:2211-2229`）で
+    `capability` error になり、`expect_err`・kind が `Name` でないこと・文言に「未定義の変数または関数」を含まないこと（`95-113` 行）をすべて満たす（レビュー役が main `5b53a6e` の crate で `print(1)` が `Err kind=Some(Capability)` になることを確かめた。PR #734）。
+    除外は、`print` が grant なしで stdout へ書いていた頃（Stdout の authority〔C4〕が入る前）の名残と読める。registry の arity の誤りは除外の理由ではない。
+  - `Variadic` の entry は `rejecting_arg_count` が `None` を返し（`21-27` 行）、`name("a", "b")` を `Engine::new()` と `ExecutionContext::new()` で実行して `ErrorKind::Name` でないことだけを見る枝（`68-85` 行。コメントは `path_join` 向け）に入る。
+    `ExecutionContext::new()`（`src/engine.rs:310-314`）の評価器は `CapabilitySet::empty()`（`src/eval.rs:746`）なので Stdout の grant が無く、`print("a", "b")` は `resolve_print`（`src/builtin_core.rs:2211-2229`）で
+    Output の adapter を呼ばずに `capability` error になる。この枝に `print` を通しても stdout に何も書かれず、`Name` 以外の error で通る。
+  - `vm_compiler_accepts_every_public_builtin`（`36-55` 行）は `Exact(n)` で n 個、`Variadic { min }` で min 個の引数で compile する。`print` は変更の前後とも 0 個（`print()`）で、期待は変わらない。
+    このテスト名は `tests/threat_model_traceability.rs:243` が参照しているので名前を変えない。
+  - `generated_docs_match_registry`（`142-155` 行）と `generated_docs_contain_every_builtin`（`188-199` 行）は registry の描画と生成物の一致を見るので、生成物を再生成すれば変更なしで通る。
+  - `src/builtin_registry.rs` の単体テストの `context_builtins_match_expected_set`・`arity_is_well_formed` は名前と分類・形だけを見るので変わらない。`tests/random_input_robustness.rs` の `every_public_builtin_is_in_exactly_one_table`（`996` 行〜）は名前だけを見る。
+    `tests/` を `builtins.md`・`spec.arity`・`describe` で grep し、ほかに `print` の arity の値を期待に持つテストは無かった。
+- CLI の deadline: tree の file/stdin 経路 `run_source`（`src/main.rs:293-329`）は `LegacyBudgetEnv::budget`（`204-211` 行。`BudgetConfig::standard`、`src/budget.rs:408-414` の 30 秒の deadline）と
+  `SystemMonotonicClock` を request に注入し（`386-390` 行）、結果を `exit_code_for_outcome`（`409-442` 行）に渡す。`DeadlineExceeded` の腕（`424-429` 行）は ECA-AT-04 の
+  `tests/integration.rs` の `eca_at_04_tree_cli_deadline_exceeded_exits_one`（無限 `while` で 30 秒以上たって stderr `実行 deadline を超過しました`・exit 1）が通る。
+  `--vm` の経路 `run_source_vm`（`770-796` 行）は `exit_code_for_outcome` を通らず、`execute_vm_with_path` の run は `LegacyBudgetEnv::vm_budget`（`213-219` 行。`BudgetConfig::for_legacy`、
+  `src/budget.rs:447-452` の内部 clock の遠い未来の deadline で、ledger は deadline を確かめない）で `Vm::with_budget` を作る（`src/main.rs:1027-1036`）。link だけは `standard` の budget の `LinkRequest` を使う（`1007-1011` 行）。
+  よって `--vm` の run には deadline が無い。直すのは `todo` の `cli-vm-engine-route`（[組み込みAPI仕様](embedding-api.md) の逸脱一覧の CLI の VM 経路の行）である。tree REPL の `DeadlineExceeded` の腕（`658-660` 行）には同じ主張のコメントは無い。
+- 逸脱一覧: 本書・言語仕様の逸脱一覧に `print` の arity の行は無い。本スライスの done PR で食い違いが消えるので、行は足さない（足して消す行が無い）。
+
+- **実装範囲**:
+  1. `src/builtin_registry.rs` の `print` の entry を `arity: Variadic { min: 0 }` にし、`cargo run --bin gen_builtins_doc` で `docs/generated/builtins.md` を再生成する（変わるのは `print` の行の `0` → `>=0` だけ）。
+  2. `tests/builtin_registry_contract.rs` に、言語仕様の表と registry の arity の一致を見るテストを足す。テストは `docs/language-spec.md` を読み、「## 組み込み関数」の節の表の行
+     `` | `name(引数)` | 説明 | `` から名前と引数の書き方を拾い、次の読み方で arity にする。
+     - 引数が空（`name()`）なら `Exact(0)`。
+     - 引数を `,` で分けた要素に、`...` だけの要素か `...` で終わる要素があれば `Variadic`。`min` は、説明の欄に「引数0個」の扱いが書かれていれば 0、無ければ `...` を含まない要素の数。
+     - `?` で終わる要素（省略できる引数）が 1 つあれば `OneOf(必須の数, 必須の数 + 1)`。
+     - それ以外は `Exact(要素の数)`。この読み方に当てはまらない書き方（省略できる引数が 2 つ以上、`...` と `?` の混在など）は、テストが行を示して失敗する（新しい書き方を黙って読み違えないため）。
+     表の名前の集合と `PUBLIC_BUILTINS` の名前の集合が一致し（どちらかにしか無い名前があれば失敗）、全 entry で読んだ arity と registry の arity が等しいことを確かめる。
+  3. `tree_engine_resolves_every_public_builtin` の `print` の除外を外す（除外は Stdout の authority が入る前の名残で、今は要らない。上の「設計時点の事実」）。1 の後、`print` は `Variadic` の枝で `print("a", "b")` を実行し、`Name` でない error（Stdout の grant が無いので `capability`）になることを確かめる。
+     `Variadic` の枝は registry の実行分類（`spec.execution`）で分ける。`Execution::Context` の可変長（今は `print` だけ）は `expect_err` し、kind が `Name` でないことを確かめる（`Ok` を通さない）。
+     `Execution::PureCore` の可変長（今は `path_join` だけ）は今のとおり `Ok` か `Name` でない error を許す。名前（`BuiltinId::Print` など）で分ける特例は置かない。
+     その枝のコメントを `path_join` だけを指す書き方から、可変長の builtin（`print`・`path_join`）を指し「`Context` の可変長は error を求め、`PureCore` の可変長は成功を許す」と書く形に直す。
+     `PureCore` は副作用が無いという意味ではない（`write_file`・`mkdir` も `PureCore`。`src/builtin_registry.rs:392-394`・`425-427`）ので、コメントは「純粋関数だから成功を許す」とは一般化しない。
+     ファイル冒頭の doc comment の「arity を強制できない `path_join` だけは」も同じく直す。
+     **決定（Q1=A。判断役が選択（PR #734））**: 名前でなく registry の既存の区分で決まるので、`Context` の可変長 builtin が増えたとき、grant の無い `ExecutionContext::new()` で成功すればこのテストが落ちて気づける
+     （黙って `Ok` を通す枝へ入らない）。grant の無い `print` が成功しないことをこの契約テストでも固定する（[マニフェスト](manifesto.md)の原則 2・原則 9、優先順位の表の「明示的な capability」「再現可能な検証」）。
+     採らなかった案: B（`spec.id == BuiltinId::Print` のときだけ `expect_err` にする特例）は、今の `continue` と同じく名前で分ける形が残り、`Context` の可変長 builtin が増えたときに `Ok` を通す枝へ黙って入る。
+     C（PRA-AT-03 を緩め `print` も `Ok` を許す）は、小節が事実として書いた「`capability` error になる」をこのテストで固定せず、受入基準を実装の都合で弱める
+     （Stdout の拒否は `src/embedding.rs` の `c4_print_ungranted_is_runtime_error`・`tests/cli_safe_profile.rs` の `deny_stdout_blocks_print` が別に見ているので、マニフェストには反しない）。
+     決定記録: https://github.com/kamonabe1927/Tsumugi/pull/734#issuecomment-7591057740
+  4. `src/main.rs` の `exit_code_for_outcome` の `DeadlineExceeded` の腕のコメントを事実に合わせる: tree の CLI は `BudgetConfig::standard` の 30 秒の deadline で止まりこの腕に来ること（ECA-AT-04）、
+     `--vm` の CLI はこの関数を通らず、run の budget が `for_legacy` で deadline を持たないこと（`cli-vm-engine-route` で直す）。コメントだけを変え、コードは変えない。
+  5. [設計](design.md) の `tests/builtin_registry_contract.rs` の説明（「arity を強制できない `path_join` だけは純粋関数として成功を許容」）を 3 に合わせて直し、2 のテストを説明に足す。
+- **範囲外**:
+  - VM の CLI の deadline そのもの（`cli-vm-engine-route`）。tree の CLI の deadline の長さ・`LegacyBudgetEnv` の上書きの扱い。
+  - registry の arity を実行時の個数検査に使うこと（今の個数検査は builtin ごとの handler にあり、tree と VM で同じ）。`Arity` の型を変えること。
+  - 言語仕様の表以外の節（「コンテキスト依存組み込み関数の呼び出し順序」・エラー表など）に書かれた個数の記述との突き合わせ（上の探し方は表の 1 種類だけなので、ほかの節の記述とのずれは残りうる）。
+  - 言語仕様の逸脱一覧の `env`・`now` の個数の検査順の行（検査の順の差で、registry の arity の値は表と合っている）。
+  - `print` の 2 個以上の引数の連結・空行の挙動（変えない）。
+- **観測される変化**: `docs/generated/builtins.md` の `print` の行が `` | `print` | >=0 | context | `` になる。言語の挙動（tree・`--vm` の値・error・出力・fuel・budget・監査）、公開 API の型、CLI の exit code・stderr は変わらない。
+  [開発ループ手順書](loop-runbook.md) §14.1 の tree と VM の差分テストへの追加は、言語の挙動・課金・監査を変えないので求めない。
+- **受入基準（fix-print-registry-arity）**:
+  - **PRA-AT-01**（registry と生成リファレンス）: `PUBLIC_BUILTINS` の `print` の arity が `Arity::Variadic { min: 0 }` で、`docs/generated/builtins.md` の `print` の行が `` | `print` | >=0 | context | `` である。
+    `generated_docs_match_registry`・`generated_docs_contain_every_builtin` が通る。確かめ方: `print` の arity を直接比べる assert（2 のテストの中か単体テスト）と、既存の 2 つのテスト。
+  - **PRA-AT-02**（言語仕様の表との一致）: 実装範囲 2 のテストが、表の 54 個と registry の 54 個の名前の集合の一致と、全 entry の arity の一致を確かめて通る。main `5b53a6e` の registry に当てると `print` の 1 件で落ちる
+    （実装範囲 1 の前に落ちることを実装役が確かめ、PR 本文に書く）。確かめ方: `cargo test --test builtin_registry_contract`。
+  - **PRA-AT-03**（除外の見直し）: `tree_engine_resolves_every_public_builtin` が `print` を飛ばさずに通り、`print` は `Name` でない error になる。`Variadic` の枝は `spec.execution` で分かれ、
+    `Execution::Context` の可変長は `expect_err`（`Ok` で失敗）して kind が `Name` でないことを確かめ、`Execution::PureCore` の可変長は `Ok` か `Name` でない error を許す（実装範囲 3 の決定。判断役が選択（PR #734））。
+    `vm_compiler_accepts_every_public_builtin` は名前・中身を変えずに通る。
+    確かめ方: `cargo test --test builtin_registry_contract` と、差分で `print` の `continue` が消えていること、`Variadic` の枝が名前でなく `spec.execution` で分かれていること。
+  - **PRA-AT-04**（挙動を変えない）: `src/` の差分が `src/builtin_registry.rs` の `print` の entry の 1 行と `src/main.rs` のコメントだけで、`cargo test` の既存のテスト（`tests/integration.rs` の `print` と ECA-AT-04、
+    `tests/vm_parity.rs`、`tests/differential.rs`）が期待値を変えずに通る。`src/main.rs` の `DeadlineExceeded` の腕のコメントが、tree は standard の 30 秒の deadline で来ること・`--vm` は deadline が無く
+    この関数を通らないこと（`cli-vm-engine-route`）を書いている。確かめ方: `cargo test`、`git diff --numstat origin/main...HEAD -- src/`、レビュー役のコメントの読み合わせ。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B3（host function registry と、それと衝突を検査する単一 catalog）の metadata だけに触れる。TM-013（core builtin の shadow・arity の迂回）:
+  registry の arity は実行時の個数検査に使われず（上の「設計時点の事実」）、host function の名前の衝突検査（`src/host_function.rs:473`・`513` の `is_public_builtin`）は名前だけを見るので、変更で迂回の道は生まれない。
+  CAP-AT-20 の metadata 一致を PRA-AT-01・PRA-AT-02 で強める。TM-017（backend 差）: tree と VM の挙動は変わらない（PRA-AT-04）。B1・B2・B4・B5・B6 は変えない（`src/main.rs` はコメントだけ）。
+- **想定の変更規模**: 本体（`#[cfg(test)]` を除く `src/`）は `src/builtin_registry.rs` の 1 行と `src/main.rs` のコメント 2〜4 行。テストは `tests/builtin_registry_contract.rs` に +50〜110 行（表の読み取りと比較）と除外の削除、
+  文書は `docs/generated/builtins.md` の 1 行と `docs/design.md` の 1 段落。触る仕組みは builtin registry の arity metadata 1 つ（`src/main.rs` はコメントだけで仕組みに触れない）、受入基準は 4 項目で、
+  [開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+
 ## 19. 受入基準
 
 | ID | Phase | 基準 |
