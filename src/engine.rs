@@ -1194,6 +1194,78 @@ enum SlicePoll {
     Terminal(ExecutionOutcome),
 }
 
+/// EMB-AT-04・EGL-AT-01（embedding-api §15。phase1-emb-gate-engine-lifecycle）: 同じ context の同時 start は
+/// borrow で拒否される。handle は `&mut ExecutionContext` を保持するので、1 つ目の handle が生きている
+/// 間に同じ context で 2 つ目を作ると E0499 で compile できない。
+///
+/// `compile_fail` の doctest と、1 つ目の handle を drop してから 2 つ目を作る通常の doctest を対にする。
+/// 対があるので、`compile_fail` が型の不一致や名前の誤りではなく借用で落ちていることが分かる
+/// （`src/audit.rs` の R-AT-07 と同じ形）。どちらの handle も poll しない。
+///
+/// ```compile_fail,E0499
+/// // (1) compile_fail 版: h1 が生きている間に同じ context で 2 つ目を作る。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// let h2 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// drop(h2);
+/// ```
+///
+/// ```
+/// // (2) 通常版: h1 を drop してから 2 つ目を作る。同じ形で compile・実行できる。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// let h2 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h2);
+/// ```
+///
+/// ```compile_fail,E0499
+/// // (3) compile_fail 版（2 つ目が `create_execution`）: h1 を `start` で作り、生きている間に
+/// // 同じ context で 2 つ目を `create_execution` で作る。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// let h2 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// drop(h2);
+/// ```
+///
+/// ```
+/// // (4) 通常版（2 つ目が `create_execution`）: h1 を drop してから 2 つ目を作る。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// let h2 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h2);
+/// ```
+#[cfg(doctest)]
+#[allow(dead_code)]
+fn emb_at_04_same_context_start_is_rejected_by_borrow() {}
+
 impl Drop for ExecutionHandle<'_, '_, '_> {
     /// 非 terminal handle の drop 時に cancel を linearize し、host-call を detach し、
     /// language-state を rollback する（REV-015 Slice 5、設計 §4.8）。panic / blocking I/O を
@@ -1522,6 +1594,40 @@ mod tests {
                 handle.cancellation_token()
             };
             assert!(token.is_cancelled());
+            assert_rolled_back(&context);
+        }
+    }
+
+    // EMB-AT-06・EGL-AT-03（phase1-emb-gate-engine-lifecycle）: poll していない Created・Linked の handle を drop しても、
+    // script の命令は 0（fuel 0）で、context の binding は変わらない。
+    #[test]
+    fn emb_at_06_unpolled_handle_drop_leaves_no_binding() {
+        let engine = Engine::new();
+        let script = engine.compile(FAILING).unwrap();
+        for use_start in [false, true] {
+            let mut context = prepared(&engine, ExecutionContext::new());
+            // context の fuel は実行をまたいで累積するので、準備の実行が使った分を基準にする。
+            let fuel_before = context.budget_usage().committed.fuel;
+            {
+                let handle = if use_start {
+                    engine.start(&script, &mut context, ExecutionRequest::new())
+                } else {
+                    engine.create_execution(&script, &mut context, ExecutionRequest::new())
+                }
+                .unwrap();
+                let expected = if use_start {
+                    ExecutionState::Linked
+                } else {
+                    ExecutionState::Created
+                };
+                assert_eq!(handle.state(), expected);
+                assert_eq!(
+                    handle.usage().committed.fuel,
+                    fuel_before,
+                    "poll 前の handle は命令を走らせない（fuel 0 増）"
+                );
+            }
+            assert_eq!(context.budget_usage().committed.fuel, fuel_before);
             assert_rolled_back(&context);
         }
     }

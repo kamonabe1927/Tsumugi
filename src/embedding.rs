@@ -4954,6 +4954,29 @@ mod tests {
         assert_eq!(linked.script_hash(), linked2.script_hash());
     }
 
+    /// EMB-AT-13・EGL-AT-04（Phase 1 の部分。phase1-emb-gate-engine-lifecycle）: root の `SourceHash` を固定の
+    /// 32 bytes（golden の SHA-256）として固定する。golden は実装の `hash::sha256` ではなく、設計時点に
+    /// `printf 'let x = 1\n' | sha256sum` などで求めた hex の定数で書く。1 byte の変更で値が変わり、
+    /// 変わった先も golden と一致する。import graph hash（Phase 2 の部分）は範囲外。
+    #[test]
+    fn emb_at_13_root_hash_matches_golden_sha256() {
+        const GOLDEN_X1: &str = "a6d869f64914396740b41915370a7accd650a69d77fc76f82e37f415531fe3a8";
+        const GOLDEN_X2: &str = "4e0db713e0698c61d60f10736132d2e12aea89addb42bbea132c9d35c1bc4d93";
+        let engine = Engine::builder()
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let a = engine
+            .compile(src("m", "let x = 1\n"), &CompileOptions::default())
+            .unwrap();
+        let b = engine
+            .compile(src("m", "let x = 2\n"), &CompileOptions::default())
+            .unwrap();
+        assert_eq!(hex(a.source_hash().as_bytes()), GOLDEN_X1);
+        assert_eq!(hex(b.source_hash().as_bytes()), GOLDEN_X2);
+        assert_ne!(a.source_hash(), b.source_hash());
+    }
+
     // --- E4: Context cleanup / transaction / poison / reuse ---
 
     /// retain_source=true の linked script を作る小さなヘルパ。
@@ -7795,6 +7818,155 @@ mod c6c_tests {
         let outcome = engine.run(&linked, &mut context, run_req);
         assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "run 中 resolver call 0");
+    }
+
+    use crate::host_function::{
+        Arity as HostArity, AuditValuePolicy, HostCallError, HostCost, HostFunction,
+        HostFunctionDescriptor, HostFunctionRegistry,
+    };
+    use crate::value::Value;
+
+    /// 書き込みを集め、呼び出し回数を数える stdout の fake（EMB-AT-05）。
+    struct RecordingOutput {
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::capability::Output for RecordingOutput {
+        fn policy_id(&self) -> NonZeroU128 {
+            pid(77)
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), crate::capability::AdapterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.written.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), crate::capability::AdapterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// 呼び出し回数を数える host function `h`（引数 0 個、`Int(1)` を返す。EMB-AT-05）。
+    struct CountingHost {
+        descriptor: HostFunctionDescriptor,
+        calls: Arc<AtomicUsize>,
+    }
+    impl HostFunction for CountingHost {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+        fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::Int(1))
+        }
+    }
+
+    /// EMB-AT-05・EGL-AT-02（Phase 1 の部分。phase1-emb-gate-engine-lifecycle）の (a)(b)(c) のうち、
+    /// (a) compile の間の resolver・host callback・stdout の呼び出し 0 と、(b) link の間の script の命令・
+    /// stdio・host callback 0 を、呼び出し回数を数える fake で確かめる。run の resolver 0 は、
+    /// このテストの最後でも確かめる（import を含む root。import なしの root は
+    /// `emb_at_05_run_does_not_call_resolver`）。
+    ///
+    /// `compile` は `CapabilitySet` を受け取らないので、capability を通る呼び出しは構造上起こらない。
+    /// capability を通らない OS の直接の呼びは `tests/ambient_access_audit.rs` が許可リスト外 0 に固定する
+    /// が、許可リストの 3 組に compile が届かないことはコード読みで確かめたもので、このテストでは固定しない。
+    #[test]
+    fn emb_at_05_compile_and_link_call_no_resolver_stdio_or_callback() {
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let registry = HostFunctionRegistry::builder()
+            .register(Arc::new(CountingHost {
+                descriptor: HostFunctionDescriptor {
+                    id: crate::capability::HostFunctionId::new(pid(5)),
+                    name: "h".to_string(),
+                    arity: HostArity::Exact(0),
+                    cost: HostCost::default(),
+                    argument_audit: Vec::new(),
+                    result_audit: AuditValuePolicy::Omit,
+                    may_block: false,
+                },
+                calls: Arc::clone(&host_calls),
+            }))
+            .unwrap()
+            .build()
+            .unwrap();
+        let engine = Engine::builder()
+            .host_functions(registry)
+            .audit_sink(std::sync::Arc::new(crate::audit::SyncAuditSink::new()))
+            .build()
+            .unwrap();
+        let (resolver, resolver_calls) =
+            CountingResolver::new(&[("@default/a", "print(\"module\")\nlet a = 1\n")]);
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output_calls = Arc::new(AtomicUsize::new(0));
+        let caps = CapabilitySet::builder()
+            .module_resolver(Arc::new(resolver))
+            .expect("grant resolver")
+            .stdout(Arc::new(RecordingOutput {
+                written: Arc::clone(&written),
+                calls: Arc::clone(&output_calls),
+            }))
+            .expect("grant stdout")
+            .grant_host_function(crate::capability::HostFunctionId::new(pid(5)))
+            .expect("grant host function")
+            .build();
+        // read_file・env・now は grant しない（run で catch 可能な capability error になる）。
+        let root = "import \"a\"\nprint(\"root\")\nlet r = h()\n\
+            try\n  let f = read_file(\"x\")\ncatch e\n  let c1 = 1\nend\n\
+            try\n  let v = env(\"HOME\")\ncatch e\n  let c2 = 1\nend\n\
+            try\n  let t = now()\ncatch e\n  let c3 = 1\nend\n";
+
+        // (a) compile: resolver・host function・stdout が 0。
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("root").expect("id"), root),
+                &CompileOptions {
+                    retain_source: true,
+                },
+            )
+            .expect("compile");
+        assert_eq!(
+            resolver_calls.load(Ordering::SeqCst),
+            0,
+            "compile: resolver 0"
+        );
+        assert_eq!(
+            host_calls.load(Ordering::SeqCst),
+            0,
+            "compile: host function 0"
+        );
+        assert_eq!(output_calls.load(Ordering::SeqCst), 0, "compile: stdout 0");
+
+        // (b) link: resolver は 1 以上（counter が効いている）。host function・stdout は 0
+        // （import 先と root の print も host function も link では走らない）。
+        let linked = engine
+            .link(&script, LinkRequest::new(op_id(), caps.clone(), budget()))
+            .expect("link");
+        let after_link = resolver_calls.load(Ordering::SeqCst);
+        assert!(after_link >= 1, "link: resolver は呼ばれる");
+        assert_eq!(
+            host_calls.load(Ordering::SeqCst),
+            0,
+            "link: host function 0"
+        );
+        assert_eq!(output_calls.load(Ordering::SeqCst), 0, "link: stdout 0");
+        assert!(written.lock().unwrap().is_empty(), "link: script の命令 0");
+
+        // (c) run: import 先と root の print の出力があり、host function は 1 回。resolver は増えない。
+        let mut context = ExecutionContext::new(&engine);
+        let outcome = engine.run(&linked, &mut context, ilg_request().with_capabilities(caps));
+        assert!(
+            matches!(outcome, ExecutionOutcome::Completed { .. }),
+            "期待: Completed, 実際: {outcome:?}"
+        );
+        let text = String::from_utf8(written.lock().unwrap().clone()).expect("utf8");
+        assert!(text.contains("module"), "import 先の print: {text:?}");
+        assert!(text.contains("root"), "root の print: {text:?}");
+        assert_eq!(host_calls.load(Ordering::SeqCst), 1, "run: host function 1");
+        assert_eq!(
+            resolver_calls.load(Ordering::SeqCst),
+            after_link,
+            "run: resolver は link のあとから増えない"
+        );
     }
 
     // --- fix-import-run-from-link-graph（capability-model §10）: run は link が読んだ source から展開する ---
