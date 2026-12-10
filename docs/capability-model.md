@@ -1696,7 +1696,17 @@ issue #732（kamonabe の不具合の報告。仕分け「受け入れ」、http
      - それ以外は `Exact(要素の数)`。この読み方に当てはまらない書き方（省略できる引数が 2 つ以上、`...` と `?` の混在など）は、テストが行を示して失敗する（新しい書き方を黙って読み違えないため）。
      表の名前の集合と `PUBLIC_BUILTINS` の名前の集合が一致し（どちらかにしか無い名前があれば失敗）、全 entry で読んだ arity と registry の arity が等しいことを確かめる。
   3. `tree_engine_resolves_every_public_builtin` の `print` の除外を外す（除外は Stdout の authority が入る前の名残で、今は要らない。上の「設計時点の事実」）。1 の後、`print` は `Variadic` の枝で `print("a", "b")` を実行し、`Name` でない error（Stdout の grant が無いので `capability`）になることを確かめる。
-     その枝のコメントを `path_join` だけを指す書き方から、可変長の builtin（`print`・`path_join`）を指す書き方に直す。ファイル冒頭の doc comment の「arity を強制できない `path_join` だけは」も同じく直す。
+     `Variadic` の枝は registry の実行分類（`spec.execution`）で分ける。`Execution::Context` の可変長（今は `print` だけ）は `expect_err` し、kind が `Name` でないことを確かめる（`Ok` を通さない）。
+     `Execution::PureCore` の可変長（今は `path_join` だけ）は今のとおり `Ok` か `Name` でない error を許す。名前（`BuiltinId::Print` など）で分ける特例は置かない。
+     その枝のコメントを `path_join` だけを指す書き方から、可変長の builtin（`print`・`path_join`）を指し「`Context` の可変長は error を求め、`PureCore` の可変長は成功を許す」と書く形に直す。
+     `PureCore` は副作用が無いという意味ではない（`write_file`・`mkdir` も `PureCore`。`src/builtin_registry.rs:392-394`・`425-427`）ので、コメントは「純粋関数だから成功を許す」とは一般化しない。
+     ファイル冒頭の doc comment の「arity を強制できない `path_join` だけは」も同じく直す。
+     **決定（Q1=A。判断役が選択（PR #734））**: 名前でなく registry の既存の区分で決まるので、`Context` の可変長 builtin が増えたとき、grant の無い `ExecutionContext::new()` で成功すればこのテストが落ちて気づける
+     （黙って `Ok` を通す枝へ入らない）。grant の無い `print` が成功しないことをこの契約テストでも固定する（[マニフェスト](manifesto.md)の原則 2・原則 9、優先順位の表の「明示的な capability」「再現可能な検証」）。
+     採らなかった案: B（`spec.id == BuiltinId::Print` のときだけ `expect_err` にする特例）は、今の `continue` と同じく名前で分ける形が残り、`Context` の可変長 builtin が増えたときに `Ok` を通す枝へ黙って入る。
+     C（PRA-AT-03 を緩め `print` も `Ok` を許す）は、小節が事実として書いた「`capability` error になる」をこのテストで固定せず、受入基準を実装の都合で弱める
+     （Stdout の拒否は `src/embedding.rs` の `c4_print_ungranted_is_runtime_error`・`tests/cli_safe_profile.rs` の `deny_stdout_blocks_print` が別に見ているので、マニフェストには反しない）。
+     決定記録: https://github.com/kamonabe1927/Tsumugi/pull/734#issuecomment-7591057740
   4. `src/main.rs` の `exit_code_for_outcome` の `DeadlineExceeded` の腕のコメントを事実に合わせる: tree の CLI は `BudgetConfig::standard` の 30 秒の deadline で止まりこの腕に来ること（ECA-AT-04）、
      `--vm` の CLI はこの関数を通らず、run の budget が `for_legacy` で deadline を持たないこと（`cli-vm-engine-route` で直す）。コメントだけを変え、コードは変えない。
   5. [設計](design.md) の `tests/builtin_registry_contract.rs` の説明（「arity を強制できない `path_join` だけは純粋関数として成功を許容」）を 3 に合わせて直し、2 のテストを説明に足す。
@@ -1713,8 +1723,10 @@ issue #732（kamonabe の不具合の報告。仕分け「受け入れ」、http
     `generated_docs_match_registry`・`generated_docs_contain_every_builtin` が通る。確かめ方: `print` の arity を直接比べる assert（2 のテストの中か単体テスト）と、既存の 2 つのテスト。
   - **PRA-AT-02**（言語仕様の表との一致）: 実装範囲 2 のテストが、表の 54 個と registry の 54 個の名前の集合の一致と、全 entry の arity の一致を確かめて通る。main `5b53a6e` の registry に当てると `print` の 1 件で落ちる
     （実装範囲 1 の前に落ちることを実装役が確かめ、PR 本文に書く）。確かめ方: `cargo test --test builtin_registry_contract`。
-  - **PRA-AT-03**（除外の見直し）: `tree_engine_resolves_every_public_builtin` が `print` を飛ばさずに通り、`print` は `Name` でない error になる。`vm_compiler_accepts_every_public_builtin` は名前・中身を変えずに通る。
-    確かめ方: `cargo test --test builtin_registry_contract` と、差分で `print` の `continue` が消えていること。
+  - **PRA-AT-03**（除外の見直し）: `tree_engine_resolves_every_public_builtin` が `print` を飛ばさずに通り、`print` は `Name` でない error になる。`Variadic` の枝は `spec.execution` で分かれ、
+    `Execution::Context` の可変長は `expect_err`（`Ok` で失敗）して kind が `Name` でないことを確かめ、`Execution::PureCore` の可変長は `Ok` か `Name` でない error を許す（実装範囲 3 の決定。判断役が選択（PR #734））。
+    `vm_compiler_accepts_every_public_builtin` は名前・中身を変えずに通る。
+    確かめ方: `cargo test --test builtin_registry_contract` と、差分で `print` の `continue` が消えていること、`Variadic` の枝が名前でなく `spec.execution` で分かれていること。
   - **PRA-AT-04**（挙動を変えない）: `src/` の差分が `src/builtin_registry.rs` の `print` の entry の 1 行と `src/main.rs` のコメントだけで、`cargo test` の既存のテスト（`tests/integration.rs` の `print` と ECA-AT-04、
     `tests/vm_parity.rs`、`tests/differential.rs`）が期待値を変えずに通る。`src/main.rs` の `DeadlineExceeded` の腕のコメントが、tree は standard の 30 秒の deadline で来ること・`--vm` は deadline が無く
     この関数を通らないこと（`cli-vm-engine-route`）を書いている。確かめ方: `cargo test`、`git diff --numstat origin/main...HEAD -- src/`、レビュー役のコメントの読み合わせ。
