@@ -1231,6 +1231,37 @@ enum SlicePoll {
 ///     .unwrap();
 /// drop(h2);
 /// ```
+///
+/// ```compile_fail,E0499
+/// // (3) compile_fail 版（2 つ目が `create_execution`）: h1 を `start` で作り、生きている間に
+/// // 同じ context で 2 つ目を `create_execution` で作る。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// let h2 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// drop(h2);
+/// ```
+///
+/// ```
+/// // (4) 通常版（2 つ目が `create_execution`）: h1 を drop してから 2 つ目を作る。
+/// let engine = tsumugi::Engine::new();
+/// let script = engine.compile("let a = 1").unwrap();
+/// let mut context = tsumugi::ExecutionContext::new();
+/// let h1 = engine
+///     .start(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h1);
+/// let h2 = engine
+///     .create_execution(&script, &mut context, tsumugi::ExecutionRequest::new())
+///     .unwrap();
+/// drop(h2);
+/// ```
 #[cfg(doctest)]
 #[allow(dead_code)]
 fn emb_at_04_same_context_start_is_rejected_by_borrow() {}
