@@ -421,8 +421,10 @@ fn exit_code_for_outcome(outcome: EmbeddingOutcome) -> i32 {
             eprintln!("{}", format_execution_error(&error));
             1
         }
-        // deadline 超過（REV-015 E11）: exit 1（第12節）。CLI は deadline clock を注入しないため
-        // 通常この経路には到達しないが、写像は固定しておく。
+        // deadline 超過（REV-015 E11）: exit 1（第12節）。tree の CLI は `BudgetConfig::standard`
+        // の 30 秒の deadline と `SystemMonotonicClock` を注入するので、この経路に来る（ECA-AT-04）。
+        // `--vm` の CLI はこの関数を通らず、run の budget（`for_legacy`）が deadline を持たない
+        // （`cli-vm-engine-route` で直す）。
         EmbeddingOutcome::DeadlineExceeded { .. } => {
             eprintln!("実行 deadline を超過しました");
             1

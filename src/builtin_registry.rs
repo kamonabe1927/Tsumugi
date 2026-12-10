@@ -334,7 +334,7 @@ pub const PUBLIC_BUILTINS: &[BuiltinSpec] = &[
     BuiltinSpec {
         id: B::Print,
         name: "print",
-        arity: Exact(0),
+        arity: Variadic { min: 0 },
         execution: Context,
     },
     BuiltinSpec {

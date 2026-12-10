@@ -313,7 +313,7 @@ fixture 追加手順は、`.tsg` と期待ファイルを置き、`fixture_tests
 
 ### registry契約テスト
 
-`tests/builtin_registry_contract.rs` は、単一 BuiltinSpec registry（AUD-049）の正本性をクロスエンジンで固定する。`PUBLIC_BUILTINS` の全 entry について、VM の Compiler が呼び出しを compile でき、tree の実行系が builtin として名前解決する（`未定義の変数または関数` にならない）ことを検査する。外部副作用を避けるため、各呼び出しは arity 検査で先に失敗する引数個数を渡す（arity を強制できない `path_join` だけは純粋関数として成功を許容）。内部命令 `__pop_update` が両engineで source から到達不能であることも固定する。registry 自体の一意性・往復・分類は `src/builtin_registry.rs` の単体テストで検査する。
+`tests/builtin_registry_contract.rs` は、単一 BuiltinSpec registry（AUD-049）の正本性をクロスエンジンで固定する。`PUBLIC_BUILTINS` の全 entry について、VM の Compiler が呼び出しを compile でき、tree の実行系が builtin として名前解決する（`未定義の変数または関数` にならない）ことを検査する。外部副作用を避けるため、各呼び出しは arity 検査で先に失敗する引数個数を渡す。arity を強制できない可変長の builtin（`print`・`path_join`）は registry の実行分類で分け、`Context` の可変長（`print`）は grant の無い context で `capability` error を求め、`PureCore` の可変長（`path_join`）は成功を許容する。言語仕様「組み込み関数」の表から読んだ arity と registry の arity が全 entry で一致することも検査する（CAP-AT-20）。内部命令 `__pop_update` が両engineで source から到達不能であることも固定する。registry 自体の一意性・往復・分類は `src/builtin_registry.rs` の単体テストで検査する。
 
 ### canonical error inventory テスト
 

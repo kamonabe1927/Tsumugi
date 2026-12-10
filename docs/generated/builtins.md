@@ -46,7 +46,7 @@ language から呼べる組み込み関数の一覧である。tree / VM / compi
 | `round` | 1 | pure-core |
 | `now` | 0 | context |
 | `format_time` | 2 | pure-core |
-| `print` | 0 | context |
+| `print` | >=0 | context |
 | `input` | 0 | context |
 | `args` | 0 | context |
 | `exit` | 0 or 1 | context |

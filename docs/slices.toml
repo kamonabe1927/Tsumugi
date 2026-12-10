@@ -3049,7 +3049,7 @@ order      = 148
 [[slice]]
 id         = "fix-print-registry-arity"
 title      = "registry の print の arity を可変長（Variadic { min: 0 }）にして生成リファレンスと言語仕様の表に合わせ、CLI の DeadlineExceeded の腕のコメントを事実に合わせる（capability-model §17・CAP-AT-20、issue #732）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-print-registry-arity 実装スライス（`print` の registry の arity を可変長にし、CLI の deadline の腕のコメントを事実に合わせる）" }
 acceptance = ["PRA-AT-01..04"]
