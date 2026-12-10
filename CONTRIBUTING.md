@@ -16,14 +16,15 @@ In Tsumugi, **the design documents under `docs/` are the source of truth**, and 
   - [Tsumugi Manifesto](docs/manifesto.md) — values, design principles, non-goals
   - [Design document](docs/design.md) — architecture of the current implementation
   - [Language specification](docs/language-spec.md) — observed spec of the current implementation (normative)
-  - [Roadmap](docs/roadmap.md) — implementation status, progress, and the list of implementation gaps
+  - [Roadmap](docs/roadmap.md) — status and progress of items
+  - The deviation list at the top of each spec — current deviations and unimplemented ranges against the target spec, including differences between tree-walk and the VM (see "逸脱一覧の持ち方" in the [documentation guide](docs/documentation-guide.md))
 
 Let the manifesto principle "prioritize host stability over execution speed" guide the whole effort.
 
 ## Development environment
 
 - Language: Rust (edition 2024). For the MSRV, refer to `rust-version` in `Cargo.toml` (do not raise it unintentionally)
-- Benchmarks: Criterion 0.5 (`benches/interpreter.rs`)
+- Benchmarks: Criterion 0.8 (`benches/interpreter.rs`)
 
 ```bash
 # Build
@@ -82,6 +83,7 @@ cargo test                                     # Tests
 
 Notes:
 
+- When working with Claude Code, a hook runs right before `git push` (`.claude/settings.json` → `.github/scripts/pre_push_hook.py`). It blocks pushes to main and, if there is a Rust diff, runs `cargo fmt --check` and clippy first; if they fail, the push is stopped. The hook does not run `cargo test`, so run it yourself as shown above
 - CI's clippy runs with `--all-targets --all-features`, so it also checks tests and benches. Running the same flags locally, as shown above, minimizes differences from CI
 - CI's test runs `cargo test --all-features --locked`. `--locked` forbids changes to `Cargo.lock`, so when you update a dependency, commit the updated lock file as well
 - CI has an `msrv` job that detects regressions against the MSRV (`rust-version` in `Cargo.toml`, currently Rust 1.97). Avoid dependency updates that unintentionally raise the MSRV
@@ -94,15 +96,15 @@ Notes:
 Tsumugi shares the Lexer, Parser, and AST, and has two execution engines.
 
 - Default: tree-walk evaluator (**normative backend**)
-- `--vm`: bytecode compiler + stack VM (experimental backend, with known differences from the default)
+- `--vm`: bytecode compiler + stack VM (experimental backend; known differences from the default are in the deviation lists)
 
-For changes that alter language behavior, **verify on both tree-walk and the VM**. Judge carefully before introducing any new difference between them, and confirm consistency with the list of implementation gaps in the [roadmap](docs/roadmap.md) (Japanese).
+For changes that alter language behavior, charging, or audit, **fix both tree-walk and the VM in the same PR and verify on both**. Do not open a PR that changes only one of them (since 2026-11-25; [runbook](docs/loop-runbook.md) §14.1, Japanese). Known differences between them are recorded in the deviation list at the top of each spec.
 
 ## Testing policy
 
 - Add an integration test (`tests/`) or a unit test to new features and bug fixes
 - For fixture-based tests, place a `.tsg` file and its expected output under `tests/fixtures/` and declare it with `fixture_tests!`; both the tree-walk and VM versions are generated
-- For details on the test layout, see the "Tests" section of the [README](README.md) and `docs/design.md`
+- For details on the test layout, see the "テスト" (Tests) section of the [Japanese README](README.ja.md) and `docs/design.md`
 
 ## Security
 

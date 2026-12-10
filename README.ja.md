@@ -24,8 +24,8 @@ Tsumugiは、プログラミング言語処理系への理解を深めるため�
 - **CLI:** capability profile（既定 `safe` / 互換 `legacy`）と `--allow-*` / `--fs-*` / `--allow-import-root` などのオプションを持つ。`safe` 既定では標準出力以外の外部効果（ファイル操作・環境変数・`now()`・`input()`・`exit()`・import）をすべて拒否し、必要なものだけをオプションで付与する。
 - **組み込みAPI:** 2系統が併存する。CLIの入口でもある最小の alpha facade（`Engine`、`CompiledScript`、`ExecutionContext`、`ExecutionOutcome`）と、Phase 1/2 の組み込みAPI（`compile`→`link`→`run`。統合（E10）までは crate root で `EmbeddingEngine` / `EmbeddingContext` などの別名で公開）である。後者は capability set・host function registry・実行予算・audit sink を構成でき、`VmExperimental` backend も明示 opt-in で選べる。
 - **capability（Phase 2）:** deny-by-default の `CapabilitySet`（filesystem root・環境変数 snapshot・clock・stdin/stdout・process exit・module resolver）と host function registry を実装済み。Phase 2 の受入基準は一部未完了。
-- **実行予算・協調実行（Phase 3/4）:** fuel・collection・文字列・source/import 本数などの包括 budget と deadline・cancel は tree/VM の両方で動く。yield/resume・協調スケジューラ・cooperative host call は部分実装。
-- **実行時監査（Phase 6）:** 組み込みAPIで audit sink を設定した場合だけ（opt-in）、schema v1 の audit event を出す。対応は tree backend のみで、VM backend との併用は構成時に拒否される。CLI は audit を出さない。
+- **実行予算・協調実行（Phase 3/4）:** fuel・collection・文字列・source/import 本数などの包括 budget と deadline・cancel は tree/VM の両方で動く（ただし CLI の `--vm` は Engine API を通らないため deadline を持たない。[組み込みAPI仕様](docs/embedding-api.md)の逸脱一覧）。yield/resume・協調スケジューラ・cooperative host call は部分実装。
+- **実行時監査（Phase 6）:** Phase 1/2 の組み込みAPIでは audit sink の設定が必須で（無ければ build が `AuditSinkRequired` で失敗する）、schema v2 の audit event を出す。tree backend と `VmExperimental` backend の両方で使える（VM の逸脱は[決定性・実行時監査仕様](docs/determinism-and-audit.md)の逸脱一覧）。CLI は audit を出さない。
 
 `--vm`は処理系比較のための実験的backendである（未捕捉エラー後のREPL状態は、両実行系とも入力開始時点へ戻す。[設計ドキュメント](docs/design.md)のAUD-024）。現在利用できる観測仕様は[言語仕様](docs/language-spec.md)、現行アーキテクチャは[設計ドキュメント](docs/design.md)を正本とする。
 
@@ -64,7 +64,7 @@ fn main() {
 }
 ```
 
-同じ context を再利用すると、変数・関数・解決済みimportが実行間で維持される。相対importを使うファイルは実行前に `context.set_script_path("/absolute/path/to/rules.tsg")` を呼ぶ。REPL相当の入力単位ごとにステップ予算を独立させる場合は `context.reset_step_budget()` を呼ぶ。
+同じ context を再利用すると、変数・関数・解決済みimportが実行間で維持される。import は capability set に付与した `module_resolver` が mount する import root を基準に解決する（`context.set_script_path` は互換のために残っているだけで、import の解決には使われない）。REPL相当の入力単位ごとにステップ予算を独立させる場合は `context.reset_step_budget()` を呼ぶ。
 
 このAPIは caller のスレッド上で同期的にツリーウォーク評価を行う。`ExecutionContext` は別スレッドへ移動できないため、埋め込み先は十分なスタックを持つ同一スレッド内で context を生成・利用する（CLIは8 MiBの実行スレッドを使う）。`exit()` はホストプロセスを終了させない。process exit capability を付与した場合も実行が終わるだけで、終了コードは `context.take_pending_exit()` で取り出す。capability はdefense-in-depthであり、敵対的コードの隔離には使わない。
 
@@ -178,7 +178,7 @@ print(square(5))    # 25
 - 実行予算（ステップ・コレクション要素数・文字列・source/import 本数・deadline など。無限ループ・無限再帰も強制停止する）。CLI は既定の上限（ステップ 20,000,000 など）を使う。`TSUMUGI_MAX_STEPS` / `TSUMUGI_MAX_COLLECTION_SIZE` などの `TSUMUGI_MAX_*` 環境変数で上限を変えられるが、非推奨の互換入口であり、設定すると起動時に警告が出る（組み込みAPIはこれらを読まない）
 - capability による外部効果の制御（deny-by-default。CLI では `--allow-*` / `--fs-*` / `--allow-import-root` で付与し、組み込みAPIでは `CapabilitySet` で付与）
 - legacy profile の互換制御（`--profile legacy` 時のみ、環境変数 `TSUMUGI_SANDBOX` / `TSUMUGI_ENV_ALLOW` でファイル操作と環境変数の許可リストを指定）
-- 実行時監査（組み込みAPIで audit sink を設定した場合のみ。tree backend のみ対応）
+- 実行時監査（Phase 1/2 の組み込みAPI。audit sink は必須で、tree・VM の両 backend に対応）
 
 ## エラーメッセージ
 
@@ -291,7 +291,7 @@ src/
 ├── parser.rs     # パーサー（トークン列 → AST、エラー回復と行番号付与）
 ├── module.rs     # link が確かめた graph からの import 展開（expand_from_graph）
 ├── value.rs      # 実行時の値型
-├── error.rs      # エラー型（TsumugiError: Parse / Runtime、ErrorKind 22種）
+├── error.rs      # エラー型（TsumugiError: Parse / Runtime、ErrorKind 28種）
 │
 │  --- ツリーウォーク実行（デフォルト） ---
 ├── env.rs        # 環境（変数スコープとcall frame。関数も変数として保持）
@@ -313,7 +313,7 @@ src/
 ├── budget.rs           # 実行予算（BudgetLedger、reserve/commitによるstep等の一元管理）
 ├── scheduler.rs        # Engine 全体の協調制御（admission・同時実行上限）
 ├── host_pending.rs     # ブロックしない host call の ticket / waker プロトコル
-├── audit.rs            # 実行時監査（schema v1 の event・sink・監査予算、Phase 6）
+├── audit.rs            # 実行時監査（schema v2 の event・sink・監査予算、Phase 6）
 ├── determinism.rs      # Float / NaN の決定的な共有 helper
 ├── stable_error.rs     # backend 非依存の構造化 error（StableError）
 └── limits.rs           # 構造的上限（MAX_AST_DEPTH / MAX_IMPORT_DEPTH / MAX_USER_CALL_DEPTH）
@@ -344,7 +344,13 @@ docs/
 ├── determinism-and-audit.md          # Phase 5/6: 決定性・実行時監査
 ├── semantic-decisions.md             # 横断: 次期revisionの意味論・CLI決定
 ├── verification-release-operations.md # Phase 7: 検証・リリース・運用gate
-└── roadmap.md                        # 設計trace・実装状態・実現順序
+├── roadmap.md                        # 設計trace・実装状態・実現順序
+├── documentation-guide.md            # どの情報をどの文書に書くか・スライス運用
+├── slices.toml                       # 実装スライスの一覧と状態（正本）
+├── phase-gates.toml                  # Phase の完了 gate（受入ID とテスト）
+├── loop-guard.md / loop-runbook.md   # 開発ループの守りの規則と手順書
+├── generated/builtins.md             # 組み込み関数の生成リファレンス
+└── history/                          # ベンチマーク等の経緯
 
 examples/
 ├── hello.tsg         # 基本構文（変数・関数・条件分岐・ループ）
@@ -354,7 +360,9 @@ examples/
 LANG_GUIDE.md         # AIコード支援向けの言語ガイド（形式文法を含む）
 
 .github/workflows/
-└── ci.yml            # CI 設定（lint / test 3 OS / msrv / coverage）
+├── ci.yml                    # CI 設定（lint / loop-scripts / test 3 OS / msrv / coverage）
+├── frozen-guard.yml          # 凍結ファイルの変更を検査
+└── delete-closed-branch.yml  # 閉じた PR のブランチを削除
 ```
 
 外部効果の許可は `capability.rs`（実行単位の `CapabilitySet`）、実行予算は `budget.rs`、構造的上限は `limits.rs`（コンパイル時定数）が担う。コールフレーム深度上限は `limits.rs` の `MAX_USER_CALL_DEPTH` に一本化し、ツリーウォーク版・VM版とも root script frame を数えない active user frame 数で判定する（AUD-050 / AUD-017）。

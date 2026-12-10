@@ -197,7 +197,7 @@ for i in range(10):         # ERROR: no colon
 - A closure may keep a captured block-local cell alive after block exit, but the name is not directly visible outside
 - Scope cleanup happens on normal completion, errors, `return`, `break`, and `continue`
 - For normal completion or an error caught within the same execution, scope cleanup itself does not roll back assignment to outer variables, collection mutation, or external I/O
-- Commit/rollback after an unhandled REPL submission is not yet unified between engines and remains tracked by AUD-024
+- In the REPL, an unhandled error rolls the session back to the state at the start of that submission (variables, collection mutation); both engines behave the same (AUD-024). External I/O already performed is not undone
 
 ```tsg
 let total = 0
@@ -287,11 +287,13 @@ end
 - Access fields via index syntax: `e["type"]`, `e["message"]`, `e["line"]`
 - It also stringifies automatically when concatenated with `+` or interpolated in an f-string
 - `e["type"]` values (snake_case identifiers):
-  `zero_division`, `type`, `index`, `name`, `limit`, `overflow`,
+  `zero_division`, `type`, `index`, `name`, `overflow`,
   `sandbox`, `import`, `argument`, `int_overflow`, `control_flow`,
-  `collection_limit`, `conversion`, `builtin_type`, `iteration`,
-  `io`, `internal`, `runtime`
-- `print` returns an `io` error when stdout cannot be written (for example the reader of a pipe exited)
+  `conversion`, `builtin_type`, `iteration`, `io`, `capability`,
+  `host`, `internal`, `runtime`
+- `capability` / `sandbox`: an external operation the host did not grant (in the CLI's default safe profile, `env` / `now` / `input` / `exit` without a grant raise `capability`, file operations without a grant raise `sandbox`). `host`: a granted external operation failed (e.g. `read_file` of a missing file inside a granted root)
+- Budget overruns (`limit` for steps, `collection_limit`, `string_limit`, `source_limit`, `heap_limit`, `io_limit`) stop the execution and can NOT be caught by `try` / `catch`
+- `print` returns a `host` error (`print (stdout)`) when stdout cannot be written (for example the reader of a pipe exited)
 
 **WRONG:**
 ```
@@ -317,9 +319,10 @@ import "path/to/module.tsg"
 - The imported file's top-level statements still run at the position of the `import`, so normal execution order is unchanged
 - A module must exist when execution starts; a file created during execution cannot be imported
 - All definitions from the imported file are injected into the current scope (flat, no namespace)
-- Path is relative to the current script file
+- Paths are resolved under an import root granted by the host, not relative to the importing file: `import "b.tsg"` means `b.tsg` directly under the root `default`, whichever file contains it. `..` and absolute paths are rejected
+- In the CLI, grant a root with `--allow-import-root NAME=PATH` (e.g. `--allow-import-root default=.`). Without one, any `import` is rejected before the program starts (not catchable, exit code 1)
 - No `require`, no `from ... import`, no selective imports
-- Circular imports are silently skipped (not an error)
+- Circular imports are an error detected before the program starts (`import の循環を検出しました: ...`, exit code 1); no statement runs. A non-circular duplicate import is skipped
 
 **WRONG:**
 ```
@@ -753,12 +756,12 @@ These cannot be used as variable or function names. `print` is tokenized special
 
 ## Implementation Conformance Notes
 
-This guide and `docs/language-spec.md` describe the normative language. Both execution engines are expected to follow that specification, but the current alpha implementation has known deviations tracked in `docs/roadmap.md`.
+This guide and `docs/language-spec.md` describe the normative language. Both execution engines are expected to follow that specification, but the current alpha implementation has known deviations tracked in the deviation list at the top of each spec under `docs/` (for the language, `docs/language-spec.md`).
 
 When generating portable `.tsg` code:
 
 - Use string literals or expressions that evaluate to strings for Dict keys. The parser may accept another expression form, but runtime semantics require a String key.
 - Re-declaring a name with `let` (or `fn`) in the same scope always allocates a fresh variable cell. Closures created before the re-declaration keep the old cell (old value); reads after it and new closures see the new cell. This holds at top level, inside functions, inside block scopes, and across REPL submissions, and both engines behave the same (AUD-016). Use plain assignment, not `let`, to update state shared by existing closures.
 - Function values compare by identity: each evaluation of a function expression or definition gets a fresh identity, preserved across assignment, argument passing, and collection storage. Two separately created function values are never equal, even when they capture nothing; comparing a function value with itself is `true`. Both the default engine and `--vm` behave the same (AUD-048).
-- Do not depend on the exact recursion depth at which the call-depth guard fires. The limit is 128 frames, but the default engine and `--vm` differ by one frame (AUD-017).
+- Do not depend on the exact recursion depth at which the call-depth guard fires. The limit is 128 active user frames (the root script is not counted), the same in the default engine and `--vm` (AUD-017).
 - Treat `TSUMUGI_SANDBOX` and resource limits as defense-in-depth, not as isolation for untrusted code.

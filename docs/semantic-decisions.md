@@ -131,7 +131,7 @@ message内の型名は `Int`、`Float`、`Str`、`Bool`、`Null`、`List`、`Dic
 | builtin固有の状態不正 | `builtin_type` | `{builtin} は {state} には使用できません` |
 | collection上限 | `collection_limit` | `コレクション要素数が上限を超えました: {requested} (上限: {limit})` |
 | user function depth上限 | `overflow` | `スタックオーバーフロー: 再帰が深すぎます (上限: 128)` |
-| AST深度上限 | `overflow` | `AST のネストが深すぎます (上限: 256)` |
+| AST深度上限 | `overflow` | `ASTのネストが深すぎます (上限: 256)` |
 | import chain深度上限（root scriptを除く129段目のimport） | —（runtime errorにしない。link時に`LinkError::DepthExceeded { limit: 128 }`で拒否し、catch不能で1文も実行しない） | CLIの診断 `import のネストが深すぎます (上限: 128)`。scheduler の handle 経路だけは、alpha の `ExecutionOutcome::LinkError` に `import.depth` の `TsumugiError` を載せる形になる（冒頭の逸脱一覧） |
 | import先が存在しない・読めない | `import` | `import に失敗しました: モジュールを読み込めません: {module}` |
 | import先のparse失敗 | `import` | `import に失敗しました: モジュールの構文が不正です: {module}` |
@@ -1899,7 +1899,7 @@ remove_tree(path):
 
 #### 17.6.5 error
 
-- 非空ディレクトリへの `remove_dir`: safe profile では `host`（category `directory_not_empty`）。legacy では現行どおり false。
+- 非空ディレクトリへの `remove_dir`: safe profile では `host`（category `directory_not_empty`）。legacy profile でも同じく `host`（category `directory_not_empty`）で、false は返さない（[言語仕様](language-spec.md) の `remove_dir` と同じ。2026-12-10 の対話での照合で、tree・`--vm` とも legacy でも `host` になることを実行で確かめて記述を訂正した）。
 - capability 拒否: 第3.4節「filesystem capability 拒否」の `sandbox`。
 - `remove_tree` の予算超過・deadline・cancel: 予算超過は §3.3 の予算超過の種別、deadline と cancel は script から見えない terminal（どれも catch 不能。§3.3、loop:drift #395 の D-83 Q1=A、判断役が選択（issue #395））。
 

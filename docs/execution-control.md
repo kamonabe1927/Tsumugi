@@ -124,7 +124,7 @@ Phase 1/2は本書の最終公開型の内部subsetとして実装する。先�
 
 ```rust
 pub struct BudgetConfig {
-    // 論理accounting契約（§5.1の論理サイズ表の版）。§3.1のとおり1だけを受理する。
+    // 論理accounting契約（§5.1の論理サイズ表の版）。§3.1のとおり3だけを受理する。
     pub heap_accounting_revision: u32,
     // §4.1課金表の版（§3.1）。
     pub fuel_accounting_revision: u32,

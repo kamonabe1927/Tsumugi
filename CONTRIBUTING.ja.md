@@ -16,14 +16,15 @@ Tsumugi では **`docs/` の設計ドキュメントが正本**であり、実�
   - [Tsumugi Manifesto](docs/manifesto.md) — 価値基準・設計原則・非目標
   - [設計ドキュメント](docs/design.md) — 現行実装のアーキテクチャ
   - [言語仕様](docs/language-spec.md) — 現行実装の観測仕様（規範）
-  - [ロードマップ](docs/roadmap.md) — 実装状態・進捗・実装差の一覧
+  - [ロードマップ](docs/roadmap.md) — 項目の状態・進捗
+  - 各 spec 冒頭の逸脱一覧 — 目標仕様に対する現在の逸脱・未実装範囲（tree-walk と VM の差を含む。[ドキュメント運用ガイド](docs/documentation-guide.md)「逸脱一覧の持ち方」）
 
 ホストの安定性を実行速度より優先する、というマニフェストの原則を全体の指針とする。
 
 ## 開発環境
 
 - 言語: Rust（edition 2024）。MSRV は `Cargo.toml` の `rust-version` を参照する（意図せず上げる変更は禁止）
-- ベンチ: Criterion 0.5（`benches/interpreter.rs`）
+- ベンチ: Criterion 0.8（`benches/interpreter.rs`）
 
 ```bash
 # ビルド
@@ -97,7 +98,7 @@ Tsumugi は Lexer・Parser・AST を共有し、2つの実行系を持つ。
 - デフォルト: ツリーウォーク評価器（**規範 backend**）
 - `--vm`: バイトコードコンパイラ + スタック VM（実験的 backend、デフォルトとの既知の差異あり）
 
-言語の挙動・課金・監査を変える変更は、**tree-walk と VM の両方を同じ PR で直し、両方で確認する**。片方だけを変える PR は出さない（2026-11-25 から。[手順書](docs/loop-runbook.md) §14.1）。両者の既知の差は、[手順書](docs/loop-runbook.md) §6.7 のフェーズでなくしていく。
+言語の挙動・課金・監査を変える変更は、**tree-walk と VM の両方を同じ PR で直し、両方で確認する**。片方だけを変える PR は出さない（2026-11-25 から。[手順書](docs/loop-runbook.md) §14.1）。両者の既知の差は、各 spec 冒頭の逸脱一覧に記録する。
 
 ## テスト方針
 
