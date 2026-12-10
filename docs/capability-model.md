@@ -1666,8 +1666,10 @@ issue #732（kamonabe の不具合の報告。仕分け「受け入れ」、http
 - 言語仕様の表と registry の突き合わせ: `docs/language-spec.md` の「## 組み込み関数」の表（886〜940 行）の関数 54 個と registry の 54 個は名前が一対一に対応する。下の実装範囲 2 の読み方で表の書き方から arity を読むと、
   食い違うのは `print`（表は `>=0`、registry は `0`）の 1 つだけだった（表の行を `` | `name(引数)` | `` の形で拾い、registry は `docs/generated/builtins.md` の行から読んで、設計役が script で全数を比べた。探し方はこの 1 種類で、表以外の節に書かれた個数の記述とは突き合わせていない）。
 - `tests/builtin_registry_contract.rs`:
-  - `tree_engine_resolves_every_public_builtin`（`60-117` 行）は `print` を飛ばす（`62-66` 行のコメント「print は引数個数を問わず出力するだけで、arity で弾けない」）。`Exact(0)` のまま飛ばさなければ `rejecting_arg_count` が 1 を返し、
-    `print(1)` が個数の誤りにならないのでテストが落ちる。これが除外の実際の理由で、registry の arity が誤っていたことの表れである。
+  - `tree_engine_resolves_every_public_builtin`（`60-117` 行）は `print` を飛ばす（`62-66` 行のコメント「print は引数個数を問わず出力するだけで、arity で弾けない」）。今は除外を外しても、`Exact(0)` のままで通る。
+    `rejecting_arg_count` が 1 を返して `print(1)` を実行するが、`ExecutionContext::new()` には Stdout の grant が無いので、`print(1)` は `resolve_print`（`src/builtin_core.rs:2211-2229`）で
+    `capability` error になり、`expect_err`・kind が `Name` でないこと・文言に「未定義の変数または関数」を含まないこと（`95-113` 行）をすべて満たす（レビュー役が main `5b53a6e` の crate で `print(1)` が `Err kind=Some(Capability)` になることを確かめた。PR #734）。
+    除外は、`print` が grant なしで stdout へ書いていた頃（Stdout の authority〔C4〕が入る前）の名残と読める。registry の arity の誤りは除外の理由ではない。
   - `Variadic` の entry は `rejecting_arg_count` が `None` を返し（`21-27` 行）、`name("a", "b")` を `Engine::new()` と `ExecutionContext::new()` で実行して `ErrorKind::Name` でないことだけを見る枝（`68-85` 行。コメントは `path_join` 向け）に入る。
     `ExecutionContext::new()`（`src/engine.rs:310-314`）の評価器は `CapabilitySet::empty()`（`src/eval.rs:746`）なので Stdout の grant が無く、`print("a", "b")` は `resolve_print`（`src/builtin_core.rs:2211-2229`）で
     Output の adapter を呼ばずに `capability` error になる。この枝に `print` を通しても stdout に何も書かれず、`Name` 以外の error で通る。
@@ -1693,7 +1695,7 @@ issue #732（kamonabe の不具合の報告。仕分け「受け入れ」、http
      - `?` で終わる要素（省略できる引数）が 1 つあれば `OneOf(必須の数, 必須の数 + 1)`。
      - それ以外は `Exact(要素の数)`。この読み方に当てはまらない書き方（省略できる引数が 2 つ以上、`...` と `?` の混在など）は、テストが行を示して失敗する（新しい書き方を黙って読み違えないため）。
      表の名前の集合と `PUBLIC_BUILTINS` の名前の集合が一致し（どちらかにしか無い名前があれば失敗）、全 entry で読んだ arity と registry の arity が等しいことを確かめる。
-  3. `tree_engine_resolves_every_public_builtin` の `print` の除外を外す。`print` は `Variadic` の枝で `print("a", "b")` を実行し、`Name` でない error（Stdout の grant が無いので `capability`）になることを確かめる。
+  3. `tree_engine_resolves_every_public_builtin` の `print` の除外を外す（除外は Stdout の authority が入る前の名残で、今は要らない。上の「設計時点の事実」）。1 の後、`print` は `Variadic` の枝で `print("a", "b")` を実行し、`Name` でない error（Stdout の grant が無いので `capability`）になることを確かめる。
      その枝のコメントを `path_join` だけを指す書き方から、可変長の builtin（`print`・`path_join`）を指す書き方に直す。ファイル冒頭の doc comment の「arity を強制できない `path_join` だけは」も同じく直す。
   4. `src/main.rs` の `exit_code_for_outcome` の `DeadlineExceeded` の腕のコメントを事実に合わせる: tree の CLI は `BudgetConfig::standard` の 30 秒の deadline で止まりこの腕に来ること（ECA-AT-04）、
      `--vm` の CLI はこの関数を通らず、run の budget が `for_legacy` で deadline を持たないこと（`cli-vm-engine-route` で直す）。コメントだけを変え、コードは変えない。
