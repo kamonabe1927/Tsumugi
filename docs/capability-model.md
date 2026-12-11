@@ -1840,7 +1840,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
   Windows 版（`2193-2204` 行）は `FILE_ATTRIBUTE_DIRECTORY` が立てば reparse 属性を見ずに `fs::remove_dir` を呼ぶので、reparse point でない通常の空 directory も消える（コードを読んで確かめた。Windows での実行は確かめていない）。
   `Tree` の腕（`2165-2178` 行）は、final が `is_symlink()` のときだけ `remove_entry_by_kind` を呼ぶ。`EmptyDirectory` の腕（`2161-2164` 行）は `fs::remove_dir` で、`remove_entry_by_kind` を通らない。
 - 実行での確かめ（main `db236c4` の debug build、Linux。設計役が実行した）: 空 directory `emptydir` だけを置いた root で、次の入力を tree・`--vm` の safe profile（`--fs-root d=<root> --fs-op d=delete,metadata`、パス `@d/emptydir`）と、
-  tree・`--vm` の legacy profile（`TSUMUGI_SANDBOX=<root>`、絶対パス）の 4 通りで流し、4 通りとも `host`・`host function の実行に失敗しました: remove (filesystem)`・`true` を出し（exit 0）、`emptydir` は残った。
+  tree・`--vm` の legacy profile（`--profile legacy` と `TSUMUGI_SANDBOX=<root>`、絶対パス。`TSUMUGI_SANDBOX` だけでは safe profile のままで `sandbox` error になる）の 4 通りで流し、4 通りとも `host`・`host function の実行に失敗しました: remove (filesystem)`・`true` を出し（exit 0）、`emptydir` は残った。
   ```
   try
     print(remove("@d/emptydir"))
@@ -1863,7 +1863,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
      Unix は今も `remove_file` が失敗するので script から見える結果は変わらないが、OS の errno（Linux の `EISDIR`・macOS の `EPERM`）に頼らず同じ検査で落とす。`Tree`・`EmptyDirectory` の腕と `remove_entry_by_kind` は変えない。
   2. `remove_entry_by_kind` と `os_secure::remove` の doc comment を事実に合わせる（`FileOrSymlink` の腕では通常の directory は手前で拒否済みで、Windows の `remove_dir` の分岐に来るのは dir symlink・junction だけ）。
   3. `src/capability.rs` の `os_adapter` の単体テスト（`#[cfg(any(unix, windows))]`）を足す（下の RRD-AT-01）。
-  4. script の結合テストを足す（下の RRD-AT-02）。
+  4. script の結合テストと、`tests/vm_parity.rs` の差分テストのケースを足す（下の RRD-AT-02）。
   5. 本書と言語仕様の逸脱一覧の Windows の `remove` の行を消す。
 - **範囲外**:
   - junction / mount point と dir symlink の `remove` の扱い（§8.3 契約3 と今の `reject_if_unsafe_reparse`・`remove_entry_by_kind` のとおりで変えない。判断 Q1=A の「設計で確かめてほしい点」のとおり、「junction も消せる」を新しい保証として書かない）。
@@ -1876,17 +1876,19 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
 - **受入基準（fix-remove-rejects-plain-dir）**:
   - **RRD-AT-01**（OS adapter、全 OS）: `os_adapter` の `#[cfg(any(unix, windows))]` の単体テスト `remove_file_or_symlink_rejects_plain_directory` で、root に作った空 directory を `remove(.., RemoveKind::FileOrSymlink)` に渡すと `Err(AdapterError::Host(_))` になり、directory が残る。
     続けて同じ directory を `RemoveKind::EmptyDirectory` で消せる。確かめ方: `cargo test --lib remove_file_or_symlink_rejects_plain_directory`（CI の 3 OS で流れる。Windows の main で落ちることは CI で確かめられないので、実装役は Windows 版の分岐をコードで示して PR 本文に書く）。
-  - **RRD-AT-02**（script、tree と VM、safe と legacy）: CLI を tree・`--vm` の safe profile（`--fs-root`・`--fs-op d=delete,metadata`）と legacy profile（`TSUMUGI_SANDBOX`）の 4 通りで流し、空 directory への `remove` が `try`/`catch` で `host` になり `path_exists` が `true` のまま、
-    対照の file への `remove` が `true` を返して `path_exists` が `false` になることを、4 通りで同じ stdout として確かめる。テストは `tests/` の結合テスト（ファイル名は実装役が決める。関数名は `rrd_at_02_` で始める）。確かめ方: `cargo test rrd_at_02`。
+  - **RRD-AT-02**（script、tree と VM、safe と legacy）: CLI を tree・`--vm` の safe profile（`--fs-root`・`--fs-op d=delete,metadata`）と legacy profile（`--profile legacy` と `TSUMUGI_SANDBOX`）の 4 通りで流し、空 directory への `remove` が `try`/`catch` で `host` になり `path_exists` が `true` のまま、
+    対照の file への `remove` が `true` を返して `path_exists` が `false` になることを、4 通りで同じ stdout として確かめる。テストは `tests/` の結合テスト（ファイル名は実装役が決める。関数名は `rrd_at_02_` で始める）。
+    あわせて [開発ループ手順書](loop-runbook.md) §14.1 の §6.7 の差分テストとして、`tests/vm_parity.rs` に `rrd/` のケース（temp の root に空 directory と file を置き、`OsDirectoryHandle` の safe の root に `Delete`・`Metadata` を grant して、上と同じ `remove`・`path_exists` を流す）を足し、`KNOWN_DIFFS` を空のまま値・error・出力・fuel・budget の各軸で一致させる。テストは `rrd_at_02_remove_plain_dir_matches_known_diffs` とする。
+    確かめ方: `cargo test rrd_at_02`（結合テストと vm_parity の両方が名前で当たる）。
   - **RRD-AT-03**（ほかを変えない）: `cargo test` の既存のテストが期待値を変えずに通る（`windows_dir_symlink_and_junction_remove_use_remove_dir`・`windows_file_symlink_remove_uses_remove_file`・`windows_junction_*` を含む Windows の CI と、`tests/fixtures/filesystem.tsg`・`tests/audit_hostcall.rs`・`tests/vm_parity.rs`）。
     確かめ方: CI の 3 OS の `cargo test` と、既存テストの期待値の行が差分に無いこと。
   - **RRD-AT-04**（文書）: 本書と言語仕様の逸脱一覧に Windows の `remove` の行が無い。`os_secure::remove`・`remove_entry_by_kind` の doc comment が、通常の directory は `FileOrSymlink` の腕の手前で拒否することを書いている。確かめ方: 差分の読み合わせ。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）の、`FileOrSymlink` の削除の対象の種別の検査だけに触れる。B2（capability dispatcher）の事前要求（`Delete`）と root の拘束は変えない。
   TM-003（junction / reparse）: reparse の拒否（`reject_if_unsafe_reparse`）を先に置いたまま、その後に検査を足すだけで、junction・dir symlink の経路は変えない（RRD-AT-03 の既存の Windows のテスト）。
   TM-013 の考え方（操作と権限の対応を固定する）: `Delete` で `RecursiveDelete`・`EmptyDirectory` の受け持ちへ広がらないことを RRD-AT-01・02 で固定する。B1・B3・B5・B6 は変えない。言語の挙動の OS 差（[マニフェスト](manifesto.md) 原則 5）を RRD-AT-02 で消す。
-- **想定の変更規模**: 本体（`#[cfg(test)]` を除く `src/`）は `src/capability.rs` の検査の関数（Unix・Windows の 2 つ）と呼び出し 1 行、doc comment で 20〜40 行。テストは `src/capability.rs` の単体テスト +15〜25 行と結合テスト +60〜100 行、
+- **想定の変更規模**: 本体（`#[cfg(test)]` を除く `src/`）は `src/capability.rs` の検査の関数（Unix・Windows の 2 つ）と呼び出し 1 行、doc comment で 20〜40 行。テストは `src/capability.rs` の単体テスト +15〜25 行、結合テスト +60〜100 行、`tests/vm_parity.rs` +30〜60 行、
   文書は逸脱一覧の 2 行の削除。触る仕組みは OS の filesystem adapter の削除の経路 1 つ（tree と VM は共通の `dispatch_fs` を通るので engine には触れない。[開発ループ手順書](loop-runbook.md) §14.1）、受入基準は 4 項目で §14.1 に収まる。
-  言語の挙動（Windows の `remove`）を変えるが、変える場所は tree と VM が共有する adapter で、RRD-AT-02 で tree と `--vm` の一致も見る。
+  言語の挙動（Windows の `remove`）を変えるが、変える場所は tree と VM が共有する adapter で、RRD-AT-02 で tree と `--vm` の一致を CLI と §6.7 の差分テスト（`tests/vm_parity.rs`）の両方で見る。
 
 ## 19. 受入基準
 
