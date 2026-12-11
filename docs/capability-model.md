@@ -1840,7 +1840,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
   Windows 版（`2193-2204` 行）は `FILE_ATTRIBUTE_DIRECTORY` が立てば reparse 属性を見ずに `fs::remove_dir` を呼ぶので、reparse point でない通常の空 directory も消える（コードを読んで確かめた。Windows での実行は確かめていない）。
   `Tree` の腕（`2165-2178` 行）は、final が `is_symlink()` のときだけ `remove_entry_by_kind` を呼ぶ。`EmptyDirectory` の腕（`2161-2164` 行）は `fs::remove_dir` で、`remove_entry_by_kind` を通らない。
 - 実行での確かめ（main `db236c4` の debug build、Linux。設計役が実行した）: 空 directory `emptydir` だけを置いた root で、次の入力を tree・`--vm` の safe profile（`--fs-root d=<root> --fs-op d=delete,metadata`、パス `@d/emptydir`）と、
-  tree・`--vm` の legacy profile（`--profile legacy` と `TSUMUGI_SANDBOX=<root>`、絶対パス。`TSUMUGI_SANDBOX` だけでは safe profile のままで `sandbox` error になる）の 4 通りで流し、4 通りとも `host`・`host function の実行に失敗しました: remove (filesystem)`・`true` を出し（exit 0）、`emptydir` は残った。
+  tree・`--vm` の legacy profile（`--profile legacy` と `TSUMUGI_SANDBOX=<root>`、絶対パス。`TSUMUGI_SANDBOX` だけでは safe profile のままで、絶対パスは `argument` error〔`ファイルパスの形式が不正です`〕になる）の 4 通りで流し、4 通りとも `host`・`host function の実行に失敗しました: remove (filesystem)`・`true` を出し（exit 0）、`emptydir` は残った。
   ```
   try
     print(remove("@d/emptydir"))
@@ -1870,7 +1870,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
   - `remove` の失敗に新しい error category（例: directory を指したこと）を足すこと。今の Unix と同じ `host`（category `filesystem`、`fs_host_error`）のまま。
   - `remove_dir`・`remove_tree`・`rename` の挙動、`RemoveKind` の種類、事前要求の権限（`Delete`）、監査の event の形。Windows で通常の空 directory に `remove` を当てた回の host call の結果は成功から失敗に変わるが、event の形は変えない。
   - in-memory など OS adapter 以外の `DirectoryHandle` の実装（埋め込み host の adapter は §8.3 の文に従う責任を持つ。この PR では crate 内の OS adapter だけを直す）。
-  - 探し方: `RemoveKind::FileOrSymlink` を `src/`・`tests/` で grep し、渡す場所は builtin の `remove`（`src/builtin_core.rs:2563`）と `os_adapter` のテストだけで、受ける実装は `os_secure::remove` だけだった（ほかの `DirectoryHandle::remove` の実装はテスト用の stub で、種別を見ずに失敗を返す）。
+  - 探し方: `RemoveKind::FileOrSymlink` を `src/`・`tests/` で grep し、渡す場所は builtin の `remove`（`src/builtin_core.rs:2563`）と `os_adapter` のテストだけで、受ける実装は `os_secure::remove` だけだった（ほかの `DirectoryHandle::remove` の実装はどれも `kind` を見ない。`Ok(())` を返すテスト用の stub〔`tests/list_dir_metadata_grant.rs`・`tests/list_dir_sort_fuel.rs`・`tests/rename_destination_delete.rs`〕、`SecureResolutionUnsupported` を返すテスト用の stub〔`src/capability.rs` のテスト・`tests/vm_parity.rs`〕、`SecureResolutionUnsupported` を返す非 Unix・非 Windows の `OsDirectoryHandle` の実装〔`src/capability.rs:2340`〕）。
 - **観測される変化**: Windows 版だけが変わる。reparse point でない通常の空 directory への `remove` が、`true` から `host` error（`host function の実行に失敗しました: remove (filesystem)`）に変わり、directory は残る。
   Unix（Linux・macOS）の値・error・出力・fuel・監査は変わらない。file・symlink・dir symlink への `remove` は全 OS で変わらない。公開 API と CLI の exit code は変わらない。
 - **受入基準（fix-remove-rejects-plain-dir）**:
@@ -1885,7 +1885,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
   - **RRD-AT-04**（文書）: 本書と言語仕様の逸脱一覧に Windows の `remove` の行が無い。`os_secure::remove`・`remove_entry_by_kind` の doc comment が、通常の directory は `FileOrSymlink` の腕の手前で拒否することを書いている。確かめ方: 差分の読み合わせ。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）の、`FileOrSymlink` の削除の対象の種別の検査だけに触れる。B2（capability dispatcher）の事前要求（`Delete`）と root の拘束は変えない。
   TM-003（junction / reparse）: reparse の拒否（`reject_if_unsafe_reparse`）を先に置いたまま、その後に検査を足すだけで、junction・dir symlink の経路は変えない（RRD-AT-03 の既存の Windows のテスト）。
-  TM-013 の考え方（操作と権限の対応を固定する）: `Delete` で `RecursiveDelete`・`EmptyDirectory` の受け持ちへ広がらないことを RRD-AT-01・02 で固定する。B1・B3・B5・B6 は変えない。言語の挙動の OS 差（[マニフェスト](manifesto.md) 原則 5）を RRD-AT-02 で消す。
+  操作ごとの認可の固定（CAP-AT-13 の考え方。TM-ID に対応する脅威は無い）: `Delete` で `RecursiveDelete`・`EmptyDirectory` の受け持ちへ広がらないことを RRD-AT-01・02 で固定する。B1・B3・B5・B6 は変えない。言語の挙動の OS 差（[マニフェスト](manifesto.md) 原則 5）を RRD-AT-02 で消す。
 - **想定の変更規模**: 本体（`#[cfg(test)]` を除く `src/`）は `src/capability.rs` の検査の関数（Unix・Windows の 2 つ）と呼び出し 1 行、doc comment で 20〜40 行。テストは `src/capability.rs` の単体テスト +15〜25 行、結合テスト +60〜100 行、`tests/vm_parity.rs` +30〜60 行、
   文書は逸脱一覧の 2 行の削除。触る仕組みは OS の filesystem adapter の削除の経路 1 つ（tree と VM は共通の `dispatch_fs` を通るので engine には触れない。[開発ループ手順書](loop-runbook.md) §14.1）、受入基準は 4 項目で §14.1 に収まる。
   言語の挙動（Windows の `remove`）を変えるが、変える場所は tree と VM が共有する adapter で、RRD-AT-02 で tree と `--vm` の一致を CLI と §6.7 の差分テスト（`tests/vm_parity.rs`）の両方で見る。
