@@ -651,7 +651,7 @@ builtin_core.rs
 
 設計方針:
 - **引数は評価済み `&[Value]`** — 引数評価自体は各engineが担当し、共通モジュールは評価済みの値だけ受け取る
-- **context builtinは評価前に共通検証** — `input` / `args` / `exit` / `env` / `now` / `push` / `pop` / `map` / `filter` / `each`は共通validatorでarityを検査する（`env` / `now`はissue #730の判断Q1=Bで足した。validatorの腕はfix-env-now-arity-precheckで入る）。`push` / `pop`は第1引数が識別子かも検査し、失敗時は引数を評価しない。VMはbuiltin branch内の`ValidateBuiltinCall` opcodeで実行時に検査する
+- **context builtinは評価前に共通検証** — `input` / `args` / `exit` / `env` / `now` / `push` / `pop` / `map` / `filter` / `each`は共通validatorでarityを検査する（`env` / `now`はissue #730の判断Q1=Bで足し、fix-env-now-arity-precheckでvalidatorの腕が入った）。`push` / `pop`は第1引数が識別子かも検査し、失敗時は引数を評価しない。VMはbuiltin branch内の`ValidateBuiltinCall` opcodeで実行時に検査する
 - **エンジン固有のビルトインは各モジュールに残す** — `push`/`pop`（binding更新）、`map`/`filter`/`each`（クロージャ呼び出し）、`print`/`input`/`exit`/`args`/`env`/`now`（I/O・プロセス操作・環境変数・時刻）
 - **user bindingをbuiltinより優先する** — `print`以外の識別子calleeはlocal/upvalue/runtime globalを先に探し、bindingがない場合だけbuiltinへfallbackする。VMは`JumpIfGlobalDefined`で実行時のglobal登録状態を分岐し、builtin branchとuser-call branchの評価順を混在させない
 - **破壊的List操作はbindingへ書き戻す** — builtin `push`/`pop`が選ばれた場合、第1引数はlocal/upvalue/runtime globalの識別子bindingに限定する。第1引数の値を先にsnapshotし、更新後のListを同じbindingへ書き戻す。一時Listは永続化先がないため拒否する

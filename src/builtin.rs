@@ -681,12 +681,14 @@ impl Evaluator {
             "env" => {
                 // C3（CAP-AT-05）: 引数（arity 1・Str）を評価してから Environment authority を
                 // consult する共通ロジックへ渡す。ambient read はせず snapshot だけを引く。
+                // 個数は共通の validator が引数の評価の前に検査済みで、ここは防御として残す。
                 crate::builtin_core::check_arity_count(name, args.len(), 1, line)?;
                 let key = self.eval_expr(&args[0], line)?;
                 self.apply_env(key, line).map(Some)
             }
             "now" => {
                 // C3（CAP-AT-06）: Clock authority を consult する。system clock へは触れない。
+                // 個数は共通の validator が検査済みで、ここは防御として残す。
                 crate::builtin_core::check_arity_count(name, args.len(), 0, line)?;
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
                 // §7.3: host call の開始前に accumulator を flush する（audit-host-boundary-scope）。
