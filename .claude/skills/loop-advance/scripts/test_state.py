@@ -177,10 +177,13 @@ class Issues(unittest.TestCase):
             {"number": 3, "user": OWNER, "body": "済み", "labels": [{"name": "loop:triaged"}]},
             {"number": 4, "user": IMPOSTOR, "body": "x", "labels": []},
             {"number": 5, "user": OWNER, "body": "改訂して", "labels": [{"name": "manifesto-change"}]},
+            {"number": 6, "user": OWNER, "body": "判断して", "labels": [{"name": "needs-design"}]},
+            {"number": 7, "user": LOOP, "body": "🤖 審査の疑い", "labels": [{"name": "needs-design"}]},
+            {"number": 8, "user": OWNER, "body": "🤖 代わりに立てた", "labels": [{"name": "needs-design"}]},
         ]
         out = s.judge([], issues, [], NOW)
         self.assertEqual(out["halt"], [1])
-        self.assertEqual([i["number"] for i in out["issues_to_triage"]], [2, 5])
+        self.assertEqual([i["number"] for i in out["issues_to_triage"]], [2, 5, 6])
         self.assertTrue(out["issues_to_triage"][1]["manifesto_change"])
 
     def test_owner_comment_on_triaged_issue(self):
