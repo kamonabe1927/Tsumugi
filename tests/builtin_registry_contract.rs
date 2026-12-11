@@ -7,9 +7,14 @@
 //!
 //! 実行を伴う builtin（filesystem・exit・input など）で外部副作用を起こさないよう、
 //! 各呼び出しは arity 検査で先に失敗する引数個数を渡す。arity を強制できない
-//! `path_join`（可変長・最小0）だけは、副作用のない純粋関数として成功を許容する。
+//! 可変長の builtin（`print`・`path_join`）は `Execution` の区分で分ける。`Context` の
+//! 可変長（`print`）は grant の無い `ExecutionContext::new()` で error を求め（`Ok` を通さない。
+//! grant が無いので今は `capability` になる）、`PureCore` の可変長（`path_join`）は成功を許す。
+//! 言語仕様の「組み込み関数」の表と registry の arity の一致も固定する（PRA-AT-02）。
+//! PRA-AT-04（挙動を変えない）は、既存の `tests/integration.rs`・`tests/vm_parity.rs`・
+//! `tests/differential.rs` が期待値を変えずに通ること（`cargo test`）で確かめる。
 
-use tsumugi::builtin_registry::{self, Arity, BuiltinId};
+use tsumugi::builtin_registry::{self, Arity, BuiltinId, Execution};
 use tsumugi::compiler::Compiler;
 use tsumugi::error::ErrorKind;
 use tsumugi::lexer::Lexer;
@@ -56,25 +61,32 @@ fn vm_compiler_accepts_every_public_builtin() {
 
 /// tree の実行系が全 public builtin を builtin として名前解決する
 /// （`未定義の関数` エラーにならない）。
+///
+/// PRA-AT-03: `print` を飛ばさずに通り、`Context` の可変長は `Ok` を通さず `Name` でない
+/// error になる（`cargo test --test builtin_registry_contract`）。
 #[test]
 fn tree_engine_resolves_every_public_builtin() {
     for spec in builtin_registry::PUBLIC_BUILTINS {
-        // print は引数個数を問わず出力するだけで、arity で弾けない。
-        // ここでは名前解決だけを検証するため、compile が通ることで代替する。
-        if spec.id == BuiltinId::Print {
-            continue;
-        }
-
         let Some(arg_count) = rejecting_arg_count(spec.arity) else {
-            // path_join: arity 強制不可。純粋関数なので成功を許容する。
+            // 可変長の builtin（print・path_join）は arity で弾けないので、registry の
+            // 実行分類で分ける。Context の可変長は grant の無い ExecutionContext::new() で
+            // error になることを求める（Ok を通さない。grant が無いので今は capability になる）。PureCore の可変長は
+            // 成功か Name でない error を許す（PureCore は副作用が無いという意味ではない）。
             let source = format!("{}(\"a\", \"b\")\n", spec.name);
             let engine = Engine::new();
             let script = engine
                 .compile(&source)
                 .unwrap_or_else(|e| panic!("{} のコンパイルに失敗: {:?}", spec.name, e));
             let mut ctx = ExecutionContext::new();
-            // 成功 or 何らかのエラーでもよいが、undefined ではないこと。
-            if let Err(err) = engine.execute(&script, &mut ctx) {
+            let result = engine.execute(&script, &mut ctx);
+            if spec.execution == Execution::Context {
+                result.as_ref().expect_err(&format!(
+                    "{} は grant の無い context で成功してはならない",
+                    spec.name
+                ));
+            }
+            // 成功 or 何らかのエラーでもよい（Context は上で error を確認済み）が、undefined ではないこと。
+            if let Err(err) = result {
                 assert_ne!(
                     err.kind(),
                     Some(ErrorKind::Name),
@@ -196,4 +208,112 @@ fn generated_docs_contain_every_builtin() {
         );
         assert!(doc.contains(&row), "生成 docs に行が無い: {row}");
     }
+}
+
+/// 言語仕様「## 組み込み関数」の表の行 `` | `name(引数)` | 説明 | `` を読み、
+/// (名前, 引数の書き方, 説明) の一覧にする。
+fn language_spec_builtin_rows() -> Vec<(String, String, String)> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/language-spec.md");
+    let text = std::fs::read_to_string(path)
+        .expect("docs/language-spec.md を読めない")
+        .replace("\r\n", "\n");
+    let mut in_section = false;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            in_section = title.trim() == "組み込み関数";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let (call, desc) = rest
+            .split_once("` | ")
+            .unwrap_or_else(|| panic!("表の行を読めない: {line}"));
+        let (name, args) = call
+            .split_once('(')
+            .unwrap_or_else(|| panic!("`name(引数)` の形でない行: {line}"));
+        let args = args
+            .strip_suffix(')')
+            .unwrap_or_else(|| panic!("`name(引数)` の形でない行: {line}"));
+        rows.push((name.to_string(), args.to_string(), desc.to_string()));
+    }
+    rows
+}
+
+/// 表の引数の書き方から arity を読む。当てはまらない書き方は行を示して失敗する。
+fn arity_from_spec_row(name: &str, args: &str, desc: &str) -> Arity {
+    let parts: Vec<&str> = args
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Arity::Exact(0);
+    }
+    let variadic = parts.iter().any(|p| p.ends_with("..."));
+    let optional = parts.iter().filter(|p| p.ends_with('?')).count();
+    if variadic {
+        assert_eq!(optional, 0, "`...` と `?` の混在は読めない: {name}({args})");
+        let min = if desc.contains("引数0個") {
+            0
+        } else {
+            parts.iter().filter(|p| !p.contains("...")).count()
+        };
+        return Arity::Variadic { min };
+    }
+    match optional {
+        0 => Arity::Exact(parts.len()),
+        1 => Arity::OneOf(parts.len() - 1, parts.len()),
+        _ => panic!("省略できる引数が 2 つ以上の行は読めない: {name}({args})"),
+    }
+}
+
+/// 言語仕様の表と registry が、名前の集合・全 entry の arity で一致する（PRA-AT-02、CAP-AT-20）。
+#[test]
+fn language_spec_table_matches_registry_arity() {
+    use std::collections::BTreeSet;
+    let rows = language_spec_builtin_rows();
+    let table_names: BTreeSet<&str> = rows.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(
+        table_names.len(),
+        rows.len(),
+        "言語仕様の表に名前の重複がある"
+    );
+    let registry_names: BTreeSet<&str> = builtin_registry::PUBLIC_BUILTINS
+        .iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(
+        table_names, registry_names,
+        "言語仕様の表と registry で名前の集合が違う"
+    );
+    for (name, args, desc) in &rows {
+        let expected = arity_from_spec_row(name, args, desc);
+        let spec = builtin_registry::PUBLIC_BUILTINS
+            .iter()
+            .find(|s| s.name == name)
+            .expect("名前の集合は一致済み");
+        assert_eq!(
+            spec.arity, expected,
+            "{name}({args}) の arity が言語仕様の表と registry で食い違う"
+        );
+    }
+}
+
+/// `print` は可変長（`Variadic { min: 0 }`）で、生成リファレンスの行が `>=0`（PRA-AT-01）。
+#[test]
+fn print_arity_is_variadic_from_zero() {
+    let spec = builtin_registry::PUBLIC_BUILTINS
+        .iter()
+        .find(|s| s.id == BuiltinId::Print)
+        .expect("print が registry に無い");
+    assert_eq!(spec.arity, Arity::Variadic { min: 0 });
+    assert!(
+        builtin_registry::render_reference().contains("| `print` | >=0 | context |"),
+        "生成リファレンスの print の行が >=0 でない"
+    );
 }
