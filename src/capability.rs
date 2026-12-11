@@ -2139,7 +2139,8 @@ mod os_secure {
         fs::create_dir(&resolved.path).map_err(|_| host_err("create_dir failed"))
     }
 
-    /// entry を削除する。`FileOrSymlink` は file/symlink、`EmptyDirectory` は空 dir、
+    /// entry を削除する。`FileOrSymlink` は file/symlink だけ（通常の directory は空でも
+    /// `AdapterError::Host`）、`EmptyDirectory` は空 dir、
     /// `Tree` は directory の再帰削除（REV-021 §17.6）。
     pub(super) fn remove(
         handle: &OsDirectoryHandle,
@@ -2156,6 +2157,8 @@ mod os_secure {
                 let lmeta = fs::symlink_metadata(&path)
                     .map_err(|_| host_err("remove target not accessible"))?;
                 reject_if_unsafe_reparse(&path, &lmeta)?;
+                // 通常の directory（reparse point でない）は空でも消さない（§8.3、全 OS で同じ）。
+                reject_if_plain_directory(&lmeta)?;
                 remove_entry_by_kind(&path, &lmeta)
             }
             super::RemoveKind::EmptyDirectory => {
@@ -2179,7 +2182,35 @@ mod os_secure {
         }
     }
 
+    /// reparse point でない通常の directory を `FileOrSymlink` の削除から拒否する
+    /// （`remove` は file と symlink だけを消す。§8.3 builtin mapping）。
+    ///
+    /// - unix: `lmeta` は lstat なので directory への symlink は当たらない。
+    /// - windows: `FILE_ATTRIBUTE_DIRECTORY` が立ち `FILE_ATTRIBUTE_REPARSE_POINT` が立たない
+    ///   ものだけを拒否する（dir symlink・junction は reparse 属性を持つので当たらず、
+    ///   扱いは変えない）。
+    #[cfg(unix)]
+    fn reject_if_plain_directory(lmeta: &fs::Metadata) -> Result<(), AdapterError> {
+        if lmeta.file_type().is_dir() {
+            return Err(host_err("remove on directory denied"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn reject_if_plain_directory(lmeta: &fs::Metadata) -> Result<(), AdapterError> {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = lmeta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Err(host_err("remove on directory denied"));
+        }
+        Ok(())
+    }
+
     /// final entry（file / symlink / junction）を種別に応じて削除する。
+    ///
+    /// `FileOrSymlink` の腕では、通常の directory は手前の `reject_if_plain_directory` で
+    /// 拒否済みなので、Windows の `remove_dir` の分岐に来るのは dir symlink・junction だけ。
     ///
     /// Unix は entry 種別を問わず `remove_file` で link / file 自体を消す（現行挙動不変、NFR-2）。
     /// Windows は directory 系の reparse（dir symlink / junction）を `remove_file` で消せないため、
@@ -3398,6 +3429,21 @@ mod tests {
                 .expect("remove file");
             h.remove(&rel(&["sub"]), RemoveKind::EmptyDirectory)
                 .expect("remove dir");
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn remove_file_or_symlink_rejects_plain_directory() {
+            // RRD-AT-01: 通常の空 directory は FileOrSymlink で消えず、EmptyDirectory で消える。
+            let root = TempRoot::new();
+            let h = handle(&root, SymlinkPolicy::DenyAll);
+            h.create_dir(&rel(&["emptydir"])).expect("mkdir");
+            let res = h.remove(&rel(&["emptydir"]), RemoveKind::FileOrSymlink);
+            assert!(matches!(res, Err(AdapterError::Host(_))), "got {res:?}");
+            assert!(root.path.join("emptydir").is_dir());
+            h.remove(&rel(&["emptydir"]), RemoveKind::EmptyDirectory)
+                .expect("remove empty dir");
+            assert!(!root.path.join("emptydir").exists());
         }
 
         #[cfg(unix)]
