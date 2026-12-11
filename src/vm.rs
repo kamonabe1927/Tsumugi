@@ -4364,8 +4364,9 @@ impl Vm {
             }
             "env" => {
                 // C3（CAP-AT-05）: arity 1・Str を検査してから Environment authority を
-                // consult する。ambient read はせず snapshot だけを引く。tree engine と同じ
-                // 論理位置・同じ共有ロジック（`resolve_env`）を通す。
+                // consult する。ambient read はせず snapshot だけを引く。個数は `ValidateBuiltinCall` が
+                // 引数の評価の前に検査済みで、ここは validator を通らない直接の呼び出しへの防御。
+                // 以降は tree engine と同じ共有ロジック（`resolve_env`）を通す。
                 crate::builtin_core::check_arity(name, &args, 1, line)?;
                 let key = match &args[0] {
                     Value::Str(key) => key.as_str().to_string(),
@@ -4404,6 +4405,7 @@ impl Vm {
             }
             "now" => {
                 // C3（CAP-AT-06）: Clock authority を consult する。system clock へは触れない。
+                // 個数は `ValidateBuiltinCall` が検査済み。ここは直接の呼び出しへの防御。
                 crate::builtin_core::check_arity(name, &args, 0, line)?;
                 // host call attempt（§4.1、F-2c Q1 = A）は capability 判定より前。
                 // §7.3: host call の開始前に accumulator を flush する（audit-host-boundary-scope）。

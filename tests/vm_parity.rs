@@ -3189,6 +3189,42 @@ fn drk_at_04_dict_retrack_matches_known_diffs() {
     assert_gate("dict_retrack/", dict_retrack_cases);
 }
 
+/// ENA-AT-02 のケース（fix-env-now-arity-precheck）。`env`・`now` の個数の誤りは、tree・VM とも引数を評価せずに
+/// `argument` になる。対照の `env(print("A"))` は個数が正しく、引数を評価してから型の誤りになる。
+fn env_now_arity_cases() -> Vec<Case> {
+    let programs = [
+        ("now_extra_arg", "now(print(\"A\"))"),
+        ("env_extra_args", "env(print(\"A\"), 1, 2)"),
+        ("env_no_arg", "env()"),
+        ("env_valid_arity_control", "env(print(\"A\"))"),
+    ];
+    let mut cases = Vec::new();
+    for (name, call) in programs {
+        let source = format!("try\n  {call}\ncatch e\n  print(e[\"type\"])\nend\n");
+        for (mode, tag) in [
+            (Mode::Single, "single"),
+            (Mode::Context(ContextSetup::Plain), "context"),
+        ] {
+            cases.push(Case {
+                name: format!("ena/{name}/{tag}"),
+                mode,
+                inputs: vec![source.clone()],
+                baseline: None,
+            });
+        }
+    }
+    cases
+}
+
+/// ENA-AT-02: `env`・`now` の個数の誤りで、値・error・出力・fuel・budget の各軸が tree（同期・poll）と VM で一致する
+/// （`KNOWN_DIFFS` は増やさない）。
+#[test]
+fn ena_at_02_env_now_arity_precheck_matches_known_diffs() {
+    assert!(KNOWN_DIFFS.is_empty());
+    assert_eq!(env_now_arity_cases().len(), 8);
+    assert_gate("ena/", env_now_arity_cases);
+}
+
 /// FIH-AT-01（vm-parity-for-iter-peak-heap）: `KNOWN_DIFFS` に KD-2・KD-3（`for` の反復の peak_heap の差）が無く、
 /// matrix の `for_list_*`・`for_dict_*` は全ての置き場所と持ち方で一致する（`vpd_at_02_matrix_matches_known_diffs`）。
 /// FIH-AT-02: matrix に足した `for` 以外の scope の構文（`while`・`try`・`catch`・入れ子の `if`・`break`・

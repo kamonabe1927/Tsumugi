@@ -92,7 +92,8 @@ pub fn validate_context_builtin_call(
     line: usize,
 ) -> Result<(), TsumugiError> {
     match name {
-        "input" | "args" => check_arity_count(name, arg_count, 0, line),
+        "input" | "args" | "now" => check_arity_count(name, arg_count, 0, line),
+        "env" => check_arity_count(name, arg_count, 1, line),
         "exit" => {
             if arg_count > 1 {
                 Err(TsumugiError::runtime_with_message_id(
@@ -4178,6 +4179,33 @@ mod aud_036_tests {
 }
 
 /// fuel-bulk-chunk-yield の段階実行（BCY-AT-04 の unit 分）。
+#[cfg(test)]
+mod ena_at_01_validator_tests {
+    use super::*;
+
+    fn kind(result: Result<(), TsumugiError>) -> Option<crate::error::ErrorKind> {
+        result.err().and_then(|e| e.kind())
+    }
+
+    /// ENA-AT-01: `env` の 0 個・2 個と `now` の 1 個は `argument`、`env` の 1 個と `now` の 0 個は `Ok`。
+    #[test]
+    fn ena_at_01_validator_checks_env_now_arity() {
+        for count in [0, 2] {
+            assert_eq!(
+                kind(validate_context_builtin_call("env", count, false, 1)),
+                Some(crate::error::ErrorKind::Argument),
+                "env {count} 個"
+            );
+        }
+        assert_eq!(
+            kind(validate_context_builtin_call("now", 1, false, 1)),
+            Some(crate::error::ErrorKind::Argument)
+        );
+        assert!(validate_context_builtin_call("env", 1, false, 1).is_ok());
+        assert!(validate_context_builtin_call("now", 0, false, 1).is_ok());
+    }
+}
+
 #[cfg(test)]
 mod bulk_chunk_tests {
     use super::*;

@@ -3066,9 +3066,10 @@ order      = 149
 [[slice]]
 id         = "fix-env-now-arity-precheck"
 title      = "env・now の個数の誤りを tree と VM の両方で引数の評価の前に argument にする（共通の validator に腕を足す。language-spec「コンテキスト依存組み込み関数の呼び出し順序」・semantic-decisions §3.7、issue #730 の判断 Q1=B）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-precheck 実装スライス（`env`・`now` の個数の誤りを、tree と VM の両方で引数の評価の前に検査する）" }
 acceptance = ["ENA-AT-01..04"]
 design_pr  = 738
+impl_pr    = 739
 order      = 150
