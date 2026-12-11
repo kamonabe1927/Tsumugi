@@ -4178,7 +4178,6 @@ mod aud_036_tests {
     }
 }
 
-/// fuel-bulk-chunk-yield の段階実行（BCY-AT-04 の unit 分）。
 #[cfg(test)]
 mod ena_at_01_validator_tests {
     use super::*;
@@ -4206,6 +4205,7 @@ mod ena_at_01_validator_tests {
     }
 }
 
+/// fuel-bulk-chunk-yield の段階実行（BCY-AT-04 の unit 分）。
 #[cfg(test)]
 mod bulk_chunk_tests {
     use super::*;
