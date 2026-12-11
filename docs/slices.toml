@@ -3071,4 +3071,19 @@ parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-precheck 実装スライス（`env`・`now` の個数の誤りを、tree と VM の両方で引数の評価の前に検査する）" }
 acceptance = ["ENA-AT-01..04"]
 design_pr  = 738
+order      = 151
+
+# issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、判断 Q1=A）から作るスライス。remove（RemoveKind::FileOrSymlink）が、Unix では通常の空 directory を消せず host error に、
+#   Windows では reparse point でない通常の空 directory も消す差を、OS adapter（os_secure::remove の FileOrSymlink の腕）に通常の directory の拒否を足して全 OS の host error にそろえる。
+#   言語仕様の組み込み関数表の remove の行と capability-model §8.3 の builtin mapping の文を直したのはこの設計 PR（判断の反映）。tree と VM は共通の dispatch_fs を通るので adapter 1 か所で両方に効く。
+# order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。設計時点（main db236c4）の ready は fix-env-now-arity-precheck（order 150）だけで、0〜150 に空きが無いので、
+#   このスライスを 150 に置き、fix-env-now-arity-precheck を 150 → 151 に付け直した（既存のスライスどうしの相対順は変わらない。§8 の付け直しの規則）。
+# 見積もり: src/ 20〜40 行（検査の関数 2 つと呼び出し、doc comment）、テスト +75〜125 行、受入基準 4。
+[[slice]]
+id         = "fix-remove-rejects-plain-dir"
+title      = "remove（FileOrSymlink）が reparse point でない通常の directory を空でも消さず、全 OS で host error にする（capability-model §8.3・言語仕様の組み込み関数表、issue #731 の判断 Q1=A）"
+status     = "ready"
+parent     = "AUD-020"
+spec       = { doc = "docs/capability-model.md", section = "fix-remove-rejects-plain-dir 実装スライス（`remove` が通常の directory を空でも消さないことを、全 OS の OS adapter でそろえる）" }
+acceptance = ["RRD-AT-01..04"]
 order      = 150
