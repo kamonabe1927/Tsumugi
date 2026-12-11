@@ -3071,7 +3071,7 @@ parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-precheck 実装スライス（`env`・`now` の個数の誤りを、tree と VM の両方で引数の評価の前に検査する）" }
 acceptance = ["ENA-AT-01..04"]
 design_pr  = 738
-order      = 151
+order      = 152
 
 # issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、判断 Q1=A）から作るスライス。remove（RemoveKind::FileOrSymlink）が、Unix では通常の空 directory を消せず host error に、
 #   Windows では reparse point でない通常の空 directory も消す差を、OS adapter（os_secure::remove の FileOrSymlink の腕）に通常の directory の拒否を足して全 OS の host error にそろえる。
@@ -3088,3 +3088,26 @@ spec       = { doc = "docs/capability-model.md", section = "fix-remove-rejects-p
 acceptance = ["RRD-AT-01..04"]
 design_pr  = 739
 order      = 150
+
+# fix-remove-rejects-plain-dir の設計 PR #739 の審査（manifesto-gate、原則 5・9）の引き継ぎ（loop-guard §4.3 の取り残し）から作った fix。
+#   capability-model §8.3 adapter 契約3 は Windows の junction / mount point を remove でも fail closed で拒否すると定めるが、main db236c4 の
+#   reject_if_unsafe_reparse（src/capability.rs:1886-1900）は「reparse かつ is_symlink()==false」だけを拒否する。junction を is_symlink()==true と報告する環境
+#   （src/capability.rs の reject_if_rename_reparse の doc comment が「実機 Windows で観測。std / OS バージョンにより揺れる」と書く）では、FileOrSymlink の remove が
+#   junction を remove_entry_by_kind の fs::remove_dir で消し、既存テスト windows_dir_symlink_and_junction_remove_use_remove_dir（src/capability.rs:3693-3718）は
+#   その成功を期待する。rename は reject_if_rename_reparse で塞いであるが remove は塞いでいない。base からある差で PR #739 は作っても広げてもいない。
+#   capability-model の逸脱一覧に行を足した（言語仕様の本文は junction の扱いを書いていないので、言語仕様の逸脱一覧には足していない）。コードとコメントの読みだけで、
+#   Windows での実行は確かめていない。未設計（todo）。直し方（契約3 のとおり remove でも junction を一律に拒否し既存テストの期待値を変えるか、契約3 の文を
+#   直すか）と、dir symlink の remove の扱いは ready にする設計 PR で決める。parent は元のスライスに倣う。元のスライスと同じ os_secure::remove の
+#   FileOrSymlink の腕に触れるので depends_on に元のスライスを置く。既存の todo / ready に junction・reparse の remove を直すものは無かった
+#   （slices.toml を junction・reparse で探した）。order は loop-runbook §6.1 の 6 の既定（元のスライス fix-remove-rejects-plain-dir〔150〕の次）で 151 に置き、
+#   151 にあった fix-env-now-arity-precheck を 151 → 152 に付け直した（既存のスライスどうしの相対順は変わらない。§8 の付け直しの規則）。
+# 見積もり: src/capability.rs 10〜40 行（remove の reparse の検査とコメント）、テスト +20〜60 行（Windows だけのテストの期待値の扱いを含む）。
+#   触る仕組みは OS の filesystem adapter の削除の経路 1 つ、受入基準は設計で決める（4 以内）。
+[[slice]]
+id         = "fix-remove-junction-contract3"
+title      = "Windows の remove（FileOrSymlink）の junction の扱いを §8.3 契約3 と実装・既存テストでそろえ、junction を is_symlink()==true と報告する環境かどうかで結果を分けない（capability-model §8.3 契約3、PR #739 の審査の引き継ぎ）"
+status     = "todo"
+parent     = "AUD-020"
+depends_on = ["fix-remove-rejects-plain-dir"]
+lineage    = "fix-remove-rejects-plain-dir"
+order      = 151
