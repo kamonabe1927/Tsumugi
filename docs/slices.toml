@@ -3070,4 +3070,5 @@ status     = "ready"
 parent     = "AUD-021"
 spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-precheck 実装スライス（`env`・`now` の個数の誤りを、tree と VM の両方で引数の評価の前に検査する）" }
 acceptance = ["ENA-AT-01..04"]
+design_pr  = 738
 order      = 150
