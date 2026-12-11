@@ -3072,4 +3072,55 @@ spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-pr
 acceptance = ["ENA-AT-01..04"]
 design_pr  = 738
 impl_pr    = 740
+order      = 152
+
+# issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、判断 Q1=A）から作るスライス。remove（RemoveKind::FileOrSymlink）が、Unix では通常の空 directory を消せず host error に、
+#   Windows では reparse point でない通常の空 directory も消す差を、OS adapter（os_secure::remove の FileOrSymlink の腕）に通常の directory の拒否を足して全 OS の host error にそろえる。
+#   言語仕様の組み込み関数表の remove の行と capability-model §8.3 の builtin mapping の文を直したのはこの設計 PR（判断の反映）。tree と VM は共通の dispatch_fs を通るので adapter 1 か所で両方に効く。
+# order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。設計時点（main db236c4）の ready は fix-env-now-arity-precheck（order 150）だけで、0〜150 に空きが無いので、
+#   このスライスを 150 に置き、fix-env-now-arity-precheck を 150 → 152 に付け直した（151 は下の後続 todo fix-remove-junction-contract3。既存のスライスどうしの相対順は変わらない。§8 の付け直しの規則）。
+# 見積もり: src/ 20〜40 行（検査の関数 2 つと呼び出し、doc comment）、テスト +75〜125 行、受入基準 4。
+[[slice]]
+id         = "fix-remove-rejects-plain-dir"
+title      = "remove（FileOrSymlink）が reparse point でない通常の directory を空でも消さず、全 OS で host error にする（capability-model §8.3・言語仕様の組み込み関数表、issue #731 の判断 Q1=A）"
+status     = "ready"
+parent     = "AUD-020"
+spec       = { doc = "docs/capability-model.md", section = "fix-remove-rejects-plain-dir 実装スライス（`remove` が通常の directory を空でも消さないことを、全 OS の OS adapter でそろえる）" }
+acceptance = ["RRD-AT-01..04"]
+design_pr  = 739
 order      = 150
+
+# fix-remove-rejects-plain-dir の設計 PR #739 の審査（manifesto-gate、原則 5・9）の引き継ぎ（loop-guard §4.3 の取り残し）から作った fix。引き継ぎは 2 回（1 回目の審査で
+#   FileOrSymlink の腕、7df8e51 の再審査 issuecomment-7626752863 で EmptyDirectory と Tree の腕）で、どれも base からある差で PR #739 は作っても広げてもいない。
+#   capability-model §8.3 adapter 契約3 は Windows の junction / mount point を remove でも fail closed で拒否すると定めるが、main db236c4 の os_secure::remove
+#   （src/capability.rs:2144-2180）は 3 つの腕とも契約3 とそろっていない。(1) FileOrSymlink（remove）と (3) Tree（remove_tree）は reject_if_unsafe_reparse
+#   （1886-1900 行。「reparse かつ is_symlink()==false」だけを拒否）を呼ぶので、junction を is_symlink()==true と報告する環境（reject_if_rename_reparse の doc comment が
+#   「実機 Windows で観測。std / OS バージョンにより揺れる」と書く）では junction が remove_entry_by_kind の fs::remove_dir で消える。既存テスト
+#   windows_dir_symlink_and_junction_remove_use_remove_dir（3693-3718 行）は FileOrSymlink での junction の削除の成功を期待する。(2) EmptyDirectory（remove_dir）は
+#   lstat も reparse の検査もせず fs::remove_dir を呼ぶので、junction・dir symlink を is_symlink() によらず拒否しない（Unix では dir symlink への remove_dir は失敗する）。
+#   引き継ぎを受けて src/capability.rs の削除系を全件見た: rename（src と上書きされる既存 dst）は reject_if_rename_reparse で一律に拒否していて穴は無い。非 OS の adapter と
+#   secure handle の無い platform の remove は SecureResolutionUnsupported だけ。remove_dir_all が消す directory の中の entry は契約3 の「junction を含む path」に当たらない。
+#   同じ reject_if_unsafe_reparse に拠る中間 component（resolve）と削除以外の操作（open_file・metadata・list）にも同じ穴があり、逸脱一覧の同じ行に書いた。
+#   capability-model の逸脱一覧の 1 行に (1)〜(3) と同じ原因の箇所をまとめた（言語仕様の本文は junction の扱いを書いていないので、言語仕様の逸脱一覧には足していない）。
+#   コードとコメントの読みだけで、Windows での実行は確かめていない。
+# 別のスライスにせず、このスライスの範囲を (1) から削除の経路の 3 つの腕に広げた。理由: 3 つの腕は同じ関数 os_secure::remove の中にあり、契約3 の同じ文に対する同じ種類の差
+#   （final entry の reparse の検査が is_symlink() に拠るか、無い）なので、触る仕組みは OS の filesystem adapter の削除の経路 1 つのまま（loop-runbook §14.1）。
+#   直し方（例: 削除の経路の final entry の検査を reject_if_rename_reparse と同じ is_symlink() に拠らない形にそろえる）を 1 つ決めれば 3 つの腕に同じく当たり、
+#   別のスライスに分けると同じ判断（dir symlink を削除で許すか）を 2 回することになる。§6.1 の 6 の「後続のスライスがすでにあれば、そのコメントに書き足す」にも沿う。
+#   広げても src は 40〜80 行・受入基準 5 以内に収まる見込み。中間 component と削除以外の操作は直す関数が共有のもの（resolve・open_file・metadata・list）で、
+#   入れると触る仕組みが adapter の解決の経路全体に広がるので、このスライスに入れるか別のスライスに分けるかを ready にする設計 PR で §14.1 に照らして決める（分けるときはその設計 PR で
+#   lineage 付きの todo を足す）。
+# 未設計（todo）。直し方（契約3 のとおり削除でも junction を一律に拒否し既存テストの期待値を変えるか、契約3 の文を直すか）と、dir symlink の remove・remove_dir・remove_tree の扱いは
+#   ready にする設計 PR で決める。parent は元のスライスに倣う。元のスライスと同じ os_secure::remove の FileOrSymlink の腕に触れるので depends_on に元のスライスを置く。
+#   既存の todo / ready に junction・reparse の削除を直すものは無かった（slices.toml を junction・reparse で探した）。order は loop-runbook §6.1 の 6 の既定
+#   （元のスライス fix-remove-rejects-plain-dir〔150〕の次）で 151 に置き、fix-env-now-arity-precheck を 152 にした（上のコメント。既存のスライスどうしの相対順は変わらない）。
+# 見積もり: src/capability.rs 40〜80 行（削除の経路の 3 つの腕の reparse の検査とコメント）、テスト +40〜100 行（Windows だけのテストの期待値の扱いと、remove_dir・remove_tree の
+#   junction・dir symlink のテストを含む）。触る仕組みは OS の filesystem adapter の削除の経路 1 つ、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-remove-junction-contract3"
+title      = "Windows の OS adapter の削除の経路（remove・remove_dir・remove_tree）の junction の扱いを §8.3 契約3 と実装・既存テストでそろえ、junction を is_symlink()==true と報告する環境かどうかや OS で結果を分けない（capability-model §8.3 契約3、PR #739 の審査の引き継ぎ）"
+status     = "todo"
+parent     = "AUD-020"
+depends_on = ["fix-remove-rejects-plain-dir"]
+lineage    = "fix-remove-rejects-plain-dir"
+order      = 151

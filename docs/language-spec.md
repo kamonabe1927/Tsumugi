@@ -32,6 +32,7 @@
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
 | ツリーウォーク版で、user 関数の再帰が深度上限 128 に届く前に host の stack を使い切り、構造化 error にならずにプロセスごと abort する入力がある。`tests/random_input_robustness.rs` の `d184_tree_recursion_in_print_argument_does_not_abort`（`#[ignore]`。`cargo test --test random_input_robustness -- --ignored d184_` で再現）の入力で、28 行目の `print(g(g(3, q), f(q)))` の `g` の再帰が、テストの実行（`Evaluator::with_budget(BudgetConfig::for_legacy(..))` を CLI と同じ 8MB のスレッドで走らせる）では `fatal runtime error: stack overflow`（SIGABRT）になる。同じ入力を `--vm` 版で走らせると構造化 error を返し、debug build の CLI（tree・`--vm` とも）では「28行目: スタックオーバーフロー: 再帰が深すぎます (上限: 128)」（exit 1）で止まる。テストと CLI の差は実行の経路の違いによる。abort するのは同期経路（`Evaluator::run` 系、`can_yield = false`。式の途中の user 関数呼び出しを Rust の再帰で評価する）で、`Engine::run`・CLI のような poll の入口（`can_yield = true`。呼び出しの frame をヒープに積む）は同じ入力・同じ予算・8MB のスレッドで構造化 error になる。予算の設定の違いは原因ではない（loop:drift #720 の D-184。CI と同じ debug build で確かめた） | コールフレーム深度制限 | —（発生スライスは未特定。直すスライスは無い） |
+| Windows 版の `remove(path)` が、reparse point でない普通の空ディレクトリを削除して `true` を返しうる。本文（組み込み関数表の `remove`）はディレクトリを空でも削除せず `host` エラーにするとし、Unix 版（Linux・macOS）はそのとおり `host` エラーになる（main `db236c4` の tree・`--vm`、safe・legacy profile で実行して確かめた）。Windows 版の OS adapter（`src/capability.rs` の `os_secure::remove_entry_by_kind`）は `FILE_ATTRIBUTE_DIRECTORY` が立てば reparse point かどうかを見ずに `fs::remove_dir` を呼ぶ（コードを読んで確かめた。Windows での実行は確かめていない）。issue #731 の判断（Q1=A）で本文を `remove` はファイルと symlink だけ、と直した。詳しい事実は [Capability Model仕様](capability-model.md) の逸脱一覧の同じ行 | 組み込み関数（`remove`） | C5（OS adapter）。直すスライスは fix-remove-rejects-plain-dir |
 
 この表は loop:drift #382 の D-82 を受けて、それまでの箇条書きの「現在の既知非適合」（詳細の参照先をロードマップとしていた）から移した。表に載せたのは、整合点検の輪番で tree・VM とも今も成り立つことを確かめた REPL の import の 1 行だけである。逸脱一覧の形に移す案（Q1=A）は判断役が選択した（issue #382）。理由: spec の実装状態の正本を各 spec の逸脱一覧 1 つとする [ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」に合わせ、同ガイドの移行の規則（輪番で事実を確かめたものから寄せる）どおりに移す。参照先だったロードマップには該当する節も ID も無く、状態の正本が読み手に分からなかった（[マニフェスト](manifesto.md) 原則 9）。採らなかった案B（次に本書に触れる done の実装 PR まで今の形のままにする）は、その PR がいつ来るか決まっておらず、その間ロードマップと本書に状態が分かれたままになるため採らない。
 
@@ -909,7 +910,7 @@ runtime error は operation ごとの共通 constructor から `kind`・メッ�
 | `path_exists(path)` | パスが存在すれば true |
 | `path_join(parts...)` | パーツを結合してパス文字列を返す。全引数はStrである必要があり、非Strは左から順に検査して最初の1つで `builtin_type` エラー（結合は開始しない）。引数0個は空文字列。正規化・存在確認はせず、separator/absolute component/prefixの扱いは実行OSのRust `PathBuf` と同じ。引数を左から1つずつ結合し、途中の長さが `max_single_string_bytes`（[実行予算・協調実行仕様](execution-control.md) §5.3）を超えた時点で、後ろの引数が absolute component で置き換える場合でも結合を止めて予算超過（`SingleStringBytes`）になる |
 | `mkdir(path)` | ディレクトリを 1 つ作成する（再帰的には作らない）。親ディレクトリが無い場合と既存のディレクトリの場合は `host` エラー（`host function の実行に失敗しました: mkdir (filesystem)`）。途中のディレクトリが要るときは親から順に呼ぶ。成功で true |
-| `remove(path)` | ファイルまたは空ディレクトリを削除。final symlinkはlink自体だけを削除する。成功で true |
+| `remove(path)` | ファイルまたは symlink を削除する。final symlinkはlink自体だけを削除する。ディレクトリは空でも削除せず、全 OS で `host` エラー（`host function の実行に失敗しました: remove (filesystem)`）にする（空ディレクトリは `remove_dir`、中身ごとは `remove_tree`）。成功で true（issue #731 の判断 Q1=A。[Capability Model仕様](capability-model.md) §8.3 の `FileOrSymlink`） |
 | `remove_dir(path)` | **空ディレクトリのみ**を削除する。非空ディレクトリは削除しない（再帰削除は `remove_tree`）。成功で true |
 | `remove_tree(path)` | ディレクトリを中身ごと**再帰削除**する。final symlinkはlink自体だけを削除し、targetをたどらない。成功で true |
 | `rename(from, to)` | ファイル/ディレクトリを移動・リネーム。from/toのfinal symlinkはtargetでなくdirectory entry自体として扱う。成功で true |
