@@ -1755,7 +1755,7 @@ issue #730（kamonabe の不具合の報告。仕分け「判断つきで受け�
 - tree の poll 経路: `src/eval.rs:3005-3016` の `step_target_call` は、`Invocation` を払い、validator を呼び、`name == "env"` のときだけ `check_arity_count(.., 1, ..)` を呼んでから引数の式 frame へ進む。
   `now` は `resolve_call_target`（`src/eval.rs:2650-2651`）が `None` を返して式 frame の対象にならず、同期経路の `eval_builtin` で評価される。
 - VM: compiler は builtin 経路で `emit_invocation`（`Charge(Invocation)`）の直後、引数の bytecode より前に、`is_context_builtin` の名前へ `OpCode::ValidateBuiltinCall` を出す
-  （`src/compiler.rs:1438-1448` の `compile_builtin_call`〔引数が識別子 1 個の形〕と `1541-1551` の通常の形）。VM は `src/vm.rs:3624-3631` でそれを validator に渡す。
+  （`src/compiler.rs:1541-1551` の `compile_shared_builtin_call`。`1438-1448` の `compile_builtin_call` にも同じ出力があるが、そこへ入るのは `has_single_identifier_form`〔`1421-1427` 行、`len`・`pop` だけ〕のときで、`env`・`now` は通らない）。VM は `src/vm.rs:3624-3631` でそれを validator に渡す。
   validator が `env`・`now` を `Ok` で通すので、引数が評価され、`CallBuiltin` の後の `exec_builtin` の `env` の腕（`src/vm.rs:4365-4369`）・`now` の腕（`4405-4407`）が評価済みの引数に `check_arity` を掛けてはじめて `argument` になる。
   `env` の腕のコメント「tree engine と同じ論理位置」（`4367-4368` 行）は個数の検査については事実と違う。
 - 既存の pre-check の builtin の形: `input`・`args` は validator で検査したうえで、tree の `builtin_io`（`src/builtin.rs` の `input`・`args` の腕、`615-663` 行のあたり）と VM の `exec_builtin`（`src/vm.rs:4310`・`4485`）にも個数の検査を残している（validator を通らない直接の呼び出し、例えば `src/vm.rs:4941-4975` の単体テストの `exec_builtin("env", ..)`・`exec_builtin("now", ..)` への防御）。
@@ -1784,8 +1784,10 @@ issue #730（kamonabe の不具合の報告。仕分け「判断つきで受け�
   ```
   `env()`（0 個）は引数が無いので両方とも `argument` で、出力の差は出ない（fuel も、どちらも `Invocation` の後すぐ止まるので同じと読める。下の受入基準で固定する）。
 - fuel: tree は `Invocation` を払ってから個数で止まる。VM も `Charge(Invocation)` の直後の `ValidateBuiltinCall` で止まるようになるので、個数の誤りのときの fuel は tree と一致する（コードから読んだもので、計測は ENA-AT-02 の vm_parity の Fuel の軸で行う）。
-- テスト: `tests/vm_parity.rs` の `KNOWN_DIFFS`（`2723` 行）は空で、`env`・`now` の個数の誤りのケースは無い。`tests/` と `src/` を `env(`・`now(` で grep し、個数の誤った呼び出しを期待に持つテストは無かった
-  （`env(1)` は `tests/audit_hostcall.rs:1660` と `tests/vm_parity.rs:4927` の `AUDIT_CTX_DENY_SOURCE` にあるが、個数は正しく型の誤りなので変わらない）。
+- テスト: `tests/vm_parity.rs` の `KNOWN_DIFFS`（`2723` 行）は空で、`env`・`now` の個数の誤りのケースは無い。`tests/` と `src/` を `env(`・`now(` で grep し、個数の誤った呼び出しを期待に持つテストは次の 2 件で、どちらも期待値は変わらない。
+  `tests/engine_api.rs:2839` の `"env(f(1), g(2))\n"`（`tec_at_01_e3_error_paths_match_sync_path`）は、`assert_matches_sync` で tree の poll 経路と同期経路の一致を見るもので、tree は今も引数の評価の前に個数を検査するので両経路の結果は変わらない。
+  `src/vm.rs:6413` の `"let xs = [1]\nlet p = now(sort(xs))\n"`（`vsb2a_at_01_marks_only_framed_bulk_calls`）は、compile 時の `bulk_marks` の数だけを見るもので、validator の変更で bytecode の並びは変わらない
+  （ほかに `env(1)` は `tests/audit_hostcall.rs:1660` と `tests/vm_parity.rs:4927` の `AUDIT_CTX_DENY_SOURCE` にあるが、個数は正しく型の誤りなので変わらない）。
   `tests/builtin_registry_contract.rs` の `tree_engine_resolves_every_public_builtin` は tree で `now(1)`・`env(1, 1)` を流して `Name` でない error を見るだけで、引数はリテラルなので変更の前後とも `argument` で通る。
   `tests/vm_builtin_call_lowering.rs` を含め、bytecode の並びは変わらない（`ValidateBuiltinCall` は今も `env`・`now` に出ている）。期待値の変わる既存テストは無い。
 - 逸脱一覧: 言語仕様の逸脱一覧の `env`・`now` の行（この設計 PR で、本文の変更に合わせ「本文に合うのはツリーウォーク版」に書き直した）と、[次期意味論・実装決定](semantic-decisions.md) の逸脱一覧の §3.7 の行（この PR で足した参照の行）を、本スライスの done PR で消す。
