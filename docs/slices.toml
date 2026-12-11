@@ -3086,4 +3086,5 @@ status     = "ready"
 parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-remove-rejects-plain-dir 実装スライス（`remove` が通常の directory を空でも消さないことを、全 OS の OS adapter でそろえる）" }
 acceptance = ["RRD-AT-01..04"]
+design_pr  = 739
 order      = 150
