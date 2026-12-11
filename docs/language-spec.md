@@ -2,7 +2,7 @@
 
 バージョン: 0.21
 
-最終更新: 2026-12-09
+最終更新: 2026-12-11
 
 この番号は言語仕様のrevisionであり、Cargo package / REPLの実装バージョン `0.1.0` とは独立して管理する。
 
@@ -32,7 +32,7 @@
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
 | ツリーウォーク版で、user 関数の再帰が深度上限 128 に届く前に host の stack を使い切り、構造化 error にならずにプロセスごと abort する入力がある。`tests/random_input_robustness.rs` の `d184_tree_recursion_in_print_argument_does_not_abort`（`#[ignore]`。`cargo test --test random_input_robustness -- --ignored d184_` で再現）の入力で、28 行目の `print(g(g(3, q), f(q)))` の `g` の再帰が、テストの実行（`Evaluator::with_budget(BudgetConfig::for_legacy(..))` を CLI と同じ 8MB のスレッドで走らせる）では `fatal runtime error: stack overflow`（SIGABRT）になる。同じ入力を `--vm` 版で走らせると構造化 error を返し、debug build の CLI（tree・`--vm` とも）では「28行目: スタックオーバーフロー: 再帰が深すぎます (上限: 128)」（exit 1）で止まる。テストと CLI の差は実行の経路の違いによる。abort するのは同期経路（`Evaluator::run` 系、`can_yield = false`。式の途中の user 関数呼び出しを Rust の再帰で評価する）で、`Engine::run`・CLI のような poll の入口（`can_yield = true`。呼び出しの frame をヒープに積む）は同じ入力・同じ予算・8MB のスレッドで構造化 error になる。予算の設定の違いは原因ではない（loop:drift #720 の D-184。CI と同じ debug build で確かめた） | コールフレーム深度制限 | —（発生スライスは未特定。直すスライスは無い） |
-| `env` と `now` の引数の個数が誤っているとき、ツリーウォーク版は引数を評価せずに `argument` エラーにし（`src/builtin.rs` の `env`・`now` の分岐が評価の前に `check_arity_count` を呼ぶ。poll 経路の `src/eval.rs` も同じ順）、`--vm` 版は引数を左から右へ評価してから同じエラーにする（`src/vm.rs` の `env`・`now` は評価済みの引数に `check_arity` を掛ける）。本文の「コンテキスト依存組み込み関数の呼び出し順序」は事前の個数検査を `input`・`args`・`exit`・`push`・`pop`・`map`・`filter`・`each` の 8 つに限り、その他は評価してから検査するとしているので、本文に合うのは `--vm` 版で、ツリーウォーク版が逸脱している。`try now(print("A")) catch e print(e["type"]) end` は、ツリーウォーク版では `argument` だけを出し、`--vm` 版では `A` を出してから `argument` を出す（tree・`--vm` で実行して確かめた）。差が出るのは個数の誤りと引数の副作用（出力・fuel）が重なるときだけである。どちらに揃えるか（ツリーウォーク版を評価してから検査に変えるか、本文の 8 つに `env`・`now` を足して `--vm` 版を事前検査に変えるか）は判断が要る。2026-12-10 の 3 モデルによる文書と実装の照合（対話） | コンテキスト依存組み込み関数の呼び出し順序 | —（発生スライスは未特定） |
+| `env` と `now` の引数の個数が誤っているとき、ツリーウォーク版は引数を評価せずに `argument` エラーにし（`src/builtin.rs` の `env`・`now` の分岐が評価の前に `check_arity_count` を呼ぶ。poll 経路の `src/eval.rs` も同じ順）、`--vm` 版は引数を左から右へ評価してから同じエラーにする（共通の validator `builtin_core::validate_context_builtin_call` に `env`・`now` の腕が無く、`src/vm.rs` の `env`・`now` は評価済みの引数に `check_arity` を掛ける）。本文の「コンテキスト依存組み込み関数の呼び出し順序」は、issue #730 の判断（Q1=B）で事前の個数検査の一覧に `env`・`now` を足したので、本文に合うのはツリーウォーク版で、`--vm` 版が逸脱している。`try now(print("A")) catch e print(e["type"]) end` は、ツリーウォーク版では `argument` だけを出し、`--vm` 版では `A` を出してから `argument` を出す（tree・`--vm` で実行して確かめた）。差が出るのは個数の誤りと引数の副作用（出力・fuel）が重なるときだけである。2026-12-10 の 3 モデルによる文書と実装の照合（対話）で見つけ、issue #730 の設計 PR で本文の変更に合わせて書き直した | コンテキスト依存組み込み関数の呼び出し順序 | —（発生スライスは未特定。直すスライスは fix-env-now-arity-precheck） |
 
 この表は loop:drift #382 の D-82 を受けて、それまでの箇条書きの「現在の既知非適合」（詳細の参照先をロードマップとしていた）から移した。表に載せたのは、整合点検の輪番で tree・VM とも今も成り立つことを確かめた REPL の import の 1 行だけである。逸脱一覧の形に移す案（Q1=A）は判断役が選択した（issue #382）。理由: spec の実装状態の正本を各 spec の逸脱一覧 1 つとする [ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」に合わせ、同ガイドの移行の規則（輪番で事実を確かめたものから寄せる）どおりに移す。参照先だったロードマップには該当する節も ID も無く、状態の正本が読み手に分からなかった（[マニフェスト](manifesto.md) 原則 9）。採らなかった案B（次に本書に触れる done の実装 PR まで今の形のままにする）は、その PR がいつ来るか決まっておらず、その間ロードマップと本書に状態が分かれたままになるため採らない。
 
@@ -504,7 +504,7 @@ let result = add(3, 4)
 
 ### コンテキスト依存組み込み関数の呼び出し順序
 
-`input`、`args`、`exit`、`push`、`pop`、`map`、`filter`、`each`は、ユーザーbindingよりbuiltinが選ばれた後、次の順で処理する。
+`input`、`args`、`exit`、`env`、`now`、`push`、`pop`、`map`、`filter`、`each`は、ユーザーbindingよりbuiltinが選ばれた後、次の順で処理する。
 
 1. 引数の個数を検査する
 2. `push` / `pop`では、第1引数のsource式が識別子であることを検査する
@@ -516,6 +516,8 @@ let result = add(3, 4)
 `push` / `pop`の第1引数は、実行時に存在するList bindingでなければならない。local、captured binding、runtime globalを使用できるが、List literal、index式、関数の戻り値などの一時値は指定できない。`push`は第1引数の値を読み取ってから第2引数を評価し、そのsnapshotへ値を追加して同じbindingへ書き戻し、`null`を返す。第2引数の評価中に同じbindingが再代入・変更されても、最終的には先に読み取ったsnapshotを基にしたListを書き戻す。`pop`は末尾要素を除いたListを書き戻し、取り出した要素を返す。非List bindingと空Listからの`pop`は`builtin_type`エラーとする。
 
 `map` / `filter` / `each`は外側の2引数を左から右へ評価した後で、第1引数がListか検査する。callbackのcallable・arity検査は各要素を処理するときに行い、空Listではcallbackを呼び出さない。
+
+`env`・`now`をこの一覧に入れたのは issue #730 の判断（Q1=B。判断役が選択、https://github.com/kamonabe1927/Tsumugi/issues/730#issuecomment-7608753504 ）による。理由: `env`・`now`は単一registryで`Context`（capabilityを引くhost call）に分類され、pure/core builtinではない。[次期意味論・実装決定](semantic-decisions.md) §3.7 と[設計](design.md)のAUD-012の決定は「context builtinは引数評価の前にarityを検査する」で、`print`（可変長）を除くcontext builtinを同じ1つの規則にそろえる。個数が誤っているときに引数の副作用（出力・fuel）を起こさない側で、ユーザー関数・host function・ほかのcontext builtinと同じ順になる。採らなかった案: A（一覧を8つのままにし、ツリーウォーク版の`env`・`now`を「評価してから個数を検査」に変える）は、本文を変えずに済むが、context builtinの中に検査の順の違う2つが残り、ツリーウォーク版の同期・poll（式frameの扱いを含む）の2経路を変える必要がある。実装の差の解消は fix-env-now-arity-precheck（[Capability Model仕様](capability-model.md) §18）で行う。
 
 ### 第一級関数
 

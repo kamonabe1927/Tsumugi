@@ -3056,3 +3056,19 @@ acceptance = ["PRA-AT-01..04"]
 design_pr  = 734
 impl_pr    = 736
 order      = 149
+
+# issue #730（kamonabe の不具合の報告。仕分け「判断つきで受け入れ」、判断 Q1=B）から作るスライス。env・now の個数の誤りで、tree は引数を評価せずに argument に、
+#   --vm は引数を評価してから argument にする差を、共通の validator（builtin_core::validate_context_builtin_call）に env・now の腕を足して消す。言語仕様「コンテキスト依存組み込み関数の
+#   呼び出し順序」と semantic-decisions §3.7 の一覧に env・now を足したのはこの設計 PR（判断の反映）。tree と VM を同じスライスで直し、vm_parity にケースを足す（loop-runbook §14.1）。
+# order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。設計時点（main 4672135）に ready は 0 本なので、どの値でも既定を満たす。
+#   0〜149 は空きが無いので、付け直しをせず空きの最小の 150 に置いた（ready はこのスライスだけになり、§6.2 の 4 で次に実装される）。
+# 見積もり: src/ 10〜20 行（validator の 2 行とコメント）、テスト +55〜110 行、受入基準 4。
+[[slice]]
+id         = "fix-env-now-arity-precheck"
+title      = "env・now の個数の誤りを tree と VM の両方で引数の評価の前に argument にする（共通の validator に腕を足す。language-spec「コンテキスト依存組み込み関数の呼び出し順序」・semantic-decisions §3.7、issue #730 の判断 Q1=B）"
+status     = "ready"
+parent     = "AUD-021"
+spec       = { doc = "docs/capability-model.md", section = "fix-env-now-arity-precheck 実装スライス（`env`・`now` の個数の誤りを、tree と VM の両方で引数の評価の前に検査する）" }
+acceptance = ["ENA-AT-01..04"]
+design_pr  = 738
+order      = 150
