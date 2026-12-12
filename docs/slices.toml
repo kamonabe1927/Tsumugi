@@ -1816,7 +1816,7 @@ order      = 109
 #   AuditDrive::Failed の腕は Terminal を組まずに AuditFailed を返し、逸脱一覧の D-170 の行は「直すスライスは無い」）。#673・#674・#676 に共通する原因は、
 #   このスライスが新しく作る待ちの失敗が、Terminal を append しない AuditDrive::Failed の経路にしか出口を持たないこと。前提を見直し、その経路で予約済み
 #   Terminal を append する土台を前提のスライス audit-failed-terminal（下、lineage = このスライス）に分け、depends_on に足して todo に戻した
-#   （issue #676 の判断の候補の A の形。判断の候補は設計 PR に出す）。このスライスの受入基準は PR #670 の EQL-AT-01..05 のまま（EQL-AT-02 の
+#   （issue #676 の判断の候補の A の形。判断の候補 Q1・Q2 は設計 PR #747 に出した）。このスライスの受入基準は PR #670 の EQL-AT-01..05 のまま（EQL-AT-02 の
 #   「Terminal が journal に append されている」を外さない。issue #673 の Q1=A の読み替えは採らない）。ready にするのは audit-failed-terminal が done に
 #   なってからの設計 PR で、そのとき設計時点の事実（documentation-guide「ready の条件」の 6）を確かめ直す。order は 148 のまま。
 [[slice]]
@@ -1834,7 +1834,7 @@ sleep_round = 2
 woken_at    = "2026-12-12T19:28:05Z"
 blocked_at  = "2026-12-04T20:05:06Z"
 
-# audit-queue-engine-limit の目覚め（2026-12-12）の前提の見直しで分けた前提のスライス。逸脱一覧の D-170 の行（Started の ack の後に監査が失敗して
+# audit-queue-engine-limit の目覚め（2026-12-12、設計 PR #747）の前提の見直しで分けた前提のスライス。逸脱一覧の D-170 の行（Started の ack の後に監査が失敗して
 #   AuditFailed を返すとき Terminal を journal に append せず配送もしない）を直す。範囲は D-170 の行の経路全体（sink の Pending の待ちの cancel・deadline・
 #   再送上限、sink の Failed・不正 ack、§11 の監査の予算の超過）とする案を推奨にして、判断の候補 Q2 に出した。土台の形は main に 2 つの先例がある
 #   （Started の ack 失敗と Terminal の encode 失敗で、予約 slot へ Terminal(AuditFailure) を append してから配送を試みる。src/embedding.rs）。
