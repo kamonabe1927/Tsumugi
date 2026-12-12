@@ -3083,11 +3083,12 @@ order      = 152
 [[slice]]
 id         = "fix-remove-rejects-plain-dir"
 title      = "remove（FileOrSymlink）が reparse point でない通常の directory を空でも消さず、全 OS で host error にする（capability-model §8.3・言語仕様の組み込み関数表、issue #731 の判断 Q1=A）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-remove-rejects-plain-dir 実装スライス（`remove` が通常の directory を空でも消さないことを、全 OS の OS adapter でそろえる）" }
 acceptance = ["RRD-AT-01..04"]
 design_pr  = 739
+impl_pr    = 741
 order      = 150
 
 # fix-remove-rejects-plain-dir の設計 PR #739 の審査（manifesto-gate、原則 5・9）の引き継ぎ（loop-guard §4.3 の取り残し）から作った fix。引き継ぎは 2 回（1 回目の審査で

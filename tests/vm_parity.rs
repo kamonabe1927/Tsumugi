@@ -1408,6 +1408,64 @@ fn vdl_at_02_dict_literal_depth_matches_known_diffs() {
 }
 
 // -----------------------------------------------------------------------------
+// remove が通常の directory を空でも消さない（fix-remove-rejects-plain-dir、RRD-AT-02）
+// -----------------------------------------------------------------------------
+
+/// 空 directory と file への `remove` を、safe の `d` root（`Delete`・`Metadata`）と legacy の root で流す case 群。
+fn rrd_cases() -> Vec<Case> {
+    let safe = "try\n  print(remove(\"@d/emptydir\"))\ncatch e\n  print(e[\"type\"])\n  print(e[\"message\"])\nend\n\
+print(path_exists(\"@d/emptydir\"))\nprint(remove(\"@d/f.txt\"))\nprint(path_exists(\"@d/f.txt\"))\n";
+    let legacy = "let dir = env(\"TSG_TEST_DIR\")\nlet e0 = path_join(dir, \"emptydir\")\nlet f0 = path_join(dir, \"f.txt\")\n\
+mkdir(e0)\nwrite_file(f0, \"x\")\ntry\n  print(remove(e0))\ncatch e\n  print(e[\"type\"])\n  print(e[\"message\"])\nend\n\
+print(path_exists(e0))\nprint(remove(f0))\nprint(path_exists(f0))\n";
+    [
+        ("safe", Profile::Safe, safe),
+        ("legacy", Profile::Legacy, legacy),
+    ]
+    .into_iter()
+    .map(|(stem, profile, source)| Case {
+        name: format!("rrd/{stem}"),
+        mode: Mode::Linked(LinkedSetup {
+            stem: if stem == "safe" {
+                "rrd_safe"
+            } else {
+                "rrd_legacy"
+            },
+            profile,
+        }),
+        inputs: vec![source.to_string()],
+        baseline: None,
+    })
+    .collect()
+}
+
+/// RRD-AT-02: 空 directory への `remove` が `host` になって directory が残り、file への `remove` は成功する
+/// 流れが、tree と VM で値・error・出力・fuel・budget の各軸で一致する（`KNOWN_DIFFS` は増やさない）。
+#[test]
+fn rrd_at_02_remove_plain_dir_matches_known_diffs() {
+    assert_eq!(rrd_cases().len(), 2);
+    let (tree, vm) = with_stack(|| {
+        let case = &rrd_cases()[0];
+        (
+            run_tree(case.mode, &case.inputs),
+            run_vm(case.mode, &case.inputs),
+        )
+    });
+    for (engine, run) in [("tree", &tree), ("vm", &vm)] {
+        let Run::Steps(steps) = run else {
+            panic!("{engine}: 経路が無い")
+        };
+        assert_eq!(steps[0].result, Ok(()), "{engine}");
+        assert_eq!(
+            String::from_utf8_lossy(&steps[0].output),
+            "host\nhost function の実行に失敗しました: remove (filesystem)\ntrue\ntrue\nfalse\n",
+            "{engine}"
+        );
+    }
+    assert_gate("rrd/", rrd_cases);
+}
+
+// -----------------------------------------------------------------------------
 // block の scope の heap 課金の戻す経路と cell の昇格（vm-parity-for-iter-peak-heap、FIH-AT-03・04）
 // -----------------------------------------------------------------------------
 
@@ -1983,6 +2041,9 @@ enum Profile {
     /// CLI の `--allow-import-root default=<fixtures>` に当たる組: stdout・fixtures ディレクトリを
     /// `default` mount にした `FilesystemModuleResolver`。
     Import,
+    /// CLI の safe profile の `--fs-root d=<dir> --fs-op d=delete,metadata` に当たる組: stdout・`d` mount の
+    /// root（`Delete`・`Metadata` だけを grant）。root には空 directory `emptydir` と file `f.txt` を置く。
+    Safe,
 }
 
 /// capability の流し方の 1 ケースの設定。`stem` は env の key/value を引く名前。
@@ -2223,6 +2284,28 @@ fn linked_capabilities(
                 .clock(Arc::new(clock))
                 .expect("clock grant")
                 .filesystem(legacy_filesystem(setup.stem, dir))
+                .expect("fs grant");
+        }
+        Profile::Safe => {
+            use tsumugi::{FilesystemCapability, FilesystemRoot, FsOperation};
+            std::fs::create_dir_all(dir.join("emptydir")).expect("emptydir");
+            std::fs::write(dir.join("f.txt"), b"x").expect("f.txt");
+            let pid = policy(30);
+            let handle = OsDirectoryHandle::new(dir.to_path_buf(), pid, SymlinkPolicy::DenyAll);
+            let operations: std::collections::BTreeSet<FsOperation> =
+                [FsOperation::Delete, FsOperation::Metadata]
+                    .into_iter()
+                    .collect();
+            let root = FilesystemRoot::new(
+                MountName::new("d").expect("mount"),
+                pid,
+                operations,
+                SymlinkPolicy::DenyAll,
+                Arc::new(handle),
+            )
+            .expect("root");
+            builder = builder
+                .filesystem(FilesystemCapability::new([root]).expect("safe filesystem"))
                 .expect("fs grant");
         }
         Profile::Import => {
