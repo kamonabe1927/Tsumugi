@@ -2844,6 +2844,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback 実装スライス（facade の `Engine` の監査が成功する経路で、EMB-AT-07・EMB-AT-08 の frame clean・再利用と全 language-state の commit/rollback を tree と VM で確かめるテストを置く）" }
 acceptance = ["EGR-AT-01..04"]
+design_pr  = 746
 depends_on = ["phase-gates-a"]
 order      = 51
 issues     = [729, 743, 745]
