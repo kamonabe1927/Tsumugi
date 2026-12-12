@@ -1839,8 +1839,9 @@ blocked_at  = "2026-12-04T20:05:06Z"
 #   再送上限、sink の Failed・不正 ack、§11 の監査の予算の超過）とする（設計 PR #747 の Q2=A で判断役が選択）。土台の形は main に 2 つの先例がある
 #   （Started の ack 失敗と Terminal の encode 失敗で、予約 slot へ Terminal(AuditFailure) を append してから配送を試みる。src/embedding.rs）。
 #   Terminal の outcome、配送がまた Pending・Failed になったときの扱い、外からの確かめ方、B2-AT-05（tests/audit_queue_bytes.rs の「Terminal は配送されない」）
+#   と AVT-AT-08 の host-call-fail（src/embedding.rs の avt_at_08_fail_closed_matches_tree の「Terminal は出ない」。sink の Failed の経路）
 #   の期待値の変え方は、このスライスの設計で判断の候補にする。設計で守ること（Q2=A の条件）: AuditDrive::Failed の腕で予約 slot が使えるか
-#   （予約が残っているか、§11 の予算の超過のあとでも append できるか）をコードで確かめてから書く。B2-AT-05 の期待値を変えるかは判断の候補に出す。
+#   （予約が残っているか、§11 の予算の超過のあとでも append できるか）をコードで確かめてから書く。B2-AT-05 と AVT-AT-08 の host-call-fail の期待値を変えるかは判断の候補に出す。
 #   lineage を持つのでさらに分けられない。loop-runbook §14.1 を超えると分かったら設計の段階で分割案を出す。見積もり src/ 約 60〜200 行（run_audited_inner の Failed の腕と driver の失敗の箇所。
 #   tree と VM は同じ関数を通る）、触る仕組みは監査の失敗の経路 1 つ、受入基準は設計で決める（5 以内）。order は loop-runbook §8 の「それ以外」の
 #   既定（すべてのスライスより後）で 155（148 の次の空きは 155。order は depends_on を越えないので、audit-queue-engine-limit はこのスライスが done になるまで設計の対象にならない）。
