@@ -9218,7 +9218,19 @@ mod audit_vm_triple_b_tests {
     }
 
     fn capabilities(input: &Input, base: &std::path::Path) -> CapabilitySet {
+        capabilities_with_stdout(input, base, None)
+    }
+
+    /// [`capabilities`] に、中身を取り出せる stdout の `Output` を足せる変種（phase1-emb-gate-rollback）。
+    fn capabilities_with_stdout(
+        input: &Input,
+        base: &std::path::Path,
+        stdout: Option<Arc<dyn crate::capability::Output>>,
+    ) -> CapabilitySet {
         let mut builder = CapabilitySet::builder();
+        if let Some(stdout) = stdout {
+            builder = builder.stdout(stdout).expect("grant stdout");
+        }
         let ops: Option<BTreeSet<FsOperation>> = match input.grant {
             Grant::None => None,
             Grant::ReadOnly => Some([FsOperation::Read].into_iter().collect()),
@@ -12158,6 +12170,640 @@ let y = 2
                     ..
                 })
             ));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // phase1-emb-gate-rollback（EGR-AT-01〜03）: facade の `Engine::run_audited` が
+    // `AuditedOutcome::Outcome` を返す経路で、`TreeWalk` と `VmExperimental` に同じ入力を流し、
+    // EMB-AT-07（frame clean・再利用）と EMB-AT-08（全 language-state の commit/rollback）を確かめる。
+    // 比較は `assert_parity_on` と同じ `comparable`・`comparable_outcome` を使い、除くものを増やさない。
+    // -----------------------------------------------------------------------
+    mod emb_gate_rollback_tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// 書き込まれた bytes を蓄積する stdout の `Output`（run ごとに作る）。
+        struct BufOutput(Arc<Mutex<Vec<u8>>>);
+
+        impl crate::capability::Output for BufOutput {
+            fn policy_id(&self) -> NonZeroU128 {
+                NonZeroU128::new(3).expect("non-zero")
+            }
+            fn write_all(&self, bytes: &[u8]) -> Result<(), AdapterError> {
+                self.0.lock().expect("lock").extend_from_slice(bytes);
+                Ok(())
+            }
+            fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+        }
+
+        /// yield の配送を受けた sink が起こす停止の種類。
+        #[derive(Clone, Copy, Debug)]
+        enum Stopper {
+            /// `FakeClock` を deadline の先へ進める。
+            Deadline,
+            /// request の token を cancel する。
+            Cancel,
+        }
+
+        /// 「`function` の host call を受け取ったあとの最初の Yielded の配送」で 1 回だけ動く処理。
+        struct Hook {
+            function: &'static str,
+            seen: bool,
+            action: Box<dyn FnOnce() + Send>,
+        }
+
+        /// 受け取った列を記録し、`Hook` があれば Yielded の配送で動かして Ack を返す sink。
+        struct HookSink {
+            inner: InMemoryAuditSink,
+            hook: Mutex<Option<Hook>>,
+        }
+
+        impl AuditSink for HookSink {
+            fn submit(
+                &self,
+                batch: Arc<[AuditEnvelope]>,
+                waker: crate::audit::AuditWaker,
+            ) -> crate::audit::AuditSubmit {
+                let fired = {
+                    let mut guard = self.hook.lock().expect("lock");
+                    let ready = match guard.as_mut() {
+                        Some(hook) => {
+                            if batch.iter().any(|env| {
+                                matches!(&env.event,
+                                    AuditEvent::HostCallStarted { function, .. }
+                                        if function == hook.function)
+                            }) {
+                                hook.seen = true;
+                            }
+                            hook.seen
+                                && batch
+                                    .iter()
+                                    .any(|env| matches!(env.event, AuditEvent::Yielded { .. }))
+                        }
+                        None => false,
+                    };
+                    if ready { guard.take() } else { None }
+                };
+                if let Some(hook) = fired {
+                    (hook.action)();
+                }
+                self.inner.submit(batch, waker)
+            }
+        }
+
+        /// 片方の backend の engine・context・sink。
+        struct Rig {
+            side: Side,
+            sink: Arc<HookSink>,
+        }
+
+        fn rig(backend: Backend, slice_fuel: Option<u64>, max_pending_bytes: Option<u64>) -> Rig {
+            let sink = Arc::new(HookSink {
+                inner: InMemoryAuditSink::new(),
+                hook: Mutex::new(None),
+            });
+            let audit_budget =
+                max_pending_bytes.map(|max_pending_bytes| crate::audit::AuditBudget {
+                    max_pending_bytes,
+                    ..crate::audit::AuditBudget::default()
+                });
+            let mut engine = engine_with_budget(
+                backend,
+                Arc::clone(&sink) as Arc<dyn AuditSink>,
+                None,
+                audit_budget,
+            );
+            engine.config.audit_slice_fuel = slice_fuel;
+            let ctx = ExecutionContext::new(&engine);
+            let read = Arc::clone(&sink);
+            let tag = match backend {
+                Backend::TreeWalk => "egr-tree",
+                Backend::VmExperimental => "egr-vm",
+            };
+            Rig {
+                side: Side {
+                    engine,
+                    recorded: Box::new(move || read.inner.snapshot()),
+                    ctx,
+                    dir: temp_dir(tag),
+                },
+                sink,
+            }
+        }
+
+        /// 1 回の run の結果。
+        struct RunOut {
+            envs: Vec<AuditEnvelope>,
+            outcome: AuditedOutcome,
+            stdout: String,
+        }
+
+        impl RunOut {
+            fn execution(&self) -> &ExecutionOutcome {
+                match &self.outcome {
+                    AuditedOutcome::Outcome(outcome) => outcome,
+                    other => panic!("AuditedOutcome::Outcome を期待: {other:?}"),
+                }
+            }
+
+            /// 最後の Terminal の `(context_committed, host_effects_may_remain)`。
+            fn terminal_flags(&self) -> (bool, bool) {
+                match &self.envs.last().expect("Terminal").event {
+                    AuditEvent::Terminal {
+                        context_committed,
+                        host_effects_may_remain,
+                        ..
+                    } => (*context_committed, *host_effects_may_remain),
+                    other => panic!("末尾は Terminal: {other:?}"),
+                }
+            }
+        }
+
+        /// 1 回 run する。`stopper` は `(種類, 先に見る host function 名)`。
+        fn run_on(
+            rig: &mut Rig,
+            input: &Input,
+            id: u128,
+            clock: &Arc<FakeClock>,
+            stopper: Option<(Stopper, &'static str)>,
+        ) -> RunOut {
+            // tree と VM で同じ時刻から始める（`assert_parity_on` の `clock.set(0)` と同じ考え方）。
+            clock.set(0);
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let output: Arc<dyn crate::capability::Output> =
+                Arc::new(BufOutput(Arc::clone(&captured)));
+            let linked = link_for(&rig.side, input);
+            let mut budget = BudgetConfig::standard(clock.as_ref()).expect("standard budget");
+            (input.tweak)(&mut budget);
+            let token = CancellationToken::new();
+            if input.pre_cancel {
+                token.cancel();
+            }
+            let request = ExecutionRequest::new(
+                budget,
+                Arc::clone(clock) as Arc<dyn crate::budget::MonotonicClock>,
+            )
+            .expect("同 domain")
+            .with_capabilities(capabilities_with_stdout(input, &rig.side.dir, Some(output)))
+            .with_execution_id(ExecutionId::new(NonZeroU128::new(id).expect("non-zero")))
+            .cancellation(token.clone());
+            *rig.sink.hook.lock().expect("lock") = stopper.map(|(kind, function)| {
+                let clock = Arc::clone(clock);
+                let token = token.clone();
+                Hook {
+                    function,
+                    seen: false,
+                    action: Box::new(move || match kind {
+                        Stopper::Deadline => clock.advance(60_000_000_000),
+                        Stopper::Cancel => {
+                            token.cancel();
+                        }
+                    }),
+                }
+            });
+            let before = (rig.side.recorded)().len();
+            let outcome = rig
+                .side
+                .engine
+                .run_audited(&linked, &mut rig.side.ctx, request);
+            *rig.sink.hook.lock().expect("lock") = None;
+            let after = (rig.side.recorded)();
+            let stdout = String::from_utf8(captured.lock().expect("lock").clone()).expect("utf8");
+            RunOut {
+                envs: after[before..].to_vec(),
+                outcome,
+                stdout,
+            }
+        }
+
+        /// tree と VM に同じ入力を流し、envelope の列・outcome・stdout が一致し、どちらも
+        /// `AuditedOutcome::Outcome` であることを確かめる（EGR-AT-03）。(tree, vm) の結果を返す。
+        fn run_parity(
+            case: &str,
+            tree: &mut Rig,
+            vm: &mut Rig,
+            input: &Input,
+            id: u128,
+            clock: &Arc<FakeClock>,
+            stopper: Option<(Stopper, &'static str)>,
+        ) -> (RunOut, RunOut) {
+            let t = run_on(tree, input, id, clock, stopper);
+            let v = run_on(vm, input, id, clock, stopper);
+            let tree_cmp = comparable(&t.envs, Backend::TreeWalk);
+            let vm_cmp = comparable(&v.envs, Backend::VmExperimental);
+            assert_eq!(
+                tree_cmp.len(),
+                vm_cmp.len(),
+                "case {case}: 件数\ntree: {tree_cmp:#?}\nvm: {vm_cmp:#?}"
+            );
+            for (i, (a, b)) in tree_cmp.iter().zip(&vm_cmp).enumerate() {
+                assert_eq!(a, b, "case {case}: envelope {i}");
+            }
+            assert_eq!(
+                comparable_outcome(&t.outcome),
+                comparable_outcome(&v.outcome),
+                "case {case}: AuditedOutcome"
+            );
+            assert_eq!(t.stdout, v.stdout, "case {case}: stdout");
+            // どちらも `AuditedOutcome::Outcome`（監査が成功する経路）。
+            let _ = (t.execution(), v.execution());
+            (t, v)
+        }
+
+        fn leak(text: String) -> &'static str {
+            Box::leak(text.into_boxed_str())
+        }
+
+        fn fuel_small(budget: &mut BudgetConfig) {
+            budget.total_fuel = 3_000;
+        }
+
+        // ---------------------------------------------------------------
+        // EMB-AT-08: 全 language-state の commit/rollback
+        // ---------------------------------------------------------------
+
+        const MODULES: &[(&str, &str)] = &[
+            ("@default/m1", "print(\"m1\")\n"),
+            ("@default/m2", "print(\"m2\")\n"),
+        ];
+
+        /// 1 回目の run: binding・captured cell・List・Dict・入れ子の List・function・module を作る。
+        const SETUP: &str = "import \"m1\"\n\
+            fn make()\n  let n = 0\n  fn inc()\n    n = n + 1\n    return n\n  end\n  return inc\nend\n\
+            let get = make()\n\
+            let x = 1\n\
+            let xs = [1, 2]\n\
+            let ys = [1, 2]\n\
+            let d = {\"a\": 1}\n\
+            let nested = [[1], [2]]\n\
+            fn f()\n  return 1\nend\n";
+
+        /// 2 回目の run の書き換え（5 種すべて）。
+        const MUTATE: &str = "x = 5\n\
+            get()\n\
+            xs[0] = 9\n\
+            push(xs, 3)\n\
+            pop(ys)\n\
+            nested[0] = [8, 9]\n\
+            d[\"b\"] = 2\n";
+
+        /// `try` の本体で書き換えて error を起こし、`catch` の中でも書き換える形。
+        const MUTATE_CAUGHT: &str = "try\n  x = 5\n  get()\n  xs[0] = 9\n  let boom = 1 / 0\n\
+            catch e\n  push(xs, 3)\n  pop(ys)\n  nested[0] = [8, 9]\n  d[\"b\"] = 2\nend\n";
+
+        /// 書き換えのあとの function の再定義と、外部効果（stdout と filesystem）。
+        const EFFECTS: &str = "fn f()\n  return 2\nend\n\
+            print(\"run2\")\n\
+            write_file(\"@data/w.txt\", \"w\")\n";
+
+        /// 3 回目の run（probe）: 5 種の値と module marker を stdout へ出す。
+        const PROBE: &str = "import \"m2\"\n\
+            print(\"probe\")\n\
+            print(x)\n\
+            try\n  print(y)\ncatch e\n  print(\"no y\")\nend\n\
+            print(get())\n\
+            print(xs)\n\
+            print(ys)\n\
+            print(nested)\n\
+            print(d)\n\
+            print(f())\n";
+
+        /// 2 回目の前の値（rollback）。2 つ目の module の top-level の `print` が probe で走る。
+        const PROBE_BEFORE: &str =
+            "m2\nprobe\n1\nno y\n1\n[1, 2]\n[1, 2]\n[[1], [2]]\n{\"a\": 1}\n1\n";
+        /// 2 回目の後の値（commit）。module marker は commit 済みで、`m2` は出ない。
+        const PROBE_AFTER: &str =
+            "probe\n5\n7\n2\n[9, 2, 3]\n[1]\n[[8, 9], [2]]\n{\"a\": 1, \"b\": 2}\n2\n";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop {
+            Completed,
+            Exited,
+            CaughtCompleted,
+            CaughtExited,
+            RuntimeError,
+            BudgetExceeded,
+            DeadlineExceeded,
+            MidRunCancelled,
+        }
+
+        impl Stop {
+            fn commits(self) -> bool {
+                matches!(
+                    self,
+                    Stop::Completed | Stop::Exited | Stop::CaughtCompleted | Stop::CaughtExited
+                )
+            }
+        }
+
+        /// EMB-AT-08: `Completed`・`Exited`・catch のあとの `Completed`・`Exited` は 5 種の language-state を
+        /// すべて commit し、`RuntimeError`・`BudgetExceeded`・`DeadlineExceeded`・実行中の `Cancelled` は
+        /// すべて execution 開始時点へ戻す。完了済みの外部 I/O（stdout・filesystem）は戻らず、最終 Terminal が
+        /// `context_committed` と `host_effects_may_remain` で表す。tree と VM で一致する。
+        #[test]
+        fn emb_at_08_terminals_commit_or_roll_back_all_language_state_in_both_backends() {
+            let cases = [
+                Stop::Completed,
+                Stop::Exited,
+                Stop::CaughtCompleted,
+                Stop::CaughtExited,
+                Stop::RuntimeError,
+                Stop::BudgetExceeded,
+                Stop::DeadlineExceeded,
+                Stop::MidRunCancelled,
+            ];
+            for stop in cases {
+                let case = format!("{stop:?}");
+                let limit = matches!(stop, Stop::DeadlineExceeded | Stop::MidRunCancelled)
+                    .then_some(400u64);
+                let mut tree = rig(Backend::TreeWalk, None, limit);
+                let mut vm = rig(Backend::VmExperimental, None, limit);
+                let clock = Arc::new(FakeClock::new());
+
+                // 1 回目: 5 種と module を作って Completed にする。
+                let mut setup = input(SETUP, Grant::ReadWrite);
+                setup.exit = true;
+                setup.modules = MODULES;
+                let (t, _) = run_parity(&case, &mut tree, &mut vm, &setup, 801, &clock, None);
+                assert!(
+                    matches!(t.execution(), ExecutionOutcome::Completed { .. }),
+                    "{case}: setup: {:?}",
+                    t.outcome
+                );
+                assert_eq!(t.stdout, "m1\n", "{case}: setup の stdout");
+
+                // 2 回目: 5 種をすべて書き換えて、case ごとの終わり方にする。
+                let mutate = match stop {
+                    Stop::CaughtCompleted | Stop::CaughtExited => MUTATE_CAUGHT,
+                    _ => MUTATE,
+                };
+                let tail = match stop {
+                    Stop::Completed | Stop::CaughtCompleted => "let t1 = 1\n",
+                    Stop::Exited | Stop::CaughtExited => "exit(3)\nlet after = 1\n",
+                    Stop::RuntimeError => "let bad = missing_name\n",
+                    Stop::BudgetExceeded => "let i = 0\nwhile true\n  i = i + 1\nend\n",
+                    Stop::DeadlineExceeded | Stop::MidRunCancelled => {
+                        "let t1 = 1\nlet t2 = 2\nlet t3 = 3\nlet t4 = 4\n"
+                    }
+                };
+                let mut mutated = input(
+                    leak(format!("import \"m2\"\nlet y = 7\n{mutate}{EFFECTS}{tail}")),
+                    Grant::ReadWrite,
+                );
+                mutated.exit = true;
+                mutated.modules = MODULES;
+                if stop == Stop::BudgetExceeded {
+                    mutated.tweak = fuel_small;
+                }
+                let stopper = match stop {
+                    Stop::DeadlineExceeded => Some((Stopper::Deadline, "write_file")),
+                    Stop::MidRunCancelled => Some((Stopper::Cancel, "write_file")),
+                    _ => None,
+                };
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &mutated, 802, &clock, stopper);
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    let label = format!("{case} {side}");
+                    let kind_ok = matches!(
+                        (stop, out.execution()),
+                        (
+                            Stop::Completed | Stop::CaughtCompleted,
+                            ExecutionOutcome::Completed { .. }
+                        ) | (
+                            Stop::Exited | Stop::CaughtExited,
+                            ExecutionOutcome::Exited { code: 3, .. }
+                        ) | (Stop::RuntimeError, ExecutionOutcome::RuntimeError { .. })
+                            | (
+                                Stop::BudgetExceeded,
+                                ExecutionOutcome::BudgetExceeded { .. }
+                            )
+                            | (
+                                Stop::DeadlineExceeded,
+                                ExecutionOutcome::DeadlineExceeded { .. }
+                            )
+                            | (Stop::MidRunCancelled, ExecutionOutcome::Cancelled { .. })
+                    );
+                    assert!(kind_ok, "{label}: {:?}", out.outcome);
+                    // 完了済みの外部 I/O は rollback のあとも残る（§10 規則 6）。
+                    assert_eq!(out.stdout, "m2\nrun2\n", "{label}: 2 回目の stdout");
+                    assert_eq!(
+                        out.terminal_flags(),
+                        (stop.commits(), true),
+                        "{label}: Terminal の context_committed・host_effects_may_remain"
+                    );
+                }
+                for rig in [&tree, &vm] {
+                    assert_eq!(
+                        std::fs::read_to_string(rig.side.dir.join("w.txt")).expect("w.txt"),
+                        "w",
+                        "{case}: write_file の書き込みは rollback のあとも残る"
+                    );
+                    assert!(!rig.side.ctx.is_poisoned(), "{case}: poison しない");
+                }
+
+                // 3 回目: 5 種の値と module marker を観測する。
+                let mut probe = input(PROBE, Grant::ReadWrite);
+                probe.exit = true;
+                probe.modules = MODULES;
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &probe, 803, &clock, None);
+                let expected = if stop.commits() {
+                    PROBE_AFTER
+                } else {
+                    PROBE_BEFORE
+                };
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    assert!(
+                        matches!(out.execution(), ExecutionOutcome::Completed { .. }),
+                        "{case} {side}: probe: {:?}",
+                        out.outcome
+                    );
+                    assert_eq!(out.stdout, expected, "{case} {side}: probe の stdout");
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------
+        // EMB-AT-07: frame clean と再利用
+        // ---------------------------------------------------------------
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stop07 {
+            Completed,
+            Exited,
+            RuntimeError,
+            BudgetExceeded,
+            DeadlineExceeded,
+            PreRunCancelled,
+            MidRunCancelled,
+        }
+
+        /// 関数の呼び出しの中の `try` の本体の中のループの中で terminal になる 2 回目の run の source。
+        fn work_source(stop: Stop07) -> &'static str {
+            let step = match stop {
+                Stop07::Completed | Stop07::PreRunCancelled => {
+                    "      if i == 3\n        break\n      end\n"
+                }
+                Stop07::Exited => "      if i == 3\n        exit(3)\n      end\n",
+                Stop07::RuntimeError => "      if i == 3\n        let bad = 1 / 0\n      end\n",
+                Stop07::BudgetExceeded | Stop07::DeadlineExceeded | Stop07::MidRunCancelled => "",
+            };
+            let handler = match stop {
+                Stop07::RuntimeError => "    let worse = missing_name\n",
+                _ => "    let handled = 1\n",
+            };
+            leak(format!(
+                "fn work(n)\n  let secret_local = n + 1\n  try\n    let i = 0\n    while true\n      i = i + 1\n      write_file(\"@data/m.txt\", \"m\")\n{step}    end\n  catch e\n{handler}  end\n  return secret_local\nend\nwork(1)\nprint(\"after work\")\n"
+            ))
+        }
+
+        /// EMB-AT-07: 関数の呼び出し・`try` の handler・ループの内側で terminal になったあとも、次の
+        /// execution から前の execution の関数の local は見えず、前の handler は未捕捉 error を捕まえず、
+        /// trace に前の frame が現れず、context は poison されず次が `Completed` になる。tree と VM で一致する。
+        #[test]
+        fn emb_at_07_frame_clean_and_reuse_after_each_terminal_in_both_backends() {
+            let cases = [
+                Stop07::Completed,
+                Stop07::Exited,
+                Stop07::RuntimeError,
+                Stop07::BudgetExceeded,
+                Stop07::DeadlineExceeded,
+                Stop07::PreRunCancelled,
+                Stop07::MidRunCancelled,
+            ];
+            for stop in cases {
+                let case = format!("{stop:?}");
+                let slice_fuel = matches!(stop, Stop07::DeadlineExceeded | Stop07::MidRunCancelled)
+                    .then_some(30u64);
+                let mut tree = rig(Backend::TreeWalk, slice_fuel, None);
+                let mut vm = rig(Backend::VmExperimental, slice_fuel, None);
+                let clock = Arc::new(FakeClock::new());
+
+                let mut first = input("let base = 1\n", Grant::ReadWrite);
+                first.exit = true;
+                let (t, _) = run_parity(&case, &mut tree, &mut vm, &first, 701, &clock, None);
+                assert!(
+                    matches!(t.execution(), ExecutionOutcome::Completed { .. }),
+                    "{case}: 1 回目: {:?}",
+                    t.outcome
+                );
+
+                // 2 回目: 関数の呼び出しの中の `try` の本体のループの中で terminal にする。
+                let mut second = input(work_source(stop), Grant::ReadWrite);
+                second.exit = true;
+                second.pre_cancel = stop == Stop07::PreRunCancelled;
+                if stop == Stop07::BudgetExceeded {
+                    second.tweak = fuel_small;
+                }
+                let stopper = match stop {
+                    Stop07::DeadlineExceeded => Some((Stopper::Deadline, "write_file")),
+                    Stop07::MidRunCancelled => Some((Stopper::Cancel, "write_file")),
+                    _ => None,
+                };
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &second, 702, &clock, stopper);
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    let kind_ok = matches!(
+                        (stop, out.execution()),
+                        (Stop07::Completed, ExecutionOutcome::Completed { .. })
+                            | (Stop07::Exited, ExecutionOutcome::Exited { code: 3, .. })
+                            | (Stop07::RuntimeError, ExecutionOutcome::RuntimeError { .. })
+                            | (
+                                Stop07::BudgetExceeded,
+                                ExecutionOutcome::BudgetExceeded { .. }
+                            )
+                            | (
+                                Stop07::DeadlineExceeded,
+                                ExecutionOutcome::DeadlineExceeded { .. }
+                            )
+                            | (
+                                Stop07::PreRunCancelled | Stop07::MidRunCancelled,
+                                ExecutionOutcome::Cancelled { .. }
+                            )
+                    );
+                    assert!(kind_ok, "{case} {side}: 2 回目: {:?}", out.outcome);
+                    if matches!(stop, Stop07::DeadlineExceeded | Stop07::MidRunCancelled) {
+                        // 止まる位置は関数の中の `try` の本体のループの中（write_file のあと、slice yield のあと）。
+                        let in_loop = out.envs.iter().any(|env| {
+                            matches!(&env.event,
+                                AuditEvent::HostCallStarted { function, .. } if function == "write_file")
+                        });
+                        let yielded = out.envs.iter().any(|env| {
+                            matches!(
+                                env.event,
+                                AuditEvent::Yielded {
+                                    reason: crate::audit::AuditYieldReason::SliceFuelExhausted,
+                                    ..
+                                }
+                            )
+                        });
+                        assert!(in_loop && yielded, "{case} {side}: {:?}", out.envs);
+                    }
+                }
+                for rig in [&tree, &vm] {
+                    assert!(
+                        !rig.side.ctx.is_poisoned(),
+                        "{case}: 2 回目のあと poison しない"
+                    );
+                }
+
+                // 3 回目: 関数の local は見えない（Name の RuntimeError）。
+                let mut probe_local = input("print(secret_local)\n", Grant::ReadWrite);
+                probe_local.exit = true;
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &probe_local, 703, &clock, None);
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    match out.execution() {
+                        ExecutionOutcome::RuntimeError { error, .. } => {
+                            assert_eq!(
+                                error.code,
+                                crate::error::ErrorKind::Name,
+                                "{case} {side}: secret_local は見えない"
+                            );
+                        }
+                        other => panic!("{case} {side}: Name の RuntimeError を期待: {other:?}"),
+                    }
+                }
+
+                // 4 回目: 前の `try` の handler は未捕捉 error を捕まえず、trace に前の frame が現れない。
+                let mut probe_trace =
+                    input("fn g()\n  let z = 1 / 0\nend\ng()\n", Grant::ReadWrite);
+                probe_trace.exit = true;
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &probe_trace, 704, &clock, None);
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    match out.execution() {
+                        ExecutionOutcome::RuntimeError { error, .. } => {
+                            assert_eq!(
+                                error.code,
+                                crate::error::ErrorKind::ZeroDivision,
+                                "{case} {side}: 前の handler が捕まえない"
+                            );
+                            assert!(
+                                error.trace.iter().all(|frame| frame.function != "work"),
+                                "{case} {side}: trace に前の frame が現れない: {:?}",
+                                error.trace
+                            );
+                        }
+                        other => {
+                            panic!("{case} {side}: ZeroDivision の RuntimeError を期待: {other:?}")
+                        }
+                    }
+                }
+
+                // 5 回目: 次の execution が Completed になり、poison されない。
+                let mut last = input("let ok = base + 1\n", Grant::ReadWrite);
+                last.exit = true;
+                let (t, v) = run_parity(&case, &mut tree, &mut vm, &last, 705, &clock, None);
+                for (side, out) in [("tree", &t), ("vm", &v)] {
+                    assert!(
+                        matches!(out.execution(), ExecutionOutcome::Completed { .. }),
+                        "{case} {side}: 次の execution は Completed: {:?}",
+                        out.outcome
+                    );
+                }
+                for rig in [&tree, &vm] {
+                    assert!(!rig.side.ctx.is_poisoned(), "{case}: poison しない");
+                }
+            }
         }
     }
 }
