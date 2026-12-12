@@ -2831,11 +2831,20 @@ order      = 50
 #   今確かめられるか、E9 の残り（compile の backend・CLI の VM 経路など）に当たる部分を行の open に残すか後続のスライスへ分けるかは設計で決める（Gemini の G2）。
 #   §14.1 を超える見込みなら設計役が分割案を付けて返す。
 # order は phase1-emb-gate-engine-lifecycle〔44〕の次。
+# 設計 PR: spec の小節を書き ready にした。src/ の production は 0 行（テストだけ。落ちたら直さずに止まる）、受入基準 5（EGR-AT-01..05）。
+#   tree/VM の一致は facade の Engine::run の 2 つの backend で確かめ、CLI の VM 経路は EMB-AT-17 の行に任せる（判断の候補 Q1 の推奨 A）。
+#   scheduler の Engine でも EMB-AT-07 を確かめ、Cancelled のあとの再利用は fix-handle-execution-cancel-token を行の open に置く（Q2 の推奨 B）。
+# 設計 PR #726 は審査 fa57d09 の疑い（EMB-AT-08 の scheduler 側に裏付けが無いまま行を満たしたに数える）で閉じ、needs-design #729 の判断 Q1=A を反映して設計し直した:
+#   scheduler の Engine でも EMB-AT-08 の 5 種を terminal ごとに確かめるテストを足す。実行中の Cancelled のあとの module marker は観測できないので、
+#   EMB-AT-08 の行にも open（fix-handle-execution-cancel-token）を置き、本スライスでは満たしたに数えない（判断の候補 Q1 の推奨 A）。
 [[slice]]
 id         = "phase1-emb-gate-rollback"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行を満たす frame clean と language-state の commit/rollback のテストを足し、phase-gates.toml に記録する（embedding-api §15、週次計画 #707 P-5）"
-status     = "todo"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback 実装スライス（Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、terminal ごとの frame clean・再利用と、全 language-state の commit/rollback を tree と VM で確かめるテストを置く）" }
+acceptance = ["EGR-AT-01..05"]
+design_pr  = 742
 depends_on = ["phase-gates-a"]
 order      = 51
 
