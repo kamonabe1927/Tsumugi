@@ -2889,13 +2889,27 @@ issues     = [729, 743, 745]
 # 付け直し（2 本を 51 の次に入れるため、51 より大きい todo・ready・blocked を相対順を保って、done の order を避けて付け直した）:
 #   fix-host-error-code-invalid-descriptor 54 → 59、fix-sync-run-concurrent-handle 55 → 64、fix-scheduler-context-reset-step-budget 59 → 66、fix-execution-budget-usage-fresh 64 → 67、fix-cancel-token-waker-recheck 66 → 68、fix-heap-charge-baseline-notify 67 → 69、fix-audit-error-field-truncate 68 → 85、fix-remove-tree-walk-budget 69 → 87、audit-remove-tree-count 85 → 89、fix-fs-metadata-host-error 87 → 90、fix-list-dir-bounded-entries 89 → 91、fix-env-key-audit-bytes 90 → 92、audit-yield-emission-engine-poll 91 → 93、fix-str-result-heap-track 92 → 94、fix-value-owned-string-clone 93 → 96、fix-closure-creation-walk 94 → 97、fix-env-binding-name-copy 96 → 99、compile-parse-budget 97 → 100、audit-record-replay 99 → 109、audit-host-function-scope 100 → 111、audit-import-resolver-scope 109 → 114、audit-handle-path-sink 111 → 115、budget-reservation-settle 114 → 116、fix-handle-execution-cancel-token 115 → 120、fix-host-function-call-charge 116 → 122、fix-run-audit-failure-outcome 120 → 125、fix-engine-config-audit-fields 122 → 126、fix-cli-repl-compile-diagnostics 125 → 127、fix-vm-dict-key-check-order 126 → 128、fix-journal-created-cells-heap-charge 127 → 129、phase-gates-b 128 → 130、phase-gates-c 129 → 131、placeholder-rev-007 130 → 132、placeholder-rev-010 131 → 133、placeholder-rev-011 132 → 134、placeholder-rev-014 133 → 135、placeholder-rev-016 134 → 136、placeholder-rev-019 135 → 137、placeholder-rev-024 136 → 138、placeholder-rev-025 137 → 139、placeholder-aud-021 138 → 142、placeholder-aud-022 139 → 143、placeholder-aud-045 142 → 144、placeholder-phase5-rest 143 → 145、placeholder-quality 144 → 146、robustness-seed-b 145 → 147、audit-queue-engine-limit 146 → 148、phase1-emb-gate-cli-exit-unreachable 147 → 151、cli-vm-engine-route 148 → 153、fix-remove-junction-contract3 151 → 154。
 # 見積もり: src/ の production 0 行。src/engine.rs の #[cfg(test)] +180〜360 行、tests/engine_api.rs +160〜310 行（50e71ff の見積もり）。受入基準は設計で決める。
+# 設計（todo → ready）: 確かめる経路は create_execution＋poll の drive_one_slice の 3 地点（link_graph の失敗・Link フェーズの課金の失敗・run_slice の terminal）。
+#   受入基準は ERS-AT-01..05。見積もりは src/engine.rs の #[cfg(test)] +200〜380 行、tests/engine_api.rs +160〜310 行、production 0 行に改めた。
+#   scheduler のほかの terminal の地点と scheduler の EMB-AT-07 の (c) は phase1-emb-gate-rollback-mapped-terminals の範囲とした（判断役が選択（PR #749）、Q1=A・Q2=A）。
+# 設計 PR #749 は審査の疑い（issue #750。実行中の Cancelled のあとの module marker を確かめるテストも、テストを足してから数える条件も無いまま
+#   EMB-AT-08 の行が数えられうる）で閉じた。審査の疑いは本スライスで 1 件目（系譜 phase1-emb-gate-rollback では #729・#743・#745 に続く）。
+#   判断役は Q1=A を選んだ（判断役が選択（issue #750））: 実行中の Cancelled のあとの module marker と frame clean を、terminal のあと
+#   Evaluator::reset_budget で cancel token を新しいものに置き換えてから次の execution を回して、本スライスの単体テストで確かめる（テストの都合。
+#   fuel・heap の台帳と counters も作り直す）。同じ token のままの再利用は fix-handle-execution-cancel-token の範囲に残し、そのスライスの done の
+#   あとテストを tests に足してから数える条件を 2 行の note に戻す。設計役が一時的な単体テスト（commit していない）で置き換えのあとの
+#   Completed・再 import の top-level・secret_local の Name を確かめたので、B の形には切り替えていない。見積もりは src/engine.rs の
+#   #[cfg(test)] +240〜440 行に改めた（受入基準は ERS-AT-01..05 のまま）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、scheduler の Engine で frame clean・再利用と全 language-state の commit/rollback を確かめるテストを置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
-status     = "todo"
+status     = "ready"
 parent     = "AUD-022"
 lineage    = "phase1-emb-gate-rollback"
+spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback-scheduler 実装スライス（scheduler の `Engine` の `create_execution`＋`poll` の経路で、EMB-AT-07 の frame clean・再利用と EMB-AT-08 の全 language-state の commit/rollback を確かめるテストを置く）" }
+acceptance = ["ERS-AT-01..05"]
 order      = 54
+issues     = [750]
 
 # phase1-emb-gate-rollback の前提の見直し（issue #745 の判断 Q1=A）で分けた後続の (ii)。写像を通って到達する terminal の case を確かめる:
 #   facade の Engine::run が監査失敗を返す経路（into_execution_outcome の Cancelled）、run_audited の AuditedOutcome::AuditFailed、
@@ -2908,6 +2922,13 @@ order      = 54
 #   「それを直すスライス」がこのスライスの設計の時点で slices.toml に無ければ、設計役は自分でスライスを切らず、行を数えない形のまま判断の候補を出す
 #   （スライスにする経路は手順書 §10・§12.3 のまま。PR #746 の判断の設計で守ること (3)）。
 #   order は phase1-emb-gate-rollback-scheduler の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
+#   scheduler の Engine（src/engine.rs）の側（phase1-emb-gate-rollback-scheduler の設計で判断役が選択（PR #749）、Q1=A・Q2=A）: 次もこのスライスの範囲とし、
+#   上の 2 種類の探し方の対象に含める。(1) phase1-emb-gate-rollback-scheduler が確かめない scheduler の terminal の地点（その設計が src/engine.rs を
+#   ExecutionOutcome::・finish_terminal・SlicePoll::Terminal で grep して読んだもの: poll の AdmissionQueued・HostCallPending の地点の cancel/deadline、
+#   host call の結果の注入の失敗、execute_repl_submission の Link の失敗の RuntimeError への写像、同期 wrapper の Result への写像。並びは例で全数ではない）。
+#   (2) scheduler の EMB-AT-07 の (c)（scheduler に InternalFailure の variant と context の poison の状態が無い。execution-control の逸脱一覧の
+#   scheduler の ExecutionOutcome の行）。(2) を直すスライスがこのスライスの設計の時点で slices.toml に無ければ、設計役は自分でスライスを切らず、
+#   行を数えない形のまま判断の候補を出す（上の外部効果の種類と同じ扱い）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-mapped-terminals"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、監査失敗・capability 拒否など写像を通って到達する terminal の case を、到達する terminal の全数を 2 種類の探し方で突き合わせてから置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
