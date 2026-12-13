@@ -2900,6 +2900,9 @@ issues     = [729, 743, 745]
 #   あとテストを tests に足してから数える条件を 2 行の note に戻す。設計役が一時的な単体テスト（commit していない）で置き換えのあとの
 #   Completed・再 import の top-level・secret_local の Name を確かめたので、B の形には切り替えていない。見積もりは src/engine.rs の
 #   #[cfg(test)] +240〜440 行に改めた（受入基準は ERS-AT-01..05 のまま）。
+# 設計 PR #751 で判断役は Q1=A を選んだ（判断役が選択（PR #751））: Link フェーズの 2 地点（link_graph の失敗の写し・課金の Err の腕）の開始前の
+#   Cancelled・DeadlineExceeded は phase1-emb-gate-rollback-mapped-terminals の範囲とし、そのエントリの直前のコメントの (1) に名指しで足した。
+#   本スライスの範囲・受入基準・見積もりは変えない。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、scheduler の Engine で frame clean・再利用と全 language-state の commit/rollback を確かめるテストを置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
@@ -2926,7 +2929,10 @@ issues     = [750]
 #   scheduler の Engine（src/engine.rs）の側（phase1-emb-gate-rollback-scheduler の設計で判断役が選択（PR #749）、Q1=A・Q2=A）: 次もこのスライスの範囲とし、
 #   上の 2 種類の探し方の対象に含める。(1) phase1-emb-gate-rollback-scheduler が確かめない scheduler の terminal の地点（その設計が src/engine.rs を
 #   ExecutionOutcome::・finish_terminal・SlicePoll::Terminal で grep して読んだもの: poll の AdmissionQueued・HostCallPending の地点の cancel/deadline、
-#   host call の結果の注入の失敗、execute_repl_submission の Link の失敗の RuntimeError への写像、同期 wrapper の Result への写像。並びは例で全数ではない）。
+#   host call の結果の注入の失敗、execute_repl_submission の Link の失敗の RuntimeError への写像、同期 wrapper の Result への写像、
+#   drive_one_slice の Link フェーズの 2 地点〔link_graph の失敗の写し（link_failure_outcome）・begin_execution_from_graph の Link フェーズの課金の Err の腕〕の
+#   開始前の Cancelled・DeadlineExceeded〔この 2 地点で phase1-emb-gate-rollback-scheduler が確かめるのは LinkError だけ。判断役が選択（PR #751）、Q1=A〕。
+#   並びは例で全数ではない）。
 #   (2) scheduler の EMB-AT-07 の (c)（scheduler に InternalFailure の variant と context の poison の状態が無い。execution-control の逸脱一覧の
 #   scheduler の ExecutionOutcome の行）。(2) を直すスライスがこのスライスの設計の時点で slices.toml に無ければ、設計役は自分でスライスを切らず、
 #   行を数えない形のまま判断の候補を出す（上の外部効果の種類と同じ扱い）。
