@@ -3209,7 +3209,8 @@ order      = 155
 # 見積もり: src/ 100〜400 行（同期経路 `Evaluator::run` 系、`can_yield = false` の式の途中の user 関数呼び出しの評価）。触る仕組み: tree の同期経路の呼び出しの評価 1 つ
 #   （poll の入口 `Engine::run`・CLI は同じ入力で構造化 error になる。language-spec の逸脱一覧の行）。受入基準 2〜4 本の見込み:
 #   tests/random_input_robustness.rs の d184_tree_recursion_in_print_argument_does_not_abort が #[ignore] なしで通る、language-spec・threat-model の逸脱一覧から
-#   D-184 の行が消える、phase-gates.toml の TM-AT-07 の note の D-184 のただし書きを外し、このスライスを open に置くかを決める。
+#   D-184 の行が消える、phase-gates.toml の TM-AT-07 の open からこのスライスが外れる。
+# TM-AT-07 の open にはこの分割の PR で置いた（判断役が選択（PR #754）、Q1=A。closure の連鎖のスライスが先に done になっても機械の数で満たしたに入らないため）。
 # 直し方（同期経路でも呼び出しの frame をヒープに積む、同期経路を poll の入口に寄せる、深度の検査の前に stack の残りを見る、など）は spec に無い判断なので、
 #   設計役が選択肢と推奨案を出し、判断役が決める（#753 P-1）。原因の特定（なぜ 8MB のスレッドで深度 128 に届かないか）も設計で確かめる。
 # parent は同じ TM-007 の fix-closure-capture-chain-stack に倣って REV-001 にした。id は直すものに合わせて fix- にした（§6.3 の試行のあいだは 3 番目の組に入る。#753 の残ったことの 1）。
