@@ -2900,6 +2900,7 @@ parent     = "AUD-022"
 lineage    = "phase1-emb-gate-rollback"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback-scheduler 実装スライス（scheduler の `Engine` の `create_execution`＋`poll` の経路で、EMB-AT-07 の frame clean・再利用と EMB-AT-08 の全 language-state の commit/rollback を確かめるテストを置く）" }
 acceptance = ["ERS-AT-01..05"]
+design_pr  = 749
 order      = 54
 
 # phase1-emb-gate-rollback の前提の見直し（issue #745 の判断 Q1=A）で分けた後続の (ii)。写像を通って到達する terminal の case を確かめる:
