@@ -2891,7 +2891,7 @@ issues     = [729, 743, 745]
 # 見積もり: src/ の production 0 行。src/engine.rs の #[cfg(test)] +180〜360 行、tests/engine_api.rs +160〜310 行（50e71ff の見積もり）。受入基準は設計で決める。
 # 設計（todo → ready）: 確かめる経路は create_execution＋poll の drive_one_slice の 3 地点（link_graph の失敗・Link フェーズの課金の失敗・run_slice の terminal）。
 #   受入基準は ERS-AT-01..05。見積もりは src/engine.rs の #[cfg(test)] +200〜380 行、tests/engine_api.rs +160〜310 行、production 0 行に改めた。
-#   scheduler のほかの terminal の地点と scheduler の EMB-AT-07 の (c) は phase1-emb-gate-rollback-mapped-terminals の範囲とした（設計 PR の判断の候補 Q1・Q2 の推奨案）。
+#   scheduler のほかの terminal の地点と scheduler の EMB-AT-07 の (c) は phase1-emb-gate-rollback-mapped-terminals の範囲とした（判断役が選択（PR #749）、Q1=A・Q2=A）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、scheduler の Engine で frame clean・再利用と全 language-state の commit/rollback を確かめるテストを置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
@@ -2914,7 +2914,7 @@ order      = 54
 #   「それを直すスライス」がこのスライスの設計の時点で slices.toml に無ければ、設計役は自分でスライスを切らず、行を数えない形のまま判断の候補を出す
 #   （スライスにする経路は手順書 §10・§12.3 のまま。PR #746 の判断の設計で守ること (3)）。
 #   order は phase1-emb-gate-rollback-scheduler の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
-#   scheduler の Engine（src/engine.rs）の側（phase1-emb-gate-rollback-scheduler の設計 PR の判断の候補 Q1・Q2 の推奨案）: 次もこのスライスの範囲とし、
+#   scheduler の Engine（src/engine.rs）の側（phase1-emb-gate-rollback-scheduler の設計で判断役が選択（PR #749）、Q1=A・Q2=A）: 次もこのスライスの範囲とし、
 #   上の 2 種類の探し方の対象に含める。(1) phase1-emb-gate-rollback-scheduler が確かめない scheduler の terminal の地点（その設計が src/engine.rs を
 #   ExecutionOutcome::・finish_terminal・SlicePoll::Terminal で grep して読んだもの: poll の AdmissionQueued・HostCallPending の地点の cancel/deadline、
 #   host call の結果の注入の失敗、execute_repl_submission の Link の失敗の RuntimeError への写像、同期 wrapper の Result への写像。並びは例で全数ではない）。
