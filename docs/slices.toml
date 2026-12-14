@@ -962,16 +962,22 @@ order      = 101
 #   fix-cli-repl-compile-diagnostics）は API の入口の差で、予算の外にあることは持たない。EOF の診断を Engine::compile へ寄せる fix-cli-repl-compile-diagnostics は
 #   finish_repl_at_eof の分を compile の台帳に載せうるが、継続判定の is_incomplete と buffer の伸びは残るので、別のスライスにした（同じ src/main.rs の REPL loop に
 #   触れるので、どちらを先にするか・まとめるかは ready にする設計 PR で決める）。
+# 同じ PR #760 の再審査（manifesto-gate、63491e2）の 2 件目の引き継ぎ（PR #760 のコメント）で、同じ性質（CLI の入力を compile の台帳より前に予算の外で読む）の
+#   経路を足して 1 本にまとめた（id を fix-cli-repl-input-budget から fix-cli-input-budget に改めた）。file と stdin（-）の SCRIPT は read_source_file
+#   （src/main.rs:249-257、fs::read_to_string）・read_stdin_source（:260-267、read_to_string）で root source を上限なしで全部読み切ってから Engine::compile に渡す。
+#   budget_env を見ず、TSUMUGI_MAX_SINGLE_SOURCE_BYTES・TSUMUGI_MAX_SOURCE_BYTES を超える入力（終わらない stdin を含む）も memory に溜める（上限は読み切ったあとの
+#   compile で初めて当たる。§5.3 は長さを確保の前に確かめる）。base（main 5d5830e）に前からある。どちらも src/main.rs の入力の読み込みで、直し方（compile と同じ
+#   budget の source の上限を読み込みに当てる）が共通なので別のスライスにしなかった。spec は execution-control の冒頭の逸脱一覧の同じ行（§4.1・§5.3・§13）。
 # 未設計（todo）。直し方（継続判定と buffer に compile と同じ budget の source の上限を当てるか、継続判定を Engine の入口へ寄せるか、上限を超えた buffer の扱いと表示）は
 #   ready にする設計 PR で決める。parent は元のスライスに倣う（REV-015）。CLI が compile の前に作る budget を使う形になりうるので depends_on に元のスライスを置く。
 #   既存の todo / ready に REPL の継続入力の buffer を予算で止めるものは無かった（slices.toml を REPL・is_incomplete・finish_repl_at_eof で探した）。
 # order は loop-runbook §6.1 の 6 の既定（元のスライス compile-parse-budget〔101〕の次）。102〜109 は done で空きが無いので 110 に置き、done の order は変えず、
 #   todo・ready どうしの相対順を保つよう、110 以降の todo を 1 つ後ろの todo の値へ付け直した（最後は空いている 157）: audit-record-replay 110 → 112、audit-host-function-scope 112 → 115、audit-import-resolver-scope 115 → 116、audit-handle-path-sink 116 → 117、budget-reservation-settle 117 → 121、fix-handle-execution-cancel-token 121 → 123、fix-host-function-call-charge 123 → 126、fix-run-audit-failure-outcome 126 → 127、fix-engine-config-audit-fields 127 → 128、fix-cli-repl-compile-diagnostics 128 → 129、fix-vm-dict-key-check-order 129 → 130、fix-journal-created-cells-heap-charge 130 → 131、phase-gates-b 131 → 132、phase-gates-c 132 → 133、placeholder-rev-007 133 → 134、placeholder-rev-010 134 → 135、placeholder-rev-011 135 → 136、placeholder-rev-014 136 → 137、placeholder-rev-016 137 → 138、placeholder-rev-019 138 → 139、placeholder-rev-024 139 → 140、placeholder-rev-025 140 → 143、placeholder-aud-021 143 → 144、placeholder-aud-022 144 → 145、placeholder-aud-045 145 → 146、placeholder-phase5-rest 146 → 147、placeholder-quality 147 → 148、robustness-seed-b 148 → 149、audit-queue-engine-limit 149 → 152、phase1-emb-gate-cli-exit-unreachable 152 → 154、cli-vm-engine-route 154 → 155、fix-remove-junction-contract3 155 → 156、audit-failed-terminal 156 → 157。
-# 見積もり: src/main.rs 30〜100 行（REPL の 2 つの loop の継続判定と EOF の経路）、テスト +40〜100 行（tree・VM の REPL）。触る仕組みは CLI の REPL の継続入力の判定 1 つ、
-#   受入基準は設計で決める（5 以内）。
+# 見積もり: src/main.rs 50〜140 行（REPL の 2 つの loop の継続判定と EOF の経路、file・stdin の読み込みの上限）、テスト +60〜140 行（tree・VM の REPL と file・stdin）。
+#   触る仕組みは CLI の入力の読み込みと継続判定 1 つ、受入基準は設計で決める（5 以内）。
 [[slice]]
-id         = "fix-cli-repl-input-budget"
-title      = "CLI の REPL（tree・VM）が Engine::compile の前に継続判定（is_incomplete）と EOF の診断（finish_repl_at_eof）で溜めた入力を lex・parse する仕事と buffer の長さを、TSUMUGI_MAX_* を含む CLI の budget で止める（execution-control §4.1・§13、PR #760 の審査の引き継ぎ）"
+id         = "fix-cli-input-budget"
+title      = "CLI が Engine::compile の前に読む入力（REPL〔tree・VM〕の継続判定 is_incomplete・EOF の診断 finish_repl_at_eof で溜めた入力の lex・parse と buffer の長さ、file・stdin の SCRIPT の read_source_file・read_stdin_source の読み切り）を、TSUMUGI_MAX_* を含む CLI の budget の source の上限で止める（execution-control §4.1・§5.3・§13、PR #760 の審査・再審査の引き継ぎ）"
 status     = "todo"
 parent     = "REV-015"
 depends_on = ["compile-parse-budget"]
