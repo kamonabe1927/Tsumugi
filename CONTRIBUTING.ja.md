@@ -48,7 +48,7 @@ Git 運用は次のとおり。`main` は保護されており、直接 push は
 # 1. main を最新化
 git checkout main && git pull
 
-# 2. ブランチを切る（prefix は下記のコミット種別に準じる）
+# 2. ブランチを切る（prefix は下記のコミット種別に準じる。エージェントの作業ブランチ claude/… は例外）
 git checkout -b <prefix>/<短い説明>
 
 # 3. 変更してコミット
@@ -66,6 +66,7 @@ git push -u origin <ブランチ名>
 | `feat:` | 新機能 |
 | `fix:` | バグ修正 |
 | `refactor:` | リファクタリング |
+| `test:` | テストだけの変更 |
 | `docs:` | ドキュメント変更 |
 | `style:` | フォーマット修正（機能変更なし） |
 | `ci:` | CI/CD 設定変更 |
@@ -73,12 +74,19 @@ git push -u origin <ブランチ名>
 
 ## 検証（変更後は必ず実行）
 
-CI と同じゲートをローカルでも通してから PR を出す。
+CI と同じゲートをローカルでも通してから PR を出す。Rust だけの変更では次の 3 つで足りる。
 
 ```bash
 cargo fmt --check                              # フォーマット（ローカル整形は cargo fmt）
 cargo clippy --all-targets --all-features -- -D warnings   # lint。warning もエラー扱い
 cargo test                                     # テスト
+```
+
+ループのスクリプト（`.claude/skills/loop-advance/scripts`・`.github/scripts`）を変えたときは、CI の `loop-scripts` ジョブと同じ unit test も走らせる。ループのスクリプトは Python 3.11 以上で動かす（`tomllib` を使うため）。
+
+```bash
+python3 -m unittest discover -s .claude/skills/loop-advance/scripts -v
+python3 -m unittest discover -s .github/scripts -v
 ```
 
 補足:
