@@ -966,7 +966,7 @@ order      = 101
 #   経路を足して 1 本にまとめた（id を fix-cli-repl-input-budget から fix-cli-input-budget に改めた）。file と stdin（-）の SCRIPT は read_source_file
 #   （src/main.rs:249-257、fs::read_to_string）・read_stdin_source（:260-267、read_to_string）で root source を上限なしで全部読み切ってから Engine::compile に渡す。
 #   budget_env を見ず、TSUMUGI_MAX_SINGLE_SOURCE_BYTES・TSUMUGI_MAX_SOURCE_BYTES を超える入力（終わらない stdin を含む）も memory に溜める（上限は読み切ったあとの
-#   compile で初めて当たる。§5.3 は長さを確保の前に確かめる）。base（main 5d5830e）に前からある。どちらも src/main.rs の入力の読み込みで、直し方（compile と同じ
+#   link で初めて当たる（compile-parse-budget の実装後は compile）。§5.3 は長さを確保の前に確かめる）。base（main 5d5830e）に前からある。どちらも src/main.rs の入力の読み込みで、直し方（compile と同じ
 #   budget の source の上限を読み込みに当てる）が共通なので別のスライスにしなかった。spec は execution-control の冒頭の逸脱一覧の同じ行（§4.1・§5.3・§13）。
 # 未設計（todo）。直し方（継続判定と buffer に compile と同じ budget の source の上限を当てるか、継続判定を Engine の入口へ寄せるか、上限を超えた buffer の扱いと表示）は
 #   ready にする設計 PR で決める。parent は元のスライスに倣う（REV-015）。CLI が compile の前に作る budget を使う形になりうるので depends_on に元のスライスを置く。
