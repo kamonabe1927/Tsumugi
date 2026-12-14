@@ -4906,7 +4906,7 @@ source の compile を含む）である。compile は tree・VM のどちらの
    link の超過と run の超過と同じ文言）で返す。`BudgetExceeded` の `phase` は `Compile`。cancel は compile の台帳の token が外から
    cancel されないので起きない（下の「範囲外」）。
 4. **scheduler の `compile`**（Q4 = A）: 引数の形（`&str`）を変えず、compile の台帳を 2. の既定の上限で作って 1. と同じ 2 か所で払う。超過は
-   `control_stop_to_error`（行 0・列 0）の `TsumugiError` 1 件の `Vec` で返す。`link_graph` の facade の `compile`（`src/engine.rs:1092`）は
+   `control_stop_to_error(…, 0, 0)` の `TsumugiError` 1 件の `Vec` で返す。`link_graph` の facade の `compile`（`src/engine.rs:1092`）は
    既定の budget のままにする（同じ root を scheduler の `compile` が同じ既定の上限で受理しているので、ここでは超えない。context の
    budget はその直後の link の台帳と execution の台帳が今のとおり判定する）。scheduler の `compile` の上限は **host が選べない固定の
    既定**である。context の budget が既定より厳しくても、compile は既定の上限まで lex・parse する（仕事は既定の上限で有界。上限なしの
@@ -4971,7 +4971,7 @@ FBCc-AT-02 の式）で、C ≤ L なので変わらない。`TSUMUGI_MAX_SINGLE
 止まると link を呼ばない）ので期待値は変わらない。`CompileOptions::default()` を使う既存テストの source は 2 MiB 未満で（`tests/`・`src/`
 に 2 MiB を超える source を compile するテストは無い。`repeat(` の大きな回数と `MIB` で grep した）、AST node も 20,000,000 未満なので
 通る。`CompileOptions { retain_source: … }` の struct literal は field が増えるので、`..CompileOptions::default()` を足す形の機械的な
-追従が要る（§14.1 の行数の外のテストを含む。`src/` の production は `src/main.rs` 5 か所と `src/engine.rs` 1 か所）。`CompileDiagnosticCode`
+追従が要る（§14.1 の行数の外のテストを含む。`src/` の production は `src/main.rs` 4 か所（`:359`・`:618`・`:884`・`:998`。`:1279` は `#[cfg(test)]` の `cli_tests` の中）と `src/engine.rs` 1 か所）。`CompileDiagnosticCode`
 を網羅的に `match` する箇所は `src/`・`tests/` に無い（`grep -rn 'CompileDiagnosticCode::'` で確かめた。どれも等号か `matches!`）。
 
 **文書**（実装 PR）: [組み込みAPI仕様](embedding-api.md) の逸脱一覧の「`Engine::compile` … が予算を持たない」の行（§4 の目標を
