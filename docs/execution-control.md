@@ -4837,7 +4837,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 
 #### compile-parse-budget 実装スライス（`Engine::compile` の root source の lex・parse を compile の台帳で止める）
 
-> 状態: **未実装**（設計のみ。2026-12-14 の設計 PR、main `5d5830e` で確かめた）。進捗は [`slices.toml`](slices.toml) の
+> 状態: **未実装**（設計のみ。2026-12-14 の設計 PR #760、main `5d5830e` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `compile-parse-budget` を正とする。手段（Q1）・`CompileOptions` の budget の既定（Q2）・超過の返し方（Q3）・scheduler の
 > `compile` の扱い（Q4）・会計版（Q5）は、この設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q5 = A）のとおりに書いた。
 > 判断役が別の案を選んだら、本小節と目標の章をその案に合わせて直す。
