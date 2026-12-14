@@ -848,6 +848,70 @@ Float/NaNのcanonicalization・parse・formatとserialize用bit化は`src/determ
 - clock、input、output、host error、effect statusをrecord/replayする
 - mismatchをcatch不能terminalへ接続
 
+#### audit-record-replay のスライス分割
+
+> 状態: 設計のみ（本小節と次の小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧と未実装範囲が正本である。
+
+`slices.toml` の `audit-record-replay`（未実装範囲の「record/replay」「record/replay での redaction 再適用」「`DeterminismInput` tuple と `ContextSnapshot`」の 3 行の延期先。エントリのタイトルに「大きいため設計時に複数スライスへ分割する想定」とある）を、[開発ループ手順書](loop-runbook.md) §14.1 の大きさに収まるように 6 つに割る。id `audit-record-replay` は最初のスライス（crate 内部の土台）に使い、範囲をそれに狭める。割り方は判断の候補 Q1 の推奨案（A）で書いた。判断役が別の案を選べば、この小節と `slices.toml` を直す。
+
+設計時点（main `763415a`）の事実:
+
+- record/replay の型・trait は `src/` に無い（`RecordStore`・`RecordIntent`・`RecordCompletion`・`ReplayEntry`・`HostOperation`・`request_fingerprint`・`FakeHost`・`HostBoundary` の名前で `src/` を grep して 0 件。`src/host_pending.rs` の `FakeHostExecutor` は cooperative adapter の test 用 executor で、§5 の `FakeHost` ではない）。
+- 監査の側には record/replay 用の値だけがある: `ExecutionMode::{Live, Record, Replay}`（`src/audit.rs` 163 行）は、本番の emission では `src/embedding.rs` 2637 行の `ExecutionMode::Live` だけが使われる。`TerminalOutcome::RecordFailure`・`ReplayMismatch`（`src/audit.rs` 880・882 行、CBOR の tag 11・12、2985・2986 行）は型と encode だけで、どの経路も作らない。公開 `ExecutionOutcome`（`src/embedding.rs` 635 行）に `RecordFailure`・`ReplayMismatch` は無い（逸脱一覧の `ExecutionOutcome` の行）。
+- §9.2 の deterministic CBOR encoder は `src/audit.rs` の `pub(crate) mod cbor`（2666 行。`Encode` trait 2806 行、size pass の `encoded_len` と write pass の `encode_to_vec` が同じ走査を使う 3302〜3319 行）にある。SHA-256 は `src/embedding.rs` の `pub(crate) mod hash` の `sha256`（4154・4176 行）。NaN の canonical 値は `src/determinism.rs` の `canonical_nan`（44 行）。`CapabilitySetId([u8; 32])` は `src/capability.rs` 1349 行。
+- 外部への呼び出しは、`print`・`input`・`now` が `src/builtin_core.rs` の共有関数 `resolve_print`（2212 行）・`resolve_input`（2179 行）・`resolve_now`（2154 行）で `Output`・`Input`・`Clock` の adapter（`src/capability.rs` 508・496・294 行）を呼び、filesystem builtin の 14 個が `dispatch_fs`（`src/builtin_core.rs` 2268 行）で `DirectoryHandle`・`FileHandle` を呼ぶ。tree と VM はどちらもこの共有関数を通る（audit-host-boundary-scope の小節の事実と同じ形。この設計では `resolve_` と `dispatch_fs` の定義の位置だけを確かめ直した）。登録 host function は `src/host_function.rs` の `resolve_host_call`（554 行）・`resolve_cooperative_call`（590 行）、import resolver は `src/embedding.rs` の `resolve_import_graph`（1413 行）で、link の中（execution の外）にある。`env` は start 前に固定した `EnvironmentSnapshot` を引くだけで adapter を呼ばない（`resolve_env`、2129 行）。`exit` は `ProcessExit` の grant を見て terminal にするだけで外部の応答を持たない。
+- host-call triple（§8）を出すのは filesystem builtin の 14 個と `print` / `input` / `now` / `exit` で、`env`・登録 host function・import resolver は出さない（逸脱一覧の行）。§12 は record entry と audit の host call が同じ call ID を使うと定めるので、triple を出していない呼び出しの record は、その triple を入れるスライスの後にする。
+- §2.1 は VM を「record作成backend」にしないと定める（VM は `experimental`）。
+
+| スライス | 範囲 | 依存 | 状態 |
+|---|---|---|---|
+| audit-record-replay | crate 内部の土台。§6 の型（`RecordIntent`・`RecordCompletion`・`RecordToken`・`ReplayEntry`・`RecordStore`）と、それが参照する未定義の型（`HostOperation`・`RecordedHostRequest`・`RecordedHostResponse`・`RecordStoreError`・`ReplayMismatch`）、§9.2 の `request_fingerprint`、§6.2 の strict replay matcher。どの実行経路にもつながない | audit-strict-cbor-c1 | ready（下の小節） |
+| record-replay-io-record | record mode を `print`・`input`・`now` に入れる。公開の入口（host が `RecordStore` を渡す場所）、`ExecutionStarted.mode = Record`、`RecordFailure` の outcome（§6.1 の外部効果の前後の 2 通り）、`Value` から `RecordedValue` への変換と課金、VM で record を求められたときの扱い（§2.1）を設計で決める | audit-record-replay | todo |
+| record-replay-io-replay | replay mode を同じ 3 つに入れる。replay の entry を渡す入口、`ReplayMismatch` の outcome、output の effect log、replay 中の capability と budget の再評価（§6.2）、`mode = Replay` の監査を現在の redaction policy で作り直すこと（§12、未実装範囲の redaction 再適用の行）。tree と VM のどちらで受けるかを設計で決める（[開発ループ手順書](loop-runbook.md) §14.1 の tree と VM の規則） | record-replay-io-record | todo |
+| record-replay-fs | filesystem builtin の 14 個を record と replay の両方に入れる（§4.3。response の型が多く、mutating な builtin の `effect_status` と §6.1 の cancel の `Cancelled`・`Detached` を扱う） | record-replay-io-replay | todo |
+| record-replay-host-fn-import | 登録 host function（同期と cooperative）と import resolver を record と replay に入れる。どちらも先に host-call triple を入れるスライスが要る（§12 の同じ call ID） | record-replay-fs、audit-host-function-scope、audit-import-resolver-scope | todo |
+| determinism-input-snapshot | `DeterminismInput` tuple と `ContextSnapshot`（§3.1、未実装範囲の行）。§15.2 の「recordした全fixtureをreplayして一致」の gate は、§5 の `FakeHost`（`placeholder-phase5-rest`）との関係とあわせてこのスライスの設計で決める | record-replay-host-fn-import | todo |
+
+割り方の理由:
+
+- 1 本にまとめると、(1) record の型と encoding、(2) record の配線と公開の入口、(3) replay の配線と outcome、(4) fs の 14 個の response、(5) host function と link の外の resolver、(6) 決定性の入力の snapshot の 6 つの仕組みに触れ、§14.1 の「触る仕組みは 1 つまで」を超える。
+- (1) を先に切るのは、§6 と §9.2 が型と byte 列をほぼ決めていて、実行の経路にも公開 API にも触らずに確かめられるからである。残りの 5 本はどれも (1) の encoder と matcher を使う。
+- (2)・(3) を `print`・`input`・`now` で先に入れるのは、§6 の Slice 4 の列挙（clock・input・output・host error・effect status）にそのまま当たり、response の型が `Str`・`Null`・`Int` だけで、record と replay の仕組みを小さい範囲で決められるからである。fs（4）はその仕組みに response の型を足すだけにする。
+- `env` と `exit` は record しない。`env` は §3.1 の `DeterminismInput.env`（実行前に固定する入力）で、host の応答ではない。`exit` は §5 の `HostBoundary` に無く、外部の応答を持たない。
+- `order` は、元の id を 112 のまま使い、足す 5 つは今の最後の `order`（157）の後の空き（158〜162）に置いた（付け直しをしない）。
+
+#### audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）
+
+> 状態: **未実装**（設計のみ）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧と未実装範囲が正本である。
+
+上の分割の 1 本目。§6・§9.2 が名前だけ挙げて中身を決めていない型（`HostOperation`・`RecordedHostRequest`・`RecordedHostResponse`・`RecordStoreError`・`ReplayMismatch`）の形と、この段階での公開範囲は spec に無い判断なので、判断の候補 Q2〜Q5 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q2=A・Q3=A・Q4=A・Q5=A）の形で書いた。判断役が別の案を選べば直す。
+
+- **設計時点の事実**（main `763415a`）: 上の「audit-record-replay のスライス分割」の事実のとおり。加えて、record/replay を確かめる既存のテストは無い（`tests/*.rs` と `src/*.rs` を `replay`・`RecordFailure`・`ExecutionMode::Record` で grep して、当たるのは `src/audit.rs` の `TerminalOutcome` の CBOR の tag の test（5524・5525 行）、`ExecutionMode` の 3 値の encode の test（5430〜5432 行）と `ExecutionStarted` の encode の test で値として `Record` を使うもの（5720・5771 行）、`tests/vm_experimental_exit.rs` の §2.1 の文言の test（55・71 行）だけ）。このスライスは既存の型・関数・実行の経路を変えないので、期待値が変わる既存テストは無い（`TerminalOutcome`・`ExecutionMode` の tag と §2.1 の行は変えない）。
+- **実装範囲**:
+  1. 新しい module（`src/record.rs`。crate 内部、Q5=A）に §6 の型を置く。`RecordIntent`・`RecordCompletion`・`RecordToken`・`ReplayEntry`・`RecordDisposition`（`Finished` / `Cancelled` / `Detached`）と `RecordStore` trait（`Send + Sync`、`prepare`・`finish`）は §6 の field と宣言順のまま。`effect_status` は監査の `EffectStatus`（`src/audit.rs` 123 行）を使い、`wall_timestamp` は `HostTimestamp`、`prepared_at`・`completed_at` は `budget::MonotonicInstant` の tick を使う。
+  2. `HostOperation`（Q2=A）: `ResolveModule`・`ReadInput`・`WriteOutput`・`WallClock`・`Filesystem`・`HostFunction` の 6 つ（tag はこの宣言順で 0〜5。§5 の `HostBoundary` の 5 つの入口と §4.3 の filesystem）。response を必ず持つのは `WriteOutput` 以外とする（§6.2 の「response必須operation」）。
+  3. `RecordedHostRequest`（Q2=A）: field は §9.2 の列挙の順の `operation: HostOperation`、`target: RecordTarget`（`Operation(String)`＝builtin 名の capability operation ID、または `HostFunction([u8; 16])`＝`HostFunctionId` の u128 big-endian）、`language_revision: String`、`capability_set_id: [u8; 32]`、`payload: Vec<RecordedValue>`。`RecordedValue` は §9.2 の Value の tag の順（`Null`=0・`Bool`=1・`Int`=2・`Float`=3・`String`=4・`List`=5・`Dict`=6）で、`Float` は `canonical_nan` で NaN を揃えた binary64 の 8 byte big-endian の byte string、`Dict` は `BTreeMap<String, RecordedValue>`（key の UTF-8 byte 順の `[[key, value], ...]`）。§9.2 の tag 7（Error）は script の `Value` に対応する variant が無いので、このスライスでは作らない（番号は空けておく）。execution ID・call ID・timestamp・worker・redaction の結果は持たない（§9.2）。
+  4. `RecordedHostResponse`（Q3=A）: `Unit`（tag 0）・`Value(RecordedValue)`（tag 1）・`HostError { code: String, message: String }`（tag 2。script に見える canonical な error の code と message。§6.1 の「raw response/error」のうち script に返すもの）。
+  5. `request_fingerprint`: `SHA-256("TSUMUGI-HOST-REQUEST-V1\0" || deterministic_cbor(RecordedHostRequest))`（§9.2）。encode は `audit::cbor` の `Encode` を `RecordedHostRequest`・`RecordTarget`・`HostOperation`・`RecordedValue`・`RecordedHostResponse` に実装して行い、別の size 推定を持たない（§9.2 の末尾）。
+  6. strict replay matcher（Q4=A）: `ReplayCursor`（`Vec<ReplayEntry>` を持ち、次の位置を数える）の `next(&mut self, intent: &RecordIntent) -> Result<&RecordCompletion, ReplayMismatch>` と `finish(self) -> Result<(), ReplayMismatch>`。`next` は次の順で調べ、最初に食い違った点を返す: entry が残っていない（`EntryExhausted`）、`intent.index` が位置と違う（`IndexMismatch`）、`operation`（`OperationMismatch`）、`call_id`（`CallIdMismatch`）、`request_fingerprint`（`FingerprintMismatch`）、`disposition` が `Finished` でない（`NotFinished`）、`effect_status` が `Unknown`（`EffectUnknown`）、response 必須の operation で response が無い（`MissingResponse`）。`finish` は使われずに残った entry があれば `SurplusEntries` を返す。`ReplayMismatch` は `{ index: u64, kind: ReplayMismatchKind }`。
+  7. `RecordStoreError`（Q4=A）: `Unavailable`（store に届かない・durable にできない）と `Protocol`（同じ token への異なる内容の `finish`、index の重複など §6 の store の約束に反する）の 2 つ。`#[non_exhaustive]`。
+  8. 呼び出し元はまだ無いので、module に `#[allow(dead_code)]` を付け（clippy の `-D warnings` を通すため）、配線するスライス（record-replay-io-record）で外す。
+- **範囲外（逸脱）**:
+  - どの実行経路にもつながない（record も replay も起きない）。公開 API（`EngineBuilder`・`ExecutionRequest`・`ExecutionOutcome`）は変えない。未実装範囲の「record/replay」の行は残る。
+  - `Value` から `RecordedValue` への変換とその課金、`ExecutionStarted.mode` の切り替え、`RecordFailure`・`ReplayMismatch` の outcome、output の effect log、capability と budget の再評価、replay の監査の redaction の再適用は後続のスライス（上の表）。
+  - §6.2 の「byte数不一致」: §6 の `RecordCompletion` に byte 数の field が無い（request の byte は fingerprint に入る）。response の byte 数をどこに持つかは replay を配線するスライス（record-replay-io-replay）の設計で決める。
+  - §6 の「prepareだけが残るentry」（crash recovery）: `ReplayEntry` は completion を必ず持つので、この型では表せない。store から entry を読み込む入口を作るスライス（record-replay-io-replay）で、`Unknown` として扱う形を決める。
+  - 暗号化・access control・retention は host の `RecordStore` の実装の責任（§6.1）で、engine は持たない。
+- **受入基準**（crate 内の unit test。`src/record.rs` の `#[cfg(test)]`）:
+  - RRC-AT-01: 固定の `RecordedHostRequest` 1 つ（`WriteOutput`・`Operation("print")`・revision・32 byte の set ID・`String` 1 個）の `deterministic_cbor` の byte 列を手で組んだ期待値と完全一致で比べ、fingerprint が `sha256` に domain separator（末尾 NUL を含む 24 byte）と その byte 列を連結したものと一致する。`call_id`・`index`・`prepared_at` だけが違う 2 つの `RecordIntent` を同じ request から作ると、fingerprint が同じになる。確かめ方: `cargo test record::`。
+  - RRC-AT-02: request の field を 1 つずつ変える（operation・target の variant と値・revision・set ID の 1 byte・payload の要素の順・要素の型だけ違う同じ見た目の値（`Int(1)` と `Float(1.0)`、`String("1")`）・`List` の入れ子）と fingerprint が必ず変わる。`Dict` を違う挿入順で作っても、NaN を違う payload の bit で入れても（canonical にしてから入れる）、fingerprint は変わらない。§9.2 の Value の tag（0〜6）を値ごとの期待 byte で確かめる。
+  - RRC-AT-03: `ReplayCursor` は operation・call ID・fingerprint・index が一致する entry を順に返し、最後に `finish` が成功する。operation・call ID・fingerprint・index のどれか 1 つを変えた intent では、それぞれ `OperationMismatch`・`CallIdMismatch`・`FingerprintMismatch`・`IndexMismatch` を、食い違った位置の `index` とともに返す。
+  - RRC-AT-04: `disposition` が `Cancelled`・`Detached` の entry は `NotFinished`、`effect_status` が `Unknown` の entry は `EffectUnknown`、response の無い `ReadInput`・`WallClock`・`Filesystem` の entry は `MissingResponse` になり、response の無い `WriteOutput` の entry は通る。entry を使い切ったあとの `next` は `EntryExhausted`、entry を残した `finish` は `SurplusEntries` になる。
+  - RRC-AT-05: encoder を共有している。`RecordedHostRequest`・`RecordedHostResponse` の代表の値（入れ子の `List`・`Dict`、長い `String`、`HostError`）で `audit::cbor::encoded_len` が `encode_to_vec` の長さと一致し、`src/record.rs` に CBOR の header・長さを自前で書く関数が無い（record の encode は `audit::cbor` の `Encode` と、そこにある `uint`・`bytes`・`text`・`array_header` だけを使う。レビューで差分を読んで確かめる）。`RecordStore` が `dyn RecordStore` として `Arc` に入り `Send + Sync` である（compile で確かめる）。
+- **想定の変更規模**: `src/record.rs` 新規 約 300〜500 行（型 約 120、`Encode` の実装 約 120、matcher 約 100、fingerprint 約 20）、`src/lib.rs` 1 行、`src/audit.rs` は `cbor` の helper の公開範囲を `pub(crate)` のまま使う（変更 0〜10 行）。テスト 約 250〜400 行。触る仕組みは record の型と encoding の 1 つ。tree と VM のどちらの実行経路にも触らないので、[開発ループ手順書](loop-runbook.md) §14.1 の tree と VM の規則（差分テストへの追加）は当たらない。受入基準 5。
+- **触る trust boundary と脅威**: 該当なし。実行の経路にも公開 API にもつながず、B1〜B6（[脅威モデル](threat-model.md) §6）のどれも通らない。record の store が raw の response や secret を持ちうること（§6.1。TM-009・TM-010 の B4・B5 の側）と、replay が capability と budget を bypass しないこと（§6.2、TM-016 の control-plane failure の catch 不可）は、配線するスライス（record-replay-io-record・record-replay-io-replay）の受入基準で扱う。
+- **done PR で行う逸脱一覧・未実装範囲の更新**: 消す行は無い。未実装範囲の「record/replay」の行の備考を、残りのスライス（上の表の 2〜6 本目）を指す形に直す。
+
 ### Slice 5: audit core
 
 - schema version 1、logical journal、sequence、BudgetCharged集約、redactionを実装

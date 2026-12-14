@@ -1834,12 +1834,19 @@ order      = 81
 # order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 87 → 88（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 88 → 89（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計 PR（main 763415a）で record/replay を 6 本に分けた（spec「audit-record-replay のスライス分割」小節に理由。判断の候補 Q1〜Q5 は設計 PR に書いた）。
+#   id は 1 本目（crate 内部の土台）に使い、範囲をそれに狭めた。元のタイトルは「record/replay（大きいため設計時に複数スライスへ分割する想定）」。
+# 見積もり: src/record.rs 新規 約 300〜500 行、テスト 約 250〜400 行。触る仕組みは record の型と encoding の 1 つ（実行経路・公開 API に触らない）。受入基準 5（RRC-AT-01..05）。
+#   order は元の 112 のまま。
 [[slice]]
 id         = "audit-record-replay"
-title      = "record/replay（大きいため設計時に複数スライスへ分割する想定）"
-status     = "todo"
+title      = "record/replay の crate 内部の土台: §6 の record の型・§9.2 の request fingerprint・§6.2 の strict replay matcher（実行経路にはつながない。record/replay の分割の 1 本目）"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）" }
+acceptance = ["RRC-AT-01..05"]
+depends_on = ["audit-strict-cbor-c1"]
 order      = 112
 
 # 目覚め（2026-12-04、loop-guard §4.5。blocked_at の無い blocked なので sleep_round 1 の寝かせが終わったものとして扱い、sleep_round = 1 を書いた）:
@@ -3265,3 +3272,59 @@ title      = "tree の同期経路で user 関数の再帰が深度上限の手�
 status     = "todo"
 parent     = "REV-001"
 order      = 38
+
+# audit-record-replay の分割の 2〜6 本目（spec「audit-record-replay のスライス分割」小節）。未設計。order は今の最後（157）の後の空き 158〜162 に置いた（付け直しなし）。
+# 2 本目: record mode を print・input・now に入れる。公開の入口（RecordStore を渡す場所）、ExecutionStarted.mode = Record、RecordFailure の outcome（§6.1 の外部効果の前後）、
+#   Value から RecordedValue への変換と課金、VM で record を求められたときの扱い（§2.1 は VM を record 作成 backend にしない）を設計で決める。
+[[slice]]
+id         = "record-replay-io-record"
+title      = "record mode を print・input・now に入れ、RecordFailure の outcome と公開の入口を足す（determinism-and-audit §6.1・§12。record/replay の分割の 2 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 4"
+depends_on = ["audit-record-replay"]
+order      = 158
+
+# 3 本目: replay mode を print・input・now に入れる。replay の entry を渡す入口、ReplayMismatch の outcome、output の effect log、capability と budget の再評価（§6.2）、
+#   mode = Replay の監査を現在の redaction policy で作り直す（§12、未実装範囲の redaction 再適用の行）。§6.2 の byte 数の比較と prepare だけが残る entry の扱いもここで決める。
+#   tree と VM のどちらで受けるかを設計で決める（loop-runbook §14.1）。
+[[slice]]
+id         = "record-replay-io-replay"
+title      = "replay mode を print・input・now に入れ、ReplayMismatch の outcome と replay の監査の redaction の再適用を足す（determinism-and-audit §6.2・§12。record/replay の分割の 3 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 4"
+depends_on = ["record-replay-io-record"]
+order      = 159
+
+# 4 本目: filesystem builtin の 14 個を record と replay の両方に入れる（§4.3）。response の型、mutating な builtin の effect_status、§6.1 の cancel の Cancelled・Detached を扱う。
+[[slice]]
+id         = "record-replay-fs"
+title      = "filesystem builtin の 14 個を record と replay に入れる（determinism-and-audit §4.3・§6。record/replay の分割の 4 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 4"
+depends_on = ["record-replay-io-replay"]
+order      = 160
+
+# 5 本目: 登録 host function（同期と cooperative）と import resolver を record と replay に入れる。§12 は record entry と audit の host call に同じ call ID を使うので、
+#   先に host-call triple を入れる audit-host-function-scope・audit-import-resolver-scope が要る。
+[[slice]]
+id         = "record-replay-host-fn-import"
+title      = "登録 host function と import resolver を record と replay に入れる（determinism-and-audit §6・§12。record/replay の分割の 5 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 4"
+depends_on = ["record-replay-fs", "audit-host-function-scope", "audit-import-resolver-scope"]
+order      = 161
+
+# 6 本目: DeterminismInput tuple と ContextSnapshot（§3.1、未実装範囲の行）。§15.2 の「record した全 fixture を replay して一致」の gate は、§5 の FakeHost
+#   （placeholder-phase5-rest）との関係とあわせてこのスライスの設計で決める。
+[[slice]]
+id         = "determinism-input-snapshot"
+title      = "DeterminismInput tuple と ContextSnapshot を入れる（determinism-and-audit §3.1・§15.1・§15.2。record/replay の分割の 6 本目）"
+status     = "todo"
+parent     = "Phase 6 残"
+spec_slice = "determinism Slice 4"
+depends_on = ["record-replay-host-fn-import"]
+order      = 162
