@@ -48,7 +48,7 @@ The Git workflow is as follows. `main` is protected and cannot be pushed to dire
 # 1. Update main
 git checkout main && git pull
 
-# 2. Create a branch (the prefix follows the commit types below)
+# 2. Create a branch (the prefix follows the commit types below; agent working branches claude/… are an exception)
 git checkout -b <prefix>/<short-description>
 
 # 3. Make changes and commit
@@ -66,6 +66,7 @@ git push -u origin <branch-name>
 | `feat:` | New feature |
 | `fix:` | Bug fix |
 | `refactor:` | Refactoring |
+| `test:` | Test-only change |
 | `docs:` | Documentation change |
 | `style:` | Formatting only (no behavior change) |
 | `ci:` | CI/CD configuration change |
@@ -73,12 +74,19 @@ git push -u origin <branch-name>
 
 ## Verification (always run after changes)
 
-Pass the same gates as CI locally before opening a PR.
+Pass the same gates as CI locally before opening a PR. For Rust-only changes, these three are enough.
 
 ```bash
 cargo fmt --check                              # Formatting (use cargo fmt to format locally)
 cargo clippy --all-targets --all-features -- -D warnings   # Lint; warnings are treated as errors
 cargo test                                     # Tests
+```
+
+When you change the loop scripts (`.claude/skills/loop-advance/scripts`, `.github/scripts`), also run the same unit tests as CI's `loop-scripts` job.
+
+```bash
+python3 -m unittest discover -s .claude/skills/loop-advance/scripts -v
+python3 -m unittest discover -s .github/scripts -v
 ```
 
 Notes:
