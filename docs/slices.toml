@@ -1846,6 +1846,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）" }
 acceptance = ["RRC-AT-01..05"]
+design_pr  = 761
 depends_on = ["audit-strict-cbor-c1"]
 order      = 112
 
