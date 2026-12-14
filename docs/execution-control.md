@@ -1,6 +1,6 @@
 # Tsumugi 実行予算・協調実行仕様
 
-最終更新: 2026-12-06
+最終更新: 2026-12-14
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -4839,8 +4839,8 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 
 > 状態: **未実装**（設計のみ。2026-12-14 の設計 PR #760、main `5d5830e` で確かめた）。進捗は [`slices.toml`](slices.toml) の
 > `compile-parse-budget` を正とする。手段（Q1）・`CompileOptions` の budget の既定（Q2）・超過の返し方（Q3）・scheduler の
-> `compile` の扱い（Q4）・会計版（Q5）は、この設計 PR の判断の候補に書いた。本小節は推奨案（Q1〜Q5 = A）のとおりに書いた。
-> 判断役が別の案を選んだら、本小節と目標の章をその案に合わせて直す。
+> `compile` の扱い（Q4）・会計版（Q5）は、この設計 PR の判断の候補に書き、判断役が選択（PR #760）した（Q1〜Q5 = A。下の
+> 「判断の記録」）。Q1 = A・Q3 = A による [組み込みAPI仕様](embedding-api.md) §4 の目標の変更は、判断の反映の commit で直した。
 
 fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続である。由来・範囲の決め方（facade と scheduler の
 2 つの `compile` を含め、run の cache hit の module の parse し直しは含めない。`lineage` は付けない）は「fuel-bulk-charge-c
@@ -4888,10 +4888,10 @@ source の compile を含む）である。compile は tree・VM のどちらの
 - lex・parse の仕事は root の byte 長と `MAX_AST_DEPTH` で抑えられる（parser の深度の検査 `src/parser.rs:39`、lexer の f-string の子
   lexer の深度の検査 `src/lexer.rs:376`）。lex・parse が byte 長に線形かは確かめていない（下の「範囲外」）。
 
-**範囲**（推奨案 Q1〜Q5 = A のとおり）:
+**範囲**（判断役が選択（PR #760）、Q1〜Q5 = A）:
 
 1. **compile の台帳（facade）**: `CompileOptions` に `budget: BudgetConfig` を足す（Q1 = A。[組み込みAPI仕様](embedding-api.md) §4 の
-   目標の変更。判断の反映の commit で本 PR の中で目標の章を直す）。`compile_inner` は、lex の前に `BudgetLedger::new(options.budget,
+   目標の変更。§4 の目標の章は判断の反映の commit で直した）。`compile_inner` は、lex の前に `BudgetLedger::new(options.budget,
    CancellationToken::new())` で compile 専用の台帳を作り（link の台帳と同じく clock を持たず deadline を判定しない。run には渡さない）、
    root の `charge_source(byte 長, ExecutionPhase::Compile)` を払う。超えたら lex・parse をせずに返す。parse が成功したら、`count_ast_nodes`
    の結果を `charge_ast_nodes(n, ExecutionPhase::Compile)` で払い、超えたら `CompiledScript` を作らずに返す。払う値・順・数える集合は
@@ -4908,7 +4908,11 @@ source の compile を含む）である。compile は tree・VM のどちらの
 4. **scheduler の `compile`**（Q4 = A）: 引数の形（`&str`）を変えず、compile の台帳を 2. の既定の上限で作って 1. と同じ 2 か所で払う。超過は
    `control_stop_to_error`（行 0・列 0）の `TsumugiError` 1 件の `Vec` で返す。`link_graph` の facade の `compile`（`src/engine.rs:1092`）は
    既定の budget のままにする（同じ root を scheduler の `compile` が同じ既定の上限で受理しているので、ここでは超えない。context の
-   budget はその直後の link の台帳と execution の台帳が今のとおり判定する）。
+   budget はその直後の link の台帳と execution の台帳が今のとおり判定する）。scheduler の `compile` の上限は **host が選べない固定の
+   既定**である。context の budget が既定より厳しくても、compile は既定の上限まで lex・parse する（仕事は既定の上限で有界。上限なしの
+   今より悪くしない）。host が値を選ぶ入口は facade の `CompileOptions.budget`（1.）だけである。この差は本スライスが残す取り残しで、
+   実装 PR が本仕様の冒頭の逸脱一覧に、直す先を [組み込みAPI仕様](embedding-api.md) の E10（facade と scheduler の統合）とする行として
+   書く（下の「文書」。§4.1 の行の正の一覧に入れるだけにしない）。
 5. **CLI**: 4 つの経路で `budget_env.budget(clock)` を compile の前に作り、同じ値を `CompileOptions.budget` に渡す（link・run と同じ
    budget）。表示は今の `print_compile_errors` のまま（`safe_message` が link の超過と同じ文言になるので、`link_budget_message` と同じ
    文字列が出る）。
@@ -4926,7 +4930,8 @@ source の compile を含む）である。compile は tree・VM のどちらの
 - run の cache hit の module の parse し直し（fuel-bulk-charge-c の「範囲外」のまま、未設計）。
 - compile の監査 event。compile は execution の前で、今も event を出さない。
 - `CompileDiagnosticCode::Backend` と VM の backend compile（E9 の残り、[組み込みAPI仕様](embedding-api.md) の逸脱一覧）。
-- scheduler の `compile` に budget を渡す形（Q4 の B）。E10 の facade との統合で決める。
+- scheduler の `compile` に budget を渡す形（Q4 の B）。E10 の facade との統合で決める。それまで scheduler の `compile` の上限を
+  host が選べないことは、取り残しとして冒頭の逸脱一覧に行を置く（範囲 4.・「文書」）。
 
 **受入基準**:
 
@@ -4948,6 +4953,12 @@ source の compile を含む）である。compile は tree・VM のどちらの
   stderr は link の超過の文言（`control_stop_to_error`）と同じである（`tests/differential.rs`）。既存の
   `single_source_limit_gates_root_source_in_both_engines`・`source_bytes_cumulative_limit_gates_across_inputs_in_both_engines` は期待値を
   変えずに通る。既存の CLI の最小 fuel のテスト（`fbcb_min_fuel_cli`・FBCc-AT-02 の binary のケース）も変えずに通る。
+  これは Q5 = A（版 `7` のまま）の前提の確かめでもある: 既存の最小 fuel のテスト（`fbcb_min_fuel_cli` を使う CLI のケース、FBCc-AT-02 の
+  `fbcc_at_02_cli_file_import`・`fbcc_at_02_cli_repl_import`、link の台帳の N を execution の台帳の `Link` フェーズの fuel と突き合わせる
+  FBCc-AT-03 の `fbcc_at_03_link_ledger`、`fuel_accounting_revision` が `7` であることを確かめる `tests/audit_core.rs` の F2a-AT-03 と
+  `tests/differential.rs` の FBCb3-AT-05 ほか）が期待値を変えずに通ることで、execution の台帳と link の台帳が同じ script・同じ budget で
+  使う fuel が変わらないことを確かめる。期待値を変えないと通らないなら課金表が変わったことになり、Q5 = A の前提が崩れるので、実装役は
+  期待値を直さずに止まる（`needs-design`）。
 - **CPB-AT-05**（§6.7 の差分テスト）: `tests/vm_parity.rs` に、`TreeWalk` と `VmExperimental` の engine で同じ source・同じ budget を
   compile し、成功する上限と超える上限（`SingleSourceBytes` と `Fuel`）で `CompileErrors`（code と `safe_message`）が一致するケースを
   足す。`KNOWN_DIFFS` は 0 件のまま。
@@ -4963,10 +4974,14 @@ FBCc-AT-02 の式）で、C ≤ L なので変わらない。`TSUMUGI_MAX_SINGLE
 追従が要る（§14.1 の行数の外のテストを含む。`src/` の production は `src/main.rs` 5 か所と `src/engine.rs` 1 か所）。`CompileDiagnosticCode`
 を網羅的に `match` する箇所は `src/`・`tests/` に無い（`grep -rn 'CompileDiagnosticCode::'` で確かめた。どれも等号か `matches!`）。
 
-**文書**（実装 PR）: [組み込みAPI仕様](embedding-api.md) の逸脱一覧に差があれば足す（§4 の目標は判断の反映で本設計 PR が直す）。本仕様の
+**文書**（実装 PR）: [組み込みAPI仕様](embedding-api.md) の逸脱一覧の「`Engine::compile` … が予算を持たない」の行（§4 の目標を
+判断の反映で直したときに設計 PR #760 が足した）を外し、ほかに差があれば足す。本仕様の
 冒頭の未実装範囲の §4.1 の行から「`Engine::compile` … どの台帳でも止まらない」の文と後続の列の「`Engine::compile` の lex・parse の
 仕事は compile-parse-budget」を外し、正の一覧に「root source の `ceil(bytes / 64)` と AST node の 1 / node を compile の台帳（facade の
-`CompileOptions.budget`、scheduler は §3.1 の既定の上限）で。compile-parse-budget、版 `7` のまま」を足す。lex・parse の途中で止まらないこと
+`CompileOptions.budget`、scheduler は §3.1 の既定の上限）で。compile-parse-budget、版 `7` のまま」を足す。あわせて冒頭の逸脱一覧に、
+scheduler の `Engine::compile`（`src/engine.rs`）が budget を受け取らず、上限が host の選べない §3.1 の既定に固定されている（context の
+budget が既定より厳しくても既定の上限まで lex・parse する）ことを、直す先を [組み込みAPI仕様](embedding-api.md) の E10 の統合とする行
+（発生スライスは compile-parse-budget）として足す（Q4 = A の取り残し。正の一覧の「scheduler は §3.1 の既定の上限」だけで済ませない）。lex・parse の途中で止まらないこと
 （範囲外の 2 つ目）は既知の例に「網羅ではない」と添えて残す。[脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行の
 「`Engine::compile` の lex・parse はどの台帳でも止まらない」を、残りの範囲（lex の前の上限で抑え、途中では止まらない）に合わせて直す。
 `src/embedding.rs` の `CompileOptions`・`compile` の doc と、`src/engine.rs` の `compile` の doc を合わせる。
@@ -4984,7 +4999,7 @@ OOM。`max_single_source_bytes`・`max_source_bytes` を lex の前に判定す�
 TM-024（load 経路の差で policy を迂回させない。root も import と同じ `charge_source` の上限で止まり、facade と scheduler の 2 つの入口が
 同じ既定の上限で止まる。CPB-AT-03）。B2〜B6 には触れない（capability・host function・adapter・監査・OS の境界の経路を変えない）。
 
-**判断の候補**（設計 PR に書いた。判断役が選ぶ。下の「判断の記録」は選ばれたあとに書く）:
+**判断の候補**（設計 PR に書いた）:
 
 - Q1: compile の lex・parse を何で止めるか（A: `CompileOptions` の budget と compile の台帳。B: engine 全体の compile の上限。C: 目標の
   文を見直し compile を予算の外に置く）。
@@ -4994,6 +5009,48 @@ TM-024（load 経路の差で policy を迂回させない。root も import と
   戻り値の型を変える）。
 - Q4: scheduler の `compile`（A: 形を変えず §3.1 の既定の上限で止める。B: budget の引数を足す。C: 範囲から外す）。
 - Q5: 会計版（A: `7` のまま。B: `8` に上げる）。
+
+**判断の記録**（設計 PR #760 の判断の候補。判断役が選択（PR #760、2026-12-14）: Q1〜Q5 = A。
+https://github.com/kamonabe1927/Tsumugi/pull/760#issuecomment-7704382987 ）:
+
+- **Q1 = A（`CompileOptions` の budget と compile の台帳で止める）**: [マニフェスト](manifesto.md)原則 3 と [脅威モデル](threat-model.md)
+  §1 の用語（「実行」は root source の compile を含む）に合い、§3 の `ExecutionPhase::Compile`・§4.1 の「compile・import link 中」・§5.3・
+  §7.2 がそのまま当たる。link の台帳の root の分（main `5d5830e` の `src/embedding.rs:1327`・`:1331`）と同じ関数・同じ値を lex の前と
+  parse の後に払うので、同じ budget を compile・link に渡せば同じ数え方で判定される（原則 5、優先順位の表「制御可能な最悪時負荷」
+  「一貫した意味論」。[組み込みAPI仕様](embedding-api.md) §14 の PR #494 の Q2 = A と同じ形）。§4 の `CompileOptions` の変更は alpha の
+  公開 API の変更で、「目指さないもの」（alpha の完全な後方互換）の範囲。採らなかった案: B（engine 全体の compile の上限）は反しは
+  しないが、compile の上限が engine 全体の 1 つになり、execution ごとの budget と別の値で判定され、compile と link・run が同じ budget に
+  対して判定する形が崩れる（原則 5）。C（compile を予算の外に置く）は、非信頼の source の lex・parse がどの上限でも止まらないまま残り、
+  threat-model の「実行」から compile を外す（fuel-bulk-charge-c の Q2 = C（PR #672）の理由とも食い違う）。原則 3 に反しうるので選ばない。
+- **Q2 = A（`Default` を残し、budget の既定は §3.1 の既定の上限）**: 既定でも有限の上限（`BudgetConfig::for_legacy`、main の
+  `src/budget.rs:447`。clock を取らない）で止まるので原則 3 を満たし、目標 §4 の `impl Default for CompileOptions` を保てる。host が厳しい
+  値を選びたければ budget を渡せる。変更が小さい（原則 8）。採らなかった案: B（`Default` を外し必須にする）は反しないが、既定が有限なら
+  渡し忘れでも上限なしにはならず利得が小さいうえ、目標 §4 の `Default` を消し `default()` の 21 か所と struct literal を書き換える。
+  C（`Option` で `None` は上限なし）は既定の入口が予算を持たない。原則 3 に反しうるので選ばない。
+- **Q3 = A（`CompileDiagnosticCode::BudgetExceeded(BudgetExceeded)`）**: 予算超過を構造化した正式な結果として返す（原則 6・原則 7、
+  優先順位の表「構造化された停止・失敗」）。§3 の `BudgetExceeded`（main の `src/budget.rs:723-724` で `Debug, Clone, Copy, PartialEq, Eq`。
+  `CompileDiagnosticCode` の derive と両立する）をそのまま持たせ、resource・limit・phase `Compile` を host が取れる。足す公開 item は
+  variant 1 つ（原則 8）で、文言は link・run の超過と同じ（原則 5）。採らなかった案: B（構造を持たない variant と文言だけ）は、どの
+  resource で止まったかが文言でしか分からず、host が構造化して記録できない（原則 7）。C（compile の戻り値の型を変える）は反しないが、
+  `compile` のすべての呼び出しと目標 §4 の signature が変わり、A で足りる区別に対して変更が大きい（原則 8）。
+- **Q4 = A（scheduler の `compile` は形を変えず §3.1 の既定の上限で止める）**: facade と同じ関数・同じ 2 か所で有限の上限で止まり、
+  scheduler の入口だけが止まらない差（TM-024 の形。fuel-bulk-charge-c の「後続のスライス `compile-parse-budget` の決め方」）が残らない
+  （原則 3）。context の budget は、handle 経路の `Link` フェーズで今も root の `charge_source`・`charge_ast_nodes` を判定している（main の
+  `src/eval.rs:1152`・`:1175`、`src/vm.rs:711`・`:757`）。scheduler の公開面の breaking 変更は E10 との順序で決めるという既存の扱い
+  （本仕様冒頭の逸脱一覧の前文、#288 の Q2 で C を採らなかった理由）と一貫する。A が原則 3 に触れるのは「scheduler の compile の上限を
+  host が選べない」点で、上限そのものは有限になり main を今より悪くしない（今は上限なし）。host が値を選ぶ入口は facade（Q1 = A）にあり、
+  scheduler は E10 で facade と統合する。判断役が設計で守ることとした点として、この残り（context の budget が既定より厳しくても compile は
+  既定の上限まで lex・parse する）を取り残しとして、直す先（E10）と一緒に冒頭の逸脱一覧に書く（範囲 4.・範囲外・「文書」。正の一覧に
+  入れるだけにしない）。採らなかった案: B（budget の引数を足す）は反しない。host が値を選べる点は A より原則 3 に近いが、統合（E10）の前の
+  alpha の面の signature を変え、`compile(&str)` の呼び出し（`src/engine.rs` と `tests/` に 200 か所前後）を書き換える（原則 8）。
+  C（範囲から外す）は入口による差が残る。原則 3 に反しうるので選ばない。
+- **Q5 = A（`fuel_accounting_revision` は `7` のまま）**: §3.1 は版を上げるのを「課金表を変える変更（charge point の追加・課金値の変更）」と
+  する。§4.1 の行と値は変わらず、execution の台帳と link の台帳が同じ script・同じ budget で使う fuel も変わらない（compile の台帳は別の
+  新しい台帳で、払うのは版 `5` で入った source と AST node の行）。版が識別するもの（execution の課金。監査の `ExecutionStarted` に載る値）は
+  変わらないので、版を上げると課金が同じなのに `7` を指定する host が拒否される（原則 5・原則 8）。前例は、課金表を変えない課金の変化で
+  版を上げなかった fix-contains-budgeted-equality・fix-cow-copy-parity。判断役が設計で守ることとした点として、既存の最小 fuel のテストで
+  execution と link の台帳の値が変わらないことを確かめる（CPB-AT-04）。採らなかった案: B（`8` に上げる）は反しないが、課金表が変わらない
+  のに版だけが上がり、版の意味（§4.1 の課金表の版）がぼやける。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 

@@ -936,8 +936,8 @@ order      = 100
 # order の付け直し: 86 → 87（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 87 → 88（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # 設計 PR #760（2026-12-14、main 5d5830e）で小節と受入基準を書き ready にした。手段（Q1）・CompileOptions の budget の既定（Q2）・超過の返し方（Q3）・
-# scheduler の compile の扱い（Q4）・会計版（Q5）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q5 = A）のとおりに書いた（Q1 = A は
-# embedding-api §4 の目標の変更を含み、判断の反映の commit で同じ PR の中で目標の章を直す）。
+# scheduler の compile の扱い（Q4）・会計版（Q5）は設計 PR の判断の候補で、判断役が選択（PR #760）した（Q1〜Q5 = A）。Q1 = A・Q3 = A による
+# embedding-api §4 の目標の変更は判断の反映の commit で同じ PR の中で直し、embedding-api の逸脱一覧に行を足した。
 # 見積もり: src/ 約 110〜200 行、触る仕組みは compile の budget の課金 1 つ（facade と scheduler の compile が同じ charge_source・charge_ast_nodes を通り、両 backend に共通）、受入基準 5。
 [[slice]]
 id         = "compile-parse-budget"

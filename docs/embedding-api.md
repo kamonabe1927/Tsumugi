@@ -1,6 +1,6 @@
 # Tsumugi — 組み込みAPI仕様
 
-最終更新: 2026-10-31
+最終更新: 2026-12-14
 設計ステータス: **実装仕様確定・実装進行中**（E1〜E6・E7〔tree REPL の Engine API 統合を含む〕・E8a・E11 実装済み。E9〔VM 経路統合、Phase 5〕のうち **VM file/stdin の import・resolver 統合（link 層 capability gate）は実装済み**で、残りの adapter/conformance（VM の charge parity・StableError・FunctionId・transaction 等）と experimental flag 除去は未実装＝**E9 は未完了**。E8b の capability profile/options 配線（`--profile safe|legacy` と全 capability option、safe/legacy の frozen `CapabilitySet` 構築・注入）は C9/C10/E7/E11 で統合済み、migration warning は §14.4 の N-1 スキップ採択により正式に descope 済み（不実装）、EMB-AT-10/11 は profile 経由 subprocess test で固定済み（下記実装 slice 表・第16節 Phase 2 の受入 ID ↔ test 対応を参照）＝**E8b 完了**。E10 は未実装。詳細は [ロードマップ](roadmap.md) Phase 1/2 を参照）
 
 本文書の §1〜§13・§15 は **到達目標の確定仕様**であり、現在の実装状態ではない。現在の実装が目標仕様からどう
@@ -42,6 +42,7 @@ REPL の budget の行は fix-repl-submission-budget（PR #497）で削除した
 | CLI の REPL（`src/main.rs`、tree・VM の両 REPL loop が使う）は、継続入力の判定（`is_incomplete`）で `Lexer` を、EOF の診断（`finish_repl_at_eof`）で `Lexer`・`Parser` を直接呼ぶ。目標は §12 の「parser/compiler/evaluator/VMを直接呼ばない」。fix スライス fix-cli-repl-compile-diagnostics で、EOF の診断を `Engine::compile` の `CompileErrors` から出すようにする（継続判定のトークン走査を許すかはその設計で決める）。loop:drift #429 D-134 | §12 | E7（tree REPL の Engine API 統合） |
 | `HostErrorCode::new`（`src/embedding.rs`）は NUL を含まない文字種の違反（`"A"`・`"1a"`）にも `ConfigError::IdentifierContainsNul` を返す。目標は §8 のとおり `ConfigError::InvalidDescriptor { field: "host_error_code", code: "invalid_identifier" }`。fix スライス fix-host-error-code-invalid-descriptor で直す。loop:drift #352 D-68 | §3・§8 | 既存の挙動（loop:drift #352 D-68 で確認） |
 | `Engine::link`（`src/embedding.rs`）が link の途中で deadline を判定しない。§5 は `LinkRequest` の deadline に `BudgetConfig.deadline` を使うとし、[実行予算・協調実行仕様](execution-control.md) §9.1 も link 中の deadline を terminal にするが、`LinkRequest` は clock を持たず、import の解決のループ（`src/embedding.rs` の link の import の走査）と module source を chunk で読む `read_module_source` のループが見るのは cancellation だけである。`LinkError::DeadlineExceeded` になるのは、resolver・source（adapter）が `CapabilityCallContext` の `deadline` を見て `ControlStop::DeadlineExceeded` を返したときだけ（`adapter_error_to_link_error`）で、deadline を見ない resolver が相手だと deadline を過ぎても link が続く（コードを読んで確かめた。実行での再現はしていない）。[Capability Model仕様](capability-model.md) の逸脱一覧の長さ 0 の `ModuleChunk::Bytes` の行（loop:drift #711 D-178）が範囲の外に置いた差で、ずれの修正 PR #718 の審査の引き継ぎで足した。fix スライス fix-link-deadline-check で直す（clock の持たせ方と判定の地点はその設計で決める） | §5 | 既存の挙動（PR #718 の審査で確認） |
+| `Engine::compile`（`compile_inner`、`src/embedding.rs`）が予算を持たない。`CompileOptions` は `retain_source` だけを持ち目標 §4 の `budget` が無く、`CompileDiagnosticCode` に `BudgetExceeded` が無い。`compile` は台帳を作らず、source の長さの上限も検査せずに root source を lex・parse する（[実行予算・協調実行仕様](execution-control.md) の未実装範囲の §4.1 の行）。§4 の目標は設計 PR #760 の判断 Q1=A・Q3=A（判断役が選択（PR #760））で変えた。compile-parse-budget で直す | §4 | 既存の挙動（設計 PR #760 で §4 の目標を変えた） |
 | `Engine::compile`・`Engine::link`・`Engine::run` の host boundary の unwind panic で、process の panic hook が payload と位置を stderr へ書き、環境変数 `RUST_BACKTRACE` を読む。host boundary（`src/embedding.rs` の `catch_host_unwind`。`compile`・`link`・`run_guarded` と監査付き経路の `prepare_program`・実行本体を包む）は `std::panic::catch_unwind` で panic を fault ID に写し、公開の error には payload を入れない（§11 規則 2・3）が、lib の production は panic hook を設定しない（`std::panic::set_hook` は `#[cfg(test)]` の `with_silent_panic_hook` だけ。CLI の `src/main.rs` も設定しない）。unwind は `catch_unwind` に届く前に process の panic hook を通るので、host が hook を差し替えていなければ std の既定の hook が thread 名・panic の位置・payload を process の stderr へ書き、`RUST_BACKTRACE` を読む（設定されていれば backtrace も書く）。capability を通らない stdio・environment の利用で、payload は redaction なしで出る。目標は §4（`compile` は stdio・environment を呼ばない）、§10 の表（link は stdio を呼ばない）、§11 規則 3（payload・native backtrace は host-only diagnostic hook がある場合だけ渡す。その hook は main に無い）。std の既定の hook のこの挙動は Rust 1.97 の小さな program（`catch_unwind` の中で panic）で確かめた。Tsumugi の compile・link・run を実際に panic させての確認はしていない（panic させる production の入口が無い）。呼びではなく panic の経路なので、名前を照合する ambient の静的検査（[Capability Model仕様](capability-model.md) の逸脱一覧の CAP-AT-27 の行）では拾えない。scheduler の `Engine`（`src/engine.rs`）の経路は `catch_unwind` を持たず panic を host へそのまま伝えるので、本行の範囲は facade の host boundary である。phase1-emb-gate-engine-lifecycle の審査の引き継ぎ（PR #724、https://github.com/kamonabe1927/Tsumugi/pull/724#issuecomment-7564462914 。原則 2・7）。fix スライス fix-host-unwind-panic-stderr で直す（host-only diagnostic hook を足すか、process 全体の hook を host の責任として本文に書くか、lib が hook を差し替えるか〔`set_hook` は process 全体の設定〕は、その設計で決める） | §4・§10・§11 | E6（host boundary の panic 隔離） |
 
 ## 1. 目的と規範範囲
@@ -174,10 +175,11 @@ impl<'a> Source<'a> {
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
     pub retain_source: bool,
+    pub budget: BudgetConfig,
 }
 
 impl Default for CompileOptions {
-    fn default() -> Self; // retain_source=false
+    fn default() -> Self; // retain_source=false、budget=実行予算・協調実行仕様 §3.1 の既定の上限
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,6 +189,7 @@ pub enum CompileDiagnosticCode {
     AstDepth,
     Backend,
     InternalFault,
+    BudgetExceeded(BudgetExceeded),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +226,10 @@ impl Engine {
 ```
 
 `compile`はroot sourceだけをlex/parse/backend compileする。import先、filesystem、environment、clock、stdio、host functionを呼ばない。`retain_source=false`ではline mapとdiagnosticに必要なtoken位置以外のsource本文を保持しない。
+
+`compile`はlexの前に`options.budget`でcompile専用の台帳を作り、root sourceの`ceil(bytes / 64)`のfuelと`SingleSourceBytes`・`SourceCount`・`SourceBytes`（[実行予算・協調実行仕様](execution-control.md) §4.1・§5.3）を払い、parseが成功したらAST nodeの1 / nodeのfuelを払う。phaseはどちらも`ExecutionPhase::Compile`（同 §3）で、払う関数・値・順は`link`の台帳がrootに払う分と同じである。sourceの課金で超えたらlex・parseをしない。超過は`CompileDiagnosticCode::BudgetExceeded`の診断1件（`line`・`column`は`None`、`safe_message`はlink・runの超過と同じ文言）の`CompileErrors`で返す。compileの台帳はclockを持たずdeadlineを判定せず、外から取り消されないので、`DeadlineExceeded`・`Cancelled`は返さない。同じbudgetを`compile`・`link`・`run`に渡せば、3つが同じbudgetに対して同じ数え方で判定する。`CompileOptions::default()`のbudgetは実行予算・協調実行仕様 §3.1の既定の上限で、既定でも有限である。
+
+compileの予算は、設計 PR #760 の判断の候補 Q1〜Q3 で判断役が選択（PR #760）した。Q1=A（`CompileOptions`のbudgetとcompileの台帳で止める）: [マニフェスト](manifesto.md) 原則3と[脅威モデル](threat-model.md) §1の用語（「実行」はroot sourceのcompileを含む）に合い、linkの台帳のrootの分と同じ関数・同じ値を払うので、同じbudgetを渡せば同じ数え方で判定される（原則5。§14 fix-link-request-budget-charge の Q2=A（PR #494）と同じ形）。alphaの公開APIの変更で、「目指さないもの」（alphaの完全な後方互換）の範囲である。採らなかった案: B（engine全体のcompileの上限）はexecutionごとのbudgetと別の値で判定し、compileとlink・runが同じbudgetに対して判定する形が崩れる（原則5）。C（compileを予算の外に置く）は非信頼のsourceのlex・parseがどの上限でも止まらないまま残り、原則3に反しうるので選ばない。Q2=A（`Default`を残し§3.1の既定の上限）: 渡し忘れでも有限の上限で止まり（原則3）、変更が小さい（原則8）。採らなかった案: B（`Default`を外し必須にする）は既定が有限なら利得が小さく、`default()`の呼び出しをすべて書き換える。C（`None`は上限なし）は既定の入口が予算を持たず原則3に反しうるので選ばない。Q3=A（`BudgetExceeded(BudgetExceeded)`）: 予算超過を構造化した正式な結果として返し、resource・limit・phase `Compile`をhostが取れる（原則6・原則7）。足す公開itemはvariant 1つ（原則8）。採らなかった案: B（構造を持たないvariant）はどのresourceで止まったかが文言でしか分からない（原則7）。C（`compile`の戻り値の型を変える）は呼び出しとsignatureがすべて変わり、Aで足りる区別に対して変更が大きい（原則8）。scheduler（`src/engine.rs`）の`compile`の扱い（Q4）と会計版（Q5）は[実行予算・協調実行仕様](execution-control.md)のcompile-parse-budget実装スライスの小節に記録した。
 
 `SourceHash`はsourceのUTF-8 bytesそのものに対するSHA-256で、BOM除去、改行変換、Unicode正規化をしない。
 
