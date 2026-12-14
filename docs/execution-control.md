@@ -5022,6 +5022,7 @@ budget が既定より厳しくても既定の上限まで lex・parse する）
 （発生スライスは compile-parse-budget）として足す（Q4 = A の取り残し。正の一覧の「scheduler は §3.1 の既定の上限」だけで済ませない）。lex・parse の途中で止まらないこと
 （範囲外の 2 つ目）は既知の例に「網羅ではない」と添えて残す。[脅威モデル](threat-model.md) の逸脱一覧の TM-005 の行の
 「`Engine::compile` の lex・parse はどの台帳でも止まらない」を、残りの範囲（lex の前の上限で抑え、途中では止まらない）に合わせて直す。
+[Capability Model仕様](capability-model.md) の逸脱一覧の「import があり `--allow-import-root` を渡さず、root が compile の予算を超える実行が … `Denied` になる」の行（§14.1 の目標を判断 Q6 = A の反映で直したときに設計 PR #760 が足した）を外す。
 `src/embedding.rs` の `CompileOptions`・`compile` の doc と、`src/engine.rs` の `compile` の doc を合わせる。
 
 **想定の変更規模**: `src/` 約 110〜200 行（§14.1 の数え方で `#[cfg(test)]` とテスト・文書を除く。`CompileOptions` の field と手書きの
