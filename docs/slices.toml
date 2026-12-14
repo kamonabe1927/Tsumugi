@@ -1834,7 +1834,7 @@ order      = 81
 # order の付け直し: 86 → 87（fuel-bulk-charge-b2 の設計 PR #692 の再審査（`1623b13`）の引き継ぎ fix-env-binding-name-copy を 85 に差し込んだため。todo どうしの相対順は変えない）。
 # order の付け直し: 87 → 88（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 88 → 89（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# 設計 PR（main 763415a）で record/replay を 6 本に分けた（spec「audit-record-replay のスライス分割」小節に理由。判断の候補 Q1〜Q5 は設計 PR に書いた）。
+# 設計 PR（main 763415a）で record/replay を 6 本に分けた（spec「audit-record-replay のスライス分割」小節に理由。判断の候補 Q1〜Q5 は判断役が選択（PR #761、すべて A。spec の小節の「判断の記録」）。
 #   id は 1 本目（crate 内部の土台）に使い、範囲をそれに狭めた。元のタイトルは「record/replay（大きいため設計時に複数スライスへ分割する想定）」。
 # 見積もり: src/record.rs 新規 約 300〜500 行、テスト 約 250〜400 行。触る仕組みは record の型と encoding の 1 つ（実行経路・公開 API に触らない）。受入基準 5（RRC-AT-01..05）。
 #   order は元の 112 のまま。
@@ -3277,6 +3277,9 @@ order      = 38
 # audit-record-replay の分割の 2〜6 本目（spec「audit-record-replay のスライス分割」小節）。未設計。order は今の最後（157）の後の空き 158〜162 に置いた（付け直しなし）。
 # 2 本目: record mode を print・input・now に入れる。公開の入口（RecordStore を渡す場所）、ExecutionStarted.mode = Record、RecordFailure の outcome（§6.1 の外部効果の前後）、
 #   Value から RecordedValue への変換と課金、VM で record を求められたときの扱い（§2.1 は VM を record 作成 backend にしない）を設計で決める。
+#   1 本目からの持ち越し（判断役が選択（PR #761）の Q2・Q3）: Value::Error（src/value.rs 852 行）の RecordedValue への変換（§9.2 の tag 7 の field の形、または変換できない値の扱い）を決める。
+#   script に見える host error が code・message で尽きるか（HostError.retryable、src/embedding.rs 610 行）を確かめ、要れば RecordedHostResponse::HostError に field を足す。
+#   print・input・now の OperationId の値（capability::OperationId、今の値は "module.resolve" だけ）を決め、Denial.operation と record で同じ値にする。
 [[slice]]
 id         = "record-replay-io-record"
 title      = "record mode を print・input・now に入れ、RecordFailure の outcome と公開の入口を足す（determinism-and-audit §6.1・§12。record/replay の分割の 2 本目）"
