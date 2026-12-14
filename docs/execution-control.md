@@ -4841,6 +4841,7 @@ encode/decode `ceil(bytes / 64)`」のうち source（root・import）の分（f
 > `compile-parse-budget` を正とする。手段（Q1）・`CompileOptions` の budget の既定（Q2）・超過の返し方（Q3）・scheduler の
 > `compile` の扱い（Q4）・会計版（Q5）は、この設計 PR の判断の候補に書き、判断役が選択（PR #760）した（Q1〜Q5 = A。下の
 > 「判断の記録」）。Q1 = A・Q3 = A による [組み込みAPI仕様](embedding-api.md) §4 の目標の変更は、判断の反映の commit で直した。
+> レビューで出た compile の超過と link の `Denied` の順（Q6）も、判断役が選択（PR #760、Q6 = A）した。
 
 fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続である。由来・範囲の決め方（facade と scheduler の
 2 つの `compile` を含め、run の cache hit の module の parse し直しは含めない。`lineage` は付けない）は「fuel-bulk-charge-c
@@ -4857,11 +4858,12 @@ source の compile を含む）である。compile は tree・VM のどちらの
   `compile_inner` は `Lexer::new(source.text).tokenize()`（`:1217`）・`Parser::new(tokens).parse()`（`:1218`）で root を lex・parse し、
   `crate::ast::count_ast_nodes(&program)`（`:1224`）で AST node を数えて `CompiledScript` の `ast_nodes`（`:1246`）に持たせる。台帳を
   作らず、source の長さを lex の前に検査しない。
-- `CompileOptions`（`src/embedding.rs:735-739`）は `#[derive(Clone, Debug, Default)]` で field は `retain_source` だけ（目標の
-  [組み込みAPI仕様](embedding-api.md) §4 も同じ）。`CompileDiagnosticCode`（`:747-759`）は `Lex`・`Parse`・`AstDepth`・`Backend`・
+- `CompileOptions`（`src/embedding.rs:735-739`）は `#[derive(Clone, Debug, Default)]` で field は `retain_source` だけ（設計時点の
+  目標の [組み込みAPI仕様](embedding-api.md) §4 も同じだった。§4 は本 PR の判断の反映の commit で直した）。`CompileDiagnosticCode`（`:747-759`）は `Lex`・`Parse`・`AstDepth`・`Backend`・
   `InternalFault` の 5 つで `#[non_exhaustive]` が無い。`CompileDiagnostic` は `code`・`line`・`column`・`safe_message` を持つ。
-- `CompileOptions { … }` の struct literal は `src/` に 23 か所（`src/embedding.rs` 17（うち `#[cfg(test)]` の中が大半）・
-  `src/engine.rs` 1・`src/main.rs` 5）、`tests/` に 17 ファイル 28 か所ある。`CompileOptions::default()` は `src/`・`tests/` に 21 か所。
+- `CompileOptions { … }` の struct literal は `src/` に 22 か所（`src/embedding.rs` 16（すべて `#[cfg(test)]` の `mod tests`（`:4295`）の
+  中。`:736` は型定義 `pub struct CompileOptions {` で数えない）・`src/engine.rs` 1（`:1092`）・`src/main.rs` 5（`:359`・`:618`・`:884`・`:998`
+  と、`#[cfg(test)]` の `cli_tests` の中の `:1279`））で、production は `src/main.rs` 4 か所と `src/engine.rs` 1 か所の 5 か所。`tests/` に 17 ファイル 28 か所ある。`CompileOptions::default()` は `src/`・`tests/` に 21 か所。
   （`grep -rn 'CompileOptions {'`・`grep -rn 'CompileOptions::default()'` で数えた。）
 - link の台帳: `Engine::link` の `link_inner` は `BudgetLedger::new(request.budget, request.cancellation.clone())`（`src/embedding.rs:1323`。
   clock を持たず deadline を判定しない。`BudgetConfig::validate` も呼ばない）で台帳を作り、root の `charge_source`（`:1327`、phase
@@ -4878,9 +4880,14 @@ source の compile を含む）である。compile は tree・VM のどちらの
   `Engine::link` を呼ぶ。scheduler の `compile` の呼び出しは `src/engine.rs` の `#[cfg(test)]`・doctest と `tests/` に多数ある。
 - CLI（`src/main.rs`）は 4 つの経路（tree の file/stdin `execute_tree_source` `:347`、tree の REPL `execute_repl_submission` `:608`、VM の
   REPL `execute_repl_submission_vm` `:873`、VM の file/stdin `execute_vm_with_path` `:984`）で `Engine::compile` を呼び（`:362`・`:621`・
-  `:887`・`:1001`）、その後で `budget_env.budget(clock)` を作る（`:367`・`:632`・`:897`・`:1009`）。compile の失敗は
-  `print_compile_errors`（`:476`。`safe_message` を行番号付きで出す）で exit 1（REPL は次の入力へ）、link の `BudgetExceeded` は
-  `link_budget_message`（`:529`。`control_stop_to_error` の文言で run の超過と同じ）で出す。
+  `:887`・`:1001`）、その後で `budget_env.budget(clock)` を作る（`:367`・`:632`・`:897`・`:1009`）。compile の失敗の表示は、
+  file/stdin（`:315`・`:1004`）が `print_compile_errors`（`:476`。各 diagnostic を `format_line_message` で出す。`line` が `None` なら
+  `safe_message` だけ）で exit 1、REPL（`:624`・`:890`）が `report_repl_compile_errors`（`:691`。同じ形の前に `  エラー: ` を付ける）で
+  次の入力へ進む。link の失敗の表示は、file/stdin（`:319`・`:1019`）が `print_link_error`（`:489`）で、その `BudgetExceeded` は
+  `link_budget_message`（`:530`。`control_stop_to_error` の文言で run の超過と同じ）、REPL（`:643`・`:904`）が `report_repl_link_error`
+  （`:704`）で、その `BudgetExceeded` は `  エラー: ` と `link_budget_message`（`:711`）、それ以外は `print_link_error` に渡す。
+  `print_link_error` は `LinkError::Denied` を `--allow-import-root NAME=PATH` を促す診断（`:491-496`）で出す。compile が失敗した経路は
+  link を呼ばない（file/stdin の tree は `execute_tree_source` が compile の `Err` を `CompileFailed` で返し、その後で budget と link）。
 - 既存の CLI のテスト `single_source_limit_gates_root_source_in_both_engines`（`tests/integration.rs:2658`）は REPL に
   `TSUMUGI_MAX_SINGLE_SOURCE_BYTES=5` を渡して stderr に「ソースの長さが上限を超えました」が含まれること、
   `source_bytes_cumulative_limit_gates_across_inputs_in_both_engines`（`:2683`）は `TSUMUGI_MAX_SOURCE_BYTES=10` で
@@ -4888,7 +4895,7 @@ source の compile を含む）である。compile は tree・VM のどちらの
 - lex・parse の仕事は root の byte 長と `MAX_AST_DEPTH` で抑えられる（parser の深度の検査 `src/parser.rs:39`、lexer の f-string の子
   lexer の深度の検査 `src/lexer.rs:376`）。lex・parse が byte 長に線形かは確かめていない（下の「範囲外」）。
 
-**範囲**（判断役が選択（PR #760）、Q1〜Q5 = A）:
+**範囲**（判断役が選択（PR #760）、Q1〜Q6 = A）:
 
 1. **compile の台帳（facade）**: `CompileOptions` に `budget: BudgetConfig` を足す（Q1 = A。[組み込みAPI仕様](embedding-api.md) §4 の
    目標の変更。§4 の目標の章は判断の反映の commit で直した）。`compile_inner` は、lex の前に `BudgetLedger::new(options.budget,
@@ -4897,11 +4904,20 @@ source の compile を含む）である。compile は tree・VM のどちらの
    の結果を `charge_ast_nodes(n, ExecutionPhase::Compile)` で払い、超えたら `CompiledScript` を作らずに返す。払う値・順・数える集合は
    link の台帳の root の分（`src/embedding.rs:1327`・`:1331`）と同じで、関数も同じものを通る（原則 5）。parse の失敗（`Parse`・`AstDepth`）は
    今のとおり AST node を払わずに返す。
+   compile は link より前の段階なので、compile の台帳の超過は link のどの失敗よりも先に出る（Q6 = A）。import があり `module_resolver` が
+   未 grant で、root が compile に渡した budget の上限を超える入力は、facade・CLI とも、今の link の `LinkError::Denied`（resolver call 0）
+   から compile の `CompileDiagnosticCode::BudgetExceeded`（phase `Compile`）に結果が移る（CLI の表示は範囲 5.）。どちらも resolver call は
+   0 で、何も読まず何も実行しない。[組み込みAPI仕様](embedding-api.md) §14 fix-link-request-budget-charge の Q5 = B（resolver 未 grant +
+   import は root の予算超過より先に `Denied`。LRB-AT-02）は `Engine::link` の中の順としてそのまま保つ（`link_inner` の step 1 の
+   `Denied` と root の `charge_source` の順は変えない）。compile を通った script を、より厳しい budget で link すれば今どおり `Denied` に
+   なる。今も parse error の script は resolver 未 grant でも link の `Denied` より前に compile の `Parse` で止まり、compile の段階の失敗が
+   先に出る形は同じである。
 2. **`CompileOptions` の既定**（Q2 = A）: `Default` を残し、`budget` の既定は §3.1 の既定の上限（`BudgetConfig::for_legacy(DEFAULT_TOTAL_FUEL,
    1_000_000)` と同じ値。deadline は compile が判定しないので値に意味を持たない）にする。`#[derive(Default)]` は手書きの `impl Default` に
    置き換える。CLI と scheduler の外の host は、link・run に渡すのと同じ budget を渡せば、compile・link・run が同じ budget に対して同じ
    数え方で判定する（[組み込みAPI仕様](embedding-api.md) §14 fix-link-request-budget-charge の Q2 = A（PR #494）と同じ形）。
-3. **超過の返し方**（Q3 = A）: `CompileDiagnosticCode` に `BudgetExceeded(BudgetExceeded)` を足し、超過したら `CompileErrors` の
+3. **超過の返し方**（Q3 = A。variant を足すのは [組み込みAPI仕様](embedding-api.md) §4 の目標の変更で、判断の反映の commit で直した）:
+   `CompileDiagnosticCode` に `BudgetExceeded(BudgetExceeded)` を足し、超過したら `CompileErrors` の
    diagnostics を 1 件（`line`・`column` は `None`、`safe_message` は `control_stop_to_error(ControlStop::BudgetExceeded(…), 0, 0).message()`。
    link の超過と run の超過と同じ文言）で返す。`BudgetExceeded` の `phase` は `Compile`。cancel は compile の台帳の token が外から
    cancel されないので起きない（下の「範囲外」）。
@@ -4914,8 +4930,10 @@ source の compile を含む）である。compile は tree・VM のどちらの
    実装 PR が本仕様の冒頭の逸脱一覧に、直す先を [組み込みAPI仕様](embedding-api.md) の E10（facade と scheduler の統合）とする行として
    書く（下の「文書」。§4.1 の行の正の一覧に入れるだけにしない）。
 5. **CLI**: 4 つの経路で `budget_env.budget(clock)` を compile の前に作り、同じ値を `CompileOptions.budget` に渡す（link・run と同じ
-   budget）。表示は今の `print_compile_errors` のまま（`safe_message` が link の超過と同じ文言になるので、`link_budget_message` と同じ
-   文字列が出る）。
+   budget）。表示は今の `print_compile_errors`（file/stdin）・`report_repl_compile_errors`（REPL）のまま（`line` が `None` なので、
+   それぞれ link の超過の表示（file/stdin は `print_link_error` → `link_budget_message`、REPL は `report_repl_link_error` の
+   `  エラー: ` 付き）と同じ文字列が出る）。import があり `--allow-import-root` を渡さず、root が `TSUMUGI_MAX_*` の上限を超える
+   実行は、`--allow-import-root` を促す `Denied` の診断から予算超過の文言に移る（範囲 1. の Q6 = A。tree・VM、file/stdin・REPL とも）。
 6. **会計版**（Q5 = A）: `fuel_accounting_revision` は `7` のまま。§4.1 の行・課金値は変わらず、execution の台帳と link の台帳の値も
    変わらない（compile の台帳は新しい台帳で、そこで払う行は版 `5` で入った source と AST node の行）。
 
@@ -4941,6 +4959,11 @@ source の compile を含む）である。compile は tree・VM のどちらの
   `Parse` を含まない（lex・parse の前に止まったこと）。`max_source_count` 0・`max_source_bytes` 長さ − 1 もそれぞれ `SourceCount`・
   `SourceBytes` になる。`max_single_source_bytes` と fuel の両方を超える source は §7.2 の順で `Fuel` が primary になる
   （`tests/` の新しいファイル、例: `tests/compile_parse_budget.rs`）。
+  compile の超過と link の `Denied` の順（Q6 = A）: import を含む root（例: `import "a"` を含む script）を、root の byte 長 − 1 の
+  `max_single_source_bytes` の budget で facade の `compile` に渡すと、diagnostics がちょうど 1 件で code が `BudgetExceeded`（resource
+  `SingleSourceBytes`、phase `Compile`）になる（compile は resolver を持たず、呼ばない）。同じ root を `CompileOptions::default()` で compile
+  したあと、`module_resolver` を grant しない `CapabilitySet::empty()` と同じ厳しい budget の `LinkRequest` で `Engine::link` に渡すと
+  `LinkError::Denied` になる（fix-link-request-budget-charge の Q5 = B・LRB-AT-02 の順が `Engine::link` の中で保たれること）。
 - **CPB-AT-02**（fuel）: AST node 数 n・byte 長 b の source を `total_fuel` = `ceil(b / 64)` + n で compile すると成功し、− 1 で
   `BudgetExceeded`（resource `Fuel`、phase `Compile`）になる。`total_fuel` < `ceil(b / 64)` なら parse error の source でも diagnostics は
   budget の 1 件だけ。同じ script・同じ budget で `Engine::link` の台帳が import の無い script に払う fuel（FBCc-AT-03 の N）と、
@@ -4964,7 +4987,22 @@ source の compile を含む）である。compile は tree・VM のどちらの
   足す。`KNOWN_DIFFS` は 0 件のまま。
 
 既存テストとの両立（main `5d5830e` で確かめた）: compile の台帳の fuel は link の台帳の root の分と同じ値（範囲 1.）なので、同じ budget を
-compile と link に渡す経路で、compile が超える script は link の台帳でも超える。import の無い script では compile の最小の fuel C と link
+compile と link に渡す経路で、compile が超える script は link の台帳でも超える。ただし import があり `module_resolver` が未 grant の
+script は、今は link の step 1 の `Denied`（`src/embedding.rs:1314-1316`）が root の `charge_source`（`:1327`）より先に返るので、root が
+上限を超えていても `Denied` だった。変更の後は compile の `BudgetExceeded`（phase `Compile`）に移る（範囲 1. の Q6 = A。CLI では
+`--allow-import-root` を促す診断から予算超過の文言に移る。範囲 5.）。この組み合わせを固定する既存テストは、facade の
+`lrb_at_02_root_charge_and_denied_order`（`src/embedding.rs:8404`）だけで、root を `compile_root`（`:7479`。`CompileOptions::default()`）で
+compile し、厳しい budget は `LinkRequest` にだけ渡すので、変更の後も `Denied` のまま通る（CPB-AT-01 の Q6 = A のケースの後半と同じ形）。CLI の `Denied`
+のテスト（`tests/cli_safe_profile.rs` の `relative_import_tree_requires_import_root` ほか、`tests/differential.rs:1184` の (a)）は
+`TSUMUGI_MAX_*` を渡さず root が既定の上限の中なので変わらない。`TSUMUGI_MAX_*` を渡し import を含む CLI のテスト（`tests/integration.rs` の
+`import_outside_sandbox_is_blocked_in_both_engines`・`import_count_limit_gates_file_execution`・
+`import_source_bytes_charged_allows_execution_within_limit`・`eca_at_03_cli_exit_codes_match_outcome_mapping`・
+`lrb_at_04_link_budget_exceeded_uses_run_wording_in_both_engines`、`tests/differential.rs` の `fbcc_at_02_cli_file_import`・
+`fbcc_at_02_cli_repl_import`）はどれも `--allow-import-root` を渡すので、この組み合わせに当たらない（`TSUMUGI_MAX` と `import \"` の
+両方を含む `tests/` のファイル（`tests/integration.rs`・`tests/differential.rs`）を grep し、両方を含むテスト関数を読んで確かめた。
+文字列の組み立て方が違う形（`import` を別の変数や format で作るもの）はこの探し方で漏れうる。CLI の外の
+形（`Engine::link` を直接呼ぶテストで resolver 未 grant と厳しい budget を compile にも渡すもの）は、compile に budget を渡す入口が
+今は無いので存在しない）。import の無い script では compile の最小の fuel C と link
 の最小の fuel L が等しく、import のある script では C ≤ L である。CLI の最小 fuel のテストの N は max(L, L + E)（fuel-bulk-charge-c の
 FBCc-AT-02 の式）で、C ≤ L なので変わらない。`TSUMUGI_MAX_SINGLE_SOURCE_BYTES`・`TSUMUGI_MAX_SOURCE_BYTES` の 2 つの integration
 テストは、止まる台帳が link から compile に移るが、文言が同じ（範囲 3.・5.）で、REPL の submission ごとに 1 回だけ出る（compile が
@@ -5009,6 +5047,11 @@ TM-024（load 経路の差で policy を迂回させない。root も import と
   戻り値の型を変える）。
 - Q4: scheduler の `compile`（A: 形を変えず §3.1 の既定の上限で止める。B: budget の引数を足す。C: 範囲から外す）。
 - Q5: 会計版（A: `7` のまま。B: `8` に上げる）。
+- Q6（Gemini のレビューの G3 をレビュー役が 659fff4 で再現して足した。
+  https://github.com/kamonabe1927/Tsumugi/pull/760#issuecomment-7711186508 ）: import あり・resolver 未 grant・root が上限超えの入力で、
+  facade・CLI の結果が link の `Denied` から compile の `BudgetExceeded` に移ることをどう扱うか（A: compile が link より前の段階として
+  受け入れ、範囲と既存テストとの両立に書き、受入基準を 1 ケース足す。B: import を含む script の root の超過の判定を link まで遅らせる。
+  C: CLI は compile に既定の budget を渡し、`TSUMUGI_MAX_*` は link と run にだけ使う）。
 
 **判断の記録**（設計 PR #760 の判断の候補。判断役が選択（PR #760、2026-12-14）: Q1〜Q5 = A。
 https://github.com/kamonabe1927/Tsumugi/pull/760#issuecomment-7704382987 ）:
@@ -5051,6 +5094,24 @@ https://github.com/kamonabe1927/Tsumugi/pull/760#issuecomment-7704382987 ）:
   版を上げなかった fix-contains-budgeted-equality・fix-cow-copy-parity。判断役が設計で守ることとした点として、既存の最小 fuel のテストで
   execution と link の台帳の値が変わらないことを確かめる（CPB-AT-04）。採らなかった案: B（`8` に上げる）は反しないが、課金表が変わらない
   のに版だけが上がり、版の意味（§4.1 の課金表の版）がぼやける。
+- **Q6 = A（compile の超過が link の `Denied` より先に出ることを受け入れる）**（判断役が選択（PR #760、Q6 = A）。
+  https://github.com/kamonabe1927/Tsumugi/pull/760#issuecomment-7711208616 ）: compile は link より前の別の段階で、root の lex・parse を
+  host の上限で lex の前に止めることがこのスライスの目的そのものである（原則 3・原則 1、優先順位の表「制御可能な最悪時負荷」）。A はその
+  順を入力の中身で分けずに保ち（原則 5）、[組み込みAPI仕様](embedding-api.md) §14 fix-link-request-budget-charge の Q5 = B（LRB-AT-02）は
+  `Engine::link` の中の順としてそのまま残る。同 §5 の「resolver capabilityなしでimportがあれば resolver call 0で terminal `Denied`」は link の
+  規則で、compile が失敗した入力は link に届かない。この入力で compile の `BudgetExceeded` になっても resolver call は 0 で、何も読まず何も
+  実行せず、権限は 1 つも増えない（原則 2 に反しない）。失敗は構造化された結果のまま（原則 6）で、CPB-AT-01 に足したケースが結果の移りを固定する
+  （原則 9）。CLI・facade で観測される結果が変わる（`Denied` → compile の `BudgetExceeded`、CLI は `--allow-import-root` を促す診断 →
+  予算超過の文言）ことは、alpha の CLI・API の後方互換を目指さない（「目指さないもの」）範囲である。判断役が main `5d5830e` で確かめた
+  こと: `link_inner` は resolver 未 grant + import の `Denied` を root の `charge_source` より前に返し、CLI は compile の失敗で link を呼ばずに
+  返す。採らなかった案: B（root の超過の判定を link まで遅らせる）は、import を含むかどうかは parse しないと分からないので、import を含む
+  root は host の上限を超えていても compile が lex・parse してしまい、範囲 1. と CPB-AT-01 の「lex の前に止める」が import 1 文で外れる
+  （原則 3・1 に反しうる）。予算の判定が入力の中身で分かれる（原則 5）。C（CLI の compile に既定の budget を渡す）は、CLI の compile が host
+  の `TSUMUGI_MAX_*` で止まらず、範囲 5. と CPB-AT-04 の目的が崩れる。原則 3 に反しうるので選ばない。
+  反映: 範囲 1.・5.、既存テストとの両立、CPB-AT-01 のケース（手順書 §14.1 の受入基準 5 項目以内に収めるため、新しい ID にせず
+  source の上限の CPB-AT-01 に足した）に書き、[Capability Model仕様](capability-model.md) §14.1 の CLI の文（`--allow-import-root`
+  を渡さない import は `Denied`）に、root が compile の予算を超える実行は compile の予算超過で止まることを判断の反映の commit で添えた
+  （現状との差は [組み込みAPI仕様](embedding-api.md) の逸脱一覧の「`Engine::compile` … が予算を持たない」の行が持ち、実装 PR がその行を外す）。
 
 ### fix-contains-budgeted-equality 実装スライス（`contains` の等価判定を予算付き比較へ）
 
