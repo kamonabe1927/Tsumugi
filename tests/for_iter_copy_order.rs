@@ -187,6 +187,7 @@ fn fcb_at_03_dict_for_stops_with_single_string_bytes_in_tree() {
                 Source::new(SourceId::new("main").expect("id"), text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");

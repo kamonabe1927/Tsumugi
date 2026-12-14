@@ -356,15 +356,17 @@ fn execute_tree_source(
     // source を保持して compile する。embedding の `run` は実行スレッド上で保持 source を
     // 再 parse して Program を得る（案 A）ため、`retain_source=true` が実行の前提になる。
     let source_id = source_id_for(script_path);
+    // link・run と同じ budget を compile にも渡す（compile-parse-budget）。
+    let budget = budget_env.budget(clock.as_ref());
     let options = CompileOptions {
         retain_source: true,
+        budget,
     };
     let script = match engine.compile(EmbeddingSource::new(source_id, source), &options) {
         Ok(script) => script,
         Err(errors) => return TreeSourceRun::CompileFailed(errors),
     };
 
-    let budget = budget_env.budget(clock.as_ref());
     // 実行 1 回ぶんの cancellation token を 1 個生成し、link と run の両 request へ同じ clone を
     // 渡す（設計 §4.6。link 開始前 cancel が実 token で機能する）。CLI は別スレッド cancel を
     // 使わないが、link/run で同一計数系を共有する契約に揃える。
@@ -615,8 +617,12 @@ fn execute_repl_submission(
     // REPL 用の固定表示名で compile する。run は保持 source を再 parse するため retain_source 必須。
     let source_id = SourceId::new("<repl>")
         .unwrap_or_else(|_| SourceId::new("<script>").expect("固定 fallback"));
+    // link・run と同じ budget を compile にも渡す（compile-parse-budget）。
+    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    let budget = budget_env.budget(clock.as_ref());
     let options = CompileOptions {
         retain_source: true,
+        budget,
     };
     let script = match engine.compile(EmbeddingSource::new(source_id, source), &options) {
         Ok(script) => script,
@@ -626,10 +632,8 @@ fn execute_repl_submission(
         }
     };
 
-    // clock / cancellation / operation_id と budget config は submission ごとに用意する。
+    // cancellation / operation_id は submission ごとに用意する（clock と budget config は compile の前に作った）。
     // `run_for_repl` は各 submission で、この budget の使用量を 0 から数えて実行する。
-    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
-    let budget = budget_env.budget(clock.as_ref());
     let cancellation = CancellationToken::new();
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
 
@@ -881,8 +885,12 @@ fn execute_repl_submission_vm(
 ) {
     let source_id = SourceId::new("<repl>")
         .unwrap_or_else(|_| SourceId::new("<script>").expect("固定 fallback"));
+    // link・run と同じ budget を compile にも渡す（compile-parse-budget）。
+    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
+    let budget = budget_env.budget(clock.as_ref());
     let options = CompileOptions {
         retain_source: true,
+        budget,
     };
     let script = match engine.compile(EmbeddingSource::new(source_id, source), &options) {
         Ok(script) => script,
@@ -892,9 +900,7 @@ fn execute_repl_submission_vm(
         }
     };
 
-    // link 用の budget は gate の器（tree REPL と同じ）。実行の budget は session の Vm が持つ。
-    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(SystemMonotonicClock::new());
-    let budget = budget_env.budget(clock.as_ref());
+    // link 用の budget は gate の器（tree REPL と同じ。compile の前に作った）。実行の budget は session の Vm が持つ。
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
     let link_request = LinkRequest::new(operation_id, frozen.clone(), budget)
         .with_cancellation(CancellationToken::new());
@@ -995,8 +1001,10 @@ fn execute_vm_with_path(
     // 通す。gate は import の有無で分岐しない（import 0 件は空 graph で必ず通過）。gate 通過後は
     // link の graph から展開した program を Compiler + Vm で実行する。
     let source_id = source_id_for(path);
+    let budget = budget_env.budget(clock.as_ref());
     let options = CompileOptions {
         retain_source: true,
+        budget,
     };
     let script = match engine.compile(EmbeddingSource::new(source_id, source), &options) {
         Ok(script) => script,
@@ -1006,7 +1014,6 @@ fn execute_vm_with_path(
         }
     };
     // tree `run_source` と同一構成の clock/budget/cancellation/operation_id で LinkRequest を組む。
-    let budget = budget_env.budget(clock.as_ref());
     let cancellation = CancellationToken::new();
     let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
     let link_request = LinkRequest::new(operation_id, frozen.clone(), budget)
@@ -1278,6 +1285,7 @@ mod cli_tests {
                 EmbeddingSource::new(SourceId::new("main").expect("id"), &source),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");

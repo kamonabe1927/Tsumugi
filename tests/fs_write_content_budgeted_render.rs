@@ -372,6 +372,7 @@ fn run_audited(
             Source::new(SourceId::new("m").expect("id"), text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

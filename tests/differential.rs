@@ -1049,6 +1049,7 @@ fn link_import_graph(
             Source::new(SourceId::new("main").expect("id"), root_source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -1436,6 +1437,7 @@ fn ilg_at_05_graph_expansion_charge_parity() {
             Source::new(SourceId::new("main").expect("id"), root),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -2140,6 +2142,7 @@ fn tree_poll_ok(source: &str, fuel: u64) -> bool {
             Source::new(SourceId::new("m").expect("source id"), source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -3474,6 +3477,7 @@ fn fbcc_runs(
             Source::new(SourceId::new("main").expect("id"), root),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -3760,6 +3764,7 @@ fn fbcc_link(
             Source::new(SourceId::new("main").expect("id"), root),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -3906,6 +3911,7 @@ fn fbcc_runs_limited(
             Source::new(SourceId::new("main").expect("id"), root),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -4265,4 +4271,89 @@ fn fbcb3_at_05_revision_7_and_default_total_fuel() {
     let src = "let names = []\nfor i in range(0, 500)\n  push(names, \"name-\" + to_str((i * 37) % 500))\nend\nlet sorted = sort(names)\nlet hits = 0\nfor x in sorted\n  if x == \"name-7\"\n    hits = hits + 1\n  end\nend\nlet d1 = {\"a\": [1, \"x\"], \"b\": \"y\"}\nlet d2 = {\"a\": [1, \"x\"], \"b\": \"y\"}\nlet same = d1 == d2 and contains(sorted, \"name-499\")\n";
     let fuel = assert_fuel_parity("代表 script（比較）", src);
     assert!(fuel < standard.total_fuel, "消費 fuel {fuel}");
+}
+
+/// CPB-AT-04（compile-parse-budget）: file 実行の `TSUMUGI_MAX_SINGLE_SOURCE_BYTES`（長さ − 1）と
+/// `TSUMUGI_MAX_STEPS`（compile の最小の fuel − 1）は、compile の台帳で止まり、tree と `--vm` で
+/// exit code 1・stdout 空・stderr 一致、文言は link・run の超過と同じ。
+#[test]
+fn cpb_at_04_cli_file_compile_budget_matches_in_both_engines() {
+    let dir = ImportTestDir::new("CPB-AT-04");
+    let source = "let x = 1\nprint(x)\n";
+    let script = dir.path.join("cpb.tsg");
+    std::fs::write(&script, source).expect("script");
+    let run = |use_vm: bool, envs: &[(&str, String)]| {
+        let mut command = Command::new(tsumugi_bin());
+        if use_vm {
+            command.arg("--vm");
+        }
+        command.arg(&script);
+        for (k, v) in envs {
+            command.env(k, v);
+        }
+        let output = command.output().expect("tsumugi プロセスの起動に失敗");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr_without_vm_warning(&output.stderr),
+            output.status.code(),
+        )
+    };
+
+    // source の上限: 長さちょうどは通り、− 1 は compile で止まる。
+    let ok = (
+        run(
+            false,
+            &[("TSUMUGI_MAX_SINGLE_SOURCE_BYTES", source.len().to_string())],
+        ),
+        run(
+            true,
+            &[("TSUMUGI_MAX_SINGLE_SOURCE_BYTES", source.len().to_string())],
+        ),
+    );
+    assert_eq!(ok.0.2, Some(0), "長さちょうどは成功: {}", ok.0.1);
+    assert_eq!(ok.0, ok.1);
+    let envs = [(
+        "TSUMUGI_MAX_SINGLE_SOURCE_BYTES",
+        (source.len() - 1).to_string(),
+    )];
+    let (tree, vm) = (run(false, &envs), run(true, &envs));
+    assert_eq!(tree.2, Some(1));
+    assert_eq!(tree.0, "", "stdout は空");
+    assert!(
+        tree.1.contains("ソースの長さが上限を超えました"),
+        "stderr: {}",
+        tree.1
+    );
+    assert_eq!(tree, vm, "tree と VM の出力が一致する");
+
+    // fuel: compile の最小の fuel C（facade の compile で求める）− 1 を渡すと、compile で止まる。
+    let engine = tsumugi::EmbeddingEngine::builder()
+        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
+    let compiles = |fuel: u64| {
+        let mut budget = BudgetConfig::for_legacy(tsumugi::budget::DEFAULT_TOTAL_FUEL, 1_000_000);
+        budget.total_fuel = fuel;
+        engine
+            .compile(
+                tsumugi::Source::new(tsumugi::SourceId::new("main").expect("id"), source),
+                &tsumugi::CompileOptions {
+                    budget,
+                    ..tsumugi::CompileOptions::default()
+                },
+            )
+            .is_ok()
+    };
+    let c = (0..1000u64).find(|f| compiles(*f)).expect("C");
+    let n = c;
+    let envs = [("TSUMUGI_MAX_STEPS", (n - 1).to_string())];
+    let (tree, vm) = (run(false, &envs), run(true, &envs));
+    assert_eq!(tree.2, Some(1));
+    assert_eq!(tree.0, "");
+    assert!(
+        tree.1.contains("ステップ上限に達しました"),
+        "stderr: {}",
+        tree.1
+    );
+    assert_eq!(tree, vm);
 }

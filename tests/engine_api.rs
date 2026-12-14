@@ -1670,6 +1670,7 @@ fn embedding_standard_budget_request_completes_import_less_script() {
             Source::new(source_id, "let a = 1\nlet b = a + 2\n"),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("import なし script の compile は成功する");
@@ -1771,6 +1772,7 @@ mod tree_expr_continuation_e1 {
                 Source::new(SourceId::new("m").expect("source id"), text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -2077,6 +2079,7 @@ print(d)
                     Source::new(SourceId::new("repl").expect("source id"), text),
                     &CompileOptions {
                         retain_source: true,
+                        ..CompileOptions::default()
                     },
                 )
                 .expect("compile");
@@ -2405,6 +2408,7 @@ print(skip)
                     Source::new(SourceId::new("repl").expect("source id"), text),
                     &CompileOptions {
                         retain_source: true,
+                        ..CompileOptions::default()
                     },
                 )
                 .expect("compile");

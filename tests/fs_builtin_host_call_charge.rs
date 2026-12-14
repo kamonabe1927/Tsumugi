@@ -393,6 +393,7 @@ fn fhc_at_05_triple_for_the_ten_and_read_file() {
             Source::new(SourceId::new("m").expect("id"), script_text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

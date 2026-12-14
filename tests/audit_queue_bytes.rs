@@ -127,6 +127,7 @@ fn run_with_clock(
             Source::new(SourceId::new("m").expect("valid source id"), script),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

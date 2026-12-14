@@ -149,6 +149,7 @@ pub fn run_example() -> ExampleReport {
                 Source::new(SourceId::new(name).expect("source id"), text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");

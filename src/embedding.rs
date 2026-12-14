@@ -731,11 +731,29 @@ impl<'a> Source<'a> {
 /// compile の挙動オプション（仕様第4節 `CompileOptions`）。
 ///
 /// `Default` の `retain_source` は `false`（line map と診断に必要な位置以外は source 本文を
-/// 保持しない）。
-#[derive(Clone, Debug, Default)]
+/// 保持しない）。`budget` の既定は §3.1 の既定の上限（compile-parse-budget）。
+#[derive(Clone, Debug)]
 pub struct CompileOptions {
     /// source 本文を保持するか。既定は `false`。
     pub retain_source: bool,
+    /// compile の lex・parse の仕事を止める予算（execution-control §4.1・§5.3、compile-parse-budget）。
+    ///
+    /// compile 専用の台帳（clock なし。deadline は判定しない）で、root source の長さ・fuel
+    /// （`ceil(bytes / 64)`）を lex の前に、AST node 数を parse の後に払う。値は `Engine::link` の
+    /// root の分と同じ関数・同じ数え方で判定する。超過は [`CompileDiagnosticCode::BudgetExceeded`]。
+    pub budget: crate::budget::BudgetConfig,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            retain_source: false,
+            budget: crate::budget::BudgetConfig::for_legacy(
+                crate::budget::DEFAULT_TOTAL_FUEL,
+                1_000_000,
+            ),
+        }
+    }
 }
 
 /// compile 診断の分類（仕様第4節 `CompileDiagnosticCode`）。
@@ -756,6 +774,9 @@ pub enum CompileDiagnosticCode {
     Backend,
     /// compile 中の内部障害。
     InternalFault,
+    /// compile の予算（`CompileOptions.budget`）の超過。lex・parse の前（source の上限・fuel）か
+    /// parse の後（AST node の fuel）で止まる。phase は `Compile`。
+    BudgetExceeded(crate::budget::BudgetExceeded),
 }
 
 /// 単一の compile 診断（仕様第4節 `CompileDiagnostic`）。
@@ -1214,6 +1235,18 @@ impl Engine {
         source: Source<'_>,
         options: &CompileOptions,
     ) -> Result<CompiledScript, CompileErrors> {
+        // compile 専用の台帳（clock なし、run には渡さない）。root source の長さと fuel を lex の前に
+        // 払い、超えたら lex・parse をしない（link の台帳の root の分と同じ関数・同じ値）。
+        let mut ledger = crate::budget::BudgetLedger::new(
+            options.budget,
+            crate::budget::CancellationToken::new(),
+        );
+        ledger
+            .charge_source(
+                source.text.len() as u64,
+                crate::budget::ExecutionPhase::Compile,
+            )
+            .map_err(compile_budget_errors)?;
         let tokens = Lexer::new(source.text).tokenize();
         let program = Parser::new(tokens)
             .parse()
@@ -1222,6 +1255,9 @@ impl Engine {
             })?;
 
         let ast_nodes = crate::ast::count_ast_nodes(&program);
+        ledger
+            .charge_ast_nodes(ast_nodes, crate::budget::ExecutionPhase::Compile)
+            .map_err(compile_budget_errors)?;
         let source_hash = SourceHash::from_bytes(hash::sha256(source.text.as_bytes()));
         // top-level import specifier を出現順に収集する（設計 §4.3 step 2、再 parse 非依存）。
         let import_specifiers: Vec<(String, usize)> = program
@@ -1757,6 +1793,38 @@ fn host_error(code: &str) -> HostError {
 }
 
 /// link 台帳の課金の停止を [`LinkError`] へ写す（`adapter_error_to_link_error` と同じ写像）。
+/// compile の台帳の停止を [`CompileErrors`] 1 件へ写す（link・run の超過と同じ文言）。
+fn compile_budget_errors(stop: crate::budget::ControlStop) -> CompileErrors {
+    use crate::budget::ControlStop;
+    match stop {
+        ControlStop::BudgetExceeded(exceeded) => CompileErrors {
+            diagnostics: vec![CompileDiagnostic {
+                code: CompileDiagnosticCode::BudgetExceeded(exceeded),
+                line: None,
+                column: None,
+                safe_message: crate::budget::control_stop_to_error(
+                    ControlStop::BudgetExceeded(exceeded),
+                    0,
+                    0,
+                )
+                .message()
+                .to_string(),
+            }],
+        },
+        // compile の台帳は clock も外から cancel される token も持たないので起きない。
+        other => CompileErrors {
+            diagnostics: vec![CompileDiagnostic {
+                code: CompileDiagnosticCode::InternalFault,
+                line: None,
+                column: None,
+                safe_message: crate::budget::control_stop_to_error(other, 0, 0)
+                    .message()
+                    .to_string(),
+            }],
+        },
+    }
+}
+
 fn control_stop_to_link_error(stop: crate::budget::ControlStop) -> LinkError {
     adapter_error_to_link_error(crate::capability::AdapterError::Control(stop))
 }
@@ -4612,6 +4680,7 @@ mod tests {
                 src("m", "let x = 1\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4761,6 +4830,7 @@ mod tests {
                 retained("m", "let x = 1\nlet y = x + 2\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4783,6 +4853,7 @@ mod tests {
                 retained("m", "let x = undefined_name\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4810,6 +4881,7 @@ mod tests {
                 retained("m", source),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4864,6 +4936,7 @@ mod tests {
                 retained("m", "let x = 1\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4889,6 +4962,7 @@ mod tests {
                 retained("m", "let saved = 41\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4904,6 +4978,7 @@ mod tests {
                 retained("m", "let doubled = saved + 1\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -4986,6 +5061,7 @@ mod tests {
                 retained(id, text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .unwrap();
@@ -7798,6 +7874,7 @@ mod c6c_tests {
                 Source::new(SourceId::new("root").expect("id"), "let x = 1\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -7921,6 +7998,7 @@ mod c6c_tests {
                 Source::new(SourceId::new("root").expect("id"), root),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -7978,6 +8056,7 @@ mod c6c_tests {
                 Source::new(SourceId::new("root").expect("id"), root),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -8145,6 +8224,7 @@ mod c6c_tests {
                 Source::new(SourceId::new("repl").expect("id"), "import \"a.tsg\"\n"),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -8530,6 +8610,7 @@ mod rsb_tests {
                 Source::new(SourceId::new("repl").expect("id"), text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -8778,6 +8859,7 @@ mod lcb_tests {
                 Source::new(SourceId::new("lcb").expect("id"), text),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -9364,6 +9446,7 @@ mod audit_vm_triple_b_tests {
                 Source::new(SourceId::new("root").expect("id"), input.source),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             )
             .expect("compile");
@@ -10497,6 +10580,7 @@ let y = 2
                     Source::new(SourceId::new("root").expect("id"), "let x = 1\n"),
                     &CompileOptions {
                         retain_source: true,
+                        ..CompileOptions::default()
                     },
                 )
                 .expect("compile");

@@ -70,11 +70,30 @@ impl Engine {
     /// import の解決は実行コンテキストに依存するため、ここでは行わない。import は handle の初回 poll の
     /// Link フェーズで、context に grant された `module_resolver` を使って解決する（未 grant なら
     /// resolver を呼ばずに `Denied` で失敗する、capability-model §10）。
+    ///
+    /// root source の lex・parse は compile 専用の台帳で止める（compile-parse-budget）。上限は
+    /// §3.1 の既定の上限に固定で、host は選べない（facade の `CompileOptions.budget` が選べる入口）。
+    /// source の長さと fuel は lex の前に、AST node の fuel は parse の後に払い、超過は run の
+    /// 超過と同じ文言の [`TsumugiError`] 1 件で返す。
     pub fn compile(&self, source: &str) -> Result<CompiledScript, Vec<TsumugiError>> {
+        let mut ledger = crate::budget::BudgetLedger::new(
+            crate::embedding::CompileOptions::default().budget,
+            crate::budget::CancellationToken::new(),
+        );
+        let stop_to_errors = |stop| vec![crate::budget::control_stop_to_error(stop, 0, 0)];
+        ledger
+            .charge_source(source.len() as u64, crate::budget::ExecutionPhase::Compile)
+            .map_err(stop_to_errors)?;
         let mut lexer = Lexer::new(source);
         let tokens = lexer.tokenize();
         let mut parser = Parser::new(tokens);
         let program = parser.parse()?;
+        ledger
+            .charge_ast_nodes(
+                crate::ast::count_ast_nodes(&program),
+                crate::budget::ExecutionPhase::Compile,
+            )
+            .map_err(stop_to_errors)?;
 
         Ok(CompiledScript {
             program,
@@ -1091,6 +1110,7 @@ fn link_graph(
     let source_id = SourceId::new("<script>").map_err(|_| internal("source 識別子が不正です"))?;
     let options = CompileOptions {
         retain_source: true,
+        ..CompileOptions::default()
     };
     let compiled = engine
         .compile(Source::new(source_id, &script.source), &options)

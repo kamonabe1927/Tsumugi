@@ -41,6 +41,7 @@ fn compile(
             source(id, text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile")

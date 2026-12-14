@@ -943,7 +943,7 @@ order      = 100
 [[slice]]
 id         = "compile-parse-budget"
 title      = "Engine::compile（facade・scheduler）の root source の lex・parse の仕事を予算で止める（§4.1 compile 中、threat-model の「実行」）"
-status     = "ready"
+status     = "done"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 spec       = { doc = "docs/execution-control.md", section = "compile-parse-budget 実装スライス（`Engine::compile` の root source の lex・parse を compile の台帳で止める）" }
@@ -951,6 +951,7 @@ acceptance = ["CPB-AT-01..05"]
 design_pr  = 760
 depends_on = ["fuel-bulk-charge-c"]
 order      = 101
+impl_pr    = 762
 
 # compile-parse-budget の設計 PR #760 の審査（manifesto-gate、9a1b6fa）の引き継ぎ（loop-guard §4.3、PR #760 のコメント。原則 3）。CLI の REPL（tree の run_repl・
 #   VM の run_repl_vm、src/main.rs）は、Engine::compile を呼ぶ前に、溜めた入力を予算・source の上限なしで lex・parse する。行を読むたびに（read_stdin_line も 1 行の長さを
