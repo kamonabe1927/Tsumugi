@@ -1193,6 +1193,9 @@ impl Engine {
     ///
     /// import 先・filesystem・environment・clock・stdio・host function を一切呼ばない。
     /// 失敗時は source 位置順に1件以上の [`CompileDiagnostic`] を返す。
+    ///
+    /// `options` の budget は lex の前と parse の後で確かめて止まる。超過は位置を持たない
+    /// `BudgetExceeded` の [`CompileDiagnostic`] 1 件で返す。
     pub fn compile(
         &self,
         source: Source<'_>,
@@ -1792,7 +1795,6 @@ fn host_error(code: &str) -> HostError {
     }
 }
 
-/// link 台帳の課金の停止を [`LinkError`] へ写す（`adapter_error_to_link_error` と同じ写像）。
 /// compile の台帳の停止を [`CompileErrors`] 1 件へ写す（link・run の超過と同じ文言）。
 fn compile_budget_errors(stop: crate::budget::ControlStop) -> CompileErrors {
     use crate::budget::ControlStop;
@@ -1825,6 +1827,7 @@ fn compile_budget_errors(stop: crate::budget::ControlStop) -> CompileErrors {
     }
 }
 
+/// link 台帳の課金の停止を [`LinkError`] へ写す（`adapter_error_to_link_error` と同じ写像）。
 fn control_stop_to_link_error(stop: crate::budget::ControlStop) -> LinkError {
     adapter_error_to_link_error(crate::capability::AdapterError::Control(stop))
 }

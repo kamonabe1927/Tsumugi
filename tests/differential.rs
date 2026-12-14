@@ -4282,6 +4282,32 @@ fn cpb_at_04_cli_file_compile_budget_matches_in_both_engines() {
     let source = "let x = 1\nprint(x)\n";
     let script = dir.path.join("cpb.tsg");
     std::fs::write(&script, source).expect("script");
+    let engine = tsumugi::EmbeddingEngine::builder()
+        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
+        .build()
+        .expect("engine");
+    // 期待する文言は facade の compile が返す位置なしの診断（CLI と同じ台帳・同じ写像）。
+    let compile_message = |budget: BudgetConfig| {
+        let errors = engine
+            .compile(
+                tsumugi::Source::new(tsumugi::SourceId::new("main").expect("id"), source),
+                &tsumugi::CompileOptions {
+                    budget,
+                    ..tsumugi::CompileOptions::default()
+                },
+            )
+            .expect_err("budget 超過で compile が止まる");
+        assert_eq!(errors.diagnostics.len(), 1);
+        errors.diagnostics[0].safe_message.clone()
+    };
+    // 環境変数の非推奨警告の行を除いた stderr。
+    let without_warnings = |stderr: &str| -> String {
+        stderr
+            .lines()
+            .filter(|l| !l.starts_with("警告:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let run = |use_vm: bool, envs: &[(&str, String)]| {
         let mut command = Command::new(tsumugi_bin());
         if use_vm {
@@ -4319,18 +4345,21 @@ fn cpb_at_04_cli_file_compile_budget_matches_in_both_engines() {
     let (tree, vm) = (run(false, &envs), run(true, &envs));
     assert_eq!(tree.2, Some(1));
     assert_eq!(tree.0, "", "stdout は空");
+    let mut budget = BudgetConfig::for_legacy(tsumugi::budget::DEFAULT_TOTAL_FUEL, 1_000_000);
+    budget.max_single_source_bytes = source.len() as u64 - 1;
+    let expected = compile_message(budget);
     assert!(
-        tree.1.contains("ソースの長さが上限を超えました"),
-        "stderr: {}",
-        tree.1
+        expected.contains("ソースの長さが上限を超えました"),
+        "{expected}"
+    );
+    assert_eq!(
+        without_warnings(&tree.1),
+        expected,
+        "stderr が compile の文言と一致"
     );
     assert_eq!(tree, vm, "tree と VM の出力が一致する");
 
     // fuel: compile の最小の fuel C（facade の compile で求める）− 1 を渡すと、compile で止まる。
-    let engine = tsumugi::EmbeddingEngine::builder()
-        .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()))
-        .build()
-        .expect("engine");
     let compiles = |fuel: u64| {
         let mut budget = BudgetConfig::for_legacy(tsumugi::budget::DEFAULT_TOTAL_FUEL, 1_000_000);
         budget.total_fuel = fuel;
@@ -4350,10 +4379,14 @@ fn cpb_at_04_cli_file_compile_budget_matches_in_both_engines() {
     let (tree, vm) = (run(false, &envs), run(true, &envs));
     assert_eq!(tree.2, Some(1));
     assert_eq!(tree.0, "");
-    assert!(
-        tree.1.contains("ステップ上限に達しました"),
-        "stderr: {}",
-        tree.1
+    let mut budget = BudgetConfig::for_legacy(tsumugi::budget::DEFAULT_TOTAL_FUEL, 1_000_000);
+    budget.total_fuel = n - 1;
+    let expected = compile_message(budget);
+    assert!(expected.contains("ステップ上限に達しました"), "{expected}");
+    assert_eq!(
+        without_warnings(&tree.1),
+        expected,
+        "stderr が compile の文言と一致"
     );
     assert_eq!(tree, vm);
 }
