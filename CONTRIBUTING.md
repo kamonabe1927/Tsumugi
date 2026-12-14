@@ -82,7 +82,7 @@ cargo clippy --all-targets --all-features -- -D warnings   # Lint; warnings are 
 cargo test                                     # Tests
 ```
 
-When you change the loop scripts (`.claude/skills/loop-advance/scripts`, `.github/scripts`), also run the same unit tests as CI's `loop-scripts` job.
+When you change the loop scripts (`.claude/skills/loop-advance/scripts`, `.github/scripts`), also run the same unit tests as CI's `loop-scripts` job. The loop scripts require Python 3.11 or later (they use `tomllib`).
 
 ```bash
 python3 -m unittest discover -s .claude/skills/loop-advance/scripts -v

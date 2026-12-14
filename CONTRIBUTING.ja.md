@@ -82,7 +82,7 @@ cargo clippy --all-targets --all-features -- -D warnings   # lint。warning も�
 cargo test                                     # テスト
 ```
 
-ループのスクリプト（`.claude/skills/loop-advance/scripts`・`.github/scripts`）を変えたときは、CI の `loop-scripts` ジョブと同じ unit test も走らせる。
+ループのスクリプト（`.claude/skills/loop-advance/scripts`・`.github/scripts`）を変えたときは、CI の `loop-scripts` ジョブと同じ unit test も走らせる。ループのスクリプトは Python 3.11 以上で動かす（`tomllib` を使うため）。
 
 ```bash
 python3 -m unittest discover -s .claude/skills/loop-advance/scripts -v
