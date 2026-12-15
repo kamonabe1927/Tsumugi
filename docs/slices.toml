@@ -1850,7 +1850,7 @@ parent     = "REV-007"
 spec       = { doc = "docs/embedding-api.md", section = "fix-resumed-host-call-leak 実装スライス（execution が terminal で session を畳むときに、未消費の host call の結果と pending を捨てる）" }
 acceptance = ["RHL-AT-01..05"]
 design_pr  = 768
-impl_pr    = 0
+impl_pr    = 771
 order      = 112
 
 # order の付け直し: 80 → 82（audit-fs-builtin-scope の審査の引き継ぎ fix-list-dir-bounded-entries の差し込みで compile-parse-budget を 80 へ送ったため。todo どうしの相対順は変えない）。
