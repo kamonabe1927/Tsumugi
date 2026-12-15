@@ -1373,7 +1373,7 @@ order      = 116
 # order の付け直し: 89 → 91（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 91 → 92（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 116 → 117（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# 設計 PR（main 33ef94d）で spec の小節と受入基準 AIR-AT-01..05 を書き、ready にした。resolver の event の置き場所（Q1）・triple の粒度（Q2）・
+# 設計 PR #770（main 33ef94d）で spec の小節と受入基準 AIR-AT-01..05 を書き、ready にした。resolver の event の置き場所（Q1）・triple の粒度（Q2）・
 # sink の失敗の返し方（Q3）・resolver の呼び出しを max_host_calls に数えるか（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A。
 # sink を持つ Engine の Engine::link が LinkRequest.operation_id を execution_id にした独立の stream で resolve 1 回ごとに triple を出す）のとおりに書いた。
 # 同じ P-5 の audit-host-function-scope の設計 PR #764（一時停止中）とは spec の別の小節で、triple の組み立ての共有関数の別の分岐になる（触る経路が重ならない）。
@@ -1386,6 +1386,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
+design_pr  = 770
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 
