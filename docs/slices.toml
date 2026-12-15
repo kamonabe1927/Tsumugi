@@ -1838,7 +1838,10 @@ order      = 81
 # finalize_session の中で捨てる。PR #764 は §6.6 の一時停止で、再開の条件はこのスライスの done。
 # order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。0〜111 に空きが無いので、ready の audit-record-replay の 112 に置き、
 # 112 以上の todo・ready を相対順を変えずに 1 つずつ後ろの空きへ送った（各エントリの直前のコメント）。done の order は変えない。
-# 見積もり: src/ 約 5〜20 行（src/eval.rs の finalize_session）、テスト 約 210〜420 行。触る仕組みは評価器の session の畳み方 1 つ、受入基準 5。
+# 見積もり: src/ 約 5〜20 行（src/eval.rs の finalize_session）、テスト 約 190〜400 行。触る仕組みは評価器の session の畳み方 1 つ、受入基準 5。
+# PR #768 のレビューの指摘に判断 Q1=A（https://github.com/kamonabe1927/Tsumugi/pull/768#issuecomment-7740504247 ）: scheduler の handle の経路は cancel token が
+# context の寿命で次の execution が最初の checkpoint で止まるので、RHL-AT-03 を Terminal の後の評価器の状態の確かめ（src/eval.rs の unit test）に替え、
+# 漏れの観測は facade の経路（RHL-AT-01・02）に絞った。決定記録は spec の小節。
 [[slice]]
 id         = "fix-resumed-host-call-leak"
 title      = "execution が terminal で session を畳むときに、未消費の cooperative host call の結果と pending を捨て、次の execution の grant の判定を迂回させない（embedding-api §10 規則5・7、TM-020。PR #764 の判断 Q9=B）"
