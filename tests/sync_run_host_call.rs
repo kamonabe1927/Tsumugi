@@ -246,6 +246,7 @@ fn compile_link(engine: &EmbeddingEngine, text: &'static str) -> tsumugi::Linked
             Source::new(SourceId::new("m").unwrap(), text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

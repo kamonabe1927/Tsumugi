@@ -32,6 +32,7 @@ fn run_committed_fuel(revision: LanguageRevision, id: &str, source: &'static str
             Source::new(SourceId::new(id).expect("valid id"), source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

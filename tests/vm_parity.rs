@@ -532,6 +532,7 @@ fn run_context(
                 Source::new(SourceId::new("main").expect("id"), source),
                 &CompileOptions {
                     retain_source: true,
+                    ..CompileOptions::default()
                 },
             ) {
                 Ok(script) => script,
@@ -2372,6 +2373,7 @@ fn link_linked(
             Source::new(SourceId::new("main").expect("id"), source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .map_err(|errors| TsumugiError::parse(0, format!("compile: {errors:?}")))?;
@@ -3881,6 +3883,7 @@ fn run_context_mid_stop(
                     Source::new(SourceId::new("main").expect("id"), source),
                     &CompileOptions {
                         retain_source: true,
+                        ..CompileOptions::default()
                     },
                 )
                 .expect("compile");
@@ -4762,6 +4765,7 @@ fn run_audited_case(
             Source::new(SourceId::new("main").expect("id"), case.source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
@@ -6462,5 +6466,58 @@ fn fbcb2_at_03_untracked_copy_leaves_heap_axes_input_args() {
                 "[{engine}] {name}: peak_heap_bytes"
             );
         }
+    }
+}
+
+/// CPB-AT-05（compile-parse-budget）: compile は backend に依らない共有の入口。`TreeWalk` と
+/// `VmExperimental` の engine で同じ source・同じ budget を compile し、成功する上限と超える上限
+/// （`SingleSourceBytes` と `Fuel`）で `CompileErrors`（code と `safe_message`）が一致する。
+#[test]
+fn cpb_at_05_compile_budget_matches_on_both_backends() {
+    let build = |backend: tsumugi::Backend| {
+        tsumugi::EmbeddingEngine::builder()
+            .config(tsumugi::EngineConfig {
+                backend,
+                language_revision: tsumugi::LanguageRevision::CURRENT,
+                audit_sink: Some(Arc::new(tsumugi::SyncAuditSink::new())),
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .build()
+            .expect("engine")
+    };
+    let tree = build(tsumugi::Backend::TreeWalk);
+    let vm = build(tsumugi::Backend::VmExperimental);
+    let source = "let x = 1\nlet y = 2\n";
+    let nodes = 4u64; // let 2・値 2
+    let fuel = (source.len() as u64).div_ceil(64) + nodes;
+    let run = |engine: &tsumugi::EmbeddingEngine, edit: &dyn Fn(&mut BudgetConfig)| {
+        let mut budget = BudgetConfig::for_legacy(tsumugi::budget::DEFAULT_TOTAL_FUEL, 1_000_000);
+        edit(&mut budget);
+        engine
+            .compile(
+                tsumugi::Source::new(tsumugi::SourceId::new("main").expect("id"), source),
+                &tsumugi::CompileOptions {
+                    budget,
+                    ..tsumugi::CompileOptions::default()
+                },
+            )
+            .map(|_| ())
+    };
+    type Edit<'a> = &'a dyn Fn(&mut BudgetConfig);
+    let cases: [(&str, bool, Edit); 4] = [
+        ("single_source_bytes 長さ", true, &|b| {
+            b.max_single_source_bytes = source.len() as u64
+        }),
+        ("single_source_bytes 長さ − 1", false, &|b| {
+            b.max_single_source_bytes = source.len() as u64 - 1
+        }),
+        ("fuel 最小", true, &|b| b.total_fuel = fuel),
+        ("fuel 最小 − 1", false, &|b| b.total_fuel = fuel - 1),
+    ];
+    for (label, succeeds, edit) in cases {
+        let (t, v) = (run(&tree, edit), run(&vm, edit));
+        assert_eq!(t.is_ok(), succeeds, "[{label}] tree");
+        assert_eq!(t, v, "[{label}] code と safe_message が tree と VM で違う");
     }
 }

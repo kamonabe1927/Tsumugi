@@ -90,6 +90,7 @@ fn compile(engine: &EmbeddingEngine, text: &'static str) -> EmbeddingCompiledScr
             Source::new(SourceId::new("m").expect("source id"), text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile")

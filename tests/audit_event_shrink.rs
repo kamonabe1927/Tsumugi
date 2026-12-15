@@ -68,6 +68,7 @@ fn run(
             Source::new(SourceId::new("m").expect("id"), source),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");

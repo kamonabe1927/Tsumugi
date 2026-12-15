@@ -100,6 +100,7 @@ fn link_source(
             source(id, text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile")

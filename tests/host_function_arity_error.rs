@@ -108,6 +108,7 @@ fn run(engine: &EmbeddingEngine, text: &'static str) -> EmbeddingOutcome {
             Source::new(SourceId::new("m").unwrap(), text),
             &CompileOptions {
                 retain_source: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile");
