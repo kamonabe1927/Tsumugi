@@ -1351,7 +1351,7 @@ order      = 93
 # fix-host-function-call-charge を depends_on に足して先に入れるか、このスライスで数えるかは、ready にする設計 PR で決める。
 # order の付け直し: 88 → 89（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 89 → 91（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# 設計 PR（main 42f476a）で spec の小節と受入基準 AHF-AT-01..05 を書いた。判断の候補 Q1〜Q6 は設計 PR に出し、小節は推奨案（Q1〜Q6 = A）のとおりに書いた。
+# 設計 PR #764（main 42f476a）で spec の小節と受入基準 AHF-AT-01..05 を書いた。判断の候補 Q1〜Q6 は設計 PR に出し、小節は推奨案（Q1〜Q6 = A）のとおりに書いた。
 # Q1=A（推奨）で fix-host-function-call-charge を depends_on に足した。それが done になるまで todo のまま（documentation-guide「ready の条件」の 3）で、
 # done の後の設計 PR で前提（triple を出す呼び出しが、その前に max_host_calls に数えられていること）を今の main で確かめ直して ready にする。
 # order の付け直し: 115 → 116（fix-host-function-call-charge を本スライスの前の 115 に移したため。113・114 は done で空きが無いので、
@@ -1367,6 +1367,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-scope 実装スライス（登録 host function の呼び出しで host-call triple を出す）" }
 acceptance = ["AHF-AT-01..05"]
+design_pr  = 764
 depends_on = ["audit-host-boundary-scope", "fix-host-function-call-charge"]
 order      = 116
 
@@ -2397,7 +2398,7 @@ order      = 111
 # 課金（fix-fs-builtin-host-call-charge）とは別の仕組みなので、issue #364 の設計で別のスライスに分けた。実装の範囲・受入基準は設計 PR で
 # spec の小節に書く（todo）。HostCost の fuel・max_result_bytes（capability-model の逸脱一覧 §11.2、C8）を同じスライスに含めるかも設計で決める。
 # order は fix-fs-builtin-host-call-charge（106）の次の仮の値で、同じく PM の状態整理 PR で ready より前へ移す対象である。
-# order の付け直し: 126 → 115（audit-host-function-scope の設計 PR の判断の候補 Q1=A（推奨）で、本スライスを audit-host-function-scope の
+# order の付け直し: 126 → 115（audit-host-function-scope の設計 PR #764 の判断の候補 Q1=A（推奨）で、本スライスを audit-host-function-scope の
 # depends_on に足して先に入れるため。登録 host function を max_host_calls に数えずに triple を足すと issue #694 と同じ疑いになる）。
 [[slice]]
 id         = "fix-host-function-call-charge"
