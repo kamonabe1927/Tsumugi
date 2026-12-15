@@ -1359,7 +1359,7 @@ order      = 93
 # todo どうしの相対順を保つよう 116 以降の todo を 1 つ後ろの todo の値へ付け直した（done の order は変えない）:
 # audit-host-function-scope 116 → 117、audit-import-resolver-scope 117 → 121、audit-handle-path-sink 121 → 123、budget-reservation-settle 123 → 126、
 # fix-handle-execution-cancel-token 126 → 127（fix-host-function-call-charge の元の値）。main d4bb860 の取り込みで、PR #764 の前の commit の値（115 起点）から付け直した。
-# 見積もり（設計後）: src/ 約 200〜380 行（tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。
+# 見積もり（設計後）: src/ 約 210〜400 行（Q7=A・Q8=A の反映後。tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
