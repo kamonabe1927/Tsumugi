@@ -1351,14 +1351,24 @@ order      = 93
 # fix-host-function-call-charge を depends_on に足して先に入れるか、このスライスで数えるかは、ready にする設計 PR で決める。
 # order の付け直し: 88 → 89（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 89 → 91（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計 PR（main 42f476a）で spec の小節と受入基準 AHF-AT-01..05 を書いた。判断の候補 Q1〜Q6 は設計 PR に出し、小節は推奨案（Q1〜Q6 = A）のとおりに書いた。
+# Q1=A（推奨）で fix-host-function-call-charge を depends_on に足した。それが done になるまで todo のまま（documentation-guide「ready の条件」の 3）で、
+# done の後の設計 PR で前提（triple を出す呼び出しが、その前に max_host_calls に数えられていること）を今の main で確かめ直して ready にする。
+# order の付け直し: 115 → 116（fix-host-function-call-charge を本スライスの前の 115 に移したため。113・114 は done で空きが無いので、
+# todo どうしの相対順を保つよう 115 以降の todo を 1 つ後ろの todo の値へ付け直した（done の order は変えない）:
+# audit-host-function-scope 115 → 116、audit-import-resolver-scope 116 → 117、audit-handle-path-sink 117 → 121、budget-reservation-settle 121 → 123、
+# fix-handle-execution-cancel-token 123 → 126（fix-host-function-call-charge の元の値）。
+# 見積もり（設計後）: src/ 約 200〜380 行（tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
 status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
-depends_on = ["audit-host-boundary-scope"]
-order      = 115
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-scope 実装スライス（登録 host function の呼び出しで host-call triple を出す）" }
+acceptance = ["AHF-AT-01..05"]
+depends_on = ["audit-host-boundary-scope", "fix-host-function-call-charge"]
+order      = 116
 
 # audit-host-boundary-scope の分割の 3 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
 # import resolver は Engine::link の中で呼ばれ、ExecutionStarted より前（execution の外）にある。resolver の event をどの execution の journal に
@@ -1378,7 +1388,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-host-boundary-scope"]
-order      = 116
+order      = 117
 
 # 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
 # main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
@@ -1419,7 +1429,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["B-1"]
-order      = 117
+order      = 121
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。
 # spec の置き場所は determinism-and-audit §14 Slice 6（VM conformance。未実装範囲の「VM 適合 gate」「VM の audit triple 対応」の延期先）。
@@ -2147,7 +2157,7 @@ id         = "budget-reservation-settle"
 title      = "reserve が reservation オブジェクトを返し、commit/refund で settle し、未 settle の drop を InternalFailure(UnsettledReservation) にする（execution-control §7、loop:drift #373 D-70）"
 status     = "todo"
 parent     = "REV-015"
-order      = 121
+order      = 123
 
 # issue #356（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。write_file / append_file の Str でない
 # 第 2 引数を、予算を見ない Display でなく render_display で描画する（execution-control §6.1・§7）。parent は print・to_str の
@@ -2358,7 +2368,7 @@ spec       = { doc = "docs/execution-control.md", section = "fix-handle-executio
 acceptance = ["HCT-AT-01..04"]
 depends_on = ["fix-handle-execution-rollback"]
 design_pr  = 423
-order      = 123
+order      = 126
 issues     = [427]
 
 # issue #364（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。filesystem builtin のうち read_file / read_lines /
@@ -2387,12 +2397,14 @@ order      = 111
 # 課金（fix-fs-builtin-host-call-charge）とは別の仕組みなので、issue #364 の設計で別のスライスに分けた。実装の範囲・受入基準は設計 PR で
 # spec の小節に書く（todo）。HostCost の fuel・max_result_bytes（capability-model の逸脱一覧 §11.2、C8）を同じスライスに含めるかも設計で決める。
 # order は fix-fs-builtin-host-call-charge（106）の次の仮の値で、同じく PM の状態整理 PR で ready より前へ移す対象である。
+# order の付け直し: 126 → 115（audit-host-function-scope の設計 PR の判断の候補 Q1=A（推奨）で、本スライスを audit-host-function-scope の
+# depends_on に足して先に入れるため。登録 host function を max_host_calls に数えずに triple を足すと issue #694 と同じ疑いになる）。
 [[slice]]
 id         = "fix-host-function-call-charge"
 title      = "登録 host function（同期・cooperative）の呼び出しを capability 判定の前に host call として回数・request/response の byte で課金する（execution-control §6.1、loop:drift #420 D-108、issue #364）"
 status     = "todo"
 parent     = "REV-015"
-order      = 126
+order      = 115
 
 # issue #431（kamonabe、#427 の進め方を A に決めたもの。§8 の仕分けで「受け入れ」）から作った fix。scheduler の handle 経路
 # （create_execution・start・同期の execute）が handle を transactional: false で作り、未捕捉の RuntimeError・cancel・deadline の
