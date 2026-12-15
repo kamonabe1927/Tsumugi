@@ -1842,12 +1842,13 @@ order      = 81
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay の crate 内部の土台: §6 の record の型・§9.2 の request fingerprint・§6.2 の strict replay matcher（実行経路にはつながない。record/replay の分割の 1 本目）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）" }
 acceptance = ["RRC-AT-01..05"]
 design_pr  = 761
+impl_pr    = 765
 depends_on = ["audit-strict-cbor-c1"]
 order      = 112
 
