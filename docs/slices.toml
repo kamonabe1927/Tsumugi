@@ -1842,7 +1842,7 @@ order      = 81
 # 実装 PR #765 は審査の疑い（原則 9・「現在地の扱い」。未実装範囲の「record/replay」の行の 1 列目を §6 全体から配線に狭め、§6.2 の byte 数不一致・
 #   §9.2 の tag 7（Error）・§6 の prepare だけが残る entry が正本のどの行にも残らない）で止まった（審査の疑いの 1 件目）。needs-design issue #766 の
 #   判断 Q1=B（判断役が選択（issue #766））で、done PR の未実装範囲の更新を「1 列目は §6 全体のまま、備考だけを直す」に設計し直した（spec の小節の
-#   「done PR で行う逸脱一覧・未実装範囲の更新」と「判断の記録」）。実装範囲・受入基準・見積もり・order は変えない。status は ready のまま。
+#   「done PR で行う逸脱一覧・未実装範囲の更新」と「判断の記録」）。設計し直しの PR は #767（design_pr を 761 から付け替えた。最初の設計は #761）。実装範囲・受入基準・見積もり・order は変えない。status は ready のまま。
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay の crate 内部の土台: §6 の record の型・§9.2 の request fingerprint・§6.2 の strict replay matcher（実行経路にはつながない。record/replay の分割の 1 本目）"
@@ -1851,7 +1851,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）" }
 acceptance = ["RRC-AT-01..05"]
-design_pr  = 761
+design_pr  = 767
 issues     = [766]
 depends_on = ["audit-strict-cbor-c1"]
 order      = 112
