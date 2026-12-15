@@ -29,6 +29,8 @@ pub mod lexer;
 pub(crate) mod limits;
 pub mod module;
 pub mod parser;
+#[allow(dead_code)]
+pub(crate) mod record;
 pub mod scheduler;
 pub mod stable_error;
 pub mod token;
