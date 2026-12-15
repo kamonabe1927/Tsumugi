@@ -656,6 +656,7 @@ pub struct Evaluator {
     /// `resume_host_call(call_id, result)` が格納し、同じ文の再評価で `eval_call` が同じ call_id の
     /// host-call に到達したとき、adapter を二度 dispatch せずこの結果を式結果へ写す（Ok は値、
     /// Err(AdapterError) は §4.4 の写像で terminal/`host` error）。
+    /// 未消費のまま terminal になった値は `finalize_session` が捨てる（§10 規則7、TM-020）。
     resumed_host_call: Option<(u64, Result<Value, crate::capability::AdapterError>)>,
     /// audit drain queue の計器（Phase 6 B-2、§10.2）。
     ///
@@ -1771,7 +1772,8 @@ impl Evaluator {
         self.slice_fuel.clear();
     }
 
-    /// セッションを畳む（REV-015 Slice 3 PR-d-2）。commit なら transaction を確定、失敗なら
+    /// セッションを畳む（REV-015 Slice 3 PR-d-2）。session があれば、commit / rollback のどちらでも
+    /// 未消費の host call の結果と pending を捨てる（§10 規則7）。commit なら transaction を確定、失敗なら
     /// language-state を rollback し、完了しなかった module の解決マーカーを巻き戻す。
     fn finalize_session(&mut self, committed: bool) {
         let Some(session) = self.session.take() else {
@@ -1787,6 +1789,13 @@ impl Evaluator {
             }
             self.forget_graph_modules(&session.newly_expanded);
         }
+        // Terminal で未消費の host call の結果と pending を捨てる（§10 規則7、TM-020）。
+        // 残すと同じ context の次の execution の最初の cooperative 呼び出しが、call_id も grant も
+        // 照らさずに前の execution の結果を受け取る。ticket は drop で cancel され遅着の結果は破棄される。
+        self.pending_host_call = None;
+        self.resumed_host_call = None;
+        self.yield_for_host_call = false;
+        self.yield_for_audit_queue = false;
     }
 
     /// graph から展開した module を未展開へ戻し、imported module record token を release する
@@ -6947,6 +6956,145 @@ mod tests {
             assert_eq!(f.live_heap_bytes, s.live_heap_bytes);
             assert_eq!(f.peak_heap_bytes, s.peak_heap_bytes);
             assert!(forced.frames.is_empty() && forced.call_stack.is_empty());
+        }
+
+        thread_local! {
+            /// `PendingCoop::start` が返した ticket の completer（thread を使わず決定的に駆動する）。
+            static PENDING_COMPLETERS: std::cell::RefCell<
+                Vec<crate::host_pending::HostCallCompleter<Value>>,
+            > = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        /// 毎回 `Pending` を返す cooperative host function `fetch`（arity 0、id 8）。
+        struct PendingCoop {
+            descriptor: HostFunctionDescriptor,
+        }
+        impl crate::host_function::CooperativeHostFunction for PendingCoop {
+            fn descriptor(&self) -> &HostFunctionDescriptor {
+                &self.descriptor
+            }
+            fn start(
+                &self,
+                _context: &mut crate::capability::CapabilityCallContext<'_>,
+                _arguments: &[Value],
+            ) -> crate::host_pending::HostCallPoll<Value> {
+                let (ticket, completer) = crate::host_pending::new_ticket::<Value>(1);
+                PENDING_COMPLETERS.with(|c| c.borrow_mut().push(completer));
+                crate::host_pending::HostCallPoll::Pending(ticket)
+            }
+        }
+
+        /// `fetch` を登録・grant した評価器に session を開き、1 回目の `run_slice` で
+        /// `YieldedHostCall` まで進める。
+        fn evaluator_yielded_on_fetch(src: &str) -> (Evaluator, u64) {
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(PendingCoop {
+                    descriptor: descriptor(8, "fetch", Arity::Exact(0)),
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let caps = CapabilitySet::builder()
+                .grant_host_function(hid(8))
+                .unwrap()
+                .build();
+            let program = parse_program(src);
+            let mut eval = Evaluator::new();
+            eval.set_host_registry(Arc::new(registry));
+            eval.set_capabilities(caps);
+            eval.begin_execution(&program, src.len() as u64, false)
+                .expect("begin");
+            let SliceOutcome::YieldedHostCall { call_id } = eval.run_slice(u64::MAX) else {
+                panic!("YieldedHostCall を期待");
+            };
+            (eval, call_id)
+        }
+
+        fn assert_host_call_state_dropped(eval: &Evaluator) {
+            assert!(eval.resumed_host_call.is_none(), "resumed_host_call");
+            assert!(eval.pending_host_call.is_none(), "pending_host_call");
+            assert!(!eval.yield_for_host_call, "yield_for_host_call");
+            assert!(!eval.yield_for_audit_queue, "yield_for_audit_queue");
+        }
+
+        /// RHL-AT-03: scheduler の handle の poll と同じ道（注入の後、`run_slice` の先頭の
+        /// checkpoint で cancel の `Err`）で Terminal になったあと、4 つが残らない。
+        #[test]
+        fn rhl_at_03_cancel_after_injection_drops_host_call_state() {
+            let (mut eval, call_id) = evaluator_yielded_on_fetch("let r = fetch()\nlet q = r\n");
+            let ticket = eval.take_pending_ticket().expect("ticket");
+            PENDING_COMPLETERS
+                .with(|c| c.borrow_mut().pop())
+                .expect("completer")
+                .complete(Ok(Value::Int(42)));
+            let result = ticket.try_take_value().expect("完了済み");
+            eval.resume_host_call(call_id, result).expect("resume");
+            assert!(eval.resumed_host_call.is_some(), "注入の直後は残っている");
+            eval.cancellation_token().cancel();
+            match eval.run_slice(u64::MAX) {
+                SliceOutcome::Terminal(Err(e)) => {
+                    assert_eq!(e.kind(), Some(crate::error::ErrorKind::Cancelled))
+                }
+                other => panic!("Terminal(Err(Cancelled)) を期待: {other:?}"),
+            }
+            assert_host_call_state_dropped(&eval);
+        }
+
+        /// RHL-AT-04: `Done` の Terminal の後（`resumed_host_call` が残る形を作る）。
+        #[test]
+        fn rhl_at_04_done_terminal_drops_host_call_state() {
+            let src = "let x = 1\n";
+            let program = parse_program(src);
+            let mut eval = Evaluator::new();
+            eval.begin_execution(&program, src.len() as u64, false)
+                .expect("begin");
+            eval.resumed_host_call = Some((1, Ok(Value::Int(42))));
+            assert!(matches!(
+                eval.run_slice(u64::MAX),
+                SliceOutcome::Terminal(Ok(()))
+            ));
+            assert_host_call_state_dropped(&eval);
+        }
+
+        /// RHL-AT-04: 未捕捉の runtime error の `Err` の Terminal の後（`resumed_host_call` が残る形）。
+        #[test]
+        fn rhl_at_04_uncaught_error_terminal_drops_resumed_value() {
+            let src = "let x = missing\n";
+            let program = parse_program(src);
+            let mut eval = Evaluator::new();
+            eval.begin_execution(&program, src.len() as u64, false)
+                .expect("begin");
+            eval.resumed_host_call = Some((1, Ok(Value::Int(42))));
+            assert!(matches!(
+                eval.run_slice(u64::MAX),
+                SliceOutcome::Terminal(Err(_))
+            ));
+            assert_host_call_state_dropped(&eval);
+        }
+
+        /// RHL-AT-04: ticket を引き取らずに `Pending` のまま Terminal になると ticket は cancel される。
+        #[test]
+        fn rhl_at_04_pending_terminal_cancels_ticket() {
+            let (mut eval, _call_id) = evaluator_yielded_on_fetch("let r = fetch()\n");
+            let completer = PENDING_COMPLETERS
+                .with(|c| c.borrow_mut().pop())
+                .expect("completer");
+            assert!(!completer.is_cancelled());
+            eval.cancellation_token().cancel();
+            assert!(matches!(
+                eval.run_slice(u64::MAX),
+                SliceOutcome::Terminal(Err(_))
+            ));
+            assert_host_call_state_dropped(&eval);
+            assert!(completer.is_cancelled(), "ticket が cancel される");
+        }
+
+        /// RHL-AT-04: session の無い評価器の `abort_session` は no-op で panic しない。
+        #[test]
+        fn rhl_at_04_abort_session_without_session_is_noop() {
+            let mut eval = Evaluator::new();
+            eval.abort_session();
+            assert_host_call_state_dropped(&eval);
         }
 
         /// host function の引数の評価中のエラーと、grant 不足・arity 違反は、同期経路と同じエラー・
