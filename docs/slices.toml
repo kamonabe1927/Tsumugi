@@ -1839,6 +1839,10 @@ order      = 81
 #   id は 1 本目（crate 内部の土台）に使い、範囲をそれに狭めた。元のタイトルは「record/replay（大きいため設計時に複数スライスへ分割する想定）」。
 # 見積もり: src/record.rs 新規 約 300〜500 行、テスト 約 250〜400 行。触る仕組みは record の型と encoding の 1 つ（実行経路・公開 API に触らない）。受入基準 5（RRC-AT-01..05）。
 #   order は元の 112 のまま。
+# 実装 PR #765 は審査の疑い（原則 9・「現在地の扱い」。未実装範囲の「record/replay」の行の 1 列目を §6 全体から配線に狭め、§6.2 の byte 数不一致・
+#   §9.2 の tag 7（Error）・§6 の prepare だけが残る entry が正本のどの行にも残らない）で止まった（審査の疑いの 1 件目）。needs-design issue #766 の
+#   判断 Q1=B（判断役が選択（issue #766））で、done PR の未実装範囲の更新を「1 列目は §6 全体のまま、備考だけを直す」に設計し直した（spec の小節の
+#   「done PR で行う逸脱一覧・未実装範囲の更新」と「判断の記録」）。実装範囲・受入基準・見積もり・order は変えない。status は ready のまま。
 [[slice]]
 id         = "audit-record-replay"
 title      = "record/replay の crate 内部の土台: §6 の record の型・§9.2 の request fingerprint・§6.2 の strict replay matcher（実行経路にはつながない。record/replay の分割の 1 本目）"
@@ -1848,6 +1852,7 @@ spec_slice = "determinism Slice 4"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-record-replay 実装スライス（record/replay の crate 内部の土台: record の型・request fingerprint・strict replay matcher）" }
 acceptance = ["RRC-AT-01..05"]
 design_pr  = 761
+issues     = [766]
 depends_on = ["audit-strict-cbor-c1"]
 order      = 112
 
