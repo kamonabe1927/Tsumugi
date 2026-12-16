@@ -1373,12 +1373,24 @@ order      = 116
 # order の付け直し: 89 → 91（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 91 → 92（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 116 → 117（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計 PR #770（main 33ef94d）で spec の小節と受入基準 AIR-AT-01..05 を書いた（ready にする PR だったが、下のとおり審査の疑いで閉じた）。resolver の event の置き場所（Q1）・triple の粒度（Q2）・
+# sink の失敗の返し方（Q3）・resolver の呼び出しを max_host_calls に数えるか（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A。
+# sink を持つ Engine の Engine::link が LinkRequest.operation_id を execution_id にした独立の stream で resolve 1 回ごとに triple を出す）のとおりに書いた。
+# 同じ P-5 の audit-host-function-scope の設計 PR #764（#770 の時点で一時停止中。設計し直しの時点では閉じている）とは spec の別の小節で、triple の組み立ての共有関数の別の分岐になる（触る経路が重ならない）。
+# 見積もり: src/ 約 300〜550 行（src/embedding.rs の link と triple の組み立て。tree と VM は同じ Engine::link）、触る仕組みは link の監査 1 つ、受入基準 5。
+# 設計 PR #770 は審査の疑い 3 件（sink の Pending の待ち・link と run の id の衝突・CLI の Engine が sink を持つ事実の誤り）で閉じた。needs-design issue #772 で
+# 判断役が Q5〜Q7 = A を選び、設計し直す PR #__PR__（main d4bb860）で反映して ready にした: link の stream は Pending を待たず AuditFailure::Sink で
+# fail-closed（Q5）、LinkRequest.operation_id を §7.1 の一意性の約束に入れ CLI とテストの同じ id を直す（Q6。大きな変更が要る疑いとして選んだ）、
+# CLI の link が SyncAuditSink に stream を送る影響と AuditFailed の終了コード 70 を記録・受入基準に載せる（Q7）。受入基準は組み直して AIR-AT-01..05 のまま。
+# 見積もり（設計し直し後）: src/ 約 350〜650 行（src/main.rs の約 30〜60 行を含む）、触る仕組みは link の監査 1 つ（CLI はその呼び出し側）、受入基準 5。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
+acceptance = ["AIR-AT-01..05"]
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 
