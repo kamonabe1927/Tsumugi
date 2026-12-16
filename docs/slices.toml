@@ -1397,12 +1397,13 @@ order      = 116
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
 design_pr  = 777
+impl_pr    = 779
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 issues     = [772, 775]

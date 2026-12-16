@@ -2085,6 +2085,140 @@ pub(crate) fn context_host_call_triple(
     ]
 }
 
+/// import resolver の `resolve` 1 回（続く `read_chunk` の列を含む）の結果（`audit-import-resolver-scope`）。
+pub(crate) enum ImportResolveResult<'a> {
+    /// `Eof` まで読み終えた source（UTF-8 でなくてもよい）。
+    Read(&'a [u8]),
+    /// adapter の失敗・契約違反。`error_code` は `LinkError` を写した安定 code。
+    HostError(String),
+    /// cancel で `Eof` の前に終わった（外部効果の開始前、§6.1）。
+    Cancelled,
+}
+
+/// `Engine::link` の import resolver の呼び出し 1 回を host-call triple へ組む（§5・§7.2・§8 規則3・§9.1、
+/// `audit-import-resolver-scope`）。tree と VM は同じ `Engine::link` を通るので共有関数は 1 つ。
+///
+/// `id` は link の stream の中の 0 起点の番号（operation_id と call_id に同じ値を使う）。
+/// `specifier` は正規化済み specifier、`importer` は root のとき `None`（`arguments` は要素 1 個、それ以外は 2 個）。
+/// 判定は常に Allow（resolver は呼ばれた時点で grant 済み）。body は常に `Omitted`。
+pub(crate) fn import_resolver_host_call_triple(
+    id: u64,
+    specifier: &str,
+    importer: Option<&str>,
+    result: &ImportResolveResult<'_>,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 3] {
+    use crate::audit::cbor::measure;
+    use crate::audit::{
+        AuditDirection, AuditEvent, AuditField, AuditFieldClass, AuditFieldKey, AuditPayload,
+        AuditScalar, AuditValue, CapabilityDecisionKind, EffectStatus, HostCallOutcome,
+        fold_body_field,
+    };
+    use std::collections::BTreeMap;
+
+    const FUNCTION: &str = "resolve";
+    const CAPABILITY: &str = "module_resolver";
+    const ACTION: &str = "import";
+    const RULE_ID: &str = "capability-granted";
+
+    let body_key = |direction: AuditDirection| AuditFieldKey {
+        operation: FUNCTION.to_string(),
+        direction,
+        field: "body".to_string(),
+    };
+
+    // request: body（Omitted・0）、arguments（specifier [, importer]）、function。
+    let mut arguments: Vec<AuditField> = vec![identifier_field(policy, specifier)];
+    if let Some(importer) = importer {
+        arguments.push(identifier_field(policy, importer));
+    }
+    let arguments_value = AuditValue::Sequence(arguments);
+    let arguments_original_bytes = measure(&arguments_value);
+    let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    request_fields.insert(
+        "body".to_string(),
+        fold_body_field(policy, Some(&body_key(AuditDirection::Request)), 0, None),
+    );
+    request_fields.insert(
+        "arguments".to_string(),
+        AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value: arguments_value,
+            original_bytes: arguments_original_bytes,
+        },
+    );
+    request_fields.insert("function".to_string(), identifier_field(policy, FUNCTION));
+
+    // resource: capability・action・rule_id に、認可した資源の specifier を足す（Q12）。
+    let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    resource_fields.insert(
+        "capability".to_string(),
+        identifier_field(policy, CAPABILITY),
+    );
+    resource_fields.insert("action".to_string(), identifier_field(policy, ACTION));
+    resource_fields.insert("rule_id".to_string(), identifier_field(policy, RULE_ID));
+    resource_fields.insert("specifier".to_string(), identifier_field(policy, specifier));
+
+    // response: 成功は読んだ source の byte 長と §9.2 encoding の長さ、それ以外は値なし（0、Q14・Q15・Q16）。
+    let (outcome, error_code, response_bytes, response_original_bytes) = match result {
+        ImportResolveResult::Read(bytes) => {
+            let original = match std::str::from_utf8(bytes) {
+                Ok(text) => crate::audit::cbor::utf8_len(text),
+                Err(_) => measure(&AuditValue::Scalar(AuditScalar::Bytes(bytes.to_vec()))),
+            };
+            (HostCallOutcome::Success, None, bytes.len() as u64, original)
+        }
+        ImportResolveResult::HostError(code) => {
+            (HostCallOutcome::HostError, Some(code.clone()), 0, 0)
+        }
+        ImportResolveResult::Cancelled => (HostCallOutcome::Cancelled, None, 0, 0),
+    };
+    let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    response_fields.insert(
+        "body".to_string(),
+        fold_body_field(
+            policy,
+            Some(&body_key(AuditDirection::Response)),
+            response_original_bytes,
+            None,
+        ),
+    );
+
+    [
+        AuditEvent::HostCallStarted {
+            operation_id: id,
+            call_id: id,
+            function: FUNCTION.to_string(),
+            request: AuditPayload {
+                fields: request_fields,
+            },
+            request_bytes: 0,
+        },
+        AuditEvent::CapabilityDecision {
+            operation_id: id,
+            call_id: Some(id),
+            capability: CAPABILITY.to_string(),
+            action: ACTION.to_string(),
+            resource: AuditPayload {
+                fields: resource_fields,
+            },
+            decision: CapabilityDecisionKind::Allow,
+            rule_id: RULE_ID.to_string(),
+        },
+        AuditEvent::HostCallFinished {
+            operation_id: id,
+            call_id: id,
+            outcome,
+            response: AuditPayload {
+                fields: response_fields,
+            },
+            response_bytes,
+            error_code,
+            effect_status: EffectStatus::None,
+        },
+    ]
+}
+
 // C10: ambient fs builtin（read_file/read_lines/write_file/append_file ほか 14 名）の
 // `sandbox::check_path` + 生 `std::fs` 実装は削除した。fs builtin は tree/VM の dispatch 境界で
 // 必ず capability 経路（[`dispatch_fs`] → [`dispatch_filesystem_capability`]）を通る。

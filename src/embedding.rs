@@ -1079,6 +1079,10 @@ impl std::fmt::Debug for LinkedScript {
 #[derive(Clone)]
 pub struct LinkRequest {
     /// resolver へ渡す相関 ID。
+    ///
+    /// sink を持つ Engine が import resolver を呼ぶ link は、この値を `execution_id` にした独立の監査
+    /// stream を出す。host はこの値を一意に生成し、run の `execution_id`・ほかの link の
+    /// `operation_id` と同じ値にしない（§7.1。engine は検査しない）。
     pub operation_id: ExecutionId,
     /// import 解決の authority（`module_resolver` を含み得る）。
     pub capabilities: crate::capability::CapabilitySet,
@@ -1185,6 +1189,12 @@ pub enum LinkError {
     Cancelled,
     /// backend 固有の実行失敗。
     Backend(ExecutionError),
+    /// link の監査 stream（sink を持つ Engine が import resolver を呼ぶ link、§8 規則3）の append・submit が
+    /// 失敗した（journal の拒否・sink の `Failed`・不正な ack・`Pending`）。以降 resolver を呼ばない。
+    AuditFailed {
+        /// 失敗の原因。
+        failure: crate::audit::AuditFailure,
+    },
 }
 
 impl Engine {
@@ -1312,20 +1322,38 @@ impl Engine {
         // E7 で `Engine` が `Arc<dyn HostFunction>` を保持したため `&Engine` は自動 `UnwindSafe`
         // ではなくなった。panic は上記のとおり InternalFailure へ写して以後の実行へ漏らさないので、
         // run 入口と同じく `AssertUnwindSafe` で正当化する。
-        catch_host_unwind(AssertUnwindSafe(|| self.link_inner(script, request))).unwrap_or_else(
-            |fault_id| {
-                Err(LinkError::InternalFailure {
-                    fault_id,
-                    safe_message: internal_fault_message(fault_id),
-                })
-            },
-        )
+        // link の監査 stream（sink を持つ Engine が resolver を呼ぶときだけ開く）。journal・配送は
+        // 本体の外に置き、本体の panic も Terminal(InternalFailure) で閉じる（run の監査付きの経路と同形）。
+        let mut audit = self.link_audit_for(script, &request);
+        // link 専用の台帳（`LinkRequest` の budget、clock なし）。link の間だけ使い、run には渡さない。
+        let mut ledger =
+            crate::budget::BudgetLedger::new(request.budget, request.cancellation.clone());
+        let result = catch_host_unwind(AssertUnwindSafe(|| {
+            self.link_inner(script, request, &mut ledger, &mut audit)
+        }))
+        .unwrap_or_else(|fault_id| {
+            Err(LinkError::InternalFailure {
+                fault_id,
+                safe_message: internal_fault_message(fault_id),
+            })
+        });
+        // Started を出した stream は Terminal で閉じる。監査の失敗で止めた stream には出さない。
+        if let Some(audit) = audit.as_mut()
+            && audit.started
+            && !audit.broken
+            && let Err(failure) = audit.finish(&result, ledger.usage())
+        {
+            return Err(LinkError::AuditFailed { failure });
+        }
+        result
     }
 
     fn link_inner(
         &self,
         script: &CompiledScript,
         request: LinkRequest,
+        ledger: &mut crate::budget::BudgetLedger,
+        audit: &mut Option<LinkAudit>,
     ) -> Result<LinkedScript, LinkError> {
         if script.engine_id() != self.id() {
             return Err(LinkError::EngineMismatch);
@@ -1357,11 +1385,8 @@ impl Engine {
             }
         };
 
-        // link 専用の台帳（`LinkRequest` の budget、clock なし）。link の間だけ使い、run には渡さない。
         // root source を source_count の 1 本目として課金する（execution-control §5.3）。
         // import 0 件の経路でも課金し、超過なら空 graph を返さず失敗する。resolver call は 0。
-        let mut ledger =
-            crate::budget::BudgetLedger::new(request.budget, request.cancellation.clone());
         ledger
             .charge_source(script.source_bytes(), crate::budget::ExecutionPhase::Link)
             .map_err(control_stop_to_link_error)?;
@@ -1378,7 +1403,7 @@ impl Engine {
 
         // step 2〜8: import を解決して graph を構築する。
         let resolution =
-            self.resolve_import_graph(script, resolver.as_ref(), &request, &mut ledger)?;
+            self.resolve_import_graph(script, resolver.as_ref(), &request, ledger, audit)?;
 
         let revision = script.language_revision();
         let root_imports_str: Vec<&str> = resolution
@@ -1455,6 +1480,7 @@ impl Engine {
         resolver: &dyn crate::capability::ModuleResolver,
         request: &LinkRequest,
         ledger: &mut crate::budget::BudgetLedger,
+        audit: &mut Option<LinkAudit>,
     ) -> Result<ResolvedGraph, LinkError> {
         use std::collections::HashMap;
 
@@ -1486,6 +1512,7 @@ impl Engine {
             &mut module_sources,
             &mut Vec::new(),
             &mut root_imports,
+            audit,
         )?;
 
         // nodes を module_id の UTF-8 昇順で並べる（§4.3 step 8、hash encoding 契約）。
@@ -1520,6 +1547,7 @@ impl Engine {
         module_sources: &mut std::collections::HashMap<ModuleId, Arc<str>>,
         active: &mut Vec<ModuleId>,
         out_imports: &mut Vec<ModuleId>,
+        audit: &mut Option<LinkAudit>,
     ) -> Result<(), LinkError> {
         for (specifier, _line) in specifiers {
             // 各 resolve 前に cancel を観測する（§4.3 step 0 の loop 内確認）。
@@ -1551,30 +1579,40 @@ impl Engine {
                 });
             }
 
-            // resolver を呼ぶ（§4.3 step 3）。
-            *call_id += 1;
-            let resolved_module = {
-                let mut context = self.link_call_context(request, *call_id);
-                resolver
-                    .resolve(
-                        &mut context,
-                        crate::capability::ResolveRequest {
-                            importer,
-                            specifier: &normalized,
-                            language_revision: revision,
-                        },
-                    )
-                    .map_err(adapter_error_to_link_error)?
-            };
-
-            // resolver が返す ID は正規化済み specifier と一致する契約（§3.2）。防御的に
-            // 不一致は内部 fault として扱う。
-            if resolved_module.id != module_id {
-                return Err(LinkError::Resolve(host_error("internal_resolver_fault")));
+            // 最初の resolve の前に link の stream を開く（Started が ack されるまで resolver を呼ばない、
+            // §10.1）。resolver を呼ばない link（上の拒否・cycle・depth）は stream を開かない。
+            if let Some(audit) = audit.as_mut() {
+                audit
+                    .ensure_started()
+                    .map_err(|failure| LinkError::AuditFailed { failure })?;
             }
 
-            // source を 64 KiB chunk で Eof まで読み、bytes を連結する（§4.3 step 3）。
-            let bytes = self.read_module_source(resolved_module.source, request, call_id)?;
+            // resolver を呼び、source を 64 KiB chunk で Eof まで読んで連結する（§4.3 step 3）。
+            let read = self.resolve_and_read(
+                resolver,
+                request,
+                revision,
+                importer,
+                &normalized,
+                &module_id,
+                call_id,
+            );
+            // resolve 1 回ごとに host-call triple を積み、ack を受けてから次へ進む（§8 規則3）。
+            if let Some(audit) = audit.as_mut() {
+                let result = match &read {
+                    Ok(bytes) => crate::builtin_core::ImportResolveResult::Read(bytes),
+                    Err(LinkError::Cancelled) => {
+                        crate::builtin_core::ImportResolveResult::Cancelled
+                    }
+                    Err(error) => crate::builtin_core::ImportResolveResult::HostError(
+                        link_error_audit_code(error).to_string(),
+                    ),
+                };
+                audit
+                    .emit_triple(importer.map(ModuleId::as_str), &normalized, &result)
+                    .map_err(|failure| LinkError::AuditFailed { failure })?;
+            }
+            let bytes = read?;
 
             // source_hash を連結後の生 bytes から算出する（§4.3 step 4 / LOW-2）。
             let source_hash = SourceHash::from_bytes(hash::sha256(&bytes));
@@ -1666,6 +1704,7 @@ impl Engine {
                 module_sources,
                 active,
                 &mut child_imports,
+                audit,
             )?;
             active.pop();
 
@@ -1679,6 +1718,42 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    /// `resolve` を 1 回呼び、返った source を `Eof` まで読んで bytes にする（監査の triple 1 組の範囲）。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_and_read(
+        &self,
+        resolver: &dyn crate::capability::ModuleResolver,
+        request: &LinkRequest,
+        revision: LanguageRevision,
+        importer: Option<&ModuleId>,
+        normalized: &str,
+        module_id: &ModuleId,
+        call_id: &mut u64,
+    ) -> Result<Vec<u8>, LinkError> {
+        *call_id += 1;
+        let resolved_module = {
+            let mut context = self.link_call_context(request, *call_id);
+            resolver
+                .resolve(
+                    &mut context,
+                    crate::capability::ResolveRequest {
+                        importer,
+                        specifier: normalized,
+                        language_revision: revision,
+                    },
+                )
+                .map_err(adapter_error_to_link_error)?
+        };
+
+        // resolver が返す ID は正規化済み specifier と一致する契約（§3.2）。防御的に
+        // 不一致は内部 fault として扱う。
+        if resolved_module.id != *module_id {
+            return Err(LinkError::Resolve(host_error("internal_resolver_fault")));
+        }
+
+        self.read_module_source(resolved_module.source, request, call_id)
     }
 
     /// specifier を parse・正規化し、正規形 `ModuleId` と正規化済み specifier 文字列を返す
@@ -1761,6 +1836,313 @@ impl Engine {
             false,
             call_id,
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// link の監査 stream（audit-import-resolver-scope、§8 規則3）
+// ---------------------------------------------------------------------------
+
+/// `LinkError` を監査の安定 code（`ErrorKind::as_str`）へ写す。scheduler の handle の経路の
+/// `link_failure_outcome` と同じ写像で、message の本文は使わない（§9.1）。
+fn link_error_audit_code(error: &LinkError) -> &'static str {
+    use crate::error::ErrorKind;
+    match error {
+        LinkError::DeadlineExceeded => ErrorKind::DeadlineExceeded.as_str(),
+        LinkError::Cancelled => ErrorKind::Cancelled.as_str(),
+        LinkError::Denied(_) => ErrorKind::Capability.as_str(),
+        LinkError::Resolve(_)
+        | LinkError::InvalidModule { .. }
+        | LinkError::Cycle { .. }
+        | LinkError::DepthExceeded { .. } => ErrorKind::Import.as_str(),
+        LinkError::BudgetExceeded(exceeded) => crate::budget::control_stop_to_error(
+            crate::budget::ControlStop::BudgetExceeded(*exceeded),
+            0,
+            0,
+        )
+        .kind()
+        .unwrap_or(ErrorKind::Internal)
+        .as_str(),
+        _ => ErrorKind::Internal.as_str(),
+    }
+}
+
+/// `Engine::link` が import resolver を呼ぶときの監査 stream（`LinkRequest.operation_id` を
+/// `execution_id` にした独立の journal）。sink を持つ Engine だけが作る。
+///
+/// link の stream は時刻を持たず（`LinkRequest` に clock が無い）、全 envelope の `timestamp` は
+/// 固定値 0（時刻なし）。sink の `Pending` は待たず、ticket を取り消して fail-closed にする。
+pub(crate) struct LinkAudit {
+    sink: Arc<dyn crate::audit::AuditSink>,
+    engine_id: EngineId,
+    backend: Backend,
+    execution_id: ExecutionId,
+    source_hash: [u8; 32],
+    language_revision: String,
+    budget: crate::budget::BudgetConfig,
+    capability_policy_hash: [u8; 32],
+    redaction_policy: crate::audit::RedactionPolicy,
+    journal: crate::audit::AuditJournal,
+    /// Started が ack された。
+    started: bool,
+    /// stream が失敗して以降 submit しない。
+    broken: bool,
+    /// sink が `Pending` を返した（以降は emergency slot の Terminal も submit しない）。
+    pending_seen: bool,
+    /// 次の triple の番号（0 起点。operation_id と call_id に同じ値を使う）。
+    next_call: u64,
+}
+
+impl Engine {
+    /// この link が監査 stream を持つなら [`LinkAudit`] を作る（sink の無い Engine は `None`）。
+    fn link_audit_for(&self, script: &CompiledScript, request: &LinkRequest) -> Option<LinkAudit> {
+        let sink = Arc::clone(self.config.audit_sink.as_ref()?);
+        Some(LinkAudit {
+            sink,
+            engine_id: self.id,
+            backend: self.config.backend,
+            execution_id: request.operation_id,
+            source_hash: *script.source_hash().as_bytes(),
+            language_revision: script.language_revision().as_str().to_string(),
+            budget: request.budget,
+            capability_policy_hash: *request.capabilities.id().as_bytes(),
+            redaction_policy: self.redaction_policy.clone(),
+            journal: crate::audit::AuditJournal::open(self.audit_budget),
+            started: false,
+            broken: false,
+            pending_seen: false,
+            next_call: 0,
+        })
+    }
+}
+
+impl LinkAudit {
+    fn envelope(
+        &self,
+        sequence: u64,
+        event: crate::audit::AuditEvent,
+    ) -> crate::audit::AuditEnvelope {
+        crate::audit::AuditEnvelope {
+            schema_version: 2,
+            execution_id: self.execution_id,
+            source_hash: self.source_hash,
+            language_revision: self.language_revision.clone(),
+            sequence,
+            // link の stream は時刻を持たない。0 は「時刻なし」で、unix epoch の時刻ではない。
+            timestamp: crate::audit::HostTimestamp {
+                unix_nanoseconds: 0,
+            },
+            event,
+        }
+    }
+
+    /// envelope を 1 件 sink へ submit し、ack を検証する。`Pending` は待たずに取り消す（§10 の例外）。
+    fn submit(
+        &mut self,
+        envelope: crate::audit::AuditEnvelope,
+        sequence: u64,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        use crate::audit::{AuditFailure, AuditSubmit, AuditWaker};
+        let batch: Arc<[crate::audit::AuditEnvelope]> = Arc::from(vec![envelope]);
+        match crate::audit::submit_guarded(self.engine_id, &*self.sink, batch, AuditWaker::noop()) {
+            AuditSubmit::Ack(ack)
+                if ack.execution_id == self.execution_id && ack.through_sequence == sequence =>
+            {
+                Ok(())
+            }
+            AuditSubmit::Ack(_) | AuditSubmit::Failed(_) => Err(AuditFailure::Sink),
+            AuditSubmit::Pending(ticket) => {
+                ticket.cancel();
+                self.pending_seen = true;
+                Err(AuditFailure::Sink)
+            }
+        }
+    }
+
+    /// 通常 event を journal へ append して submit する。失敗したら stream を閉じる（以降 submit しない）。
+    fn append_and_submit(
+        &mut self,
+        event: crate::audit::AuditEvent,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        let mut event = event;
+        crate::audit::shrink_event_to_fit(
+            &mut event,
+            crate::audit::queue_envelope_overhead_bytes(&self.language_revision),
+        );
+        let result = (|| {
+            let sequence = self.journal.next_sequence();
+            let appended = self
+                .journal
+                .append_normal(&self.envelope(sequence, event.clone()))?;
+            self.submit(self.envelope(appended, event), appended)
+        })();
+        if result.is_err() {
+            self.broken = true;
+        }
+        result
+    }
+
+    /// 最初の resolve の前に `ExecutionStarted`（sequence 0）を append・submit する。ack されなければ
+    /// resolver を呼ばない。`Ack` でなければ emergency slot に `Terminal(AuditFailure)` を置く。
+    fn ensure_started(&mut self) -> Result<(), crate::audit::AuditFailure> {
+        use crate::audit::{AuditEvent, ExecutionMode, TerminalOutcome};
+        if self.started {
+            return Ok(());
+        }
+        let event = AuditEvent::ExecutionStarted {
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            backend: self.backend,
+            rules_revision: DETERMINISM_RULES_REVISION,
+            heap_accounting_revision: crate::budget::HEAP_ACCOUNTING_REVISION,
+            fuel_accounting_revision: crate::budget::FUEL_ACCOUNTING_REVISION,
+            budget: self.budget,
+            capability_policy_hash: self.capability_policy_hash,
+            redaction_policy_id: self.redaction_policy.policy_id.clone(),
+            mode: ExecutionMode::Live,
+        };
+        let appended = match self.journal.append_normal(&self.envelope(0, event.clone())) {
+            Ok(sequence) => sequence,
+            Err(failure) => {
+                self.broken = true;
+                return Err(failure);
+            }
+        };
+        match self.submit(self.envelope(appended, event), appended) {
+            Ok(()) => {
+                self.started = true;
+                Ok(())
+            }
+            Err(failure) => {
+                self.broken = true;
+                // Started が ack されなかった: emergency slot の Terminal(AuditFailure) を journal に置く。
+                // `Pending` の後は sink へ submit しない。
+                let terminal = AuditEvent::Terminal {
+                    outcome: TerminalOutcome::AuditFailure,
+                    error: None,
+                    usage: crate::budget::BudgetUsage::default(),
+                    import_graph_hash: None,
+                    context_committed: false,
+                    host_effects_may_remain: false,
+                };
+                let sequence = self.journal.next_sequence();
+                match self
+                    .journal
+                    .append_terminal(&self.envelope(sequence, terminal.clone()))
+                {
+                    Ok(terminal_sequence) => {
+                        if !self.pending_seen {
+                            let _ = self.submit(
+                                self.envelope(terminal_sequence, terminal),
+                                terminal_sequence,
+                            );
+                        }
+                        Err(failure)
+                    }
+                    Err(journal_failure) => Err(journal_failure),
+                }
+            }
+        }
+    }
+
+    /// `resolve` 1 回の host-call triple を積んで submit する（積んだらすぐに ack を待つ）。
+    fn emit_triple(
+        &mut self,
+        importer: Option<&str>,
+        specifier: &str,
+        result: &crate::builtin_core::ImportResolveResult<'_>,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        // triple 単位で §11 の容量 reserve を確認する（§8 規則3）。
+        if !self.journal.can_reserve_host_call() {
+            self.broken = true;
+            return Err(crate::audit::AuditFailure::BudgetExceeded);
+        }
+        let id = self.next_call;
+        self.next_call += 1;
+        let events = crate::builtin_core::import_resolver_host_call_triple(
+            id,
+            specifier,
+            importer,
+            result,
+            &self.redaction_policy,
+        );
+        for event in events {
+            self.append_and_submit(event)?;
+        }
+        Ok(())
+    }
+
+    /// link の結果を `Terminal` として append・submit する。
+    fn finish(
+        &mut self,
+        result: &Result<LinkedScript, LinkError>,
+        usage: BudgetUsage,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        use crate::audit::{
+            AuditError, AuditErrorPayload, AuditEvent, AuditFailure, TerminalOutcome,
+        };
+        let (outcome, error, import_graph_hash) = match result {
+            Ok(linked) => (
+                TerminalOutcome::Completed,
+                None,
+                Some(*linked.import_graph().graph_hash.as_bytes()),
+            ),
+            Err(error) => {
+                let outcome = match error {
+                    LinkError::Denied(_) => TerminalOutcome::Denied,
+                    LinkError::Cancelled => TerminalOutcome::Cancelled,
+                    LinkError::DeadlineExceeded => TerminalOutcome::DeadlineExceeded,
+                    LinkError::BudgetExceeded(exceeded) => {
+                        TerminalOutcome::BudgetExceeded(exceeded.resource)
+                    }
+                    LinkError::InternalFailure { .. } => TerminalOutcome::InternalFailure,
+                    _ => TerminalOutcome::LinkError,
+                };
+                // error terminal（Denied・LinkError・BudgetExceeded）だけ構造化 error を持つ（Q11）。
+                let payload = matches!(
+                    outcome,
+                    TerminalOutcome::Denied
+                        | TerminalOutcome::LinkError
+                        | TerminalOutcome::BudgetExceeded(_)
+                )
+                .then(|| {
+                    let code = link_error_audit_code(error).to_string();
+                    AuditErrorPayload::Full(AuditError {
+                        message_id: code.clone(),
+                        code,
+                        module_id: None,
+                        line: None,
+                        column: None,
+                        trace: Vec::new(),
+                        omitted_trace_frames: 0,
+                    })
+                });
+                (outcome, payload, None)
+            }
+        };
+        let event = AuditEvent::Terminal {
+            outcome,
+            error,
+            usage,
+            import_graph_hash,
+            context_committed: false,
+            host_effects_may_remain: false,
+        };
+        let sequence = self.journal.next_sequence();
+        let mut envelope = self.envelope(sequence, event);
+        if crate::audit::fit_terminal_envelope(&mut envelope).is_err() {
+            self.broken = true;
+            return Err(AuditFailure::InvariantViolation);
+        }
+        let terminal_sequence = match self.journal.append_terminal(&envelope) {
+            Ok(sequence) => sequence,
+            Err(failure) => {
+                self.broken = true;
+                return Err(failure);
+            }
+        };
+        self.submit(envelope, terminal_sequence).inspect_err(|_| {
+            self.broken = true;
+        })
     }
 }
 
@@ -7545,7 +7927,7 @@ mod c6c_tests {
     }
 
     fn op_id() -> ExecutionId {
-        ExecutionId::new(pid(1))
+        ExecutionId::new(pid(0x4C49_4E4B))
     }
 
     fn caps_with(resolver: Arc<dyn ModuleResolver>) -> CapabilitySet {
@@ -9456,7 +9838,7 @@ mod audit_vm_triple_b_tests {
         let clock = FakeClock::new();
         let budget = BudgetConfig::standard(&clock).expect("standard budget");
         let request = LinkRequest::new(
-            ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+            ExecutionId::new(NonZeroU128::new(0x4C49_4E4B).expect("non-zero")),
             capabilities(input, &side.dir),
             budget,
         );
