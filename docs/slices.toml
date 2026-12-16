@@ -1398,7 +1398,7 @@ order      = 116
 # 審査の疑いの 3 件目なので needs-design issue #780 で前提の見直しの判断の候補 Q19 を出し、判断役が Q19=A を選んだ。3 回目の設計し直しの PR（main 88b14c0）で反映した:
 # link の監査は source の byte を保持・複製せず、resolver の呼び出しの結果を byte を持たない要約（Copy かつ 'static）に変える関数 1 つだけを通して triple を組む。
 # triple の組み立てには &[u8] を渡さない。AIR-AT-02 に要約の original_bytes の境界の長さでの一致と型の確かめを足した（受入基準は AIR-AT-01..05 のまま）。
-# Q1〜Q16 と後続 3 本は変えない。status・order は変えず、design_pr をその PR にした（前の設計 PR は #777）。見積もりは変えない（要約は約 20〜60 行の増減）。
+# Q1〜Q16 と後続 3 本は変えない。status・order は変えず、design_pr をその PR（#781）にした（前の設計 PR は #777）。見積もりは変えない（要約は約 20〜60 行の増減）。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
@@ -1407,7 +1407,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
-design_pr  = 777
+design_pr  = 781
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 issues     = [772, 775, 780]
