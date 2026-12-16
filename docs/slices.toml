@@ -1379,7 +1379,7 @@ order      = 116
 # 同じ P-5 の audit-host-function-scope の設計 PR #764（#770 の時点で一時停止中。設計し直しの時点では閉じている）とは spec の別の小節で、triple の組み立ての共有関数の別の分岐になる（触る経路が重ならない）。
 # 見積もり: src/ 約 300〜550 行（src/embedding.rs の link と triple の組み立て。tree と VM は同じ Engine::link）、触る仕組みは link の監査 1 つ、受入基準 5。
 # 設計 PR #770 は審査の疑い 3 件（sink の Pending の待ち・link と run の id の衝突・CLI の Engine が sink を持つ事実の誤り）で閉じた。needs-design issue #772 で
-# 判断役が Q5〜Q7 = A を選び、設計し直す PR #__PR__（main d4bb860）で反映して ready にした: link の stream は Pending を待たず AuditFailure::Sink で
+# 判断役が Q5〜Q7 = A を選び、設計し直す PR #774（main d4bb860）で反映して ready にした: link の stream は Pending を待たず AuditFailure::Sink で
 # fail-closed（Q5）、LinkRequest.operation_id を §7.1 の一意性の約束に入れ CLI とテストの同じ id を直す（Q6。大きな変更が要る疑いとして選んだ）、
 # CLI の link が SyncAuditSink に stream を送る影響と AuditFailed の終了コード 70 を記録・受入基準に載せる（Q7）。受入基準は組み直して AIR-AT-01..05 のまま。
 # 見積もり（設計し直し後）: src/ 約 350〜650 行（src/main.rs の約 30〜60 行を含む）、触る仕組みは link の監査 1 つ（CLI はその呼び出し側）、受入基準 5。
@@ -1391,6 +1391,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
+design_pr  = 774
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 
