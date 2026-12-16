@@ -1426,7 +1426,7 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
 design_pr  = 781
-impl_pr    = 0
+impl_pr    = 783
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 issues     = [772, 775, 780]
