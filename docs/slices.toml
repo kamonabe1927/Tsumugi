@@ -1388,6 +1388,8 @@ order      = 116
 # link の stream の全 envelope の timestamp は固定値 0（時刻なし。link は clock を持たず、時刻を読まない）で、AIR-AT-01 で tree と VM の byte の一致を確かめ、
 # done PR で逸脱一覧の §7.1 の行に書き足す（Q8）。拒否された import（resolver 未 grant・mount 未登録の Denied）の triple は範囲外にし、done PR で逸脱一覧に
 # 行を残し、後続の audit-import-resolver-deny（下のエントリ）で直す（Q9）。受入基準は AIR-AT-01..05 のまま、見積もりは変えない。
+# PR #777 のレビューの指摘 1 で判断役が Q10=A を選んだ（判断役が選択（PR #777））: link の stream の Started の backend は Engine の config.backend を入れ、
+# AIR-AT-01 はその backend を tree は TreeWalk・VM は VmExperimental の期待値で確かめ、それ以外の全 field と envelope は正規化せずに byte まで比べる。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
