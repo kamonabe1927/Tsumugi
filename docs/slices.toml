@@ -1423,7 +1423,7 @@ lineage    = "audit-import-resolver-scope"
 order      = 121
 
 # audit-import-resolver-scope の審査の引き継ぎ（設計 PR #777 の審査 https://github.com/kamonabe1927/Tsumugi/pull/777#issuecomment-7762944546 。loop-guard §4.3、原則 7）。未設計。
-# link の stream が Started の ack の後に監査の失敗（triple・Terminal の submit の Failed・Pending、journal の拒否）で LinkError::AuditFailed を返すとき、
+# link の stream が Started の ack の後に監査の失敗（triple の submit の Failed・Pending、journal の拒否（Terminal の append の拒否を含む））で LinkError::AuditFailed を返すとき、
 # Terminal を journal に append しない（audit-import-resolver-scope の小節「監査の失敗」の「それ以外は今の run と同じく Terminal を出さない」）。§8 規則10・§10.1 の
 # 「Terminal が journal へ append された後でのみ AuditFailed を返す」を満たさない。run の同じ差は逸脱一覧の D-170 の行にあり、直す audit-failed-terminal の範囲は
 # run_audited_inner の経路（run_audited_driver・run_audited_driver_vm）だけで link の stream を含まないので、このスライスで直す。逸脱一覧の D-170 の行に link の stream の文を足した
