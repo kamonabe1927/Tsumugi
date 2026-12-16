@@ -72,6 +72,37 @@ git push -u origin <branch-name>
 | `ci:` | CI/CD configuration change |
 | `deps:` | Dependency update |
 
+### GitHub accounts (maintainer's machine)
+
+Tsumugi uses GitHub accounts as follows.
+
+| Account | Role | Where |
+|---|---|---|
+| `kamonabe1927` (user id `19951033`) | kamonabe in person | Browser only: instructions, `判断:`, `保留:` and other comments, approving merges |
+| `kamonabe1927-stack` (user id `348768222`) | System account | Everything on the CLI: the scheduled loop, and also commits, pushes, PRs and comments by agents working interactively |
+
+kamonabe does not write Tsumugi code personally, so nothing is written from the CLI as kamonabe1927.
+This lets the loop's guard ([loop-guard](docs/loop-guard.md) §2, "only kamonabe's writes are instructions") tell writes apart by account alone.
+Writing from the CLI as kamonabe1927 is avoided, because an agent's write could then be read as an instruction.
+
+Configure the local clone as follows (other repositories stay on kamonabe1927).
+
+```bash
+# Keep the stack account's gh config in its own directory (log in to the browser as stack first)
+GH_CONFIG_DIR=~/.config/gh-stack gh auth login --hostname github.com --git-protocol https --web -s workflow
+
+# Make git in this clone use stack (worktrees inherit it)
+git remote set-url origin https://github.com/kamonabe1927/Tsumugi.git
+git config --local --replace-all credential.https://github.com.helper ""
+git config --local --add credential.https://github.com.helper '!GH_CONFIG_DIR="$HOME/.config/gh-stack" gh auth git-credential'
+git config --local user.name kamonabe1927-stack
+git config --local user.email 348768222+kamonabe1927-stack@users.noreply.github.com
+```
+
+- Make `GH_CONFIG_DIR=~/.config/gh-stack` apply to `gh` only inside this clone: for Claude Code, in the `env` of `.claude/settings.local.json` (not committed); for the shell, set it only while inside the clone (for example with a zsh `chpwd` hook).
+- To check: inside the clone, `gh api user --jq .login` and the `username` from `printf 'protocol=https\nhost=github.com\n\n' | git credential fill` are both `kamonabe1927-stack`.
+- The empty `credential.https://github.com.helper` drops default helpers such as the macOS keychain. Without it, a push may use the keychain's credentials.
+
 ## Verification (always run after changes)
 
 Pass the same gates as CI locally before opening a PR. For Rust-only changes, these three are enough.

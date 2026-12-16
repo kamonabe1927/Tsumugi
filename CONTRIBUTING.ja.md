@@ -72,6 +72,37 @@ git push -u origin <ブランチ名>
 | `ci:` | CI/CD 設定変更 |
 | `deps:` | 依存関係更新 |
 
+### GitHub アカウントの使い分け（メンテナの手元）
+
+Tsumugi では、GitHub アカウントを次のように使い分ける。
+
+| アカウント | 位置付け | 使う場所 |
+|---|---|---|
+| `kamonabe1927`（user id `19951033`） | kamonabe 本人 | ブラウザだけ。指示・`判断:`・`保留:` などの書き込み、マージの承認 |
+| `kamonabe1927-stack`（user id `348768222`） | システム処理用 | CLI のすべて。定時実行のループに加え、対話で頼まれたエージェントの commit・push・PR・コメントも含む |
+
+kamonabe は Tsumugi のコードを自分で書かないので、CLI から kamonabe1927 名義で書き込むことはない。
+この使い分けにより、ループの守り（[loop-guard](docs/loop-guard.md) §2）の「kamonabe の書き込みだけを指示にする」を、名義だけで見分けられる。
+CLI から kamonabe1927 名義で書き込むと、エージェントの書き込みが指示として読まれうるので避ける。
+
+手元の clone では、次のように設定する（ほかのリポジトリは kamonabe1927 のまま）。
+
+```bash
+# stack の gh 設定を別のディレクトリに置く（ブラウザは stack でログインしておく）
+GH_CONFIG_DIR=~/.config/gh-stack gh auth login --hostname github.com --git-protocol https --web -s workflow
+
+# この clone の git を stack にする（worktree も引き継ぐ）
+git remote set-url origin https://github.com/kamonabe1927/Tsumugi.git
+git config --local --replace-all credential.https://github.com.helper ""
+git config --local --add credential.https://github.com.helper '!GH_CONFIG_DIR="$HOME/.config/gh-stack" gh auth git-credential'
+git config --local user.name kamonabe1927-stack
+git config --local user.email 348768222+kamonabe1927-stack@users.noreply.github.com
+```
+
+- `gh` は、この clone の中でだけ `GH_CONFIG_DIR=~/.config/gh-stack` が効くようにする。Claude Code は `.claude/settings.local.json`（commit しない）の `env` に書き、シェルは clone の中に入ったときだけ設定する（zsh の `chpwd` フックなど）。
+- 確かめ方: clone の中で `gh api user --jq .login` と `printf 'protocol=https\nhost=github.com\n\n' | git credential fill` の `username` が、どちらも `kamonabe1927-stack` になること。
+- 空の `credential.https://github.com.helper` は、macOS の keychain などの既定のヘルパーを外すためのものである。外さないと、keychain の資格情報で push されることがある。
+
 ## 検証（変更後は必ず実行）
 
 CI と同じゲートをローカルでも通してから PR を出す。Rust だけの変更では次の 3 つで足りる。
