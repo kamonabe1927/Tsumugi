@@ -1390,6 +1390,10 @@ order      = 116
 # 行を残し、後続の audit-import-resolver-deny（下のエントリ）で直す（Q9）。受入基準は AIR-AT-01..05 のまま、見積もりは変えない。
 # PR #777 のレビューの指摘 1 で判断役が Q10=A を選んだ（判断役が選択（PR #777））: link の stream の Started の backend は Engine の config.backend を入れ、
 # AIR-AT-01 はその backend を tree は TreeWalk・VM は VmExperimental の期待値で確かめ、それ以外の全 field と envelope は正規化せずに byte まで比べる。
+# PR #777 の Gemini のレビュー G2・G3 で判断役が Q11..Q16=A を選んだ（判断役が選択（PR #777））: Terminal.error は error terminal だけ link_failure_outcome の写像の
+# ErrorKind で Some(Full)（Q11）、CapabilityDecision の resource に正規化済み specifier を足す（Q12）、root の importer は arguments に置かない（Q13）、
+# request_bytes と HostError の response_bytes・original_bytes は 0（Q14）、成功時の original_bytes は Utf8/Bytes の §9.2 encoding の長さ（Q15）、
+# cancel の triple は HostCallOutcome::Cancelled、deadline は HostError で error_code = deadline_exceeded（Q16）。受入基準は AIR-AT-01..05 のまま、見積もりは変えない。
 [[slice]]
 id         = "audit-import-resolver-scope"
 title      = "import resolver の呼び出しで host-call triple を出す（determinism-and-audit §8 規則3。fs 以外の host call の監査範囲の 3 本目）"
