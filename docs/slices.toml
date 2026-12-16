@@ -1357,7 +1357,7 @@ order      = 93
 # 実行の経路に入れる）になり閉じた（loop-guard §4.3。このスライスの疑いは 1 件目）。needs-design issue #773 の判断 Q12=A・Q13=A を反映して、
 # 小節を main 88b14c0 で設計し直した（設計 PR #778）。Q12=A: 走査を fix-host-function-call-charge の課金つきの 1 か所に集め、本スライスはそこで求めた
 # 引数ごと・結果の value unit 数を使い、監査のために値をたどらない。Q13=A: callback・start の後で止まった呼び出しは Allow / HostError / Unknown で
-# triple を閉じ、response body は Omitted。数が残っていない値の LengthOnly の形は判断の候補 Q17 として設計 PR に出した。
+# triple を閉じ、response body は Omitted。数が残っていない値の LengthOnly は判断 Q17=B（PR #778）で TypeOnly と同じ {type} に落とし、length を出さない。
 # PR #764 の Q1=A のとおり fix-host-function-call-charge を depends_on に足した。それが done になるまで todo のまま（documentation-guide
 # 「ready の条件」の 3）で、done の後の設計 PR で、前提 2 つ（triple を出す呼び出しがその前に max_host_calls に数えられていること〔Q1=A〕と、
 # sink の有無と policy によらず引数ごと・結果の value unit 数が課金つきの走査で求められ evaluator に残っていること〔Q12=A〕）を今の main の
