@@ -3210,6 +3210,19 @@ pub(crate) mod cbor {
         }
     }
 
+    /// `&[u8]` を借りた `AuditValue::Scalar(AuditScalar::Bytes(b))`（audit-import-resolver-scope、Q19=A）。
+    /// byte 列を owned の `AuditScalar::Bytes` へ複製せずに `original_bytes` を測るための型。
+    #[derive(Clone, Copy)]
+    pub(crate) struct BytesRef<'a>(pub(crate) &'a [u8]);
+
+    impl Encode for BytesRef<'_> {
+        fn encode<O: CborOut>(&self, out: &mut O) -> Result<(), CborError> {
+            tagged(out, 0, 1)?; // AuditValue::Scalar
+            tagged(out, 5, 1)?; // AuditScalar::Bytes
+            bytes(out, self.0)
+        }
+    }
+
     /// 借りた要素列の `AuditValue::Sequence`。
     pub(crate) struct SeqRef<'a, T>(pub(crate) &'a [T]);
 
@@ -3264,6 +3277,11 @@ pub(crate) mod cbor {
     /// 文字列 1 つを redaction 前の `Scalar(Utf8)` として測った `original_bytes`。
     pub(crate) fn utf8_len(s: &str) -> u64 {
         measure(&Utf8Ref(s))
+    }
+
+    /// byte 列 1 つを redaction 前の `Scalar(Bytes)` として測った `original_bytes`（複製しない）。
+    pub(crate) fn bytes_len(b: &[u8]) -> u64 {
+        measure(&BytesRef(b))
     }
 
     /// 子 field を `Revealed` とした redaction 前の借用 field（子の `original_bytes` も下から求める）。

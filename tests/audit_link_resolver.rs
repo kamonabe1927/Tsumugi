@@ -1,0 +1,691 @@
+//! audit-import-resolver-scope（AIR-AT-01〜03）: `Engine::link` が import resolver を呼ぶとき、
+//! `LinkRequest.operation_id` を `execution_id` にした独立の監査 stream（Started・host-call triple・
+//! Terminal）を sink に出す。tree と VM は同じ `Engine::link` を通る（AIR-AT-01 の差分テスト）。
+//! 設計正本は `docs/determinism-and-audit.md` の「audit-import-resolver-scope 実装スライス」。
+
+#[path = "support/audit_resolver.rs"]
+mod audit_resolver;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use audit_resolver::{Behavior, PlanSink, Reply, ScriptResolver};
+use tsumugi::{
+    AuditEnvelope, AuditErrorPayload, AuditEvent, AuditFailure, AuditField, AuditFieldClass,
+    AuditScalar, AuditSink, AuditValue, Backend, BudgetConfig, BudgetResource,
+    CapabilityDecisionKind, CapabilitySet, CompileOptions, EffectStatus, EmbeddingCompiledScript,
+    EmbeddingEngine, EngineConfig, ExecutionId, ExecutionMode, FakeClock, HostCallOutcome,
+    InMemoryAuditSink, LanguageRevision, LinkError, LinkRequest, Source, SourceId, TerminalOutcome,
+};
+
+fn engine(backend: Backend, sink: Arc<dyn AuditSink>) -> EmbeddingEngine {
+    EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(sink)
+        .build()
+        .expect("engine")
+}
+
+fn compile(engine: &EmbeddingEngine, text: &'static str) -> EmbeddingCompiledScript {
+    engine
+        .compile(
+            Source::new(SourceId::new("root").expect("id"), text),
+            &CompileOptions {
+                retain_source: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile")
+}
+
+fn id(value: u128) -> ExecutionId {
+    ExecutionId::new(value.try_into().expect("nonzero"))
+}
+
+/// 全 request で同じ clock domain を使う（Started の `budget.deadline` が tree と VM で同じ値になる）。
+fn request(op: u128, capabilities: CapabilitySet) -> LinkRequest {
+    static CLOCK: std::sync::OnceLock<FakeClock> = std::sync::OnceLock::new();
+    let clock = CLOCK.get_or_init(FakeClock::new);
+    LinkRequest::new(
+        id(op),
+        capabilities,
+        BudgetConfig::standard(clock).expect("budget"),
+    )
+}
+
+/// root は a・b の順に import し、b は a を import する（a は既解決の import になる）。
+const ROOT: &str = "import \"a.tsg\"\nimport \"b.tsg\"\n";
+const A_SRC: &str = "let a1 = 1\n";
+const B_SRC: &str = "import \"a.tsg\"\nlet b1 = 2\n";
+
+fn resolver_ab() -> (ScriptResolver, Arc<std::sync::atomic::AtomicUsize>) {
+    ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC), ("@default/b.tsg", B_SRC)])
+}
+
+fn utf8_of(field: &AuditField) -> String {
+    match field {
+        AuditField::Revealed {
+            value: AuditValue::Scalar(AuditScalar::Utf8(s)),
+            ..
+        } => s.clone(),
+        other => panic!("Utf8 の Revealed のはず: {other:?}"),
+    }
+}
+
+fn omitted_body(field: &AuditField) -> u64 {
+    match field {
+        AuditField::Omitted {
+            class: AuditFieldClass::Body,
+            original_bytes,
+        } => *original_bytes,
+        other => panic!("Omitted(Body) のはず: {other:?}"),
+    }
+}
+
+fn arguments_of(request: &tsumugi::AuditPayload) -> Vec<String> {
+    match request.fields.get("arguments").expect("arguments") {
+        AuditField::Revealed {
+            value: AuditValue::Sequence(items),
+            ..
+        } => items.iter().map(utf8_of).collect(),
+        other => panic!("arguments は Sequence のはず: {other:?}"),
+    }
+}
+
+/// 成功の stream を検証して、(Started の backend を除いた) envelope 列を返す。
+fn link_success_stream(backend: Backend) -> Vec<AuditEnvelope> {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, ROOT);
+    let (resolver, calls) = resolver_ab();
+    let linked = engine
+        .link(&script, request(1001, resolver.capabilities()))
+        .expect("link");
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "import 文ごとに 1 回");
+    let envelopes = sink.snapshot();
+    // Started 1 + triple 3 組 × 3 + Terminal 1。
+    assert_eq!(envelopes.len(), 11);
+    for (index, envelope) in envelopes.iter().enumerate() {
+        assert_eq!(
+            envelope.execution_id,
+            id(1001),
+            "execution_id = operation_id"
+        );
+        assert_eq!(envelope.sequence, index as u64);
+        assert_eq!(
+            envelope.timestamp.unix_nanoseconds, 0,
+            "timestamp は 0（時刻なし）"
+        );
+    }
+    match &envelopes[0].event {
+        AuditEvent::ExecutionStarted {
+            backend: started_backend,
+            mode,
+            ..
+        } => {
+            assert_eq!(*started_backend, backend);
+            assert_eq!(*mode, ExecutionMode::Live);
+        }
+        other => panic!("sequence 0 は ExecutionStarted のはず: {other:?}"),
+    }
+    // (specifier, importer, source) の順（resolve の呼び出し順）。
+    let expected: [(&str, Option<&str>, &str); 3] = [
+        ("@default/a.tsg", None, A_SRC),
+        ("@default/b.tsg", None, B_SRC),
+        ("@default/a.tsg", Some("@default/b.tsg"), A_SRC),
+    ];
+    let mut original_sizes = Vec::new();
+    for (call, (specifier, importer, source)) in expected.iter().enumerate() {
+        let base = 1 + call * 3;
+        let AuditEvent::HostCallStarted {
+            operation_id,
+            call_id,
+            function,
+            request,
+            request_bytes,
+        } = &envelopes[base].event
+        else {
+            panic!("HostCallStarted のはず");
+        };
+        assert_eq!((*operation_id, *call_id), (call as u64, call as u64));
+        assert_eq!(function, "resolve");
+        assert_eq!(*request_bytes, 0);
+        let mut want_args = vec![specifier.to_string()];
+        if let Some(importer) = importer {
+            want_args.push(importer.to_string());
+        }
+        assert_eq!(arguments_of(request), want_args);
+        assert_eq!(omitted_body(request.fields.get("body").expect("body")), 0);
+
+        let AuditEvent::CapabilityDecision {
+            operation_id,
+            call_id,
+            capability,
+            action,
+            resource,
+            decision,
+            rule_id,
+        } = &envelopes[base + 1].event
+        else {
+            panic!("CapabilityDecision のはず");
+        };
+        assert_eq!((*operation_id, *call_id), (call as u64, Some(call as u64)));
+        assert_eq!(capability, "module_resolver");
+        assert_eq!(action, "import");
+        assert_eq!(*decision, CapabilityDecisionKind::Allow);
+        assert_eq!(rule_id, "capability-granted");
+        assert_eq!(resource.fields.len(), 4);
+        assert_eq!(utf8_of(&resource.fields["capability"]), "module_resolver");
+        assert_eq!(utf8_of(&resource.fields["action"]), "import");
+        assert_eq!(utf8_of(&resource.fields["rule_id"]), "capability-granted");
+        assert_eq!(utf8_of(&resource.fields["specifier"]), *specifier);
+
+        let AuditEvent::HostCallFinished {
+            operation_id,
+            call_id,
+            outcome,
+            response,
+            response_bytes,
+            error_code,
+            effect_status,
+        } = &envelopes[base + 2].event
+        else {
+            panic!("HostCallFinished のはず");
+        };
+        assert_eq!((*operation_id, *call_id), (call as u64, call as u64));
+        assert_eq!(*outcome, HostCallOutcome::Success);
+        assert_eq!(*effect_status, EffectStatus::None);
+        assert_eq!(*error_code, None);
+        assert_eq!(*response_bytes, source.len() as u64);
+        let original = omitted_body(response.fields.get("body").expect("body"));
+        assert!(
+            original > *response_bytes,
+            "original_bytes は CBOR header 込みで response_bytes より大きい"
+        );
+        // Scalar(Utf8) の §9.2 encoding: [0,[4,text]] の 2 つの tagged（各 2 byte）で 4、
+        // text string の header は 24 byte 未満で 1、256 byte 未満で 2。
+        // A_SRC は 4 + 1 + 11、B_SRC は 4 + 2 + 26。
+        let expected_original = match *source {
+            A_SRC => 16,
+            B_SRC => 32,
+            other => panic!("unexpected source {other:?}"),
+        };
+        assert_eq!(original, expected_original);
+        original_sizes.push(original);
+    }
+    // a の source は 2 回とも同じ値（redaction 前の §9.2 encoding の長さ）。
+    assert_eq!(original_sizes[0], original_sizes[2]);
+    // Terminal(Completed)。
+    match &envelopes[10].event {
+        AuditEvent::Terminal {
+            outcome,
+            error,
+            import_graph_hash,
+            context_committed,
+            host_effects_may_remain,
+            ..
+        } => {
+            assert_eq!(*outcome, TerminalOutcome::Completed);
+            assert!(error.is_none());
+            assert_eq!(
+                *import_graph_hash,
+                Some(*linked.import_graph().graph_hash.as_bytes())
+            );
+            assert!(!*context_committed);
+            assert!(!*host_effects_may_remain);
+        }
+        other => panic!("最後は Terminal のはず: {other:?}"),
+    }
+    envelopes
+}
+
+/// AIR-AT-01: 成功の stream（tree と VM で、Started の `backend` 以外は byte まで同じ）。
+#[test]
+fn air_at_01_success_stream_tree_and_vm() {
+    let tree = link_success_stream(Backend::TreeWalk);
+    let mut vm = link_success_stream(Backend::VmExperimental);
+    // 比較から外すのは Started の `backend` の 1 つだけ。期待値は各 backend の側で確かめ済み。
+    if let AuditEvent::ExecutionStarted { backend, .. } = &mut vm[0].event {
+        *backend = Backend::TreeWalk;
+    }
+    assert_eq!(tree, vm);
+}
+
+fn terminal_of(envelopes: &[AuditEnvelope]) -> &AuditEvent {
+    &envelopes.last().expect("envelope").event
+}
+
+fn error_code_of(event: &AuditEvent) -> Option<(String, String)> {
+    match event {
+        AuditEvent::Terminal {
+            error: Some(AuditErrorPayload::Full(error)),
+            ..
+        } => {
+            assert_eq!(error.module_id, None);
+            assert!(error.trace.is_empty());
+            Some((error.code.clone(), error.message_id.clone()))
+        }
+        AuditEvent::Terminal { error: None, .. } => None,
+        other => panic!("Terminal のはず: {other:?}"),
+    }
+}
+
+fn finished_of(envelopes: &[AuditEnvelope]) -> &AuditEvent {
+    &envelopes[envelopes.len() - 2].event
+}
+
+/// 1 module だけを import する root と、その specifier の挙動で link し、(結果, sink) を返す。
+fn link_one(
+    backend: Backend,
+    behavior: Behavior,
+    edit_budget: impl FnOnce(&mut BudgetConfig),
+    cancellation: Option<tsumugi::budget::CancellationToken>,
+) -> (Result<tsumugi::LinkedScript, LinkError>, Vec<AuditEnvelope>) {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, "import \"a.tsg\"\n");
+    let (resolver, _calls) = ScriptResolver::new(vec![("@default/a.tsg", behavior)]);
+    let mut req = request(2002, resolver.capabilities());
+    edit_budget(&mut req.budget);
+    if let Some(token) = cancellation {
+        req = req.with_cancellation(token);
+    }
+    let result = engine.link(&script, req);
+    (result, sink.snapshot())
+}
+
+/// AIR-AT-02: 失敗の終わり方と、stream を開かない link。
+#[test]
+fn air_at_02_failure_terminals() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        // resolver の host error。
+        let (result, envelopes) = link_one(backend, Behavior::ResolveHostError, |_| {}, None);
+        assert!(matches!(result, Err(LinkError::Resolve(_))), "{result:?}");
+        assert_eq!(envelopes.len(), 5, "Started + triple + Terminal");
+        match finished_of(&envelopes) {
+            AuditEvent::HostCallFinished {
+                outcome,
+                effect_status,
+                response_bytes,
+                response,
+                error_code,
+                ..
+            } => {
+                assert_eq!(*outcome, HostCallOutcome::HostError);
+                assert_eq!(*effect_status, EffectStatus::None);
+                assert_eq!(*response_bytes, 0);
+                assert_eq!(omitted_body(&response.fields["body"]), 0);
+                assert_eq!(error_code.as_deref(), Some("import"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            terminal_of(&envelopes),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::LinkError,
+                import_graph_hash: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            error_code_of(terminal_of(&envelopes)),
+            Some(("import".to_string(), "import".to_string()))
+        );
+
+        // UTF-8 でない source: triple は Success で、original_bytes は Bytes の encoding の長さ。
+        let (result, envelopes) =
+            link_one(backend, Behavior::Ok(vec![0xff, 0xfe, 0xfd]), |_| {}, None);
+        assert!(
+            matches!(result, Err(LinkError::InvalidModule { .. })),
+            "{result:?}"
+        );
+        match finished_of(&envelopes) {
+            AuditEvent::HostCallFinished {
+                outcome,
+                response_bytes,
+                response,
+                ..
+            } => {
+                assert_eq!(*outcome, HostCallOutcome::Success);
+                assert_eq!(*response_bytes, 3);
+                // Scalar(Bytes) の §9.2 encoding は tagged 2 つの 4 + header 1 + 3 byte = 8。
+                assert_eq!(omitted_body(&response.fields["body"]), 8);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            error_code_of(terminal_of(&envelopes)),
+            Some(("import".to_string(), "import".to_string()))
+        );
+
+        // link の台帳の超過。
+        let (result, envelopes) = link_one(
+            backend,
+            Behavior::Ok(A_SRC.as_bytes().to_vec()),
+            |budget| {
+                budget.max_import_bytes = 1;
+            },
+            None,
+        );
+        let exceeded = match result {
+            Err(LinkError::BudgetExceeded(exceeded)) => exceeded,
+            other => panic!("BudgetExceeded のはず: {other:?}"),
+        };
+        match terminal_of(&envelopes) {
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::BudgetExceeded(resource),
+                ..
+            } => assert_eq!(*resource, exceeded.resource),
+            other => panic!("{other:?}"),
+        }
+        let (code, message_id) = error_code_of(terminal_of(&envelopes)).expect("error");
+        assert_eq!(code, message_id);
+        assert_ne!(code, "import");
+        let _: BudgetResource = exceeded.resource;
+
+        // resolve の後、最初の chunk を読む前に cancel。
+        let token = tsumugi::budget::CancellationToken::new();
+        let (result, envelopes) = link_one(
+            backend,
+            Behavior::CancelInResolve(token.clone(), A_SRC.as_bytes().to_vec()),
+            |_| {},
+            Some(token),
+        );
+        assert!(matches!(result, Err(LinkError::Cancelled)), "{result:?}");
+        match finished_of(&envelopes) {
+            AuditEvent::HostCallFinished {
+                outcome,
+                effect_status,
+                error_code,
+                response_bytes,
+                response,
+                ..
+            } => {
+                assert_eq!(*outcome, HostCallOutcome::Cancelled);
+                assert_eq!(*effect_status, EffectStatus::None);
+                assert_eq!(*error_code, None);
+                assert_eq!(*response_bytes, 0);
+                assert_eq!(omitted_body(&response.fields["body"]), 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            terminal_of(&envelopes),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::Cancelled,
+                error: None,
+                ..
+            }
+        ));
+
+        // read_chunk の deadline 超過。
+        let (result, envelopes) = link_one(backend, Behavior::DeadlineInRead, |_| {}, None);
+        assert!(
+            matches!(result, Err(LinkError::DeadlineExceeded)),
+            "{result:?}"
+        );
+        match finished_of(&envelopes) {
+            AuditEvent::HostCallFinished {
+                outcome,
+                error_code,
+                effect_status,
+                ..
+            } => {
+                assert_eq!(*outcome, HostCallOutcome::HostError);
+                assert_eq!(*effect_status, EffectStatus::None);
+                assert_eq!(error_code.as_deref(), Some("deadline_exceeded"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            terminal_of(&envelopes),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::DeadlineExceeded,
+                error: None,
+                ..
+            }
+        ));
+    }
+}
+
+/// AIR-AT-02: stream を開かない link（import 0 件・resolver 未 grant・mount 未登録・step 0 の cancel・
+/// sink の無い Engine）は sink に 1 件も送らない。resolve の後の import の mount 未登録は stream を開く。
+#[test]
+fn air_at_02_links_that_do_not_open_a_stream() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+
+        // import 0 件（resolver を grant していても resolver を呼ばない）。
+        let (resolver, calls) = resolver_ab();
+        let script = compile(&engine, "let x = 1\n");
+        engine
+            .link(&script, request(3001, resolver.capabilities()))
+            .expect("link");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // resolver 未 grant の Denied。
+        let script = compile(&engine, "import \"a.tsg\"\n");
+        let result = engine.link(&script, request(3002, CapabilitySet::empty()));
+        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
+
+        // step 0 の cancel。
+        let (resolver, calls) = resolver_ab();
+        let token = tsumugi::budget::CancellationToken::new();
+        token.cancel();
+        let result = engine.link(
+            &script,
+            request(3003, resolver.capabilities()).with_cancellation(token),
+        );
+        assert!(matches!(result, Err(LinkError::Cancelled)), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // mount 未登録（最初の resolve より前）。
+        let (resolver, calls) = ScriptResolver::from_sources(&[]);
+        let resolver = resolver.with_known_mounts(&["default"]);
+        let script = compile(&engine, "import \"@nomount/a.tsg\"\n");
+        let result = engine.link(&script, request(3004, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            sink.len(),
+            0,
+            "stream を開かない link は envelope を 1 件も送らない"
+        );
+
+        // resolve の後の import の mount 未登録: Started・それまでの triple・Terminal(Denied)。
+        // 拒否された import の triple は出さない。
+        let (resolver, calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+        let resolver = resolver.with_known_mounts(&["default"]);
+        let script = compile(&engine, "import \"a.tsg\"\nimport \"@nomount/b.tsg\"\n");
+        let result = engine.link(&script, request(3005, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let envelopes: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.execution_id == id(3005))
+            .collect();
+        assert_eq!(envelopes.len(), 5, "Started + triple 1 組 + Terminal");
+        assert!(matches!(
+            terminal_of(&envelopes),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::Denied,
+                ..
+            }
+        ));
+        assert_eq!(
+            error_code_of(terminal_of(&envelopes)),
+            Some(("capability".to_string(), "capability".to_string()))
+        );
+    }
+
+    // sink の無い Engine（scheduler の handle の経路）の link は envelope を出さない。import 0 件でも
+    // 同じ。ここでは公開 API で作れないので、handle の経路は tests/scheduler_api.rs が通す。
+}
+
+fn audit_failed(result: Result<tsumugi::LinkedScript, LinkError>) -> AuditFailure {
+    match result {
+        Err(LinkError::AuditFailed { failure }) => failure,
+        other => panic!("AuditFailed のはず: {other:?}"),
+    }
+}
+
+fn link_with_plan(
+    backend: Backend,
+    plan: Vec<Reply>,
+) -> (
+    Result<tsumugi::LinkedScript, LinkError>,
+    Arc<PlanSink>,
+    usize,
+) {
+    let sink = PlanSink::new(plan);
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, ROOT);
+    let (resolver, calls) = resolver_ab();
+    let result = engine.link(&script, request(4004, resolver.capabilities()));
+    let count = calls.load(Ordering::SeqCst);
+    (result, sink, count)
+}
+
+/// AIR-AT-03: 監査の失敗（Failed と Pending の 4 つ）。
+#[test]
+fn air_at_03_audit_failures() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        // (a) Started の submit が Failed: resolver は 0 回。emergency slot の Terminal は sink へ送る
+        // （これも Failed を返す計画）。
+        let (result, _sink, calls) = link_with_plan(backend, vec![Reply::Fail]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(calls, 0);
+
+        // (b) 2 つ目の triple の submit で Failed: Started(1)・1 組目の 3 event(2〜4)・
+        // 2 組目の Started(5)・Decision(6)・Finished(7) の 7 回目。
+        // 2 つ目の module（b）の後の resolver（b の中の a）を呼ばない。
+        let (result, sink, calls) = link_with_plan(
+            backend,
+            vec![
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Fail,
+            ],
+        );
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(calls, 2, "3 回目の resolver は呼ばない");
+        assert_eq!(sink.snapshot().len(), 6);
+
+        // (c) Started の submit が Pending: resolver は 0 回、submit は Pending の 1 回だけ（再送しない）。
+        let (result, sink, calls) = link_with_plan(backend, vec![Reply::Pending]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(calls, 0);
+        assert_eq!(
+            sink.submits(),
+            1,
+            "Pending を返した 1 回だけ。emergency slot も送らない"
+        );
+
+        // (d) 2 つ目の triple の submit が Pending: 以降の resolver・submit は 0 回。
+        let (result, sink, calls) = link_with_plan(
+            backend,
+            vec![
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Ack,
+                Reply::Pending,
+            ],
+        );
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(calls, 2);
+        assert_eq!(sink.submits(), 7, "Pending の後の submit は 0 回");
+    }
+}
+
+/// Started の後に `ModuleSource` が panic した link は、`Terminal(InternalFailure)` で閉じてから
+/// `LinkError::InternalFailure` を返す（panic した `resolve` の triple は出さない。範囲外の取り残し）。
+#[test]
+fn panic_after_started_closes_with_internal_failure_terminal() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let (result, envelopes) = link_one(backend, Behavior::PanicInRead, |_| {}, None);
+        assert!(
+            matches!(result, Err(LinkError::InternalFailure { .. })),
+            "{result:?}"
+        );
+        assert_eq!(envelopes.len(), 2, "Started + Terminal だけ");
+        assert!(matches!(
+            terminal_of(&envelopes),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::InternalFailure,
+                error: None,
+                import_graph_hash: None,
+                ..
+            }
+        ));
+    }
+}
+
+/// AIR-AT-04: 同じ sink で link と run を続けても、run の stream（`execution_id` で絞る）は resolver の
+/// event を含まず、本スライスの前と同じ event 列（Started・Terminal）である。
+#[test]
+fn air_at_04_run_stream_is_unchanged_by_link_stream() {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(FakeClock::new());
+    let engine = engine(Backend::TreeWalk, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, ROOT);
+    let (resolver, _calls) = resolver_ab();
+    // link と run の id は違う値にする（determinism-and-audit §7.1）。
+    let linked = engine
+        .link(&script, request(5001, resolver.capabilities()))
+        .expect("link");
+    let mut context = tsumugi::EmbeddingContext::new(&engine);
+    let run_request = tsumugi::EmbeddingRequest::new(
+        BudgetConfig::standard(clock.as_ref()).expect("budget"),
+        Arc::clone(&clock),
+    )
+    .expect("request")
+    .with_execution_id(id(5002));
+    let audited = engine.run_audited(&linked, &mut context, run_request);
+    assert!(audited.outcome().is_some());
+
+    let all = sink.snapshot();
+    let link_stream: Vec<_> = all.iter().filter(|e| e.execution_id == id(5001)).collect();
+    let run_stream: Vec<_> = all.iter().filter(|e| e.execution_id == id(5002)).collect();
+    assert_eq!(link_stream.len(), 11, "link の stream は別に届く");
+    // run の stream は link の stream と独立で、resolver の host call を含まない（run は resolver を呼ばない）。
+    assert!(run_stream.iter().all(|e| !matches!(
+        e.event,
+        AuditEvent::HostCallStarted { .. }
+            | AuditEvent::CapabilityDecision { .. }
+            | AuditEvent::HostCallFinished { .. }
+    )));
+    for (index, envelope) in run_stream.iter().enumerate() {
+        assert_eq!(envelope.sequence, index as u64, "sequence は 0 から連続");
+    }
+    assert!(matches!(
+        run_stream[0].event,
+        AuditEvent::ExecutionStarted { .. }
+    ));
+    match &run_stream.last().expect("terminal").event {
+        AuditEvent::Terminal {
+            outcome: TerminalOutcome::Completed,
+            import_graph_hash,
+            ..
+        } => assert_eq!(
+            *import_graph_hash,
+            Some(*linked.import_graph().graph_hash.as_bytes()),
+            "link の Terminal と同じ graph hash で突き合わせられる"
+        ),
+        other => panic!("{other:?}"),
+    }
+}

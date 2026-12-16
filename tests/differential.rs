@@ -1059,7 +1059,7 @@ fn link_import_graph(
         .link(
             &script,
             LinkRequest::new(
-                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                ExecutionId::new(NonZeroU128::new(0x4C49_4E4B).expect("non-zero")),
                 caps,
                 budget,
             ),
@@ -1447,7 +1447,7 @@ fn ilg_at_05_graph_expansion_charge_parity() {
         .link(
             &script,
             LinkRequest::new(
-                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                ExecutionId::new(NonZeroU128::new(0x4C49_4E4B).expect("non-zero")),
                 caps,
                 link_budget,
             ),
@@ -3487,7 +3487,7 @@ fn fbcc_runs(
         .link(
             &script,
             LinkRequest::new(
-                ExecutionId::new(NonZeroU128::new(1).expect("non-zero")),
+                ExecutionId::new(NonZeroU128::new(0x4C49_4E4B).expect("non-zero")),
                 caps,
                 BudgetConfig::standard(clock.as_ref()).expect("budget"),
             ),

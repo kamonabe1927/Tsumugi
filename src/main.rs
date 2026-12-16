@@ -271,9 +271,39 @@ fn read_stdin_source() -> String {
 /// 公開の build は sink を必須にする（§1.1、`ConfigError::AuditSinkRequired`）。CLI は envelope を
 /// 保持せず `Ack` を返す [`SyncAuditSink`] を host の明示の選択として設定する。CLI の実行は
 /// 監査を通さない shim（`run_for_cli`・`run_for_repl`）か `Compiler`・`Vm` の直接呼び出しで行うので、
-/// この sink に envelope は届かない（issue #654 の Q1=A。逸脱一覧に記録）。
+/// run の envelope はこの sink に届かない（issue #654 の Q1=A。逸脱一覧に記録）。import を含む link は
+/// `Engine::link` の監査 stream をこの sink に送る（audit-import-resolver-scope。sink は envelope を捨てる）。
 fn cli_audit_sink() -> Arc<dyn tsumugi::AuditSink> {
     Arc::new(SyncAuditSink::new())
+}
+
+/// link の `operation_id` を process ごとに 1 から増やして振る（file/stdin は link 1 回で 1、REPL は
+/// submission ごとに 1, 2, 3, …）。link の監査 stream の `execution_id` になるので、同じ sink の中で
+/// 重ならない値にする（determinism-and-audit §7.1。CLI の run は監査を通さないので run の
+/// `execution_id` との衝突は無い）。
+fn next_link_operation_id() -> ExecutionId {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let value = NEXT.fetch_add(1, Ordering::Relaxed);
+    ExecutionId::new(std::num::NonZeroU128::new(u128::from(value)).expect("1 から増やすので非ゼロ"))
+}
+
+/// link の失敗の終了コード（file/stdin）。`AuditFailed` は embedding-api §12 の `AuditFailure` に合わせ 70、
+/// それ以外は 1。
+fn link_error_exit_code(error: &LinkError) -> i32 {
+    match error {
+        LinkError::AuditFailed { .. } => 70,
+        _ => 1,
+    }
+}
+
+/// REPL の link の失敗で session を終えるとき、その終了コード。`InternalFailure` と `AuditFailed` は
+/// context を信用できない・監査が成立しないので session を終える（embedding-api §12 の REPL 列）。
+fn repl_link_error_exit_code(error: &LinkError) -> Option<i32> {
+    match error {
+        LinkError::InternalFailure { .. } | LinkError::AuditFailed { .. } => Some(70),
+        _ => None,
+    }
 }
 
 /// CLI が実行に使う embedding Engine を build する（[`cli_audit_sink`] を設定する）。
@@ -317,7 +347,7 @@ fn run_source(
         }
         TreeSourceRun::LinkFailed(error) => {
             print_link_error(&error);
-            std::process::exit(1);
+            std::process::exit(link_error_exit_code(&error));
         }
         TreeSourceRun::Finished(outcome) => {
             let exit_code = exit_code_for_outcome(*outcome);
@@ -371,8 +401,8 @@ fn execute_tree_source(
     // 渡す（設計 §4.6。link 開始前 cancel が実 token で機能する）。CLI は別スレッド cancel を
     // 使わないが、link/run で同一計数系を共有する契約に揃える。
     let cancellation = CancellationToken::new();
-    // CLI 固定の operation_id（resolver 相関用。CLI は `run_for_cli` で監査を通さないので値は固定で足りる）。
-    let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
+    // link ごとの operation_id（link の監査 stream の execution_id。同じ sink の中で重ならない値にする）。
+    let operation_id = next_link_operation_id();
 
     // import の有無によらず link を通す。import あり + resolver 未 grant は terminal Denied。
     let link_request = LinkRequest::new(operation_id, frozen.clone(), budget)
@@ -521,6 +551,10 @@ fn print_link_error(error: &LinkError) {
             // run の BudgetExceeded と同じ文言（行番号は持たないので付けない）。
             eprintln!("{}", link_budget_message(exceeded));
         }
+        LinkError::AuditFailed { failure } => {
+            // 原因の名前だけを出す。envelope の中身・path は出さない。
+            eprintln!("監査に失敗しました: {:?}", failure);
+        }
         other => {
             // engine/revision/backend 不一致・budget・backend・internal は防御的に表示する。
             eprintln!("リンクエラー: {:?}", other);
@@ -635,7 +669,7 @@ fn execute_repl_submission(
     // cancellation / operation_id は submission ごとに用意する（clock と budget config は compile の前に作った）。
     // `run_for_repl` は各 submission で、この budget の使用量を 0 から数えて実行する。
     let cancellation = CancellationToken::new();
-    let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
+    let operation_id = next_link_operation_id();
 
     // submission ごとに file/stdin と同じ link（resolver gate）を通す。失敗は診断を出して
     // language-state を変えずに次入力へ進む（`InternalFailure` だけは session を終える）。
@@ -706,9 +740,12 @@ fn report_repl_compile_errors(errors: &CompileErrors) {
 /// `InternalFailure`（panic 等）は context を信用できないので、診断を出して session を終える
 /// （組み込みAPI仕様 §12 の REPL 列）。それ以外は表示して呼び出し側が次入力へ進む。
 fn report_repl_link_error(error: &LinkError) {
-    if let LinkError::InternalFailure { safe_message, .. } = error {
-        eprintln!("{}", safe_message);
-        std::process::exit(70);
+    if let Some(code) = repl_link_error_exit_code(error) {
+        match error {
+            LinkError::InternalFailure { safe_message, .. } => eprintln!("{}", safe_message),
+            other => print_link_error(other),
+        }
+        std::process::exit(code);
     }
     // budget 超過は run の REPL error と同じ `  エラー: …` の形で出す（次の入力へ進む）。
     if let LinkError::BudgetExceeded(exceeded) = error {
@@ -901,7 +938,7 @@ fn execute_repl_submission_vm(
     };
 
     // link 用の budget は gate の器（tree REPL と同じ。compile の前に作った）。実行の budget は session の Vm が持つ。
-    let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
+    let operation_id = next_link_operation_id();
     let link_request = LinkRequest::new(operation_id, frozen.clone(), budget)
         .with_cancellation(CancellationToken::new());
     let linked = match engine.link(&script, link_request) {
@@ -1015,7 +1052,7 @@ fn execute_vm_with_path(
     };
     // tree `run_source` と同一構成の clock/budget/cancellation/operation_id で LinkRequest を組む。
     let cancellation = CancellationToken::new();
-    let operation_id = ExecutionId::new(std::num::NonZeroU128::new(1).expect("1 は非ゼロ"));
+    let operation_id = next_link_operation_id();
     let link_request = LinkRequest::new(operation_id, frozen.clone(), budget)
         .with_cancellation(cancellation.clone());
     // run 層は link が resolver で確かめた source だけを実行する（capability-model §10）。
@@ -1024,7 +1061,7 @@ fn execute_vm_with_path(
         Ok(linked) => linked,
         Err(error) => {
             print_link_error(&error);
-            std::process::exit(1);
+            std::process::exit(link_error_exit_code(&error));
         }
     };
     let (root_program, linked_program, expanded) = linked.expand_for_cli().map_err(|e| vec![e])?;
@@ -1353,5 +1390,184 @@ mod cli_tests {
             );
             assert_eq!(take_stdout(&stdout), expected, "{arguments:?}: args() の値");
         }
+    }
+}
+
+/// audit-import-resolver-scope AIR-AT-05: CLI の link が送る監査 stream の id・出力・失敗の扱い。
+#[cfg(test)]
+mod air_at_05_tests {
+    use super::*;
+    use std::num::{NonZeroU128, NonZeroUsize};
+    use tsumugi::{
+        AdapterError, AuditEvent, AuditFailure, AuditSink, CapabilityCallContext,
+        DataClassification, FakeClock, InMemoryAuditSink, ModuleChunk, ModuleId, ModuleResolver,
+        ModuleSource, MonotonicClock, ResolveRequest, ResolvedModule,
+    };
+
+    struct OnceSource(Option<Vec<u8>>);
+
+    impl ModuleSource for OnceSource {
+        fn read_chunk(
+            &mut self,
+            _context: &mut CapabilityCallContext<'_>,
+            _max_bytes: NonZeroUsize,
+        ) -> Result<ModuleChunk, AdapterError> {
+            Ok(self.0.take().map_or(ModuleChunk::Eof, ModuleChunk::Bytes))
+        }
+    }
+
+    /// どの specifier にも `let m1 = 1` を返す in-memory resolver。
+    struct MemResolver;
+
+    impl ModuleResolver for MemResolver {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::new(7).expect("非ゼロ")
+        }
+
+        fn resolve(
+            &self,
+            _context: &mut CapabilityCallContext<'_>,
+            request: ResolveRequest<'_>,
+        ) -> Result<ResolvedModule, AdapterError> {
+            Ok(ResolvedModule {
+                id: ModuleId::new(request.specifier)
+                    .map_err(|e| AdapterError::Host(format!("{e:?}")))?,
+                source: Box::new(OnceSource(Some(b"let m1 = 1\n".to_vec()))),
+                classification: DataClassification::Public,
+            })
+        }
+    }
+
+    fn frozen() -> CapabilitySet {
+        CapabilitySet::builder()
+            .module_resolver(Arc::new(MemResolver))
+            .expect("resolver の grant")
+            .build()
+    }
+
+    fn started_ids(sink: &InMemoryAuditSink) -> Vec<ExecutionId> {
+        sink.snapshot()
+            .iter()
+            .filter(|e| matches!(e.event, AuditEvent::ExecutionStarted { .. }))
+            .map(|e| e.execution_id)
+            .collect()
+    }
+
+    /// (a) id・(b) 出力と成否: import を含む file を 1 回、REPL の submission を 2 回（tree と VM）流すと、
+    /// link の stream の `execution_id` は同じ sink の中ですべて違い、どの経路も今までどおり完了する。
+    #[test]
+    fn air_at_05_a_b_link_streams_have_distinct_ids_and_paths_still_succeed() {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .build()
+            .expect("build");
+        let budget_env = LegacyBudgetEnv { values: Vec::new() };
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let source = "import \"m.tsg\"\nlet z = m1 + 1\n";
+
+        // tree の file/stdin。
+        let run = execute_tree_source(
+            &engine,
+            source,
+            "t.tsg",
+            Vec::new(),
+            frozen(),
+            &budget_env,
+            Arc::clone(&clock),
+        );
+        assert!(
+            matches!(&run, TreeSourceRun::Finished(outcome)
+                if matches!(**outcome, EmbeddingOutcome::Completed { .. })),
+            "tree の file は完了する"
+        );
+        // VM の file/stdin。
+        let result = execute_vm_with_path(
+            &engine,
+            source,
+            "v.tsg",
+            Vec::new(),
+            frozen(),
+            &budget_env,
+            Arc::clone(&clock),
+        );
+        assert!(matches!(result, Ok(0)), "VM の file は完了する: {result:?}");
+        // tree の REPL（submission 2 回）。
+        let mut context = EmbeddingContext::new(&engine);
+        let repl_frozen = frozen();
+        for _ in 0..2 {
+            execute_repl_submission(&engine, source, &mut context, &repl_frozen, &budget_env);
+        }
+        // VM の REPL（submission 2 回）。
+        let mut compiler = Compiler::new();
+        let mut vm = Vm::new_repl_with_budget(budget_env.vm_budget());
+        vm.set_capabilities(repl_frozen.clone());
+        let mut imports = VmReplImports::default();
+        for _ in 0..2 {
+            execute_repl_submission_vm(
+                &engine,
+                source,
+                &repl_frozen,
+                &budget_env,
+                &mut compiler,
+                &mut vm,
+                &mut imports,
+            );
+        }
+
+        let ids = started_ids(&sink);
+        assert_eq!(ids.len(), 6, "link 6 回ぶんの stream: {ids:?}");
+        let distinct: std::collections::HashSet<_> = ids.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            ids.len(),
+            "execution_id はすべて違う: {ids:?}"
+        );
+    }
+
+    /// (c) `AuditFailed`: `max_events` を小さくした Engine では link が `AuditFailed` になり、file/stdin の
+    /// 終了コードは 70、REPL は session を終える（70）。それ以外の link の失敗は今までどおり 1・続行。
+    #[test]
+    fn air_at_05_c_audit_failed_exits_70_and_ends_repl_session() {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .audit_budget_for_test(tsumugi::audit::AuditBudget {
+                max_events: 2,
+                ..tsumugi::audit::AuditBudget::default()
+            })
+            .build()
+            .expect("build");
+        let budget_env = LegacyBudgetEnv { values: Vec::new() };
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let run = execute_tree_source(
+            &engine,
+            "import \"m.tsg\"\n",
+            "t.tsg",
+            Vec::new(),
+            frozen(),
+            &budget_env,
+            clock,
+        );
+        let TreeSourceRun::LinkFailed(error) = run else {
+            panic!("link が失敗するはず");
+        };
+        assert!(
+            matches!(
+                error,
+                LinkError::AuditFailed {
+                    failure: AuditFailure::BudgetExceeded
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(link_error_exit_code(&error), 70, "file/stdin は 70");
+        assert_eq!(
+            repl_link_error_exit_code(&error),
+            Some(70),
+            "REPL は session を終える"
+        );
+        assert_eq!(link_error_exit_code(&LinkError::Cancelled), 1);
+        assert_eq!(repl_link_error_exit_code(&LinkError::Cancelled), None);
     }
 }
