@@ -1384,7 +1384,7 @@ order      = 116
 # CLI の link が SyncAuditSink に stream を送る影響と AuditFailed の終了コード 70 を記録・受入基準に載せる（Q7）。受入基準は組み直して AIR-AT-01..05 のまま。
 # 見積もり（設計し直し後）: src/ 約 350〜650 行（src/main.rs の約 30〜60 行を含む）、触る仕組みは link の監査 1 つ（CLI はその呼び出し側）、受入基準 5。
 # 設計 PR #774 は審査の疑い 1 件（link の stream の envelope の timestamp の出どころが定まっていない）と引き継ぎ 1 件（拒否された import の triple が出ない
-# 記録の取り残し）で閉じた。needs-design issue #775 で判断役が Q8・Q9 = A を選び、2 回目の設計し直しの PR #__PR__（main 8612f3c）で反映して ready にした:
+# 記録の取り残し）で閉じた。needs-design issue #775 で判断役が Q8・Q9 = A を選び、2 回目の設計し直しの PR #777（main 8612f3c）で反映して ready にした:
 # link の stream の全 envelope の timestamp は固定値 0（時刻なし。link は clock を持たず、時刻を読まない）で、AIR-AT-01 で tree と VM の byte の一致を確かめ、
 # done PR で逸脱一覧の §7.1 の行に書き足す（Q8）。拒否された import（resolver 未 grant・mount 未登録の Denied）の triple は範囲外にし、done PR で逸脱一覧に
 # 行を残し、後続の audit-import-resolver-deny（下のエントリ）で直す（Q9）。受入基準は AIR-AT-01..05 のまま、見積もりは変えない。
@@ -1396,6 +1396,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-scope 実装スライス（`Engine::link` の import resolver の呼び出しで host-call triple を出す）" }
 acceptance = ["AIR-AT-01..05"]
+design_pr  = 777
 depends_on = ["audit-host-boundary-scope"]
 order      = 117
 issues     = [772, 775]
