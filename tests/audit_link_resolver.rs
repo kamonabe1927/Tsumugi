@@ -208,6 +208,15 @@ fn link_success_stream(backend: Backend) -> Vec<AuditEnvelope> {
             original > *response_bytes,
             "original_bytes は CBOR header 込みで response_bytes より大きい"
         );
+        // Scalar(Utf8) の §9.2 encoding: [0,[4,text]] の 2 つの tagged（各 2 byte）で 4、
+        // text string の header は 24 byte 未満で 1、256 byte 未満で 2。
+        // A_SRC は 4 + 1 + 11、B_SRC は 4 + 2 + 26。
+        let expected_original = match *source {
+            A_SRC => 16,
+            B_SRC => 32,
+            other => panic!("unexpected source {other:?}"),
+        };
+        assert_eq!(original, expected_original);
         original_sizes.push(original);
     }
     // a の source は 2 回とも同じ値（redaction 前の §9.2 encoding の長さ）。
@@ -345,7 +354,8 @@ fn air_at_02_failure_terminals() {
             } => {
                 assert_eq!(*outcome, HostCallOutcome::Success);
                 assert_eq!(*response_bytes, 3);
-                assert!(omitted_body(&response.fields["body"]) > 3);
+                // Scalar(Bytes) の §9.2 encoding は tagged 2 つの 4 + header 1 + 3 byte = 8。
+                assert_eq!(omitted_body(&response.fields["body"]), 8);
             }
             other => panic!("{other:?}"),
         }
