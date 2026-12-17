@@ -290,6 +290,8 @@ impl LinkedScript {
 
 #[derive(Clone)]
 pub struct LinkRequest {
+    // sinkを持つEngineのlinkは、resolverを呼ぶときこの値を`execution_id`にした監査streamを出す。
+    // hostが一意に生成し、runの`execution_id`・ほかのlinkの`operation_id`と同じ値にしない（engineは検査しない）。
     pub operation_id: ExecutionId,
     pub capabilities: CapabilitySet,
     pub budget: BudgetConfig,
@@ -323,6 +325,8 @@ pub enum LinkError {
     Cancelled,
     Backend(ExecutionError),
     InternalFailure { fault_id: u128, safe_message: String },
+    // sinkを持つEngineのlinkの監査streamが失敗した（journalの拒否・sinkの`Failed`・不正なack・`Pending`）。
+    AuditFailed { failure: AuditFailure },
 }
 
 impl Engine {
@@ -336,7 +340,7 @@ impl Engine {
 
 `ModuleId::new`は1..=1024 UTF-8 bytes、NULなしを受理する。resolverはcredential、query secret、絶対local pathをIDへ含めてはならない。
 
-`link`はEngine ID、language revision、backendの順に検証し、不一致なら対応する`LinkError`を返してresolverを呼ばない。Phase 2では全importを実行前にresolver capabilityで解決し、**循環・深度・module単体compile・hash**を検証する。static cross-module callable symbol/arityの検証はPhase 2のlink検証に含めず、export/symbolモデルが入る後続Phase（exportモデル導入スライス）へ移す。未解決のcross-module symbolはlinkで静的に落とさず、run時に`RuntimeError`（name error等）へ落ちる。resolver capabilityなしでimportがあればresolver call 0で terminal `Denied`とする。`cancellation`は`with_cancellation`で注入し、link開始前のcancelはresolver call 0で`Cancelled`。run中のdynamic importは禁止する。`LinkedScript`はlinkがresolverから読んだmodule sourceを内部に保持し、runはそのsourceからimportを展開する。runはresolver・filesystemからmoduleを読み直さない（[Capability Model仕様](capability-model.md) §10。保持は内部であり、本節の公開型のfieldは増やさない）。同じ`ExecutionContext`で、すでに展開したmoduleと同じ`ModuleId`・違う`source_hash`のmoduleを含む`LinkedScript`をrunすると、runの`Link`フェーズで1文も実行せずに失敗する（後勝ちにしない。同§10）。import 0件でも空graphを持つ。`FeatureUnavailable`はPhase 2最終形でも列挙に残すが、import解決がEngine APIへ配線された後はimportを理由に返されない（到達しない保持variant）。
+`link`はEngine ID、language revision、backendの順に検証し、不一致なら対応する`LinkError`を返してresolverを呼ばない。Phase 2では全importを実行前にresolver capabilityで解決し、**循環・深度・module単体compile・hash**を検証する。static cross-module callable symbol/arityの検証はPhase 2のlink検証に含めず、export/symbolモデルが入る後続Phase（exportモデル導入スライス）へ移す。未解決のcross-module symbolはlinkで静的に落とさず、run時に`RuntimeError`（name error等）へ落ちる。resolver capabilityなしでimportがあればresolver call 0で terminal `Denied`とする。`cancellation`は`with_cancellation`で注入し、link開始前のcancelはresolver call 0で`Cancelled`。run中のdynamic importは禁止する。`LinkedScript`はlinkがresolverから読んだmodule sourceを内部に保持し、runはそのsourceからimportを展開する。runはresolver・filesystemからmoduleを読み直さない（[Capability Model仕様](capability-model.md) §10。保持は内部であり、本節の公開型のfieldは増やさない）。同じ`ExecutionContext`で、すでに展開したmoduleと同じ`ModuleId`・違う`source_hash`のmoduleを含む`LinkedScript`をrunすると、runの`Link`フェーズで1文も実行せずに失敗する（後勝ちにしない。同§10）。import 0件でも空graphを持つ。sinkを持つEngineのlinkはresolverを呼ぶとき、`LinkRequest.operation_id`を`execution_id`にした独立の監査stream（Started・resolveごとのhost-call triple・Terminal）をsinkへ出す（[決定性・実行時監査仕様](determinism-and-audit.md)第8節）。そのstreamの失敗（sinkの`Failed`・`Pending`、journalの拒否）では以降resolverを呼ばず`LinkError::AuditFailed { failure }`を返す。linkのstreamは`Pending`を待たない。`FeatureUnavailable`はPhase 2最終形でも列挙に残すが、import解決がEngine APIへ配線された後はimportを理由に返されない（到達しない保持variant）。
 
 `LinkRequest`はresolverへ渡すoperation ID、capability、[実行予算・協調実行仕様](execution-control.md)の有限`BudgetConfig`、cancellationを所有する。deadlineは`BudgetConfig.deadline`を使い、source/module/import count・bytesを同文書の`BudgetUsage`へ課金する。Phase 1/2のmeter実装を内部縦切りにしても、無制限limitや独立optional deadlineをpublic APIへ置かない。`create_execution`からlinkする場合も同じrequest budget/controlを共有し、別の計数系を作らない。
 
@@ -521,7 +525,7 @@ pub enum StartError {
 | 段階 | 許可 | 禁止 | 失敗channel |
 |---|---|---|---|
 | compile | root lex/parse/backend compile/hash | import、OS、host callback | `CompileErrors` |
-| Created/link | resolver import、module単体compile、cycle/depth/hash、source budget（static cross-module symbol/arityはPhase 2外・後続Phase） | script命令、runtime FS、stdio、clock | `ExecutionOutcome`またはpre-handle `LinkError` |
+| Created/link | resolver import、module単体compile、cycle/depth/hash、source budget（static cross-module symbol/arityはPhase 2外・後続Phase） | script命令、runtime FS、stdio、clock | `ExecutionOutcome`またはpre-handle `LinkError`（sinkを持つEngineのlinkの監査失敗は`LinkError::AuditFailed`） |
 | start/create | engine/context/request整合、finite budget検証、capability freeze、admission | script命令、host callback | `StartError` |
 | poll/run | control確認後にscript、capability、host callback、audit | process exit、ambient access、runtime import | `PollResult` / `ExecutionOutcome` |
 
@@ -610,6 +614,7 @@ CHANGELOG は置いていないので、公開 API の変更の記録は公開 A
 | 公開関数 `tsumugi::audit::estimate_encoded_bytes`（`pub mod audit` 経由で crate root の `pub use` には無い）の削除（audit-strict-cbor-c2）。journal・audit drain queue の byte 計測は §9.2 の encoder の実 encode 長に差し替え、naive 推定の関数は残さない | `tsumugi::audit::estimate_encoded_bytes` を呼ぶ外部コード | bump なし（CBOR tag 表・charge table・script 観測値は不変） | [決定性・実行時監査仕様](determinism-and-audit.md) の audit-strict-cbor-c2 実装スライス（判断 Q5=A） |
 | 公開関数 `tsumugi::builtin_core::host_call_triple`（`pub mod builtin_core` 経由で crate root の `pub use` には無い）の削除（audit-strict-cbor-c3）。`original_bytes` と Path の HMAC 入力を借用した値で測るため、requested path・本文を引数から受け取る `pub(crate)` の `host_call_triple_with_bodies` / `fs_host_call_triple` に一本化し、payload の組み立てを公開面に残さない | `tsumugi::builtin_core::host_call_triple` を呼ぶ外部コード | bump なし（CBOR tag 表・charge table・script 観測値は不変） | [決定性・実行時監査仕様](determinism-and-audit.md) の audit-strict-cbor-c3 実装スライス（判断 Q8=A） |
 | `ConfigError::AuditSinkRequired` の追加と、sink 無しの `EngineBuilder::build` の拒否（audit-sink-required） | `audit_sink` を設定せずに build する外部コード（実行時に `Err`）と、`with_execution_id` を設定しない request で `Engine::run`・`run_audited` を呼ぶ外部コード（`InternalFailure`、context は poison） | bump なし | [決定性・実行時監査仕様](determinism-and-audit.md) の audit-sink-required 実装スライス |
+| `LinkError::AuditFailed { failure }` の追加と、sink を持つ Engine の `link` が sink の失敗（`Failed`・`Pending`・不正な ack・journal の拒否）で `Err` を返すこと、`LinkRequest.operation_id` の一意性の約束（run の `execution_id`・ほかの link の `operation_id` と同じ値にしない。audit-import-resolver-scope） | `LinkError` を表示や分岐に使う外部コードと、link と run に同じ id を渡す外部の host（同じ `execution_id` の stream が 2 本 sink に届く） | bump なし | [決定性・実行時監査仕様](determinism-and-audit.md) の audit-import-resolver-scope 実装スライス |
 
 この節は loop:drift #318 の D-22 で足した。受容の記録を roadmap でなく spec に置くこと（Q1=A）は判断役が選択（issue #318）した。
 理由: ロードマップは「完了の履歴」を持たないと運用ガイドが定めており、破壊的変更を受容した設計判断はマニフェスト原則 9（動機・保証・

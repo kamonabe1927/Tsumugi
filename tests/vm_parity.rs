@@ -558,7 +558,7 @@ fn run_context(
                 budget.max_host_calls = max;
             }
             let link_request = LinkRequest::new(
-                ExecutionId::new(policy(1)),
+                ExecutionId::new(policy(0x4C49_4E4B)),
                 capabilities(true),
                 tree_budget(clock.as_ref()),
             );
@@ -2379,7 +2379,7 @@ fn link_linked(
         .map_err(|errors| TsumugiError::parse(0, format!("compile: {errors:?}")))?;
     let clock = SystemMonotonicClock::new();
     let request = LinkRequest::new(
-        ExecutionId::new(policy(1)),
+        ExecutionId::new(policy(0x4C49_4E4B)),
         capabilities.clone(),
         tree_budget(&clock),
     );
@@ -4773,7 +4773,7 @@ fn run_audited_case(
         .link(
             &script,
             LinkRequest::new(
-                ExecutionId::new(policy(1)),
+                ExecutionId::new(policy(0x4C49_4E4B)),
                 capabilities(),
                 tree_budget(clock.as_ref()),
             ),
