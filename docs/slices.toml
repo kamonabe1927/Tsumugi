@@ -2556,7 +2556,7 @@ order      = 111
 # §4.2 の有界な超過として逸脱一覧の行に足す、overflow は BudgetExceeded）、evaluator に残す。audit-host-function-scope はその数を監査の LengthOnly に使い、
 # 値をたどり直さない（同じ値を 2 回たどらず、課金点を 1 か所にする）。HostCost の fuel・max_result_bytes を本スライスに含めないと決めるなら、
 # この要件をどのスライスが持つかを同じ設計 PR に書く（audit-host-function-scope は前提が満たされるまで ready にならない）。
-# 設計（main a898587）: 小節を execution-control に書き ready にした。Q12=A の走査はこのスライスが持つ。判断の候補 Q1（byte の数え方）・Q2（HostCost を含めるか）・Q3（課金の位置と D-107）を設計 PR に出した。
+# 設計（main a898587）: 小節を execution-control に書き ready にした。Q12=A の走査はこのスライスが持つ。判断の候補 Q1（byte の数え方）・Q2（HostCost を含めるか）・Q3（課金の位置と D-107）を設計 PR に出し、判断役が Q1〜Q3 = A を選択（PR #785）。Q1=A の byte の数え方は capability-model §11.2 規則6 に書いた。
 # 見積もり: src/ 約 200〜450 行（tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の呼び出しの課金 1 つ、受入基準 5。
 [[slice]]
 id         = "fix-host-function-call-charge"
