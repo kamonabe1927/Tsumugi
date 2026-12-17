@@ -2565,6 +2565,7 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-host-function-call-charge 実装スライス（登録 host function の呼び出しを host call として回数・byte と HostCost で課金し、引数・結果の value unit 数を課金つきの走査で求める）" }
 acceptance = ["HFC-AT-01..05"]
+design_pr  = 785
 order      = 116
 
 # issue #431（kamonabe、#427 の進め方を A に決めたもの。§8 の仕分けで「受け入れ」）から作った fix。scheduler の handle 経路
