@@ -2595,7 +2595,7 @@ order      = 111
 # 設計（main a898587）: 小節を execution-control に書き、判断の候補 Q1（byte の数え方）・Q2（HostCost を含めるか）・Q3（課金の位置と D-107）を設計 PR #785 に
 # 出し、判断役が Q1〜Q3 = A を選択（PR #785）。Q12=A の走査はこのスライスが持つ。Q1=A の byte の数え方は capability-model §11.2 規則6 に書いた。
 # PR #785 は審査の疑い（原則 3・5。fuel を増やすのに fuel_accounting_revision の扱いが無い）で閉じ、needs-design issue #786 で判断役が Q1=A
-# （このスライスで版を 7 → 8 に上げ、受理する版を 8 だけにする）を選択。main 682ec6a で小節を設計し直し、ready にした（設計し直しの PR）。
+# （このスライスで版を 7 → 8 に上げ、受理する版を 8 だけにする）を選択。main 682ec6a で小節を設計し直し、ready にした（設計し直しの PR #789）。
 # order は 123 のまま（audit-host-function-scope の 126 より前）。
 # 見積もり: src/ 約 210〜470 行（tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の呼び出しの課金 1 つ、受入基準 5。
 [[slice]]
@@ -2605,6 +2605,7 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "fix-host-function-call-charge 実装スライス（登録 host function の呼び出しを host call として回数・byte と HostCost で課金し、引数・結果の value unit 数を課金つきの走査で求める）" }
 acceptance = ["HFC-AT-01..05"]
+design_pr  = 789
 order      = 123
 issues     = [786]
 
