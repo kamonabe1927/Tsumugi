@@ -2589,7 +2589,7 @@ order      = 111
 # Terminal を submit するときに sink callback が unwind panic すると、src/embedding.rs の Engine::link の catch_host_unwind（link_inner だけを囲む）の
 # 外なので、panic が呼び出し側へ伝わる。embedding-api §11 規則 1・2 のとおり LinkError::InternalFailure（非ゼロの fault ID、payload を出さない）にする。
 # 捕捉は link の stream の sink 呼び出しの 1 か所（LinkAudit::submit）に置き、Started・triple・Terminal の submit のどれの panic も同じ扱いにする。
-# 小節は determinism-and-audit §14 の Slice 5 の下。判断の候補 Q1〜Q3 を設計 PR に出し、小節は各 Q の推奨案（A）で書いた。
+# 小節は determinism-and-audit §14 の Slice 5 の下。判断の候補 Q1〜Q3 を設計 PR #790 に出し、判断役が Q1=A・Q2=A・Q3=A を選択（PR #790）。
 # order は loop-runbook §8 の「不具合の報告」の既定（今ある ready より前）。ready の最小は fix-host-function-call-charge の 123 で、0〜122 に空きが
 # 無いので 123 に置き、123 以降の todo・ready を相対順を保って付け直した（各エントリの「order の付け直し」の行と設計 PR の本文）。
 # 見積もり: src/ 約 30〜80 行（src/embedding.rs の LinkAudit と Engine::link。tree と VM は同じ Engine::link）、テスト +150〜250 行。
@@ -2610,7 +2610,7 @@ order      = 123
 # emergency Terminal の submit・Terminal の配送（AuditDelivery::deliver。backpressure の再送を含む）は外にあるので、sink の unwind panic が
 # Engine::run・run_audited（REPL 用の内部入口を含む）を貫通する。貫通すると context.running を戻さない。tests/audit_reentrancy.rs の
 # rg_at_04_guard_is_released_after_reentry_failed_sink_and_panic が Started の submit の panic の貫通を固定している（このスライスで期待値が変わる）。
-# embedding-api の逸脱一覧に行を足した。link と run は別の監査の経路なので loop-runbook §14.1 に合わせて別のスライスにした（設計 PR の判断の候補 Q3 の推奨案）。
+# embedding-api の逸脱一覧に行を足した。link と run は別の監査の経路なので loop-runbook §14.1 に合わせて別のスライスにした（判断役が選択（PR #790）Q3=A）。
 # 未設計: 戻り値は embedding-api §11 規則 1・2 のとおり InternalFailure（run_audited は AuditedOutcome::Outcome(InternalFailure)。§10 規則 4 で context を poison）とし、
 # Terminal の扱い（Started の submit・配送中の panic のあと journal・sink に何を置くか）、context.running の戻し方、捕捉を submit_guarded の 1 か所に寄せて
 # link と共有するかは、ready にする設計 PR で決める。tree と VM は同じ run_audited_inner。
