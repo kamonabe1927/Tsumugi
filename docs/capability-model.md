@@ -682,6 +682,7 @@ registry登録とexecution grantは別。link時にname→IDを固定し、run�
 3. value unitは各Value nodeにつき1、Stringは加えてUTF-8 byte数、Listは要素、Dictはkey/valueを再帰加算する。checked u64加算しoverflowはBudgetExceeded。Function/Errorはnode 1だけ。現行非循環Valueを前提とし、循環導入時はvisited identityで二重計上しない。
 4. resultはPhase 3で`max_result_bytes`とheap budgetをscriptへ渡す前に検査する。超過時、callback副作用はrollbackしないが全language-stateはterminal規則どおりrollbackし、auditの`host_effects_may_remain`へ反映する。
 5. script call中の`HostCallError::Host`はcanonical `host` runtime errorへ変換してcatch可能とし、未捕捉なら`RuntimeError`となる。`HostCallError::Control(BudgetExceeded | DeadlineExceeded | Cancelled)`はcatch不可terminalである。link/control-plane中でscript handlerが存在しないhost failureだけはterminal `HostError`となる。業務not-found等は明示Valueまたは登録済みcanonical script errorで返す。
+6. host callとしてのrequest / response byte（[実行予算・協調実行仕様](execution-control.md) §6.1）は、引数・resultの値に含まれるStringのUTF-8 byte数の合計とする（Dictのkeyを含む。String以外のnodeは0）。規則3のvalue unitと同じ1回の走査で求める。`max_result_bytes`はresultのこのbyte数と比べる（判断役が選択（PR #785）、Q1=A）。
 
 ### 11.3 Redaction、panic、再入
 
