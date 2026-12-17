@@ -91,8 +91,8 @@ phase  = 1
 id     = "EMB-AT-02"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
 tests  = []
-open   = ["fix-execution-request-send-sync"]
-note   = "src/embedding.rs の config_and_outcome_types_are_send_sync は Engine・CompiledScript・LinkedScript などの Send・Sync だけを確かめる。Context/Handle の !Send・!Sync の assertion は無く、ExecutionRequest は Send・Sync でない（embedding-api の逸脱一覧の行）ので、部分の確認で「満たした」に数えない"
+open   = ["fix-execution-request-send-sync", "phase1-emb-gate-context-handle-not-send"]
+note   = "src/embedding.rs の config_and_outcome_types_are_send_sync は Engine・CompiledScript・LinkedScript などの Send・Sync だけを確かめる。Context/Handle の !Send・!Sync の assertion は無く（足すのは phase1-emb-gate-context-handle-not-send。週次計画 #753 P-3）、ExecutionRequest は Send・Sync でない（embedding-api の逸脱一覧の行）ので、部分の確認で「満たした」に数えない"
 
 [[gate]]
 phase  = 1
@@ -176,5 +176,5 @@ phase  = 1
 id     = "EMB-AT-17"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
 tests  = []
-open   = ["fix-cli-repl-compile-diagnostics"]
-note   = "tree の CLI が Engine API だけを通ることを固定するテストが無い。CLI の REPL が Lexer・Parser を直接呼ぶ行（embedding-api の逸脱一覧、loop:drift #429 D-134）は open のスライスで直す。VM 側は VM backend adapter の行（E9）"
+open   = ["fix-cli-repl-compile-diagnostics", "phase1-emb-gate-cli-engine-api-only"]
+note   = "tree の CLI が Engine API だけを通ることを固定するテストが無い（足すのは phase1-emb-gate-cli-engine-api-only。週次計画 #753 P-3）。CLI の REPL が Lexer・Parser を直接呼ぶ行（embedding-api の逸脱一覧、loop:drift #429 D-134）は open のスライスで直す。VM 側は VM backend adapter の行（E9）"
