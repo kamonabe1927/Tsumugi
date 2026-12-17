@@ -82,7 +82,7 @@ Tsumugi では、GitHub アカウントを次のように使い分ける。
 | `kamonabe1927-stack`（user id `348768222`） | システム処理用 | CLI のすべて。定時実行のループに加え、対話で頼まれたエージェントの commit・push・PR・コメントも含む |
 
 kamonabe は Tsumugi のコードを自分で書かないので、CLI から kamonabe1927 名義で書き込むことはない。
-この使い分けにより、ループの守り（[loop-guard](docs/loop-guard.md) §2）の「kamonabe の書き込みだけを指示にする」を、名義だけで見分けられる。
+この使い分けにより、ループの守り（[loop-guard](docs/loop-guard.md) §2）の「kamonabe の書き込みだけを指示にする」を、書き込んだアカウントの user id（kamonabe は `19951033`）だけで見分けられる。login では見分けない。
 CLI から kamonabe1927 名義で書き込むと、エージェントの書き込みが指示として読まれうるので避ける。
 
 手元の clone では、次のように設定する（ほかのリポジトリは kamonabe1927 のまま）。

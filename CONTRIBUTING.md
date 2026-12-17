@@ -82,7 +82,7 @@ Tsumugi uses GitHub accounts as follows.
 | `kamonabe1927-stack` (user id `348768222`) | System account | Everything on the CLI: the scheduled loop, and also commits, pushes, PRs and comments by agents working interactively |
 
 kamonabe does not write Tsumugi code personally, so nothing is written from the CLI as kamonabe1927.
-This lets the loop's guard ([loop-guard](docs/loop-guard.md) §2, "only kamonabe's writes are instructions") tell writes apart by account alone.
+This lets the loop's guard ([loop-guard](docs/loop-guard.md) §2, "only kamonabe's writes are instructions") tell writes apart by the writing account's user id alone (kamonabe is `19951033`), not by login.
 Writing from the CLI as kamonabe1927 is avoided, because an agent's write could then be read as an instruction.
 
 Configure the local clone as follows (other repositories stay on kamonabe1927).
