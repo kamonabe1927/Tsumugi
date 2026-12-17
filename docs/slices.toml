@@ -2602,6 +2602,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-link-audit-terminal-sink-panic 実装スライス（link の監査 stream の sink callback の panic を `LinkError::InternalFailure` にする）" }
 acceptance = ["LSP-AT-01..04"]
+design_pr  = 790
 order      = 123
 
 # issue #787 の設計（fix-link-audit-terminal-sink-panic の設計 PR）で main 616b881 のコードを読んで確かめた、run の監査付きの経路の同じ形の不具合。
