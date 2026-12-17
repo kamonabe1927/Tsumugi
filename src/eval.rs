@@ -107,6 +107,23 @@ pub(crate) fn audit_yield_reason_for_pause() -> crate::audit::AuditYieldReason {
 /// [`Evaluator::take_pending_ticket`] で ticket 本体だけを引き取る。`call_id` は resume 時の
 /// [`Evaluator::resume_host_call`] の突き合わせに残す。本 Slice では単一 pending を前提とする
 /// （host-call を Pending にできるのは `can_yield=true` の文/反復境界だけ、§4.7）。
+/// 登録 host function の呼び出しごとに、課金つきの走査で 1 回だけ求めた value unit 数と byte
+/// （fix-host-function-call-charge、capability-model §11.2 規則3・6）。監査の sink の有無と
+/// `AuditValuePolicy` によらず同じ値を残す。audit-host-function-scope の host-call triple が読む。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostCallUnits {
+    /// 引数ごとの value unit 数（左から右）。
+    pub(crate) argument_units: Vec<u64>,
+    /// 引数の value unit 数の合計。
+    pub(crate) argument_units_total: u64,
+    /// request の byte（引数の Str の UTF-8 byte 長の合計、Dict の key を含む）。
+    pub(crate) request_bytes: u64,
+    /// 結果の value unit 数（結果を受け取って走査した後だけ `Some`）。
+    pub(crate) result_units: Option<u64>,
+    /// response の byte（結果の Str の UTF-8 byte 長の合計。結果を走査した後だけ `Some`）。
+    pub(crate) response_bytes: Option<u64>,
+}
+
 struct PendingHostCall {
     /// この host call の識別子（resume 時の突き合わせ用）。
     call_id: u64,
@@ -658,6 +675,9 @@ pub struct Evaluator {
     /// Err(AdapterError) は §4.4 の写像で terminal/`host` error）。
     /// 未消費のまま terminal になった値は `finalize_session` が捨てる（§10 規則7、TM-020）。
     resumed_host_call: Option<(u64, Result<Value, crate::capability::AdapterError>)>,
+    /// 直近の登録 host function の呼び出しの value unit 数と byte（fix-host-function-call-charge）。
+    /// 引数の走査で作り直し、結果の走査で結果の側を埋める。
+    host_call_units: Option<HostCallUnits>,
     /// audit drain queue の計器（Phase 6 B-2、§10.2）。
     ///
     /// 監査付き facade だけが [`Self::set_audit_queue`] で `Some` にする。`None`（sink 無し経路・
@@ -764,6 +784,7 @@ impl Evaluator {
             host_effects_may_remain: false,
             yield_for_host_call: false,
             resumed_host_call: None,
+            host_call_units: None,
             // audit drain queue 計器（Phase 6 B-2）は監査付き facade が実行ごとに設定する。
             audit_queue: None,
             audit_queue_progress: false,
@@ -1005,6 +1026,13 @@ impl Evaluator {
     /// terminal で記録済み `exit` コードを取り出す（埋め込み層が Exited outcome へ写す）。
     pub fn take_pending_exit(&mut self) -> Option<u8> {
         self.pending_exit.take()
+    }
+
+    /// 直近の登録 host function の呼び出しで残した value unit 数と byte（fix-host-function-call-charge）。
+    /// audit-host-function-scope の host-call triple が読む。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn last_host_call_units(&self) -> Option<&HostCallUnits> {
+        self.host_call_units.as_ref()
     }
 
     /// `args()` が返すスクリプト引数の snapshot を参照する（AUD-018）。
@@ -4545,8 +4573,12 @@ impl Evaluator {
         })
     }
 
-    /// 評価済みの引数で登録 host function を呼ぶ（grant・arity 検査・host error の写像 →
-    /// `track_result`）。同期経路と式 frame で共有する（tree-expr-continuation-e3）。
+    /// 評価済みの引数で登録 host function を呼ぶ。同期経路と式 frame で共有する（tree-expr-continuation-e3）。
+    ///
+    /// 課金の順序（fix-host-function-call-charge）: host call attempt の fuel → 引数の課金つきの走査 →
+    /// host-call 回数と request の byte（capability 判定の前、execution-control §6.1）→ capability →
+    /// arity → `HostCost` の fuel → callback → 結果の課金つきの走査 → response の byte（`max_result_bytes`
+    /// と execution の残量の小さい方で検査）→ `track_result`。
     fn apply_host_call(
         &mut self,
         name: &str,
@@ -4557,20 +4589,135 @@ impl Evaluator {
         // consult する（`self` の他 field と借用が競合しないようにする）。
         // host call attempt（§4.1、F-2c Q1 = A）: 引数の評価の後、grant 検査より前。
         self.charge(ChargeKind::HostCallAttempt, line)?;
+        self.charge_host_call_arguments(arg_values, line)?;
         let registry = std::sync::Arc::clone(&self.host_registry);
-        let value = crate::host_function::resolve_host_call(
+        let Some(function) = crate::host_function::authorize_host_call(
             &registry,
             &self.capabilities,
             name,
-            arg_values,
+            arg_values.len(),
             line,
         )?
-        // contains_name が true のため resolve_host_call は必ず Some（None は未登録名のみ）。
-        .unwrap_or(Value::Null);
+        else {
+            // contains_name が true のため必ず Some（None は未登録名のみ）。
+            return Ok(Value::Null);
+        };
+        let cost = function.descriptor().cost;
+        self.charge_host_cost(&cost, arg_values.len(), line)?;
+        let value =
+            crate::host_function::invoke_host_function(function.as_ref(), name, arg_values, line)?;
+        self.charge_host_call_result(&value, cost.max_result_bytes, line)?;
         // host function が生成した untracked な値を tracked 化しつつ heap 課金する
         // （builtin dispatch 境界と同じ扱い）。
         self.budget
             .track_result(value, ExecutionPhase::Run)
+            .map_err(|stop| self.control_stop_to_error(stop, line))
+    }
+
+    /// 登録 host function の引数を課金つきで走査し（1 / node）、引数ごとの value unit 数と request の
+    /// byte を残してから、host-call 回数と request の byte を払う（capability 判定の前、§6.1。
+    /// fix-host-function-call-charge）。未 grant・arity の誤りの呼び出しもここまでは払う。
+    fn charge_host_call_arguments(
+        &mut self,
+        arg_values: &[Value],
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let mut units = HostCallUnits {
+            argument_units: Vec::with_capacity(arg_values.len()),
+            ..HostCallUnits::default()
+        };
+        for arg in arg_values {
+            let measure = crate::host_function::measure_value_charged(
+                arg,
+                &mut self.budget,
+                ExecutionPhase::Run,
+            )
+            .map_err(|stop| self.control_stop_to_error(stop, line))?;
+            units.argument_units.push(measure.units);
+            let total = units.argument_units_total.checked_add(measure.units);
+            let bytes = units.request_bytes.checked_add(measure.str_bytes);
+            let (Some(total), Some(bytes)) = (total, bytes) else {
+                let stop = self.budget.fuel_overflow(ExecutionPhase::Run);
+                return Err(self.control_stop_to_error(stop, line));
+            };
+            units.argument_units_total = total;
+            units.request_bytes = bytes;
+        }
+        let request_bytes = units.request_bytes;
+        self.host_call_units = Some(units);
+        self.budget
+            .charge_host_call_request(request_bytes, ExecutionPhase::Run)
+            .map_err(|stop| self.control_stop_to_error(stop, line))
+    }
+
+    /// descriptor の `HostCost` の fuel（`base + per_argument × 引数の数 + per_value_unit × value unit の
+    /// 合計`）を checked で求めて 1 回で払う（capability-model §11.2 規則2。capability と arity の検査の
+    /// 後・callback / `start` の前。overflow は `BudgetExceeded(Fuel)`）。
+    fn charge_host_cost(
+        &mut self,
+        cost: &crate::host_function::HostCost,
+        arg_count: usize,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let units_total = self
+            .host_call_units
+            .as_ref()
+            .map_or(0, |u| u.argument_units_total);
+        let amount = cost
+            .per_argument_fuel
+            .checked_mul(arg_count as u64)
+            .and_then(|a| a.checked_add(cost.base_fuel))
+            .and_then(|a| {
+                cost.per_value_unit_fuel
+                    .checked_mul(units_total)
+                    .and_then(|b| a.checked_add(b))
+            });
+        let result = match amount {
+            Some(amount) => self.budget.charge_fuel_amount(amount, ExecutionPhase::Run),
+            None => Err(self.budget.fuel_overflow(ExecutionPhase::Run)),
+        };
+        result.map_err(|stop| self.control_stop_to_error(stop, line))
+    }
+
+    /// 登録 host function の結果を課金つきで走査し（1 / node）、value unit 数と response の byte を残して
+    /// から、response の byte を検査して払う（fix-host-function-call-charge）。byte が descriptor の
+    /// `max_result_bytes` と execution の残量の小さい方を超えたら catch 不能の
+    /// `BudgetExceeded(HostResponseBytes)` にし、値を script へ渡さない（§6.1。同値なら execution の上限を
+    /// primary にする）。
+    fn charge_host_call_result(
+        &mut self,
+        value: &Value,
+        max_result_bytes: Option<std::num::NonZeroU64>,
+        line: usize,
+    ) -> Result<(), TsumugiError> {
+        let measure = crate::host_function::measure_value_charged(
+            value,
+            &mut self.budget,
+            ExecutionPhase::Run,
+        )
+        .map_err(|stop| self.control_stop_to_error(stop, line))?;
+        if let Some(units) = self.host_call_units.as_mut() {
+            units.result_units = Some(measure.units);
+            units.response_bytes = Some(measure.str_bytes);
+        }
+        let response_bytes = measure.str_bytes;
+        if let Some(limit) = max_result_bytes.map(std::num::NonZeroU64::get)
+            && limit < self.budget.remaining_response_bytes()
+            && response_bytes > limit
+        {
+            let stop = ControlStop::BudgetExceeded(crate::budget::BudgetExceeded {
+                resource: crate::budget::BudgetResource::HostResponseBytes,
+                limit,
+                used: 0,
+                reserved: 0,
+                requested: response_bytes,
+                unit: crate::budget::BudgetUnit::Bytes,
+                phase: ExecutionPhase::Run,
+            });
+            return Err(self.control_stop_to_error(stop, line));
+        }
+        self.budget
+            .charge_host_response_bytes(response_bytes, ExecutionPhase::Run)
             .map_err(|stop| self.control_stop_to_error(stop, line))
     }
 
@@ -4700,6 +4847,9 @@ impl Evaluator {
         // 避ける）。grant 不足は capability error、arity 不一致は argument error（どちらも catch 可能）。
         // host call attempt（§4.1、F-2c Q1 = A）: 引数の評価の後、grant 検査より前。
         self.charge(ChargeKind::HostCallAttempt, line)?;
+        // 引数の走査 → host-call 回数と request の byte（capability 判定の前、§6.1。
+        // fix-host-function-call-charge）。resume では払い直さない（`start` の時に払い済み）。
+        self.charge_host_call_arguments(&arg_values, line)?;
         let registry = std::sync::Arc::clone(&self.host_registry);
         let Some(function) = crate::host_function::resolve_cooperative_call(
             &registry,
@@ -4712,6 +4862,9 @@ impl Evaluator {
             // contains_cooperative_name が true のため None にはならない（防御的に Null）。
             return Ok(Value::Null);
         };
+        // `HostCost` の fuel（capability と arity の検査の後・`start` の前、§11.2 規則2）。
+        let cost = function.descriptor().cost;
+        self.charge_host_cost(&cost, arg_values.len(), line)?;
 
         let call_id = self.next_host_call_id;
         self.next_host_call_id = self.next_host_call_id.wrapping_add(1);
@@ -4765,8 +4918,9 @@ impl Evaluator {
 
     /// cooperative host-call の [`Result<Value, AdapterError>`] を式結果へ写す（設計 §4.4/§4.7）。
     ///
-    /// `Ok(value)` は untracked な値を heap 課金しつつ tracked 化して返す（builtin dispatch 境界と
-    /// 同じ扱い）。`Err` は variant ごとに:
+    /// `Ok(value)` は、結果の課金つきの走査と response の byte の検査・課金（fix-host-function-call-charge。
+    /// `start` の `Ready` と resume で 1 回だけ）の後、untracked な値を heap 課金しつつ tracked 化して返す
+    /// （builtin dispatch 境界と同じ扱い）。`Err` は variant ごとに:
     /// - [`AdapterError::Control`] → [`crate::budget::control_stop_to_error`] 経由の catch 不能
     ///   terminal（`Cancelled`/`DeadlineExceeded`/`BudgetExceeded`/`InternalControl`）。
     /// - その他（`Host`/`SecureResolutionUnsupported`/…） → catch 可能な `host` error。
@@ -4777,10 +4931,16 @@ impl Evaluator {
         line: usize,
     ) -> Result<Value, TsumugiError> {
         match result {
-            Ok(value) => self
-                .budget
-                .track_result(value, ExecutionPhase::Run)
-                .map_err(|stop| self.control_stop_to_error(stop, line)),
+            Ok(value) => {
+                let max_result_bytes = self
+                    .host_registry
+                    .lookup_cooperative(name)
+                    .and_then(|function| function.descriptor().cost.max_result_bytes);
+                self.charge_host_call_result(&value, max_result_bytes, line)?;
+                self.budget
+                    .track_result(value, ExecutionPhase::Run)
+                    .map_err(|stop| self.control_stop_to_error(stop, line))
+            }
             Err(crate::capability::AdapterError::Control(stop)) => {
                 Err(self.control_stop_to_error(stop, line))
             }
