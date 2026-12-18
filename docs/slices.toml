@@ -3286,6 +3286,9 @@ order      = 65
 #   LinkError〔link_graph の失敗〕）だけである。EMB-AT-07 の行の note は frame clean を local・handler・trace の 3 つで書いている。main 852ab6f に前からある未検証で、PR #793 が作ったものではない。
 #   embedding-api の逸脱一覧の「scheduler の経路の BudgetExceeded・DeadlineExceeded・実行中の Cancelled のあとの trace」の行。
 #   行の open に置くか（phase-gates.toml の EMB-AT-07 の open と note）は、この commit では変えていない（判断の候補として PM に返した）。
+#   判断役が選択（PR #793、https://github.com/kamonabe1927/Tsumugi/pull/793#issuecomment-7834295851 ）: Q1=A で EMB-AT-07 の open に置き、note に「done になっても 3 つの terminal のあとの trace を
+#   確かめるテストが tests に無いまま数えない。done のあとテストを tests に足してから数える」を足した。secret_local の観測を trace の裏付けにしない。handler の要素は
+#   確かめ済みではない（この判断は trace の条件だけを選んだ）。Q2=A で order は 67 のまま（下の付け直しの本数は 61 本〔todo 60・ready 1〕。main 852ab6f からの通算は PR 本文）。
 #   見積もり: 未設計。src/ の production 0 行の見込み（テストだけ）。src/engine.rs の #[cfg(test)] に 3 つの terminal の trace の probe を足す。
 #   handler の probe（前の try の handler が次の未捕捉 error を捕まえない）を同じテストで足すかは設計で決める。
 #   order は phase1-emb-gate-rollback-scheduler〔60〕の次で、先にある同じ lineage の引き継ぎ fix-scheduler-deadline-per-execution〔65〕の次（61〜64・66 は done）。
