@@ -390,6 +390,39 @@ fn handle_type_exists_and_is_usable() {
     }
 }
 
+/// EMB-AT-02（ECH-AT-01）: Context/Handle は `!Send + !Sync`（embedding-api §9・§15）。
+///
+/// 依存 crate を足さず、auto trait の曖昧さを使う static assertion（`static_assertions` の
+/// `assert_not_impl_any!` と同じ仕組み）で、型が `Send`／`Sync` を実装すると
+/// `AmbiguousIfImpl` の解決が E0283 で曖昧になり、この target が compile できなくなる。
+/// 対象は crate root の scheduler の `ExecutionContext`・facade の `EmbeddingContext`・
+/// scheduler の `ExecutionHandle`（facade に handle は無い）の 3 つ。
+///
+/// ECH-AT-02（gate の行）・ECH-AT-03（逸脱一覧と既存テスト）は `docs/phase-gates.toml` の EMB-AT-02 の行と
+/// `phase_gates_contract`、`src/` の差分 0 行と `cargo test` で確かめる。
+#[test]
+fn emb_at_02_context_and_handle_are_not_send_nor_sync() {
+    macro_rules! assert_not_impl {
+        ($trait_:path, $($ty:ty),+ $(,)?) => {$({
+            trait AmbiguousIfImpl<A> {
+                fn some_item() {}
+            }
+            impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
+            #[allow(dead_code)]
+            struct Invalid;
+            impl<T: ?Sized + $trait_> AmbiguousIfImpl<Invalid> for T {}
+            let _ = <$ty as AmbiguousIfImpl<_>>::some_item;
+        })+};
+    }
+
+    assert_not_impl!(Send, tsumugi::ExecutionContext);
+    assert_not_impl!(Sync, tsumugi::ExecutionContext);
+    assert_not_impl!(Send, tsumugi::EmbeddingContext);
+    assert_not_impl!(Sync, tsumugi::EmbeddingContext);
+    assert_not_impl!(Send, tsumugi::ExecutionHandle<'static, 'static, 'static>);
+    assert_not_impl!(Sync, tsumugi::ExecutionHandle<'static, 'static, 'static>);
+}
+
 // =============================================================================
 // slice fuel + yield（REV-015 Slice 3 PR-d-2、実行制御仕様 §4.2 / 第9節）
 // =============================================================================
