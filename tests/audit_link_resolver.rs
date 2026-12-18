@@ -725,6 +725,16 @@ fn assert_internal_failure(result: &Result<tsumugi::LinkedScript, LinkError>) {
     }
 }
 
+/// Started の `backend` だけを揃える（AIR-AT-01 と同じ。比較から外すのはこの 1 つだけ）。
+fn normalized_backend(mut envelopes: Vec<AuditEnvelope>) -> Vec<AuditEnvelope> {
+    if let Some(AuditEvent::ExecutionStarted { backend, .. }) =
+        envelopes.first_mut().map(|e| &mut e.event)
+    {
+        *backend = Backend::TreeWalk;
+    }
+    envelopes
+}
+
 /// LSP-AT-01: Terminal の submit の panic は `InternalFailure` になり、unwind が外へ出ない。
 #[test]
 fn lsp_at_01_terminal_submit_panic() {
@@ -736,6 +746,7 @@ fn lsp_at_01_terminal_submit_panic() {
         let result = outcome.expect("unwind が Engine::link の外へ出ない");
         assert_internal_failure(&result);
         assert_eq!(sink.submits(), 5, "Terminal を再送・再生成しない");
+        let panicked_submits = sink.submits();
         let acked = sink.snapshot();
         assert_eq!(acked.len(), 4);
 
@@ -752,7 +763,7 @@ fn lsp_at_01_terminal_submit_panic() {
         assert!(outcome.expect("no unwind").is_ok());
         assert_eq!(sink.submits(), 5);
 
-        summaries.push((sink.submits(), acked.len()));
+        summaries.push((panicked_submits, normalized_backend(acked)));
     }
     assert_eq!(summaries[0], summaries[1], "tree と VM で一致");
 }
@@ -782,7 +793,7 @@ fn lsp_at_02_started_and_triple_submit_panic() {
         assert_internal_failure(&result);
         assert_eq!(calls, 2);
         assert_eq!(sink.submits(), 7, "panic のあと Terminal を submit しない");
-        observed.push((calls, sink.submits(), sink.snapshot().len()));
+        observed.push((calls, sink.submits(), normalized_backend(sink.snapshot())));
     }
     assert_eq!(observed[0], observed[1], "tree と VM で一致");
 }
