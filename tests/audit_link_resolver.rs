@@ -821,6 +821,7 @@ fn link_with_plan_catching(
 /// LSP-AT-03: sink の panic のあとも同じ Engine が使える（poison しない・guard が残らない）。
 #[test]
 fn lsp_at_03_engine_is_usable_after_sink_panic() {
+    let mut observed = Vec::new();
     for backend in [Backend::TreeWalk, Backend::VmExperimental] {
         let plan = vec![Reply::Ack, Reply::Ack, Reply::Ack, Reply::Ack, Reply::Panic];
         let sink = PlanSink::new(plan);
@@ -833,6 +834,8 @@ fn lsp_at_03_engine_is_usable_after_sink_panic() {
         }))
         .expect("no unwind");
         assert_internal_failure(&first);
+        let first_submits = sink.submits();
+        let first_acked = normalized_backend(sink.snapshot());
 
         // compile・別の operation_id の link・run_audited がそれぞれ成功する。
         let again = compile(&engine, "import \"a.tsg\"\n");
@@ -856,13 +859,15 @@ fn lsp_at_03_engine_is_usable_after_sink_panic() {
             "{:?}",
             audited.outcome().is_some()
         );
+        observed.push((first_submits, first_acked));
     }
+    assert_eq!(observed[0], observed[1], "tree と VM で一致");
 }
 
 /// LSP-AT-04: ふつうの経路（sink が panic しない）は変えない。既存の AIR-AT-01〜04・
 /// `panic_after_started_closes_with_internal_failure_terminal`・`tests/audit_reentrancy.rs` が無改変で通ることに加え、
-/// `Fail`・`Pending` が今までどおり `AuditFailed` で、本体（ModuleSource）の panic が今までどおり
-/// `Terminal(InternalFailure)` を submit することをここでも確かめる。
+/// `Fail`・`Pending` が今までどおり `AuditFailed` であることをここでも確かめる
+/// （本体 `ModuleSource` の panic は `panic_after_started_closes_with_internal_failure_terminal` が確かめる）。
 #[test]
 fn lsp_at_04_ordinary_paths_unchanged() {
     for backend in [Backend::TreeWalk, Backend::VmExperimental] {
