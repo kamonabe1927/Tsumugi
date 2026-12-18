@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tsumugi::budget::BudgetResource;
 use tsumugi::{
-    AuditEvent, AuditSink, AuditValuePolicy, BudgetConfig, BudgetUsage, CapabilityCallContext,
-    CapabilitySet, CompileOptions, CooperativeHostFunction, EmbeddingContext, EmbeddingEngine,
-    EmbeddingOutcome, EmbeddingRequest, ExecutionId, FakeClock, HostArity, HostCallCompleter,
-    HostCallError, HostCallPoll, HostCallTicket, HostCost, HostFunction, HostFunctionDescriptor,
-    HostFunctionId, HostFunctionRegistry, InMemoryAuditSink, LinkRequest, MonotonicClock,
-    MonotonicInstant, ScriptedAuditSink, Source, SourceId, TerminalOutcome, Value, new_ticket,
+    AuditEvent, AuditSink, AuditValuePolicy, BudgetConfig, BudgetUsage, CancellationToken,
+    CapabilityCallContext, CapabilitySet, CompileOptions, CooperativeHostFunction,
+    EmbeddingContext, EmbeddingEngine, EmbeddingOutcome, EmbeddingRequest, ExecutionId, FakeClock,
+    HostArity, HostCallCompleter, HostCallError, HostCallPoll, HostCallTicket, HostCost,
+    HostFunction, HostFunctionDescriptor, HostFunctionId, HostFunctionRegistry, InMemoryAuditSink,
+    LinkRequest, MonotonicClock, MonotonicInstant, ScriptedAuditSink, Source, SourceId,
+    TerminalOutcome, Value, new_ticket,
 };
 
 thread_local! {
@@ -94,6 +95,8 @@ struct CompletingClock {
     clock_id: u64,
     now_ns: AtomicU64,
     ret: String,
+    calls: AtomicUsize,
+    trip: Option<(usize, Option<CancellationToken>)>,
 }
 
 impl MonotonicClock for CompletingClock {
@@ -104,6 +107,18 @@ impl MonotonicClock for CompletingClock {
     fn now(&self) -> MonotonicInstant {
         if let Some(completer) = COMPLETERS.with(|c| c.borrow_mut().pop()) {
             completer.complete(Ok(Value::str_constant(self.ret.clone())));
+        }
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((at, token)) = &self.trip
+            && calls > *at
+        {
+            match token {
+                Some(token) => {
+                    let _ = token.cancel();
+                }
+                // deadline（BudgetConfig::standard の now + 30 s）を過ぎた時刻。
+                None => return self.instant_at(60_000_000_000),
+            }
         }
         let prev = self.now_ns.fetch_add(1, Ordering::Relaxed);
         self.instant_at(prev)
@@ -121,6 +136,15 @@ struct Spec {
     pending: bool,
     /// 監査の経路: `None` は `Engine::run`、`Some(None)` は `run_audited`、`Some(Some(n))` は小さい slice 付き。
     audited: Option<Option<u64>>,
+    /// clock の `now()` が `at` 回を超えたら、`cancel` なら token を cancel し、そうでなければ deadline を
+    /// 過ぎた時刻を返す（走査の途中で cancel・deadline を来させる）。
+    trip: Option<Trip>,
+}
+
+#[derive(Clone, Copy)]
+struct Trip {
+    at: usize,
+    cancel: bool,
 }
 
 impl Default for Spec {
@@ -130,6 +154,7 @@ impl Default for Spec {
             cost: HostCost::default(),
             pending: false,
             audited: Some(None),
+            trip: None,
         }
     }
 }
@@ -144,6 +169,8 @@ struct Run {
     terminal: Option<TerminalOutcome>,
     /// `run_audited` の経路の ExecutionStarted の fuel_accounting_revision と budget の版。
     started_revisions: Option<(u32, u32)>,
+    /// clock の `now()` の回数。
+    clock_calls: usize,
 }
 
 impl Run {
@@ -238,11 +265,18 @@ fn run_with(spec: &Spec, text: &str, tweak: impl FnOnce(&mut BudgetConfig)) -> R
             ),
         )
         .expect("link");
-    let clock: Arc<dyn MonotonicClock> = Arc::new(CompletingClock {
+    let token = spec
+        .trip
+        .filter(|t| t.cancel)
+        .map(|_| CancellationToken::new());
+    let completing = Arc::new(CompletingClock {
         clock_id: FakeClock::new().clock_id(),
         now_ns: AtomicU64::new(0),
         ret: spec.ret.clone(),
+        calls: AtomicUsize::new(0),
+        trip: spec.trip.map(|t| (t.at, token.clone())),
     });
+    let clock: Arc<dyn MonotonicClock> = completing.clone();
     let mut budget = BudgetConfig::standard(clock.as_ref()).unwrap();
     tweak(&mut budget);
     // `h`・`c` だけを grant する（`d`・`cd` は未 grant）。
@@ -256,6 +290,10 @@ fn run_with(spec: &Spec, text: &str, tweak: impl FnOnce(&mut BudgetConfig)) -> R
         .unwrap()
         .with_execution_id(ExecutionId::new(NonZeroU128::new(7).unwrap()))
         .with_capabilities(caps);
+    let request = match token {
+        Some(token) => request.cancellation(token),
+        None => request,
+    };
     let mut ctx = EmbeddingContext::new(&engine);
     let outcome = if spec.audited.is_some() {
         engine
@@ -290,6 +328,7 @@ fn run_with(spec: &Spec, text: &str, tweak: impl FnOnce(&mut BudgetConfig)) -> R
         coop_starts: coop_starts.load(Ordering::SeqCst),
         terminal,
         started_revisions,
+        clock_calls: completing.calls.load(Ordering::SeqCst),
     }
 }
 
@@ -599,11 +638,10 @@ fn hfc_at_04_argument_scan_fuel_is_linear_in_nodes() {
     }
 }
 
-/// HFC-AT-04: 走査の途中で cancel・deadline が来ると callback 前に止まる（256 node を超える引数）。
-/// 走査の中の確認そのものは `src/host_function.rs` の単体テストが確かめ、ここでは引数の走査の fuel が
-/// 上限に達する実行で callback が呼ばれないことを確かめる。
+/// HFC-AT-04: 引数の走査の途中（256 node を過ぎてから）で fuel が尽きると、callback / `start` の前に
+/// `BudgetExceeded(Fuel)` で止まり、host-call 回数も数えない（回数は走査の後に払う）。
 #[test]
-fn hfc_at_04_scan_stops_before_callback() {
+fn hfc_at_04_scan_fuel_exhaustion_stops_before_callback() {
     for callee in ["h", "c"] {
         let prefix = format!("let xs = {}\n", int_list(600));
         let before = run(&Spec::default(), &prefix).fuel();
@@ -621,6 +659,51 @@ fn hfc_at_04_scan_stops_before_callback() {
         );
         assert_eq!(r.sync_calls + r.coop_starts, 0, "{callee}");
         assert_eq!(r.usage().committed.host_calls, 0, "{callee}");
+    }
+}
+
+/// HFC-AT-04: 引数の走査の途中（256 node を過ぎてから）で deadline・cancel が来ると、callback / `start` の
+/// 前に `DeadlineExceeded`・`Cancelled` で止まる。走査は node ごとに fuel を払う前に cancel・deadline を
+/// 確かめる（clock の `now()` を呼ぶ）ので、引数を作るだけの実行の `now()` の回数 + 300 回目で来させると、
+/// 601 node の走査の途中に当たる。止まった時点の fuel が引数を作るだけの実行より 256 以上多いことで、
+/// 256 node の chunk を過ぎてから止まったことを確かめる。
+#[test]
+fn hfc_at_04_scan_cancel_and_deadline_stop_before_callback() {
+    for callee in ["h", "c"] {
+        let prefix = format!("let xs = {}\n", int_list(600));
+        let base = run(&Spec::default(), &prefix);
+        assert!(base.completed());
+        for cancel in [false, true] {
+            let spec = Spec {
+                trip: Some(Trip {
+                    at: base.clock_calls + 300,
+                    cancel,
+                }),
+                ..Spec::default()
+            };
+            let r = run(&spec, &format!("{prefix}let r = {callee}(xs)\n"));
+            let stopped = if cancel {
+                matches!(r.outcome, EmbeddingOutcome::Cancelled { .. })
+            } else {
+                matches!(r.outcome, EmbeddingOutcome::DeadlineExceeded { .. })
+            };
+            assert!(stopped, "{callee} cancel={cancel}: {:?}", r.outcome);
+            assert_eq!(
+                r.sync_calls + r.coop_starts,
+                0,
+                "{callee} cancel={cancel}: callback / start は 0 回"
+            );
+            assert_eq!(
+                r.usage().committed.host_calls,
+                0,
+                "{callee} cancel={cancel}"
+            );
+            let scanned = r.fuel() - base.fuel();
+            assert!(
+                (256..601).contains(&scanned),
+                "{callee} cancel={cancel}: 走査の途中（256 node を過ぎてから）で止まる: {scanned}"
+            );
+        }
     }
 }
 

@@ -101,12 +101,6 @@ pub(crate) fn audit_yield_reason_for_pause() -> crate::audit::AuditYieldReason {
     crate::audit::AuditYieldReason::HostPaused
 }
 
-/// Pending 中の host-call（REV-015 Slice 5、設計 §4.7）。
-///
-/// `run_slice` が `YieldedHostCall { call_id }` を返した時点で `Evaluator` が保持し、handle が
-/// [`Evaluator::take_pending_ticket`] で ticket 本体だけを引き取る。`call_id` は resume 時の
-/// [`Evaluator::resume_host_call`] の突き合わせに残す。本 Slice では単一 pending を前提とする
-/// （host-call を Pending にできるのは `can_yield=true` の文/反復境界だけ、§4.7）。
 /// 登録 host function の呼び出しごとに、課金つきの走査で 1 回だけ求めた value unit 数と byte
 /// （fix-host-function-call-charge、capability-model §11.2 規則3・6）。監査の sink の有無と
 /// `AuditValuePolicy` によらず同じ値を残す。audit-host-function-scope の host-call triple が読む。
@@ -124,6 +118,12 @@ pub(crate) struct HostCallUnits {
     pub(crate) response_bytes: Option<u64>,
 }
 
+/// Pending 中の host-call（REV-015 Slice 5、設計 §4.7）。
+///
+/// `run_slice` が `YieldedHostCall { call_id }` を返した時点で `Evaluator` が保持し、handle が
+/// [`Evaluator::take_pending_ticket`] で ticket 本体だけを引き取る。`call_id` は resume 時の
+/// [`Evaluator::resume_host_call`] の突き合わせに残す。本 Slice では単一 pending を前提とする
+/// （host-call を Pending にできるのは `can_yield=true` の文/反復境界だけ、§4.7）。
 struct PendingHostCall {
     /// この host call の識別子（resume 時の突き合わせ用）。
     call_id: u64,
