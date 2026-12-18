@@ -3245,7 +3245,7 @@ issues     = [729, 743, 745]
 # 設計 PR #749・#751・#756 は審査の疑い（issue #750・#752・#757）で閉じ、3 件目の #757 で blocked（sleep_round 1、blocked_at 2026-12-14T03:38:48Z）になった。
 #   目覚めの設計（loop-guard §4.5、main 852ab6f）: 3 件に共通する原因は、scheduler の経路の EMB-AT-07・08 の要素の一部が、テストにも条件付きの open にも結ばれないまま
 #   本スライスが open から外れる形だった。EMB-AT-07・08 の原文と §10 規則 3〜6 の要素を表にし、各要素を「本スライスのテスト」か「open に残るスライスと数える条件」の
-#   どちらかに必ず割り当てる形に設計し直した（spec の小節の「要素の表」。形は判断の候補 Q1）。見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +240〜440 行、
+#   どちらかに必ず割り当てる形に設計し直した（spec の小節の「要素の表」。形は判断役が選択（PR #793）、Q1=A）。見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +240〜440 行、
 #   tests/engine_api.rs +180〜340 行、受入基準 5（ERS-AT-01..05）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler"
@@ -3283,6 +3283,9 @@ order      = 65
 #   context_committed・host_effects_may_remain〔scheduler の PollResult::Terminal は outcome と usage だけ〕、(f) の tree と VM の一致〔scheduler は tree だけ〕）を
 #   受ける。2 行の open に置き、done のあと表の要素ごとのテストを tests に足してから数える（条件は phase-gates.toml の note と spec の小節）。
 #   どう分割するか（統合か、scheduler に仕組みを足すか）は分割（手順書 §10）と設計で決める。見積もりは粗く、1 本の実装には大きすぎる見込み。
+#   要素の表から漏れた要素があっても、このスライスが open に残るあいだは行は数えられないが、この守りは done になるまでのもの。E10 の設計（分割を含む）で、
+#   要素の表を 2 種類の探し方（§15 EMB-AT-07・08 と §10 規則 3〜6 の句の分け方、phase1-emb-gate-rollback の小節の (a)〜(f)）で数え直し、漏れた要素を行の tests か
+#   open に割り当ててから、このスライス（分割したらその後続）を open から外す（判断役が選択（PR #793）の設計で守ること (2)）。
 [[slice]]
 id         = "placeholder-e10-scheduler-facade-unify"
 title      = "placeholder: scheduler の Engine と facade の Engine を統合し、scheduler の経路にも最終 Terminal の context_committed・host_effects_may_remain と tree/VM の一致を持たせる（embedding-api E10。分割前）"
@@ -3301,6 +3304,8 @@ order      = 173
 #   （判断役が選択（PR #746）、Q1=A。括弧の 3 つは例で全数ではない。種類の全数はこのスライスの設計役が 2 種類の探し方で数え直す）。
 #   「それを直すスライス」がこのスライスの設計の時点で slices.toml に無ければ、設計役は自分でスライスを切らず、行を数えない形のまま判断の候補を出す
 #   （スライスにする経路は手順書 §10・§12.3 のまま。PR #746 の判断の設計で守ること (3)）。
+#   scheduler の経路の stdout・filesystem 以外の完了済み外部効果（§10 規則 6 の network・database・process・host function 等）も、このスライスの範囲
+#   （phase1-emb-gate-rollback-scheduler の小節の要素の表。判断役が選択（PR #793）の設計で守ること (1)）。
 #   order は phase1-emb-gate-rollback-scheduler の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
 [[slice]]
 id         = "phase1-emb-gate-rollback-mapped-terminals"
