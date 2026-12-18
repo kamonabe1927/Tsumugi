@@ -1320,7 +1320,7 @@ impl Drop for ExecutionHandle<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::{BudgetConfig, FakeClock};
+    use crate::budget::{BudgetConfig, CancellationToken, FakeClock};
     use crate::value::Value;
 
     const PREPARE: &str = "let a = 1\nlet xs = [1]\n";
@@ -1684,5 +1684,518 @@ mod tests {
     /// 同期 `execute` は active slot を使い終えて返すので、別 engine で下準備する。
     fn prepared_unlimited(_engine: &Engine) -> ExecutionContext {
         prepared(&Engine::new(), ExecutionContext::new())
+    }
+
+    // =========================================================================
+    // phase1-emb-gate-rollback-scheduler（embedding-api §15 の EMB-AT-07・EMB-AT-08 を、scheduler の
+    // `Engine` の `create_execution`＋`poll` の経路で確かめる単体テスト。ERS-AT-02・ERS-AT-04）
+    // =========================================================================
+
+    /// in-memory の module source（`tests/support/counting_resolver.rs` と同じ形）。
+    struct MemSource {
+        bytes: Vec<u8>,
+        offset: usize,
+    }
+
+    impl crate::capability::ModuleSource for MemSource {
+        fn read_chunk(
+            &mut self,
+            _context: &mut crate::capability::CapabilityCallContext<'_>,
+            max_bytes: std::num::NonZeroUsize,
+        ) -> Result<crate::capability::ModuleChunk, crate::capability::AdapterError> {
+            if self.offset >= self.bytes.len() {
+                return Ok(crate::capability::ModuleChunk::Eof);
+            }
+            let end = (self.offset + max_bytes.get()).min(self.bytes.len());
+            let chunk = self.bytes[self.offset..end].to_vec();
+            self.offset = end;
+            Ok(crate::capability::ModuleChunk::Bytes(chunk))
+        }
+    }
+
+    /// in-memory の module resolver。key は正規化済みの specifier（`import "a.tsg"` なら `@default/a.tsg`）。
+    struct MemResolver(std::collections::HashMap<String, Vec<u8>>);
+
+    impl crate::capability::ModuleResolver for MemResolver {
+        fn policy_id(&self) -> std::num::NonZeroU128 {
+            std::num::NonZeroU128::new(98).unwrap()
+        }
+
+        fn resolve(
+            &self,
+            _context: &mut crate::capability::CapabilityCallContext<'_>,
+            request: crate::capability::ResolveRequest<'_>,
+        ) -> Result<crate::capability::ResolvedModule, crate::capability::AdapterError> {
+            let id = crate::embedding::ModuleId::new(request.specifier)
+                .map_err(|e| crate::capability::AdapterError::Host(format!("bad id: {e:?}")))?;
+            let bytes =
+                self.0.get(request.specifier).cloned().ok_or_else(|| {
+                    crate::capability::AdapterError::Host("not found".to_string())
+                })?;
+            Ok(crate::capability::ResolvedModule {
+                id,
+                source: Box::new(MemSource { bytes, offset: 0 }),
+                classification: crate::capability::DataClassification::Public,
+            })
+        }
+    }
+
+    /// module `a`（top-level が `mark = mark + 1`）と `b`（`mark = mark + 10`）を解決する resolver を
+    /// grant する。
+    fn grant_modules(context: &mut ExecutionContext) {
+        let sources = [
+            ("@default/a.tsg", "mark = mark + 1\n"),
+            ("@default/b.tsg", "mark = mark + 10\n"),
+        ]
+        .iter()
+        .map(|(id, body)| (id.to_string(), body.as_bytes().to_vec()))
+        .collect();
+        context.set_capabilities(
+            crate::capability::CapabilitySet::builder()
+                .module_resolver(Arc::new(MemResolver(sources)))
+                .unwrap()
+                .build(),
+        );
+    }
+
+    /// 関数の呼び出しの中の `try` の本体の中のループ（`loops` 回）。関数の local に `secret_local` を置く。
+    /// `catch` の本体には `Name` の error を起こす文を置かない（handler の probe と見分けるため）。
+    fn emb_work(loops: u32) -> String {
+        format!(
+            "fn work(n)\n  let secret_local = n + 1\n  try\n    let i = 0\n    while i < {loops}\n      i = i + 1\n    end\n  catch e\n    let handled = 1\n  end\n  return secret_local\nend\nwork(1)\n"
+        )
+    }
+
+    /// `create_execution`＋`poll` で terminal まで回す。
+    fn emb_poll(engine: &Engine, context: &mut ExecutionContext, text: &str) -> ExecutionOutcome {
+        let script = engine.compile(text).unwrap();
+        let mut handle = engine
+            .create_execution(&script, context, ExecutionRequest::new())
+            .unwrap();
+        poll_to_terminal(&mut handle)
+    }
+
+    /// 同期 `execute` で前の状態を作る（`Completed` を期待する）。
+    fn emb_setup(engine: &Engine, context: &mut ExecutionContext, text: &str) {
+        let script = engine.compile(text).unwrap();
+        assert_eq!(
+            engine.execute(&script, context),
+            Ok(ExecutionOutcome::Completed),
+            "setup"
+        );
+    }
+
+    /// handler の probe: `try` の外に `secret_local` の参照だけを置いた別の execution が
+    /// `RuntimeError`（`kind` が `Name`）で返ること（前の execution の関数の local が見えず、前の
+    /// `try` の handler がその未捕捉 error を捕まえないこと）。続く別の execution が `Completed` に達する。
+    fn emb_assert_probe_then_completed(engine: &Engine, context: &mut ExecutionContext) {
+        match emb_poll(engine, context, "let probe = secret_local\n") {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(crate::error::ErrorKind::Name),
+                    "{error:?}"
+                );
+            }
+            other => panic!("Name の RuntimeError を期待: {other:?}"),
+        }
+        assert_eq!(
+            emb_poll(engine, context, "let ok = 1\n"),
+            ExecutionOutcome::Completed
+        );
+    }
+
+    /// `loops` 回のループの script を最後まで回したときの committed fuel（関数・`try`・ループの手前の
+    /// 部分の fuel を測るのに `loops = 0` で使う）。
+    fn emb_full_fuel(engine: &Engine, prefix: &str, loops: u32) -> u64 {
+        let mut context = ExecutionContext::new();
+        grant_modules(&mut context);
+        emb_setup(engine, &mut context, "let mark = 0\nimport \"a.tsg\"\n");
+        let before = context.budget_usage().committed.fuel;
+        let text = format!("{prefix}{}", emb_work(loops));
+        assert_eq!(
+            emb_poll(engine, &mut context, &text),
+            ExecutionOutcome::Completed
+        );
+        context.budget_usage().committed.fuel - before
+    }
+
+    /// 実行中の `Cancelled`: 関数・`try`・ループの内側（ループの途中）で cancel する。cancel した時点の
+    /// execution の fuel を返す。
+    fn emb_cancel_mid_loop(
+        engine: &Engine,
+        context: &mut ExecutionContext,
+        text: &str,
+        after_fuel: u64,
+    ) -> u64 {
+        let script = engine.compile(text).unwrap();
+        let mut handle = engine
+            .create_execution(&script, context, ExecutionRequest::new())
+            .unwrap();
+        let start = handle.usage().committed.fuel;
+        while handle.usage().committed.fuel - start < after_fuel {
+            match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
+                PollResult::Yielded { .. } => {}
+                other => panic!("yield を期待: {other:?}"),
+            }
+        }
+        let at = handle.usage().committed.fuel - start;
+        handle.cancellation_token().cancel();
+        assert_eq!(poll_to_terminal(&mut handle), ExecutionOutcome::Cancelled);
+        at
+    }
+
+    /// deadline: 関数・`try`・ループの内側（ループの途中）で clock を deadline の先へ進める。
+    fn emb_deadline_mid_loop(
+        engine: &Engine,
+        context: &mut ExecutionContext,
+        clock: &FakeClock,
+        text: &str,
+        after_fuel: u64,
+    ) -> u64 {
+        let script = engine.compile(text).unwrap();
+        let mut handle = engine
+            .create_execution(&script, context, ExecutionRequest::new())
+            .unwrap();
+        let start = handle.usage().committed.fuel;
+        while handle.usage().committed.fuel - start < after_fuel {
+            match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
+                PollResult::Yielded { .. } => {}
+                other => panic!("yield を期待: {other:?}"),
+            }
+        }
+        let at = handle.usage().committed.fuel - start;
+        clock.advance(31 * 1_000_000_000);
+        assert_eq!(
+            poll_to_terminal(&mut handle),
+            ExecutionOutcome::DeadlineExceeded
+        );
+        at
+    }
+
+    /// 関数・`try`・ループの手前の fuel と、ループを最後まで回した fuel の間で止める位置。
+    const EMB_LOOPS: u32 = 200;
+
+    fn emb_stop_fuel(engine: &Engine, prefix: &str) -> (u64, u64, u64) {
+        let before_loop = emb_full_fuel(engine, prefix, 0);
+        let full = emb_full_fuel(engine, prefix, EMB_LOOPS);
+        // ループの手前の部分を越え、ループを回し終える前に止める。
+        (before_loop, full, before_loop + 100)
+    }
+
+    fn deadline_context(clock: &Arc<FakeClock>) -> ExecutionContext {
+        let config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        let mut evaluator = Evaluator::with_budget(config);
+        evaluator.set_deadline_clock(clock.clone());
+        ExecutionContext { evaluator }
+    }
+
+    // ERS-AT-02（EMB-AT-07 (b)、scheduler の DeadlineExceeded）
+    #[test]
+    fn emb_at_07_scheduler_deadline_frame_clean_and_reuse() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut context = deadline_context(&clock);
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, "let mark = 0\nimport \"a.tsg\"\n");
+        let (before_loop, full, stop) = emb_stop_fuel(&engine, "");
+        let at = emb_deadline_mid_loop(&engine, &mut context, &clock, &emb_work(EMB_LOOPS), stop);
+        assert!(
+            before_loop < at && at < full,
+            "ループの途中: {before_loop} < {at} < {full}"
+        );
+        // (i) terminal のあと、関数の local は context の binding に無い。
+        assert!(binding(&context, "secret_local").is_none());
+        assert!(binding(&context, "i").is_none());
+        // (ii) clock を deadline より前へ戻す（テストの都合。scheduler は deadline を execution ごとに
+        // 据え直さない。execution-control の逸脱一覧の scheduler の deadline の行）。戻したあとの
+        // execution は frame clean を観測する手段で、戻さないままの同じ context の再利用の裏付けではない。
+        clock.set(0);
+        emb_assert_probe_then_completed(&engine, &mut context);
+    }
+
+    // ERS-AT-02（EMB-AT-07 (b)、scheduler の BudgetExceeded）
+    #[test]
+    fn emb_at_07_scheduler_budget_frame_clean_and_reuse() {
+        let engine = Engine::new();
+        let small = ExecutionContext {
+            evaluator: Evaluator::with_budget(BudgetConfig::for_legacy(400, 1_000)),
+        };
+        let mut context = prepared(&engine, small);
+        match emb_poll(&engine, &mut context, &emb_work(EMB_LOOPS)) {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(crate::error::ErrorKind::StepLimit),
+                    "{error:?}"
+                );
+            }
+            other => panic!("StepLimit の RuntimeError を期待: {other:?}"),
+        }
+        // (i) fuel を戻す前に、関数の local が context の binding に無いことを読む。
+        assert!(binding(&context, "secret_local").is_none());
+        assert!(binding(&context, "i").is_none());
+        // (ii) 内部の reset_step_budget で fuel を戻す（テストの都合。公開の
+        // ExecutionContext::reset_step_budget は使わない）。戻したあとの execution は frame clean を
+        // 観測する手段で、戻さないままの同じ context の再利用の裏付けではない。
+        context.evaluator.reset_step_budget();
+        emb_assert_probe_then_completed(&engine, &mut context);
+    }
+
+    // ERS-AT-02（EMB-AT-07 (b)、scheduler の実行中の Cancelled）
+    #[test]
+    fn emb_at_07_scheduler_running_cancel_frame_clean_after_token_replacement() {
+        let engine = Engine::new();
+        let mut context = ExecutionContext::new();
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, "let mark = 0\nimport \"a.tsg\"\n");
+        let (before_loop, full, stop) = emb_stop_fuel(&engine, "");
+        let at = emb_cancel_mid_loop(&engine, &mut context, &emb_work(EMB_LOOPS), stop);
+        assert!(
+            before_loop < at && at < full,
+            "ループの途中: {before_loop} < {at} < {full}"
+        );
+        // (i) terminal のあと、関数の local は context の binding に無い。
+        assert!(binding(&context, "secret_local").is_none());
+        assert!(binding(&context, "i").is_none());
+        // (ii) context の cancel token を新しいものに置き換える（テストの都合）。reset_budget は token
+        // だけでなく fuel・heap の台帳と counters も作り直す（BudgetLedger::reset_config_with_token）。
+        // 同じ token のままの再利用の裏付けではない（fix-handle-execution-cancel-token の範囲）。
+        context.evaluator.reset_budget(
+            context.evaluator.budget_config(),
+            Arc::new(FakeClock::new()),
+            CancellationToken::new(),
+        );
+        emb_assert_probe_then_completed(&engine, &mut context);
+    }
+
+    /// EMB-AT-08 の 1 回目: 5 種（binding・captured cell・List/Dict・function・module marker）を作る。
+    const EMB08_SETUP: &str = "let mark = 0\n\
+        import \"a.tsg\"\n\
+        fn make()\n  let n = 0\n  fn inc()\n    n = n + 1\n    return n\n  end\n  return inc\nend\n\
+        let get = make()\n\
+        let x = 1\n\
+        let xs = [1, 2]\n\
+        let ys = [1, 2]\n\
+        let d = {\"a\": 1}\n\
+        let nested = [[1], [2]]\n\
+        fn f()\n  return 1\nend\n";
+
+    /// EMB-AT-08 の 2 回目の書き換え（5 種すべてと、まだ import していない module `b` の import）。
+    const EMB08_MUTATE: &str = "import \"b.tsg\"\n\
+        x = 5\n\
+        let y = 7\n\
+        get()\n\
+        xs[0] = 9\n\
+        push(xs, 3)\n\
+        pop(ys)\n\
+        nested[0] = [8, 9]\n\
+        d[\"b\"] = 2\n\
+        fn f()\n  return 2\nend\n";
+
+    /// 5 種の直接読みの値。
+    #[derive(Debug, PartialEq)]
+    struct Emb08State {
+        x: String,
+        y: Option<String>,
+        cell: String,
+        xs: String,
+        ys: String,
+        nested: String,
+        d: String,
+        f_id: crate::value::FunctionId,
+    }
+
+    fn emb08_state(context: &ExecutionContext) -> Emb08State {
+        let show = |name: &str| format!("{}", binding(context, name).expect(name));
+        let cell = match binding(context, "get") {
+            Some(Value::Fn { captured, .. }) => {
+                format!("{}", captured.get("n").expect("captured n").borrow())
+            }
+            other => panic!("closure を期待: {other:?}"),
+        };
+        let f_id = match binding(context, "f") {
+            Some(Value::Fn { id, .. }) => id,
+            other => panic!("f を期待: {other:?}"),
+        };
+        Emb08State {
+            x: show("x"),
+            y: binding(context, "y").map(|v| format!("{v}")),
+            cell,
+            xs: show("xs"),
+            ys: show("ys"),
+            nested: show("nested"),
+            d: show("d"),
+            f_id,
+        }
+    }
+
+    /// module marker: `b` をもう一度 import する execution で、その top-level が走る（`mark` が 1 → 11）
+    /// ことを確かめる（rollback なら `b` の marker は戻っていて、top-level がもう一度走る）。
+    fn emb08_assert_module_marker_rolled_back(engine: &Engine, context: &mut ExecutionContext) {
+        assert_eq!(format!("{}", binding(context, "mark").unwrap()), "1");
+        assert_eq!(
+            emb_poll(engine, context, "import \"b.tsg\"\n"),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(format!("{}", binding(context, "mark").unwrap()), "11");
+    }
+
+    // ERS-AT-04（EMB-AT-08 (d)、scheduler の BudgetExceeded）
+    #[test]
+    fn emb_at_08_scheduler_budget_rolls_back_all_language_state() {
+        let engine = Engine::new();
+        // 1 回目を回し終えた fuel に 2 回目の書き換えぶんを足した上限で、2 回目のループで使い切る。
+        let mut probe = ExecutionContext::new();
+        grant_modules(&mut probe);
+        emb_setup(&engine, &mut probe, EMB08_SETUP);
+        let setup_fuel = probe.budget_usage().committed.fuel;
+        let mut context = ExecutionContext {
+            evaluator: Evaluator::with_budget(BudgetConfig::for_legacy(
+                setup_fuel + 400,
+                1_000_000,
+            )),
+        };
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, EMB08_SETUP);
+        let before = emb08_state(&context);
+        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        match emb_poll(&engine, &mut context, &text) {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(crate::error::ErrorKind::StepLimit),
+                    "{error:?}"
+                );
+            }
+            other => panic!("StepLimit の RuntimeError を期待: {other:?}"),
+        }
+        // 4 種（binding・captured cell・List/Dict・function）は context の直接読みで開始時点の値。
+        assert_eq!(emb08_state(&context), before);
+        // module marker: 内部の reset_step_budget で fuel を戻してから再 import で観測する（テストの都合。
+        // 戻したあとの execution は module marker を観測する手段で、戻さないままの再利用の裏付けではない）。
+        context.evaluator.reset_step_budget();
+        emb08_assert_module_marker_rolled_back(&engine, &mut context);
+    }
+
+    // ERS-AT-04（EMB-AT-08 (d)、scheduler の DeadlineExceeded）
+    #[test]
+    fn emb_at_08_scheduler_deadline_rolls_back_all_language_state() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut context = deadline_context(&clock);
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, EMB08_SETUP);
+        let before = emb08_state(&context);
+        let (before_loop, full, stop) = emb08_stop_fuel(&engine);
+        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let at = emb_deadline_mid_loop(&engine, &mut context, &clock, &text, stop);
+        assert!(
+            before_loop < at && at < full,
+            "ループの途中: {before_loop} < {at} < {full}"
+        );
+        assert_eq!(emb08_state(&context), before);
+        // module marker: clock を deadline より前へ戻してから再 import で観測する（テストの都合）。
+        clock.set(0);
+        emb08_assert_module_marker_rolled_back(&engine, &mut context);
+    }
+
+    /// EMB-AT-08 の 2 回目（書き換えのあとの関数・`try`・ループ）の、ループの手前・最後まで・止める位置の fuel。
+    fn emb08_stop_fuel(engine: &Engine) -> (u64, u64, u64) {
+        let run = |loops: u32| {
+            let mut context = ExecutionContext::new();
+            grant_modules(&mut context);
+            emb_setup(engine, &mut context, EMB08_SETUP);
+            let before = context.budget_usage().committed.fuel;
+            let text = format!("{EMB08_MUTATE}{}", emb_work(loops));
+            assert_eq!(
+                emb_poll(engine, &mut context, &text),
+                ExecutionOutcome::Completed
+            );
+            context.budget_usage().committed.fuel - before
+        };
+        let before_loop = run(0);
+        (before_loop, run(EMB_LOOPS), before_loop + 100)
+    }
+
+    // ERS-AT-04（EMB-AT-08 (d)、scheduler の実行中の Cancelled）
+    #[test]
+    fn emb_at_08_scheduler_running_cancel_rolls_back_all_language_state() {
+        let engine = Engine::new();
+        let mut context = ExecutionContext::new();
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, EMB08_SETUP);
+        let before = emb08_state(&context);
+        let (before_loop, full, stop) = emb08_stop_fuel(&engine);
+        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let at = emb_cancel_mid_loop(&engine, &mut context, &text, stop);
+        assert!(
+            before_loop < at && at < full,
+            "ループの途中: {before_loop} < {at} < {full}"
+        );
+        // 4 種の直接読みは token の置き換えの前に行う。
+        assert_eq!(emb08_state(&context), before);
+        // module marker: context の cancel token を新しいものに置き換えてから再 import で観測する
+        // （テストの都合。reset_budget は fuel・heap の台帳と counters も作り直す）。同じ token のままの
+        // 再利用の裏付けではない（fix-handle-execution-cancel-token の範囲）。
+        context.evaluator.reset_budget(
+            context.evaluator.budget_config(),
+            Arc::new(FakeClock::new()),
+            CancellationToken::new(),
+        );
+        emb08_assert_module_marker_rolled_back(&engine, &mut context);
+    }
+
+    // ERS-AT-04（EMB-AT-08 (d)、scheduler の Link フェーズの課金の失敗の LinkError）と、同じ case の
+    // EMB-AT-07 (b) の local と handler（frame に入る前の terminal での観測）
+    #[test]
+    fn emb_at_08_scheduler_link_charge_failure_rolls_back_all_language_state() {
+        let engine = Engine::new();
+        // 1 回目を回し終えた fuel ちょうどを上限にし、2 回目の Link フェーズの課金で使い切る。
+        let mut probe = ExecutionContext::new();
+        grant_modules(&mut probe);
+        emb_setup(&engine, &mut probe, EMB08_SETUP);
+        let setup_fuel = probe.budget_usage().committed.fuel;
+        let mut context = ExecutionContext {
+            evaluator: Evaluator::with_budget(BudgetConfig::for_legacy(setup_fuel, 1_000_000)),
+        };
+        grant_modules(&mut context);
+        emb_setup(&engine, &mut context, EMB08_SETUP);
+        let before = emb08_state(&context);
+        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let script = engine.compile(&text).unwrap();
+        // 合わせた上限で link_graph は通り、落ちるのは begin_execution_from_graph の課金である。
+        assert!(link_graph(&script, &context.evaluator, false).is_ok());
+        let outcome = {
+            let mut handle = engine
+                .create_execution(&script, &mut context, ExecutionRequest::new())
+                .unwrap();
+            poll_to_terminal(&mut handle)
+        };
+        match outcome {
+            ExecutionOutcome::LinkError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(crate::error::ErrorKind::StepLimit),
+                    "{error:?}"
+                );
+            }
+            other => panic!("StepLimit の LinkError を期待: {other:?}"),
+        }
+        // 4 種は context の直接読みで開始時点の値。
+        assert_eq!(emb08_state(&context), before);
+        // EMB-AT-07 (b) の local: fuel を戻す前に、この execution の script の関数の local が binding に
+        // 無いことを読む。課金の失敗では文が走らないので、frame に入る前の terminal での観測で、
+        // 実行中の frame の巻き戻しの裏付けではない。
+        assert!(binding(&context, "secret_local").is_none());
+        // module marker: 内部の reset_step_budget で fuel を戻してから再 import で観測する（テストの都合）。
+        context.evaluator.reset_step_budget();
+        emb08_assert_module_marker_rolled_back(&engine, &mut context);
+        // EMB-AT-07 (b) の handler: もう一度 fuel を戻し（上限の fuel が再 import の execution で累積して
+        // probe の Link の課金で落ちないようにするためのテストの都合）、`try` の外の別の execution の probe が
+        // Name の RuntimeError で返る。frame に入る前の terminal での観測で、実行中の frame の巻き戻しの
+        // 裏付けではない。
+        context.evaluator.reset_step_budget();
+        emb_assert_probe_then_completed(&engine, &mut context);
     }
 }

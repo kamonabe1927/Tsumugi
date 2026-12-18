@@ -4414,3 +4414,408 @@ fn emb_at_06_unpolled_handle_drop_runs_no_instruction() {
         );
     }
 }
+
+// =============================================================================
+// phase1-emb-gate-rollback-scheduler（embedding-api §15 の EMB-AT-07・EMB-AT-08 を、scheduler の
+// `Engine` の `create_execution`＋`poll` の経路で確かめる統合テスト。ERS-AT-01・ERS-AT-03）
+//
+// scheduler の fuel は execution ごとに据え直されず同じ context で累積するので、case ごとに新しい
+// context を作り、ループの回数を絞って 1,000,000 に収める。
+//
+// ERS-AT-05（gate の行）: このテストと `src/engine.rs` の単体テスト（ERS-AT-02・ERS-AT-04）を
+// `docs/phase-gates.toml` の EMB-AT-07・EMB-AT-08 の行の `tests` に並べ、`tests/phase_gates_contract.rs` が確かめる。
+// =============================================================================
+
+/// stdout を buffer へ写す capturing な Output。
+struct EmbGateCapture(Arc<Mutex<Vec<u8>>>);
+
+impl tsumugi::Output for EmbGateCapture {
+    fn policy_id(&self) -> std::num::NonZeroU128 {
+        std::num::NonZeroU128::new(1).expect("non-zero")
+    }
+    fn write_all(&self, bytes: &[u8]) -> Result<(), tsumugi::AdapterError> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), tsumugi::AdapterError> {
+        Ok(())
+    }
+}
+
+/// scheduler の gate のテストの context。module resolver・`ProcessExit`・stdout の `Capture`・
+/// 一時 dir を `@data` に Read + Write + Create で grant した filesystem を 1 つの `CapabilitySet` で渡す。
+struct EmbGateRig {
+    context: ExecutionContext,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    dir: std::path::PathBuf,
+}
+
+impl EmbGateRig {
+    fn new(tag: &str, modules: &[(&str, &str)]) -> Self {
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU128;
+        use tsumugi::{
+            CapabilitySet, FilesystemCapability, FilesystemRoot, FsOperation, MountName,
+            OsDirectoryHandle, ProcessExit, SymlinkPolicy,
+        };
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "tsg-emb-gate-sched-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let pid = NonZeroU128::new(1).expect("non-zero");
+        let ops: BTreeSet<FsOperation> =
+            [FsOperation::Read, FsOperation::Write, FsOperation::Create]
+                .into_iter()
+                .collect();
+        let handle = OsDirectoryHandle::new(dir.clone(), pid, SymlinkPolicy::DenyAll);
+        let root = FilesystemRoot::new(
+            MountName::new("data").expect("mount"),
+            pid,
+            ops,
+            SymlinkPolicy::DenyAll,
+            Arc::new(handle),
+        )
+        .expect("root");
+        let (resolver, _calls) = counting_resolver::CountingResolver::new(modules);
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let caps = CapabilitySet::builder()
+            .module_resolver(Arc::new(resolver))
+            .expect("module_resolver の grant")
+            .process_exit(ProcessExit::new(NonZeroU128::new(1).expect("non-zero")))
+            .expect("process_exit の grant")
+            .stdout(Arc::new(EmbGateCapture(Arc::clone(&stdout))))
+            .expect("stdout の grant")
+            .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
+            .expect("filesystem の grant")
+            .build();
+        let mut context = ExecutionContext::new();
+        context.set_capabilities(caps);
+        Self {
+            context,
+            stdout,
+            dir,
+        }
+    }
+
+    /// `create_execution`＋`poll` で terminal まで回す。
+    fn poll(&mut self, engine: &Engine, text: &str) -> ExecutionOutcome {
+        let script = engine.compile(text).expect("compile");
+        let mut handle = engine
+            .create_execution(&script, &mut self.context, ExecutionRequest::new())
+            .expect("admit");
+        loop {
+            if let PollResult::Terminal { outcome, .. } =
+                handle.poll(PollSlice { max_fuel: 16 }).expect("poll")
+            {
+                return outcome;
+            }
+        }
+    }
+
+    /// 同期 `execute`（前の状態を作る execution と probe にだけ使う）。
+    fn execute(
+        &mut self,
+        engine: &Engine,
+        text: &str,
+    ) -> Result<ExecutionOutcome, tsumugi::error::TsumugiError> {
+        let script = engine.compile(text).expect("compile");
+        engine.execute(&script, &mut self.context)
+    }
+
+    /// stdout の buffer を取り出して空にする。
+    fn take_stdout(&self) -> String {
+        let bytes = std::mem::take(&mut *self.stdout.lock().expect("lock"));
+        String::from_utf8(bytes).expect("utf8")
+    }
+}
+
+impl Drop for EmbGateRig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmbSched07 {
+    Completed,
+    Exited,
+    RuntimeError,
+    LinkError,
+}
+
+/// 2 回目の execution: 関数の呼び出しの中の `try` の本体の中のループの中で terminal にする。
+fn emb_sched_07_source(stop: EmbSched07) -> String {
+    let step = match stop {
+        EmbSched07::Completed | EmbSched07::LinkError => {
+            "      if i == 3\n        break\n      end\n"
+        }
+        EmbSched07::Exited => "      if i == 3\n        exit(3)\n      end\n",
+        // try の本体の error は catch されるので、catch の中で未捕捉の error を起こす。
+        EmbSched07::RuntimeError => "      if i == 3\n        let bad = 1 / 0\n      end\n",
+    };
+    let handler = match stop {
+        EmbSched07::RuntimeError => "    let worse = missing_name\n",
+        _ => "    let handled = 1\n",
+    };
+    let imports = match stop {
+        // 解決できる module と解決できない module の 2 つの import（link_graph の失敗）。
+        EmbSched07::LinkError => "import \"ok.tsg\"\nimport \"missing.tsg\"\n",
+        _ => "",
+    };
+    format!(
+        "{imports}fn work(n)\n  let secret_local = n + 1\n  try\n    let i = 0\n    while i < 10\n      i = i + 1\n{step}    end\n  catch e\n{handler}  end\n  return secret_local\nend\nwork(1)\n"
+    )
+}
+
+/// ERS-AT-01: scheduler の `Engine` の `create_execution`＋`poll` で、`Completed`・`Exited`・`RuntimeError`・
+/// `LinkError`（`link_graph` の失敗）のあと、別の execution から前の execution の関数の local
+/// （`secret_local`）は見えず（`Name` の `RuntimeError`）、別の probe の `try` の外の未捕捉 error は
+/// `RuntimeError` で返り（前の handler が捕まえない）その trace に前の関数（`work`）の frame が現れず、
+/// 同じ context の次の execution が `Completed` に達する。`LinkError` では 2 回目の文は 1 つも走らないので、
+/// frame に入る前の terminal での観測で、実行中の frame の巻き戻しの裏付けではない。
+#[test]
+fn emb_at_07_scheduler_frame_clean_and_reuse_after_terminal() {
+    use tsumugi::error::{ErrorKind, TsumugiError};
+    let engine = Engine::new();
+    for stop in [
+        EmbSched07::Completed,
+        EmbSched07::Exited,
+        EmbSched07::RuntimeError,
+        EmbSched07::LinkError,
+    ] {
+        let case = format!("{stop:?}");
+        let mut rig = EmbGateRig::new("07", &[("@default/ok.tsg", "let from_ok = 1\n")]);
+        assert_eq!(
+            rig.execute(&engine, "let base = 1\n"),
+            Ok(ExecutionOutcome::Completed),
+            "{case}: 1 回目"
+        );
+
+        // 2 回目: 関数の呼び出しの中の `try` の本体のループの中で terminal にする。
+        let outcome = rig.poll(&engine, &emb_sched_07_source(stop));
+        match (stop, &outcome) {
+            (EmbSched07::Completed, ExecutionOutcome::Completed) => {}
+            (EmbSched07::Exited, _) => {
+                assert_eq!(
+                    rig.context.take_pending_exit(),
+                    Some(3),
+                    "{case}: {outcome:?}"
+                );
+            }
+            (EmbSched07::RuntimeError, ExecutionOutcome::RuntimeError { error }) => {
+                assert_eq!(error.kind(), Some(ErrorKind::Name), "{case}: {error:?}");
+            }
+            (EmbSched07::LinkError, ExecutionOutcome::LinkError { error }) => {
+                assert_eq!(error.error_type(), "import", "{case}: {error:?}");
+            }
+            _ => panic!("{case}: 2 回目: {outcome:?}"),
+        }
+
+        // 3 回目（probe）: 前の execution の関数の local は見えない（Name の RuntimeError）。
+        match rig.poll(&engine, "let probe = secret_local\n") {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(error.kind(), Some(ErrorKind::Name), "{case}: {error:?}");
+            }
+            other => panic!("{case}: Name の RuntimeError を期待: {other:?}"),
+        }
+
+        // 4 回目（別の probe）: `try` の外の未捕捉 error は前の handler に捕まらず RuntimeError で返り、
+        // その trace に前の execution の関数（work）の frame が現れない。
+        match rig.poll(&engine, "fn g()\n  let z = 1 / 0\nend\ng()\n") {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(ErrorKind::ZeroDivision),
+                    "{case}: {error:?}"
+                );
+                let TsumugiError::Runtime { trace, .. } = &error else {
+                    panic!("{case}: runtime error を期待: {error:?}");
+                };
+                let names: Vec<&str> = trace.iter().map(|frame| frame.name.as_str()).collect();
+                assert!(names.contains(&"g"), "{case}: trace: {names:?}");
+                assert!(!names.contains(&"work"), "{case}: trace: {names:?}");
+            }
+            other => panic!("{case}: ZeroDivision の RuntimeError を期待: {other:?}"),
+        }
+
+        // 最後の execution は Completed に達する。
+        assert_eq!(
+            rig.poll(&engine, "let ok = base + 1\n"),
+            ExecutionOutcome::Completed,
+            "{case}: 次の execution"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmbSched08 {
+    Completed,
+    Exited,
+    CaughtCompleted,
+    CaughtExited,
+    RuntimeError,
+    LinkError,
+}
+
+impl EmbSched08 {
+    fn commits(self) -> bool {
+        matches!(
+            self,
+            EmbSched08::Completed
+                | EmbSched08::Exited
+                | EmbSched08::CaughtCompleted
+                | EmbSched08::CaughtExited
+        )
+    }
+}
+
+/// module `a`・`b` の top-level は stdout に名前を出す（module marker の観測）。
+const EMB_SCHED_08_MODULES: &[(&str, &str)] = &[
+    ("@default/a.tsg", "print(\"a\")\n"),
+    ("@default/b.tsg", "print(\"b\")\n"),
+];
+
+/// 1 回目: 5 種（binding・captured cell・List/Dict・function・import 済み module marker）を作る。
+const EMB_SCHED_08_SETUP: &str = "import \"a.tsg\"\n\
+    fn make()\n  let n = 0\n  fn inc()\n    n = n + 1\n    return n\n  end\n  return inc\nend\n\
+    let get = make()\n\
+    let x = 1\n\
+    let xs = [1, 2]\n\
+    let ys = [1, 2]\n\
+    let d = {\"a\": 1}\n\
+    let nested = [[1], [2]]\n\
+    fn f()\n  return 1\nend\n";
+
+/// 2 回目の書き換え（binding の代入・新規の `let`・captured cell・index 代入・`push`・`pop`・
+/// 入れ子の index 代入・Dict の key の追加）。
+const EMB_SCHED_08_MUTATE: &str = "x = 5\n\
+    let y = 7\n\
+    get()\n\
+    xs[0] = 9\n\
+    push(xs, 3)\n\
+    pop(ys)\n\
+    nested[0] = [8, 9]\n\
+    d[\"b\"] = 2\n";
+
+/// `try` の本体で書き換えて error を起こし、`catch` の中でも書き換える形（新規の `let` は block の
+/// scope に入らないよう `try` の前に置く）。
+const EMB_SCHED_08_MUTATE_CAUGHT: &str = "let y = 7\ntry\n  x = 5\n  get()\n  xs[0] = 9\n  let boom = 1 / 0\n\
+    catch e\n  push(xs, 3)\n  pop(ys)\n  nested[0] = [8, 9]\n  d[\"b\"] = 2\nend\n";
+
+/// function の再定義。
+const EMB_SCHED_08_REDEFINE: &str = "fn f()\n  return 2\nend\n";
+
+/// 3 回目（probe）: 2 回目の前の値か後の値かで分岐して、違えば未定義の名前で RuntimeError にする。
+const EMB_SCHED_08_PROBE_BEFORE: &str = "let got = get()\n\
+    if x != 1 or got != 1 or xs[0] != 1 or len(xs) != 2 or len(ys) != 2 or nested[0][0] != 1 or len(nested[0]) != 1 or len(d) != 1 or f() != 1\n  nope\nend\n";
+const EMB_SCHED_08_PROBE_AFTER: &str = "let got = get()\n\
+    if x != 5 or y != 7 or got != 2 or xs[0] != 9 or len(xs) != 3 or len(ys) != 1 or nested[0][0] != 8 or len(nested[0]) != 2 or d[\"b\"] != 2 or f() != 2\n  nope\nend\n";
+
+/// ERS-AT-03: scheduler の `Engine` の `create_execution`＋`poll` で、`Completed`・`Exited`・catch のあとの
+/// `Completed`・`Exited` は 5 種をすべて commit し、`RuntimeError`・`LinkError`（`link_graph` の失敗）は
+/// 5 種をすべて execution 開始時点へ戻す（`LinkError` で戻すのは、走らない書き換えの文と、その execution の
+/// Link で展開しかけた module marker）。(e) `RuntimeError`・`Completed` の 2 case では、完了済みの外部 I/O
+/// （stdout と filesystem の書き込み）が terminal のあとも残る。
+#[test]
+fn emb_at_08_scheduler_terminals_commit_or_roll_back_all_language_state() {
+    let engine = Engine::new();
+    for stop in [
+        EmbSched08::Completed,
+        EmbSched08::Exited,
+        EmbSched08::CaughtCompleted,
+        EmbSched08::CaughtExited,
+        EmbSched08::RuntimeError,
+        EmbSched08::LinkError,
+    ] {
+        let case = format!("{stop:?}");
+        let mut rig = EmbGateRig::new("08", EMB_SCHED_08_MODULES);
+
+        // 1 回目: 5 種を作って Completed にする。
+        assert_eq!(
+            rig.execute(&engine, EMB_SCHED_08_SETUP),
+            Ok(ExecutionOutcome::Completed),
+            "{case}: 1 回目"
+        );
+        assert_eq!(rig.take_stdout(), "a\n", "{case}: 1 回目の stdout");
+
+        // 2 回目: まだ import していない module `b` の import を含めて 5 種をすべて書き換え、case ごとの終わり方にする。
+        let imports = match stop {
+            EmbSched08::LinkError => "import \"b.tsg\"\nimport \"missing.tsg\"\n",
+            _ => "import \"b.tsg\"\n",
+        };
+        // (e) の case: 書き換えの前に、完了済みの外部 I/O（stdout と filesystem の書き込み）を置く。
+        let effects = match stop {
+            EmbSched08::Completed | EmbSched08::RuntimeError => {
+                "print(\"side\")\nwrite_file(\"@data/w.txt\", \"w\")\n"
+            }
+            _ => "",
+        };
+        let mutate = match stop {
+            EmbSched08::CaughtCompleted | EmbSched08::CaughtExited => EMB_SCHED_08_MUTATE_CAUGHT,
+            _ => EMB_SCHED_08_MUTATE,
+        };
+        let tail = match stop {
+            EmbSched08::Exited | EmbSched08::CaughtExited => "exit(3)\nlet after = 1\n",
+            EmbSched08::RuntimeError => "let bad = missing_name\n",
+            _ => "let t1 = 1\n",
+        };
+        let text = format!("{imports}{effects}{mutate}{EMB_SCHED_08_REDEFINE}{tail}");
+        let outcome = rig.poll(&engine, &text);
+        match (stop, &outcome) {
+            (EmbSched08::Completed | EmbSched08::CaughtCompleted, ExecutionOutcome::Completed) => {}
+            (EmbSched08::Exited | EmbSched08::CaughtExited, _) => {
+                assert_eq!(
+                    rig.context.take_pending_exit(),
+                    Some(3),
+                    "{case}: {outcome:?}"
+                );
+            }
+            (EmbSched08::RuntimeError, ExecutionOutcome::RuntimeError { .. }) => {}
+            (EmbSched08::LinkError, ExecutionOutcome::LinkError { error }) => {
+                assert_eq!(error.error_type(), "import", "{case}: {error:?}");
+            }
+            _ => panic!("{case}: 2 回目: {outcome:?}"),
+        }
+        let second_stdout = rig.take_stdout();
+        if !effects.is_empty() {
+            // (e) 完了済みの外部 I/O は rollback（RuntimeError）でも commit（Completed）でも残る。
+            assert_eq!(second_stdout, "b\nside\n", "{case}: 2 回目の stdout");
+            assert_eq!(
+                std::fs::read_to_string(rig.dir.join("w.txt")).expect("w.txt"),
+                "w",
+                "{case}: write_file の書き込みは terminal のあとも残る"
+            );
+        }
+
+        // 3 回目（probe）: module marker は 2 つ目の module をもう一度 import し、その top-level が
+        // 走ったか（rollback なら走る、commit なら走らない）を stdout で観測する。
+        assert_eq!(
+            rig.execute(&engine, "import \"b.tsg\"\n"),
+            Ok(ExecutionOutcome::Completed),
+            "{case}: 再 import"
+        );
+        let expected_marker = if stop.commits() { "" } else { "b\n" };
+        assert_eq!(rig.take_stdout(), expected_marker, "{case}: module marker");
+
+        // 4 種（binding・captured cell・List/Dict・function）は、2 回目の前の値か後の値かで分岐する probe。
+        let probe = if stop.commits() {
+            EMB_SCHED_08_PROBE_AFTER
+        } else {
+            EMB_SCHED_08_PROBE_BEFORE
+        };
+        assert_eq!(
+            rig.execute(&engine, probe),
+            Ok(ExecutionOutcome::Completed),
+            "{case}: 4 種の probe"
+        );
+        // 新規の `let`（y）は rollback なら未定義。
+        let y = rig.execute(&engine, "let c = y\n");
+        assert_eq!(y.is_ok(), stop.commits(), "{case}: y: {y:?}");
+    }
+}
