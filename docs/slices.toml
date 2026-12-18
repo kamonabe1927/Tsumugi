@@ -3322,7 +3322,10 @@ order      = 67
 #   （tests/engine_api.rs の her_*、src/engine.rs の assert_rolled_back）は binding だけを見る。main に前からある未検証で、PR #793 が作ったものではない。
 #   embedding-api の逸脱一覧の「EMB-AT-08 (e) の完了済みの外部 I/O」の行と、小節の要素の表の同じ行。LinkError の 2 case で terminal の前に外部 I/O が起きうるかは本スライスの設計で確かめる。
 #   既存の同じ lineage の後続（fix-scheduler-deadline-per-execution・phase1-emb-gate-rollback-scheduler-trace・placeholder-e10-scheduler-facade-unify）はどれもこの要素を範囲に持たないので、新しいスライスを足した。
-#   phase-gates.toml の EMB-AT-08 の行の open に置くか・note に数える条件を足すかは、この commit では変えていない（判断の候補として PM に返した）。
+#   判断役が選択（PR #793、審査 05cc890 の引き継ぎの Q1=A・Q2=A、https://github.com/kamonabe1927/Tsumugi/pull/793#issuecomment-7844992973 ）: Q1=A で phase-gates.toml の EMB-AT-08 の行の open に置き、note に
+#   「done になっても、scheduler の経路の BudgetExceeded・DeadlineExceeded・実行中の Cancelled・Exited・catch のあとの Completed／Exited のあと stdout・filesystem の書き込みが残ることを
+#   確かめるテストが tests に無いまま数えない。done のあとテストを tests に足してから数える」を足した（spec の要素の表の行も同じ条件）。phase1-emb-gate-rollback-scheduler の
+#   RuntimeError・Completed の (e) の観測をこれらの case の裏付けにしない。LinkError の 2 case で terminal の前に外部 I/O が起きうるかは未確認のまま本スライスの設計に残す。Q2=A で order は 68 のまま。
 #   見積もり: 未設計。src/ の production 0 行の見込み（テストだけ）。src/engine.rs の #[cfg(test)] と tests/engine_api.rs の (e) の case に print と write_file を足す形の見込み。
 #   order は phase1-emb-gate-rollback-scheduler〔60〕の次で、先にある同じ lineage の引き継ぎ fix-scheduler-deadline-per-execution〔65〕・phase1-emb-gate-rollback-scheduler-trace〔67〕の次。
 #   付け直し（68 以上の todo・ready を相対順を保って次の todo・ready の位置へ 1 つずつずらした。done の order は変えない。最後は空いている次の値）:
