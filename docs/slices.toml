@@ -3313,6 +3313,7 @@ order      = 65
 #   見積もりの「3 つの terminal の trace の probe」は 4 つの case の trace の probe と読む。課金の失敗では文が 1 つも走らず try に入らないので、この case の trace の観測は
 #   frame に入る前の terminal での観測で、実行中の frame の巻き戻しの裏付けではない（本スライスの設計でそう書く）。本スライスの secret_local の観測と handler の probe を trace の裏付けにしない。
 # 設計（main f87f88d）: 4 つの case の既存の単体テスト（src/engine.rs）の末尾に trace の probe（統合テストの 4 回目と同じ ZeroDivision の g）を足す形（判断の候補 Q1 の推奨 A）。
+#   判断役が選択（PR #797、https://github.com/kamonabe1927/Tsumugi/pull/797#issuecomment-7856486679 ）: Q1=A。行の tests は変えず、note の本スライスの文を 4 つのテストの名指しの「確かめた」の文に置き換え、open から外す。
 #   見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +30〜60 行、受入基準 3（ERT-AT-01..03）。設計役が一時的な変更で 4 case とも trace に work が現れないことを確かめた（commit していない）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler-trace"
