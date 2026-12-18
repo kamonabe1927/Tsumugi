@@ -2156,8 +2156,10 @@ order      = 30
 [[slice]]
 id         = "phase1-emb-gate-context-handle-not-send"
 title      = "Phase 1 の gate の EMB-AT-02 の行に、Context/Handle の !Send・!Sync を確かめる compile-time assertion を置き、phase-gates.toml に記録する（embedding-api §15、週次計画 #753 P-3）"
-status     = "todo"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-context-handle-not-send 実装スライス（Phase 1 の gate の EMB-AT-02 の行に、Context/Handle の `!Send`・`!Sync` を compile 時に確かめるテストを置く）" }
+acceptance = ["ECH-AT-01..03"]
 order      = 39
 
 # 週次計画 #753 の P-3 を元にしたスライス（loop-runbook §10、PM が分割。§6.2 の「`ready` が切れたとき」の例外 4）。切った部分: 「まだ無いスライス」の
