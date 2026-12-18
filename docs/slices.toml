@@ -882,7 +882,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 lineage    = "fuel-bulk-charge-b2"
-order      = 126
+order      = 127
 
 # fuel-bulk-charge-b2 の設計 PR #692 の再審査（head `1623b13`）の引き継ぎ（loop-guard §4.3。原則 3）。tree の Env::journal_scope_entry
 # （src/env.rs:190-217。journal を張っている間に Env::set（:294）・set_shared（:307）が binding を足す・置き換えるたびに呼ぶ）は、呼ばれるたびに
@@ -918,7 +918,7 @@ status     = "todo"
 parent     = "REV-015"
 spec_slice = "exec-control Slice 6"
 lineage    = "fuel-bulk-charge-b2"
-order      = 127
+order      = 128
 
 # fuel-bulk-charge-c の設計の判断 Q2 = C（判断役が選択（PR #672））で足した後続。facade の Engine::compile（src/embedding.rs の compile_inner）と
 # scheduler の Engine::compile（src/engine.rs）は budget も source の長さの上限も持たずに root source を lex・parse し、その仕事はどの台帳でも
@@ -983,7 +983,7 @@ status     = "todo"
 parent     = "REV-015"
 depends_on = ["compile-parse-budget"]
 lineage    = "compile-parse-budget"
-order      = 128
+order      = 129
 
 # fix-heap-charge-audit-notify（PR #669）の審査の引き継ぎ（loop-guard §4.3、PR #669 のコメント。原則 7）。値の残った ExecutionContext の 2 回目以降の実行で、
 # HeapBytes の BudgetCharged の committed − released が Terminal の live_heap_bytes と一致しない（BudgetLedger::begin_repl_submission が live heap を
@@ -3331,6 +3331,8 @@ order      = 67
 #   order は phase1-emb-gate-rollback-scheduler〔60〕の次で、先にある同じ lineage の引き継ぎ fix-scheduler-deadline-per-execution〔65〕・phase1-emb-gate-rollback-scheduler-trace〔67〕の次。
 #   付け直し（68 以上の todo・ready を相対順を保って次の todo・ready の位置へ 1 つずつずらした。done の order は変えない。最後は空いている次の値）:
 #   phase1-emb-gate-rollback-mapped-terminals 68 → 69、fix-host-error-code-invalid-descriptor 69 → 70、fix-sync-run-concurrent-handle 70 → 86、fix-scheduler-context-reset-step-budget 86 → 88、fix-execution-budget-usage-fresh 88 → 90、fix-cancel-token-waker-recheck 90 → 91、fix-heap-charge-baseline-notify 91 → 92、fix-audit-error-field-truncate 92 → 93、fix-remove-tree-walk-budget 93 → 94、audit-remove-tree-count 94 → 95、fix-fs-metadata-host-error 95 → 97、fix-list-dir-bounded-entries 97 → 98、fix-env-key-audit-bytes 98 → 100、audit-yield-emission-engine-poll 100 → 110、fix-str-result-heap-track 110 → 116、fix-value-owned-string-clone 116 → 121、fix-closure-creation-walk 121 → 126、fix-env-binding-name-copy 126 → 127、fix-cli-input-budget 127 → 128、fix-link-audit-terminal-sink-panic 128 → 129、fix-host-unwind-payload-drop 129 → 130、fix-run-audit-sink-panic 130 → 131、audit-host-function-scope 131 → 132、audit-import-resolver-deny 132 → 133、audit-link-failed-terminal 133 → 134、audit-link-panic-triple 134 → 135、audit-handle-path-sink 135 → 136、budget-reservation-settle 136 → 137、fix-handle-execution-cancel-token 137 → 138、fix-run-audit-failure-outcome 138 → 139、fix-engine-config-audit-fields 139 → 140、fix-cli-repl-compile-diagnostics 140 → 143、fix-vm-dict-key-check-order 143 → 144、fix-journal-created-cells-heap-charge 144 → 145、phase-gates-b 145 → 146、phase-gates-c 146 → 147、placeholder-rev-007 147 → 148、placeholder-rev-010 148 → 149、placeholder-rev-011 149 → 152、placeholder-rev-014 152 → 154、placeholder-rev-016 154 → 155、placeholder-rev-019 155 → 156、placeholder-rev-024 156 → 157、placeholder-rev-025 157 → 158、placeholder-aud-021 158 → 159、placeholder-aud-022 159 → 160、placeholder-aud-045 160 → 161、placeholder-phase5-rest 161 → 162、placeholder-quality 162 → 163、robustness-seed-b 163 → 164、audit-queue-engine-limit 164 → 165、phase1-emb-gate-cli-exit-unreachable 165 → 166、cli-vm-engine-route 166 → 167、fix-remove-junction-contract3 167 → 168、audit-failed-terminal 168 → 169、record-replay-io-record 169 → 170、record-replay-io-replay 170 → 171、record-replay-fs 171 → 172、record-replay-host-fn-import 172 → 173、determinism-input-snapshot 173 → 174、placeholder-e10-scheduler-facade-unify 174 → 175。
+#   main fbe2733 の取り込み（PR #793 のレビュー d802af0 の指摘 1）での付け直し: main で fix-link-audit-terminal-sink-panic が done（order 126、impl_pr 792）になったので、
+#   126 を done の位置として飛ばし、そのスライスが本 PR で使っていた 129 を todo・ready の位置に戻して、相対順を保って付け直した（done の order は変えない）: fix-closure-creation-walk 126 → 127、fix-env-binding-name-copy 127 → 128、fix-cli-input-budget 128 → 129。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler-io"
 title      = "scheduler の Engine の BudgetExceeded・DeadlineExceeded・実行中の Cancelled・Exited・catch のあとの Completed・Exited のあと、完了済みの外部 I/O（stdout・filesystem の書き込み）が残ることを確かめるテストを置く（embedding-api §10 規則 6・§15 EMB-AT-08 (e)、phase1-emb-gate-rollback-scheduler の引き継ぎ、PR #793）"
