@@ -2597,12 +2597,13 @@ order      = 111
 [[slice]]
 id         = "fix-link-audit-terminal-sink-panic"
 title      = "sink を持つ Engine の Engine::link で、link の監査 stream の sink callback の unwind panic をホストへ伝えず LinkError::InternalFailure にする（embedding-api §11 規則 1〜3、determinism-and-audit §10、issue #787）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "fix-link-audit-terminal-sink-panic 実装スライス（link の監査 stream の sink callback の panic を `LinkError::InternalFailure` にする）" }
 acceptance = ["LSP-AT-01..04"]
 design_pr  = 790
+impl_pr    = 792
 order      = 126
 
 # fix-link-audit-terminal-sink-panic の審査の引き継ぎ（設計 PR #790 の審査 https://github.com/kamonabe1927/Tsumugi/pull/790#issuecomment-7825092178 。

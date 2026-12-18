@@ -160,6 +160,8 @@ pub enum Reply {
     Ack,
     Fail,
     Pending,
+    /// この submit で panic する（lock は外してから。`Mutex` を poison しない）。
+    Panic,
 }
 
 /// 応答の計画に従い、submit の回数と Ack した envelope を記録する sink（再送しても重複記録しない）。
@@ -193,12 +195,10 @@ impl AuditSink for PlanSink {
         let Some(last) = batch.last() else {
             return AuditSubmit::Failed(AuditSinkError::Protocol);
         };
-        let reply = self
-            .plan
-            .lock()
-            .expect("sink")
-            .pop_front()
-            .unwrap_or(Reply::Ack);
+        let reply = {
+            let mut plan = self.plan.lock().expect("sink");
+            plan.pop_front().unwrap_or(Reply::Ack)
+        };
         match reply {
             Reply::Ack => {
                 self.envelopes
@@ -212,6 +212,7 @@ impl AuditSink for PlanSink {
             }
             Reply::Fail => AuditSubmit::Failed(AuditSinkError::Permanent),
             Reply::Pending => AuditSubmit::Pending(AuditTicket::new()),
+            Reply::Panic => panic!("injected audit sink panic (test only)"),
         }
     }
 }
