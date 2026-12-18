@@ -689,3 +689,188 @@ fn air_at_04_run_stream_is_unchanged_by_link_stream() {
         other => panic!("{other:?}"),
     }
 }
+
+/// 1 import だけの root を link する（LSP-AT-01 用。外側の `catch_unwind` で unwind の有無も見る）。
+fn link_single_import_catching(
+    backend: Backend,
+    plan: Vec<Reply>,
+) -> (
+    std::thread::Result<Result<tsumugi::LinkedScript, LinkError>>,
+    Arc<PlanSink>,
+) {
+    let sink = PlanSink::new(plan);
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, "import \"a.tsg\"\n");
+    let (resolver, _calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+    let caps = resolver.capabilities();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.link(&script, request(6006, caps))
+    }));
+    (outcome, sink)
+}
+
+fn assert_internal_failure(result: &Result<tsumugi::LinkedScript, LinkError>) {
+    match result {
+        Err(
+            error @ LinkError::InternalFailure {
+                fault_id,
+                safe_message,
+            },
+        ) => {
+            assert_ne!(*fault_id, 0);
+            assert!(!safe_message.contains("injected"), "{safe_message}");
+            assert!(!format!("{error:?}").contains("injected"), "{error:?}");
+        }
+        other => panic!("InternalFailure のはず: {other:?}"),
+    }
+}
+
+/// LSP-AT-01: Terminal の submit の panic は `InternalFailure` になり、unwind が外へ出ない。
+#[test]
+fn lsp_at_01_terminal_submit_panic() {
+    let mut summaries = Vec::new();
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        // Started(0)・triple(1〜3) は Ack、sequence 4 の Terminal で panic。
+        let plan = vec![Reply::Ack, Reply::Ack, Reply::Ack, Reply::Ack, Reply::Panic];
+        let (outcome, sink) = link_single_import_catching(backend, plan);
+        let result = outcome.expect("unwind が Engine::link の外へ出ない");
+        assert_internal_failure(&result);
+        assert_eq!(sink.submits(), 5, "Terminal を再送・再生成しない");
+        let acked = sink.snapshot();
+        assert_eq!(acked.len(), 4);
+
+        // 同じ計画で Terminal が Fail なら今までどおり AuditFailed。
+        let plan = vec![Reply::Ack, Reply::Ack, Reply::Ack, Reply::Ack, Reply::Fail];
+        let (outcome, _sink) = link_single_import_catching(backend, plan);
+        assert_eq!(
+            audit_failed(outcome.expect("no unwind")),
+            AuditFailure::Sink
+        );
+
+        // すべて Ack なら Ok。
+        let (outcome, sink) = link_single_import_catching(backend, Vec::new());
+        assert!(outcome.expect("no unwind").is_ok());
+        assert_eq!(sink.submits(), 5);
+
+        summaries.push((sink.submits(), acked.len()));
+    }
+    assert_eq!(summaries[0], summaries[1], "tree と VM で一致");
+}
+
+/// LSP-AT-02: Started と triple の submit の panic。
+#[test]
+fn lsp_at_02_started_and_triple_submit_panic() {
+    let mut observed = Vec::new();
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        // (a) Started で panic。
+        let (result, sink, calls) = link_with_plan_catching(backend, vec![Reply::Panic]);
+        assert_internal_failure(&result);
+        assert_eq!(calls, 0);
+        assert_eq!(sink.submits(), 1);
+
+        // (b) 7 回目（2 組目の HostCallFinished）で panic。
+        let plan = vec![
+            Reply::Ack,
+            Reply::Ack,
+            Reply::Ack,
+            Reply::Ack,
+            Reply::Ack,
+            Reply::Ack,
+            Reply::Panic,
+        ];
+        let (result, sink, calls) = link_with_plan_catching(backend, plan);
+        assert_internal_failure(&result);
+        assert_eq!(calls, 2);
+        assert_eq!(sink.submits(), 7, "panic のあと Terminal を submit しない");
+        observed.push((calls, sink.submits(), sink.snapshot().len()));
+    }
+    assert_eq!(observed[0], observed[1], "tree と VM で一致");
+}
+
+fn link_with_plan_catching(
+    backend: Backend,
+    plan: Vec<Reply>,
+) -> (
+    Result<tsumugi::LinkedScript, LinkError>,
+    Arc<PlanSink>,
+    usize,
+) {
+    let sink = PlanSink::new(plan);
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, ROOT);
+    let (resolver, calls) = resolver_ab();
+    let caps = resolver.capabilities();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.link(&script, request(4004, caps))
+    }))
+    .expect("unwind が Engine::link の外へ出ない");
+    (result, sink, calls.load(Ordering::SeqCst))
+}
+
+/// LSP-AT-03: sink の panic のあとも同じ Engine が使える（poison しない・guard が残らない）。
+#[test]
+fn lsp_at_03_engine_is_usable_after_sink_panic() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let plan = vec![Reply::Ack, Reply::Ack, Reply::Ack, Reply::Ack, Reply::Panic];
+        let sink = PlanSink::new(plan);
+        let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+        let script = compile(&engine, "import \"a.tsg\"\n");
+        let (resolver, _calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+        let caps = resolver.capabilities();
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.link(&script, request(7001, caps.clone()))
+        }))
+        .expect("no unwind");
+        assert_internal_failure(&first);
+
+        // compile・別の operation_id の link・run_audited がそれぞれ成功する。
+        let again = compile(&engine, "import \"a.tsg\"\n");
+        let linked = engine
+            .link(&again, request(7002, caps))
+            .expect("次の link は Ok");
+        let clock: Arc<dyn tsumugi::MonotonicClock> = Arc::new(FakeClock::new());
+        let mut context = tsumugi::EmbeddingContext::new(&engine);
+        let run_request = tsumugi::EmbeddingRequest::new(
+            BudgetConfig::standard(clock.as_ref()).expect("budget"),
+            Arc::clone(&clock),
+        )
+        .expect("request")
+        .with_execution_id(id(7003));
+        let audited = engine.run_audited(&linked, &mut context, run_request);
+        assert!(
+            matches!(
+                audited.outcome(),
+                Some(tsumugi::EmbeddingOutcome::Completed { .. })
+            ),
+            "{:?}",
+            audited.outcome().is_some()
+        );
+    }
+}
+
+/// LSP-AT-04: ふつうの経路（sink が panic しない）は変えない。既存の AIR-AT-01〜04・
+/// `panic_after_started_closes_with_internal_failure_terminal`・`tests/audit_reentrancy.rs` が無改変で通ることに加え、
+/// `Fail`・`Pending` が今までどおり `AuditFailed` で、本体（ModuleSource）の panic が今までどおり
+/// `Terminal(InternalFailure)` を submit することをここでも確かめる。
+#[test]
+fn lsp_at_04_ordinary_paths_unchanged() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let (outcome, sink) = link_single_import_catching(backend, vec![Reply::Fail]);
+        assert_eq!(
+            audit_failed(outcome.expect("no unwind")),
+            AuditFailure::Sink
+        );
+        assert_eq!(
+            sink.submits(),
+            2,
+            "Started の Fail と emergency slot の Terminal"
+        );
+
+        let (outcome, sink) = link_single_import_catching(backend, vec![Reply::Pending]);
+        assert_eq!(
+            audit_failed(outcome.expect("no unwind")),
+            AuditFailure::Sink
+        );
+        assert_eq!(sink.submits(), 1);
+    }
+}
