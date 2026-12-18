@@ -3245,7 +3245,7 @@ issues     = [729, 743, 745]
 # 設計 PR #749・#751・#756 は審査の疑い（issue #750・#752・#757）で閉じ、3 件目の #757 で blocked（sleep_round 1、blocked_at 2026-12-14T03:38:48Z）になった。
 #   目覚めの設計（loop-guard §4.5、main 852ab6f）: 3 件に共通する原因は、scheduler の経路の EMB-AT-07・08 の要素の一部が、テストにも条件付きの open にも結ばれないまま
 #   本スライスが open から外れる形だった。EMB-AT-07・08 の原文と §10 規則 3〜6 の要素を表にし、各要素を「本スライスのテスト」か「open に残るスライスと数える条件」の
-#   どちらかに必ず割り当てる形に設計し直した（spec の小節の「要素の表」。形は判断役が選択（PR #793）、Q1=A）。見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +240〜440 行、
+#   どちらかに必ず割り当てる形に設計し直した（spec の小節の「要素の表」。形は判断役が選択（PR #793）、Q1=A）。見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +250〜460 行、
 #   tests/engine_api.rs +180〜340 行、受入基準 5（ERS-AT-01..05）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler"
@@ -3306,7 +3306,7 @@ order      = 173
 #   （スライスにする経路は手順書 §10・§12.3 のまま。PR #746 の判断の設計で守ること (3)）。
 #   scheduler の経路の stdout・filesystem 以外の完了済み外部効果（§10 規則 6 の network・database・process・host function 等）も、このスライスの範囲
 #   （phase1-emb-gate-rollback-scheduler の小節の要素の表。判断役が選択（PR #793）の設計で守ること (1)）。
-#   order は phase1-emb-gate-rollback-scheduler の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
+#   order は phase1-emb-gate-rollback-scheduler とその引き継ぎ fix-scheduler-deadline-per-execution の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
 [[slice]]
 id         = "phase1-emb-gate-rollback-mapped-terminals"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、監査失敗・capability 拒否など写像を通って到達する terminal の case を、到達する terminal の全数を 2 種類の探し方で突き合わせてから置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
