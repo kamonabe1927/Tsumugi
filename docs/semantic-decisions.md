@@ -1,6 +1,6 @@
 # Tsumugi — 次期意味論・実装決定
 
-最終更新: 2026-12-05
+最終更新: 2026-12-18
 
 設計ステータス: **次期仕様確定（本文）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -2009,7 +2009,7 @@ run_frames dispatch loop:
 push_call_frame(...):      # frame を積む唯一の経路（Call / callback。root frame は数えない）
   watchdog_tick(line)?     # (W2) frame の追加
 
-fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 7 の表）:
+fuel の論理課金点（tree の課金点と同じ。値は実行予算・協調実行仕様 §4.1 の版 8 の表）:
   (F1) ループの反復の開始 : body の先頭の `Charge(LoopIteration)`（`while` は条件の `JumpIfFalse` の後、
                              `for` は次の要素の判定の後。`Loop` は back-edge 専用で、`Loop` 自体は課金しない。
                              `for` の `continue` は前方 `Jump` で increment へ飛ばす）
