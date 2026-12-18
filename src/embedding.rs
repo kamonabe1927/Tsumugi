@@ -1343,7 +1343,19 @@ impl Engine {
             && !audit.broken
             && let Err(failure) = audit.finish(&result, ledger.usage())
         {
-            return Err(LinkError::AuditFailed { failure });
+            // sink の panic は下で `InternalFailure` にするので、ここでは `AuditFailed` にしない。
+            if audit.sink_panic_fault.is_none() {
+                return Err(LinkError::AuditFailed { failure });
+            }
+        }
+        // sink callback が unwind panic していたら、本体・Terminal の結果より優先して
+        // `InternalFailure` にする（第11節 規則1〜3。`AuditFailed` は sink の失敗、`InternalFailure` は
+        // host boundary で捕捉した panic。payload は含めない）。
+        if let Some(fault_id) = audit.as_ref().and_then(|audit| audit.sink_panic_fault) {
+            return Err(LinkError::InternalFailure {
+                fault_id,
+                safe_message: internal_fault_message(fault_id),
+            });
         }
         result
     }
@@ -1988,6 +2000,8 @@ pub(crate) struct LinkAudit {
     broken: bool,
     /// sink が `Pending` を返した（以降は emergency slot の Terminal も submit しない）。
     pending_seen: bool,
+    /// sink callback の unwind panic を捕まえたときの fault ID（以降は sink を呼ばない）。
+    sink_panic_fault: Option<u128>,
     /// 次の triple の番号（0 起点。operation_id と call_id に同じ値を使う）。
     next_call: u64,
 }
@@ -2010,6 +2024,7 @@ impl Engine {
             started: false,
             broken: false,
             pending_seen: false,
+            sink_panic_fault: None,
             next_call: 0,
         })
     }
@@ -2043,7 +2058,23 @@ impl LinkAudit {
     ) -> Result<(), crate::audit::AuditFailure> {
         use crate::audit::{AuditFailure, AuditSubmit, AuditWaker};
         let batch: Arc<[crate::audit::AuditEnvelope]> = Arc::from(vec![envelope]);
-        match crate::audit::submit_guarded(self.engine_id, &*self.sink, batch, AuditWaker::noop()) {
+        // sink callback の unwind panic はここで捕まえる（link の stream の sink 呼び出しはこの 1 か所）。
+        // panic のあとはその stream で sink を二度と呼ばない（`AssertUnwindSafe` の根拠。sink の内部状態は
+        // host の責任）。`pending_seen` を立てて emergency slot の Terminal も submit しない。
+        let engine_id = self.engine_id;
+        let sink = &*self.sink;
+        let submitted = catch_host_unwind(AssertUnwindSafe(|| {
+            crate::audit::submit_guarded(engine_id, sink, batch, AuditWaker::noop())
+        }));
+        let submitted = match submitted {
+            Ok(submitted) => submitted,
+            Err(fault_id) => {
+                self.sink_panic_fault.get_or_insert(fault_id);
+                self.pending_seen = true;
+                return Err(AuditFailure::Sink);
+            }
+        };
+        match submitted {
             AuditSubmit::Ack(ack)
                 if ack.execution_id == self.execution_id && ack.through_sequence == sequence =>
             {
