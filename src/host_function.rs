@@ -74,7 +74,11 @@ impl Arity {
 
 /// host call の cost metadata（仕様第11.1節 `HostCost`）。
 ///
-/// Phase 2 は validation と格納だけで、fuel/host-call を課金しない（第11.2節 規則2、Phase 3）。
+/// 登録 host function の呼び出しで、capability と arity の検査を通った後・callback / `start` の前に
+/// `base_fuel + per_argument_fuel × 引数の数 + per_value_unit_fuel × 引数の value unit の合計` を checked で
+/// 求めて 1 回で払う（第11.2節 規則2。overflow は `BudgetExceeded(Fuel)`）。`max_result_bytes` は結果の
+/// response の byte（第11.2節 規則6）と比べ、execution の残量との小さい方を超えたら
+/// `BudgetExceeded(HostResponseBytes)` にして値を script へ渡さない（fix-host-function-call-charge）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostCost {
     /// 呼び出し1回あたりの基本 fuel。
@@ -83,12 +87,12 @@ pub struct HostCost {
     pub per_argument_fuel: u64,
     /// value unit 1個あたりの追加 fuel。
     pub per_value_unit_fuel: u64,
-    /// 結果の最大 byte 数（Phase 3 で script へ渡す前に検査）。
+    /// 結果の最大 byte 数（script へ渡す前に結果の response の byte と比べる、第11.2節 規則4・6）。
     pub max_result_bytes: Option<std::num::NonZeroU64>,
 }
 
 impl Default for HostCost {
-    /// cost なしの既定（Phase 2 では課金に使われない）。
+    /// cost なしの既定（`HostCost` の fuel は 0、結果の byte は execution の残量だけで制限する）。
     fn default() -> Self {
         Self {
             base_fuel: 0,
@@ -189,6 +193,69 @@ fn value_units(value: &Value) -> u64 {
             total
         }
     }
+}
+
+/// 課金つきの走査で求めた値の大きさ（fix-host-function-call-charge、第11.2節 規則3・6）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ValueMeasure {
+    /// value unit 数（第11.2節 規則3。[`value_units`] と同じ値）。
+    pub(crate) units: u64,
+    /// 値に含まれる Str の UTF-8 byte 長の合計（Dict の key を含む。第11.2節 規則6）。
+    pub(crate) str_bytes: u64,
+}
+
+/// 値を課金つきで 1 回だけ走査し、value unit 数と Str の byte の合計を求める（fix-host-function-call-charge）。
+///
+/// node（Value node と Dict の key）を 1 つたどるごとに、たどる前に §4.1 の「collection element を走査」の
+/// fuel（1 / node）を払う。fuel の課金（[`crate::budget::BudgetLedger::charge_fuel`]）は毎回 cancel・
+/// deadline を先に確かめるので、256 node の chunk の前の確認を含む（chunk の境界で yield はしない、
+/// execution-control §4.2 の有界な超過）。合計は checked で足し、overflow は `BudgetExceeded(Fuel)`。
+/// 再帰せず worklist でたどるので、深い値でも host stack を消費しない。
+pub(crate) fn measure_value_charged(
+    value: &Value,
+    budget: &mut crate::budget::BudgetLedger,
+    phase: crate::budget::ExecutionPhase,
+) -> Result<ValueMeasure, crate::budget::ControlStop> {
+    enum Node<'a> {
+        Value(&'a Value),
+        Key(&'a str),
+    }
+    let mut measure = ValueMeasure::default();
+    let mut worklist: Vec<Node<'_>> = vec![Node::Value(value)];
+    while let Some(node) = worklist.pop() {
+        budget.charge_fuel(1, phase)?;
+        let bytes = match node {
+            Node::Key(key) => key.len() as u64,
+            Node::Value(Value::Str(s)) => s.as_str().len() as u64,
+            Node::Value(Value::List(items)) => {
+                // 左から右へたどるよう、逆順に積む。
+                worklist.extend(items.iter().rev().map(Node::Value));
+                0
+            }
+            Node::Value(Value::Dict(map)) => {
+                let entries: Vec<(&String, &Value)> = map.iter().collect();
+                for (key, val) in entries.into_iter().rev() {
+                    worklist.push(Node::Value(val));
+                    worklist.push(Node::Key(key.as_str()));
+                }
+                0
+            }
+            Node::Value(_) => 0,
+        };
+        let units = measure
+            .units
+            .checked_add(1)
+            .and_then(|u| u.checked_add(bytes));
+        let str_bytes = measure.str_bytes.checked_add(bytes);
+        match (units, str_bytes) {
+            (Some(units), Some(str_bytes)) => {
+                measure.units = units;
+                measure.str_bytes = str_bytes;
+            }
+            _ => return Err(budget.fuel_overflow(phase)),
+        }
+    }
+    Ok(measure)
 }
 
 /// host function の descriptor（仕様第11.1節 `HostFunctionDescriptor`）。
@@ -558,6 +625,23 @@ pub fn resolve_host_call(
     args: &[Value],
     line: usize,
 ) -> Result<Option<Value>, TsumugiError> {
+    let Some(function) = authorize_host_call(registry, capabilities, name, args.len(), line)?
+    else {
+        return Ok(None);
+    };
+    invoke_host_function(function.as_ref(), name, args, line).map(Some)
+}
+
+/// 同期の登録 host function を名前で引き、capability → arity の順に検査する（[`resolve_host_call`] の
+/// callback の前までの段）。evaluator はこの後に `HostCost` の fuel を払ってから
+/// [`invoke_host_function`] を呼ぶ（fix-host-function-call-charge）。
+pub(crate) fn authorize_host_call<'r>(
+    registry: &'r HostFunctionRegistry,
+    capabilities: &crate::capability::CapabilitySet,
+    name: &str,
+    arg_count: usize,
+    line: usize,
+) -> Result<Option<&'r Arc<dyn HostFunction>>, TsumugiError> {
     let Some(function) = registry.lookup_by_name(name) else {
         return Ok(None);
     };
@@ -567,11 +651,21 @@ pub fn resolve_host_call(
         return Err(TsumugiError::capability_denied(line, name));
     }
     // arity 検査（catch 可能な argument error、第11.2節 規則1）。
-    if !descriptor.arity.accepts(args.len()) {
-        return Err(TsumugiError::host_function_arity(line, name, args.len()));
+    if !descriptor.arity.accepts(arg_count) {
+        return Err(TsumugiError::host_function_arity(line, name, arg_count));
     }
+    Ok(Some(function))
+}
+
+/// 検査済みの同期の登録 host function の callback を呼び、host error を写す（第11.2節 規則5）。
+pub(crate) fn invoke_host_function(
+    function: &dyn HostFunction,
+    name: &str,
+    args: &[Value],
+    line: usize,
+) -> Result<Value, TsumugiError> {
     match function.call(args) {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => Ok(value),
         // host 起因の失敗は null/false へ潰さず catch 可能な `host` error にする（規則5）。
         Err(HostCallError::Host { category }) => {
             Err(TsumugiError::host_adapter_failed(line, name, &category))
@@ -914,6 +1008,87 @@ mod tests {
             Value::str_constant("ab".to_string()),
         ]));
         assert_eq!(value_units(&list), 5);
+    }
+
+    // --- 課金つきの走査（fix-host-function-call-charge、HFC-AT-04）---
+
+    fn sample_value(n: usize) -> Value {
+        // List[Int × n, Str("héllo"), Dict{"ab": Str("xyz"), "c": List[]}]
+        let mut items: Vec<Value> = (0..n as i64).map(Value::Int).collect();
+        items.push(Value::str_constant("héllo".to_string()));
+        let mut map = BTreeMap::new();
+        map.insert("ab".to_string(), Value::str_constant("xyz".to_string()));
+        map.insert(
+            "c".to_string(),
+            Value::List(crate::value::Tracked::constant(Vec::new())),
+        );
+        items.push(Value::Dict(crate::value::Tracked::constant(map)));
+        Value::List(crate::value::Tracked::constant(items))
+    }
+
+    fn scan_ledger(total_fuel: u64) -> crate::budget::BudgetLedger {
+        crate::budget::BudgetLedger::new(
+            crate::budget::BudgetConfig::for_legacy(total_fuel, 0),
+            crate::budget::CancellationToken::new(),
+        )
+    }
+
+    /// HFC-AT-04: 走査は node（Value node と Dict の key）ごとに 1 fuel を払い、value unit 数は
+    /// `value_units`（§11.2 規則3）と同じ値、byte は Str と Dict の key の UTF-8 byte 長の合計になる。
+    #[test]
+    fn hfc_at_04_measure_charges_per_node_and_matches_value_units() {
+        use crate::budget::ExecutionPhase;
+        for n in [0usize, 1, 10, 300] {
+            let value = sample_value(n);
+            let mut ledger = scan_ledger(1_000_000);
+            let measure = measure_value_charged(&value, &mut ledger, ExecutionPhase::Run).unwrap();
+            assert_eq!(measure.units, value_units(&value), "n={n}");
+            // "héllo"(6) + "ab"(2) + "xyz"(3) + "c"(1)
+            assert_eq!(measure.str_bytes, 12, "n={n}");
+            // node: 外側 List 1 + Int n + Str 1 + Dict 1 + key 2 + value 2 = n + 7
+            assert_eq!(ledger.committed_fuel(), n as u64 + 7, "n={n}");
+        }
+        // Int だけの List は byte 0。
+        let ints = Value::List(crate::value::Tracked::constant(vec![Value::Int(1); 5]));
+        let mut ledger = scan_ledger(1_000);
+        let m = measure_value_charged(&ints, &mut ledger, ExecutionPhase::Run).unwrap();
+        assert_eq!((m.units, m.str_bytes), (6, 0));
+    }
+
+    /// HFC-AT-04: 走査は fuel・cancel・deadline を node の前（256 node の chunk の前を含む）で確かめる。
+    #[test]
+    fn hfc_at_04_measure_stops_on_fuel_cancel_and_deadline() {
+        use crate::budget::{BudgetResource, ControlStop, ExecutionPhase};
+        let value = sample_value(300);
+        // fuel: 走査の途中で上限に達する。
+        let mut ledger = scan_ledger(100);
+        match measure_value_charged(&value, &mut ledger, ExecutionPhase::Run) {
+            Err(ControlStop::BudgetExceeded(e)) => assert_eq!(e.resource, BudgetResource::Fuel),
+            other => panic!("BudgetExceeded(Fuel) を期待: {other:?}"),
+        }
+        // cancel 済みなら 1 node も払わずに止まる。
+        let token = crate::budget::CancellationToken::new();
+        let mut ledger = crate::budget::BudgetLedger::new(
+            crate::budget::BudgetConfig::for_legacy(1_000_000, 0),
+            token.clone(),
+        );
+        token.cancel();
+        assert_eq!(
+            measure_value_charged(&value, &mut ledger, ExecutionPhase::Run),
+            Err(ControlStop::Cancelled)
+        );
+        assert_eq!(ledger.committed_fuel(), 0);
+        // deadline を過ぎた clock では DeadlineExceeded で止まる。
+        let clock = Arc::new(crate::budget::FakeClock::new());
+        let config = crate::budget::BudgetConfig::standard(clock.as_ref()).unwrap();
+        let mut ledger =
+            crate::budget::BudgetLedger::new(config, crate::budget::CancellationToken::new());
+        ledger.set_clock(clock.clone());
+        clock.advance(31 * 1_000_000_000);
+        assert!(matches!(
+            measure_value_charged(&value, &mut ledger, ExecutionPhase::Run),
+            Err(ControlStop::DeadlineExceeded { .. })
+        ));
     }
 
     // --- call resolution（CAP-AT-19/21）---

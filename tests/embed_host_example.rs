@@ -37,7 +37,9 @@ fn ehx_at_01_example_runs_and_reports_stdout_outcome_and_audit_events() {
     // fix-heap-charge-audit-notify で heap の確保も `HeapBytes` の `BudgetCharged` に通知するようになり、
     // HeapBytes の行が 1 件増えた（8 → 9）。audit-host-boundary-scope で `print` の host call の開始前にも
     // flush が入り、BudgetCharged が 1 件増えた（9 → 10。`print` の triple は上の filter で除く）。
-    expected.extend(std::iter::repeat_n("BudgetCharged", 10));
+    // fix-host-function-call-charge で登録 host function `double` の呼び出しが host-call 回数を払うように
+    // なり、`HostCalls` の行が 1 件増えた（10 → 11。execution-control の同名小節の「課金の変化」）。
+    expected.extend(std::iter::repeat_n("BudgetCharged", 11));
     expected.push("Terminal");
     assert_eq!(kinds, expected);
     assert_eq!(report.first_events.first(), Some(&"ExecutionStarted"));

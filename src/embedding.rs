@@ -2412,7 +2412,7 @@ impl ExecutionRequest {
     /// 呼び、clock domain 不一致を [`BudgetConfigError::ForeignClock`](crate::budget::ConfigError::ForeignClock)、
     /// `heap_accounting_revision != HEAP_ACCOUNTING_REVISION`（現在は 3）を
     /// [`BudgetConfigError::UnsupportedHeapAccountingRevision`](crate::budget::ConfigError::UnsupportedHeapAccountingRevision)、
-    /// `fuel_accounting_revision != FUEL_ACCOUNTING_REVISION`（現在は 7）を
+    /// `fuel_accounting_revision != FUEL_ACCOUNTING_REVISION`（現在は 8）を
     /// [`BudgetConfigError::UnsupportedFuelAccountingRevision`](crate::budget::ConfigError::UnsupportedFuelAccountingRevision)、
     /// deadline が作成時点以前なら
     /// [`BudgetConfigError::DeadlineNotInFuture`](crate::budget::ConfigError::DeadlineNotInFuture)
@@ -13370,6 +13370,187 @@ let y = 2
                 }
                 for rig in [&tree, &vm] {
                     assert!(!rig.side.ctx.is_poisoned(), "{case}: poison しない");
+                }
+            }
+        }
+    }
+}
+
+/// fix-host-function-call-charge（HFC-AT-04）: 登録 host function の呼び出しで evaluator に残した
+/// 引数ごと・結果の value unit 数が capability-model §11.2 規則3 の値で、実行の経路（`Engine::run`・
+/// `run_audited`・`run_audited` + 小さい slice）と監査の sink・`AuditValuePolicy` によって数と fuel が
+/// 変わらないことを、evaluator を読める位置で確かめる。
+#[cfg(test)]
+mod hfc_tests {
+    use super::*;
+    use crate::budget::{BudgetConfig, FakeClock, MonotonicClock};
+    use crate::capability::{CapabilityCallContext, CapabilitySet, HostFunctionId};
+    use crate::host_function::{
+        Arity as HostArity, AuditValuePolicy, CooperativeHostFunction, HostCallError, HostCost,
+        HostFunction, HostFunctionDescriptor, HostFunctionRegistry,
+    };
+    use crate::host_pending::HostCallPoll;
+    use crate::value::Value;
+    use std::num::NonZeroU128;
+
+    fn hid(n: u128) -> HostFunctionId {
+        HostFunctionId::new(NonZeroU128::new(n).unwrap())
+    }
+
+    fn descriptor(id: u128, name: &str, policy: AuditValuePolicy) -> HostFunctionDescriptor {
+        HostFunctionDescriptor {
+            id: hid(id),
+            name: name.to_string(),
+            arity: HostArity::Exact(2),
+            cost: HostCost::default(),
+            argument_audit: vec![policy, policy],
+            result_audit: policy,
+            may_block: false,
+        }
+    }
+
+    /// 結果に `Str("xyz")` を返す同期の `h`。
+    struct Sync3(HostFunctionDescriptor);
+    impl HostFunction for Sync3 {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.0
+        }
+        fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+            Ok(Value::str_constant("xyz".to_string()))
+        }
+    }
+
+    /// 結果に `Str("xyz")` を `Ready` で返す cooperative の `c`。
+    struct Coop3(HostFunctionDescriptor);
+    impl CooperativeHostFunction for Coop3 {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.0
+        }
+        fn start(
+            &self,
+            _context: &mut CapabilityCallContext<'_>,
+            _arguments: &[Value],
+        ) -> HostCallPoll<Value> {
+            HostCallPoll::Ready(Ok(Value::str_constant("xyz".to_string())))
+        }
+    }
+
+    fn engine(policy: AuditValuePolicy, audited: Option<Option<u64>>) -> Engine {
+        let registry = HostFunctionRegistry::builder()
+            .register(Arc::new(Sync3(descriptor(1, "h", policy))))
+            .unwrap()
+            .register_cooperative(Arc::new(Coop3(descriptor(2, "c", policy))))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut builder = Engine::builder().host_functions(registry);
+        match audited {
+            None => {
+                builder = builder.audit_sink(Arc::new(crate::audit::SyncAuditSink::new()));
+            }
+            Some(slice_fuel) => {
+                builder = builder.audit_sink(Arc::new(crate::audit::InMemoryAuditSink::new()));
+                if let Some(fuel) = slice_fuel {
+                    builder = builder.audit_slice_fuel(fuel);
+                }
+            }
+        }
+        builder.build().unwrap()
+    }
+
+    fn request() -> ExecutionRequest {
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
+        let caps = CapabilitySet::builder()
+            .grant_host_function(hid(1))
+            .unwrap()
+            .grant_host_function(hid(2))
+            .unwrap()
+            .build();
+        ExecutionRequest::new(budget, clock)
+            .unwrap()
+            .with_execution_id(ExecutionId::new(NonZeroU128::new(9).unwrap()))
+            .with_capabilities(caps)
+    }
+
+    fn compile_link(engine: &Engine, text: &str) -> LinkedScript {
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("m").unwrap(), text),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .unwrap();
+        let clock = FakeClock::new();
+        engine
+            .link(
+                &script,
+                LinkRequest::new(
+                    ExecutionId::new(NonZeroU128::new(1).unwrap()),
+                    CapabilitySet::empty(),
+                    BudgetConfig::standard(&clock).unwrap(),
+                ),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn hfc_at_04_retained_units_do_not_depend_on_path_sink_or_policy() {
+        // 第 1 引数 List[Int, Str("ab")] = 1 + 1 + (1 + 2) = 5、第 2 引数 Dict{"k": Str("vv")} =
+        // 1 + (1 + 1) + (1 + 2) = 6。結果 Str("xyz") = 1 + 3 = 4。request の byte は 2 + 1 + 2 = 5、
+        // response の byte は 3。
+        let expected = crate::eval::HostCallUnits {
+            argument_units: vec![5, 6],
+            argument_units_total: 11,
+            request_bytes: 5,
+            result_units: Some(4),
+            response_bytes: Some(3),
+        };
+        for callee in ["h", "c"] {
+            let text = format!("let r = {callee}([1, \"ab\"], {{\"k\": \"vv\"}})\n");
+            let mut seen: Option<(u64, u64, u64, u64)> = None;
+            for policy in [
+                AuditValuePolicy::Omit,
+                AuditValuePolicy::TypeOnly,
+                AuditValuePolicy::LengthOnly,
+            ] {
+                for audited in [None, Some(None), Some(Some(16))] {
+                    let engine = engine(policy, audited);
+                    let linked = compile_link(&engine, &text);
+                    let mut ctx = ExecutionContext::new(&engine);
+                    let outcome = match audited {
+                        None => engine.run(&linked, &mut ctx, request()),
+                        Some(_) => engine
+                            .run_audited(&linked, &mut ctx, request())
+                            .outcome()
+                            .cloned()
+                            .unwrap(),
+                    };
+                    let ExecutionOutcome::Completed { usage } = outcome else {
+                        panic!("{callee} {policy:?} {audited:?}: Completed を期待: {outcome:?}");
+                    };
+                    assert_eq!(
+                        ctx.evaluator.last_host_call_units(),
+                        Some(&expected),
+                        "{callee} {policy:?} {audited:?}"
+                    );
+                    let c = usage.committed;
+                    let observed = (
+                        c.fuel,
+                        c.host_calls,
+                        c.host_request_bytes,
+                        c.host_response_bytes,
+                    );
+                    assert_eq!(observed.1, 1);
+                    assert_eq!((observed.2, observed.3), (5, 3));
+                    match seen {
+                        None => seen = Some(observed),
+                        Some(first) => {
+                            assert_eq!(observed, first, "{callee} {policy:?} {audited:?}")
+                        }
+                    }
                 }
             }
         }

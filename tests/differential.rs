@@ -3030,14 +3030,14 @@ fn fbcb_at_04_fuel_and_single_string_priority() {
     }
 }
 
-/// FBCb-AT-05・FBCc-AT-05・FBCb2-AT-05・FBCb3-AT-05: `fuel_accounting_revision` の既定は 7 で、6・5・4・3 は execution 作成前に
+/// FBCb-AT-05・FBCc-AT-05・FBCb2-AT-05・FBCb3-AT-05・HFC-AT-05: `fuel_accounting_revision` の既定は 8 で、7・6・5・4・3 は execution 作成前に
 /// 拒否される。
 #[test]
 fn fbcb_at_05_revision_current() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 7);
-    for old_revision in [3u32, 4, 5, 6] {
+    assert_eq!(standard.fuel_accounting_revision, 8);
+    for old_revision in [3u32, 4, 5, 6, 7] {
         let mut old = standard;
         old.fuel_accounting_revision = old_revision;
         assert_eq!(
@@ -3410,13 +3410,13 @@ fn fbcb2_at_04_boundaries_and_side_effect_order() {
 }
 
 /// FBCb2-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 6 で、5 は execution 作成前に
-/// `UnsupportedFuelAccountingRevision(5)` で拒否される（FBCb3-AT-05 で版 7 へ更新。6 も拒否される）。既定 `total_fuel` で、Dict の key・`env`・`input`・`args()`・
+/// `UnsupportedFuelAccountingRevision(5)` で拒否される（FBCb3-AT-05 で版 7、HFC-AT-05 で版 8 へ更新。6・7 も拒否される）。既定 `total_fuel` で、Dict の key・`env`・`input`・`args()`・
 /// Str の index 式を使う代表 script が両 engine で成功する。
 #[test]
 fn fbcb2_at_05_revision_and_default_total_fuel() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 7);
+    assert_eq!(standard.fuel_accounting_revision, 8);
     assert_eq!(standard.total_fuel, 20_000_000);
     let mut old = standard;
     old.fuel_accounting_revision = 5;
@@ -4249,14 +4249,14 @@ fn fbcb3_at_04_sort_stops_mid_compare_without_panic() {
     }
 }
 
-/// FBCb3-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 7 で、6 は execution 作成前に
+/// FBCb3-AT-05: `BudgetConfig::standard` の `fuel_accounting_revision` は 7 で（HFC-AT-05 で 8 へ更新）、6 は execution 作成前に
 /// `UnsupportedFuelAccountingRevision(6)` で拒否される。既定 `total_fuel` は 20,000,000 のままで、比較・等価判定と
 /// `sort` を使う代表 script が両 engine で成功する。`language_revision` の既定は変わらない。
 #[test]
 fn fbcb3_at_05_revision_7_and_default_total_fuel() {
     let clock = tsumugi::FakeClock::new();
     let standard = BudgetConfig::standard(&clock).expect("standard");
-    assert_eq!(standard.fuel_accounting_revision, 7);
+    assert_eq!(standard.fuel_accounting_revision, 8);
     assert_eq!(standard.total_fuel, 20_000_000);
     let mut old = standard;
     old.fuel_accounting_revision = 6;

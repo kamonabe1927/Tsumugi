@@ -46,8 +46,10 @@ pub const HEAP_ACCOUNTING_REVISION: u32 = 3;
 /// fuel-bulk-charge-b2 で Dict の key の copy・検索・`env` の key・`input`・`args()`・Str の index 式の結果の copy の
 /// UTF-8 payload を足して 6 にし、fuel-bulk-charge-b3 で値どうしの比較・等価判定の中の Str・Dict の key・error 値の
 /// 文字列の走査（比較 1 回ごとに `ceil(min(左, 右の byte 長) / 64)`）と `list_dir` の整列の価格を足し、`sort` の整列を
-/// 自前の安定マージソート（比較の回数と組がその手順で決まる）にして 7 にした。
-pub const FUEL_ACCOUNTING_REVISION: u32 = 7;
+/// 自前の安定マージソート（比較の回数と組がその手順で決まる）にして 7 にし、fix-host-function-call-charge で
+/// 登録 host function の引数・結果の走査（1 / node）と request / response の payload（`ceil(bytes / 64)`）と
+/// `HostCost` の fuel を足して 8 にした。
+pub const FUEL_ACCOUNTING_REVISION: u32 = 8;
 
 /// 既定の `total_fuel`（§3.1）。版 `2` の課金で代表 script 集合を測って決めた（F-2c。最大は F1-AT-04 の
 /// 2 文ループ 1,000,000 反復の 18,000,029 で、それが通る最小の切りの良い値）。版 `3` で測り直しても
@@ -55,6 +57,7 @@ pub const FUEL_ACCOUNTING_REVISION: u32 = 7;
 /// 版 `4` でも同じ値で通るので変えない（fuel-bulk-charge-b。最大の 2 文ループは文字列を作らない）。
 /// 版 `5` の課金で代表 script 集合を測り直しても 20,000,000 のまま通るので変えない（fuel-bulk-charge-c。
 /// source と AST node の課金は script の大きさに比例する 1 回きりで、反復では増えない。spec §3.1）。
+/// 版 `8` でも同じ値で通るので変えない（fix-host-function-call-charge。代表 script 集合は登録 host function を使わない）。
 pub const DEFAULT_TOTAL_FUEL: u64 = 20_000_000;
 
 const MIB: u64 = 1_048_576;
@@ -308,7 +311,7 @@ impl SliceFuelMeter {
 
 /// fuel の課金値の表（§4.1）。tree と VM が同じ表から課金する共有 API。
 ///
-/// 現在の表は `fuel_accounting_revision = 7`。
+/// 現在の表は `fuel_accounting_revision = 8`。
 #[derive(Debug, Clone, Copy)]
 pub struct FuelSchedule;
 
@@ -349,7 +352,7 @@ impl FuelSchedule {
 pub enum ConfigError {
     /// `heap_accounting_revision` が受理しない版（現状は [`HEAP_ACCOUNTING_REVISION`]（3）以外）。値は指定された版。
     UnsupportedHeapAccountingRevision(u32),
-    /// `fuel_accounting_revision` が受理しない版（現状は 7 以外）。値は指定された版。
+    /// `fuel_accounting_revision` が受理しない版（現状は 8 以外）。値は指定された版。
     UnsupportedFuelAccountingRevision(u32),
     /// deadline が別 clock domain の instant。
     ForeignClock,
@@ -368,7 +371,7 @@ pub struct BudgetConfig {
     /// 論理 accounting 契約。現状は [`HEAP_ACCOUNTING_REVISION`]（3）だけを受理する。
     pub heap_accounting_revision: u32,
 
-    /// fuel 課金表（§4.1 の charge point と課金値）の版。現状は [`FUEL_ACCOUNTING_REVISION`]（7）だけを受理する。
+    /// fuel 課金表（§4.1 の charge point と課金値）の版。現状は [`FUEL_ACCOUNTING_REVISION`]（8）だけを受理する。
     pub fuel_accounting_revision: u32,
 
     /// 論理 fuel unit。
@@ -573,7 +576,7 @@ impl BudgetConfig {
     /// config の妥当性を検証する（§3）。execution 作成前に呼ぶ。
     ///
     /// - `heap_accounting_revision` が [`HEAP_ACCOUNTING_REVISION`]（3）以外なら拒否（先に検査する）。
-    /// - `fuel_accounting_revision` が 7 以外なら拒否。
+    /// - `fuel_accounting_revision` が 8 以外なら拒否。
     /// - deadline が `clock` と別 domain なら拒否。
     /// - deadline が `clock.now()` 以前なら拒否。
     pub fn validate(&self, clock: &dyn MonotonicClock) -> Result<(), ConfigError> {
@@ -1700,6 +1703,20 @@ impl BudgetLedger {
         self.reserve_all(&[req], phase)?;
         self.commit(BudgetResource::Fuel, amount, amount);
         Ok(())
+    }
+
+    /// fuel の量を checked で求めたときの overflow を `BudgetExceeded(Fuel)` にする（§7.1。
+    /// fix-host-function-call-charge の `HostCost` の fuel と value unit の合計で使う）。台帳は変えない。
+    pub(crate) fn fuel_overflow(&self, phase: ExecutionPhase) -> ControlStop {
+        ControlStop::BudgetExceeded(BudgetExceeded {
+            resource: BudgetResource::Fuel,
+            limit: self.config.total_fuel,
+            used: self.committed.fuel,
+            reserved: self.reserved.fuel,
+            requested: u64::MAX,
+            unit: BudgetUnit::Fuel,
+            phase,
+        })
     }
 
     /// collection element を `count` 個、走査・copy・生成するぶんの fuel を 1 回で課金する
@@ -3072,8 +3089,8 @@ mod tests {
         // AVSF-AT-05: heap の会計版の既定は 3（決定記録 Q3=A（PR #576）で 2、vm-parity-binding-journal-heap の
         // issue #633 の Q1=A・Q2=A で 3）。
         assert_eq!(config.heap_accounting_revision, 3);
-        // fuel の会計版の既定は 7（FBCb2-AT-05 で 6、FBCb3-AT-05 で 7 に上げた）。既定 total_fuel は版 7 でも変えていない。
-        assert_eq!(config.fuel_accounting_revision, 7);
+        // fuel の会計版の既定は 8（FBCb2-AT-05 で 6、FBCb3-AT-05 で 7、HFC-AT-05 で 8 に上げた）。既定 total_fuel は版 8 でも変えていない。
+        assert_eq!(config.fuel_accounting_revision, 8);
         assert_eq!(config.total_fuel, 20_000_000);
         assert_eq!(config.max_live_heap_bytes, 64 * 1_048_576);
         assert_eq!(config.max_single_string_bytes, 8 * 1_048_576);
@@ -3128,16 +3145,21 @@ mod tests {
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(5))
         );
-        // FBCb3-AT-05: 1 つ前の版 6 と未来の版 8 も拒否される。
+        // FBCb3-AT-05 / HFC-AT-05: 旧版 6・7 と未来の版 9 も拒否される。
         config.fuel_accounting_revision = 6;
         assert_eq!(
             config.validate(&clock),
             Err(ConfigError::UnsupportedFuelAccountingRevision(6))
         );
-        config.fuel_accounting_revision = 8;
+        config.fuel_accounting_revision = 7;
         assert_eq!(
             config.validate(&clock),
-            Err(ConfigError::UnsupportedFuelAccountingRevision(8))
+            Err(ConfigError::UnsupportedFuelAccountingRevision(7))
+        );
+        config.fuel_accounting_revision = 9;
+        assert_eq!(
+            config.validate(&clock),
+            Err(ConfigError::UnsupportedFuelAccountingRevision(9))
         );
         config.heap_accounting_revision = 4;
         assert_eq!(
