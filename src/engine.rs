@@ -1805,6 +1805,36 @@ mod tests {
         );
     }
 
+    /// ERT-AT-01・ERT-AT-02: `trace` の要素の観測: `try` の外の関数 `g` の中で `ZeroDivision` を起こす別の execution の
+    /// `RuntimeError` の `trace` に `g` があり、前の execution の関数 `work` が無いこと。続く別の
+    /// execution が `Completed` に達する。fuel・clock・token を戻したあとの probe なので EMB-AT-07 の (a)
+    /// （戻さないまま・同じ token のままの再利用）の裏付けではない。次の 4 つのテストから呼ぶ:
+    /// `emb_at_07_scheduler_budget_frame_clean_and_reuse`・`emb_at_07_scheduler_deadline_frame_clean_and_reuse`・
+    /// `emb_at_07_scheduler_running_cancel_frame_clean_after_token_replacement`・
+    /// `emb_at_08_scheduler_link_charge_failure_rolls_back_all_language_state`。
+    fn emb_assert_trace_probe_then_completed(engine: &Engine, context: &mut ExecutionContext) {
+        match emb_poll(engine, context, "fn g()\n  let z = 1 / 0\nend\ng()\n") {
+            ExecutionOutcome::RuntimeError { error } => {
+                assert_eq!(
+                    error.kind(),
+                    Some(crate::error::ErrorKind::ZeroDivision),
+                    "{error:?}"
+                );
+                let crate::error::TsumugiError::Runtime { trace, .. } = &error else {
+                    panic!("runtime error を期待: {error:?}");
+                };
+                let names: Vec<&str> = trace.iter().map(|frame| frame.name.as_str()).collect();
+                assert!(names.contains(&"g"), "trace: {names:?}");
+                assert!(!names.contains(&"work"), "trace: {names:?}");
+            }
+            other => panic!("ZeroDivision の RuntimeError を期待: {other:?}"),
+        }
+        assert_eq!(
+            emb_poll(engine, context, "let ok2 = 1\n"),
+            ExecutionOutcome::Completed
+        );
+    }
+
     /// `loops` 回のループの script を最後まで回したときの committed fuel（関数・`try`・ループの手前の
     /// 部分の fuel を測るのに `loops = 0` で使う）。
     fn emb_full_fuel(engine: &Engine, prefix: &str, loops: u32) -> u64 {
@@ -1912,6 +1942,7 @@ mod tests {
         // execution は frame clean を観測する手段で、戻さないままの同じ context の再利用の裏付けではない。
         clock.set(0);
         emb_assert_probe_then_completed(&engine, &mut context);
+        emb_assert_trace_probe_then_completed(&engine, &mut context);
     }
 
     // ERS-AT-02（EMB-AT-07 (b)、scheduler の BudgetExceeded）
@@ -1929,6 +1960,12 @@ mod tests {
                     Some(crate::error::ErrorKind::StepLimit),
                     "{error:?}"
                 );
+                // terminal の時点で `work` の frame が call trace にある（あとの probe の trace に
+                // `work` が無いことが巻き戻しの観測になる）。
+                let crate::error::TsumugiError::Runtime { trace, .. } = &error else {
+                    panic!("runtime error を期待: {error:?}");
+                };
+                assert!(trace.iter().any(|frame| frame.name == "work"), "{trace:?}");
             }
             other => panic!("StepLimit の RuntimeError を期待: {other:?}"),
         }
@@ -1940,6 +1977,7 @@ mod tests {
         // 観測する手段で、戻さないままの同じ context の再利用の裏付けではない。
         context.evaluator.reset_step_budget();
         emb_assert_probe_then_completed(&engine, &mut context);
+        emb_assert_trace_probe_then_completed(&engine, &mut context);
     }
 
     // ERS-AT-02（EMB-AT-07 (b)、scheduler の実行中の Cancelled）
@@ -1967,6 +2005,7 @@ mod tests {
             CancellationToken::new(),
         );
         emb_assert_probe_then_completed(&engine, &mut context);
+        emb_assert_trace_probe_then_completed(&engine, &mut context);
     }
 
     /// EMB-AT-08 の 1 回目: 5 種（binding・captured cell・List/Dict・function・module marker）を作る。
@@ -2197,5 +2236,9 @@ mod tests {
         // 裏付けではない。
         context.evaluator.reset_step_budget();
         emb_assert_probe_then_completed(&engine, &mut context);
+        // trace の probe（別の補助の関数）。課金の失敗では文が走らず `work` は呼ばれないので、frame に
+        // 入る前の terminal での観測で、実行中の frame の巻き戻しの裏付けではない。fuel を戻したあとの
+        // probe で、EMB-AT-07 の (a) の裏付けでもない。
+        emb_assert_trace_probe_then_completed(&engine, &mut context);
     }
 }
