@@ -2096,13 +2096,29 @@ mod tests {
         }
     }
 
+    /// `emb08_grant_effects` が作る一時 dir。drop で消す（test の最後に残さない）。
+    struct Emb08Dir(std::path::PathBuf);
+
+    impl std::ops::Deref for Emb08Dir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Emb08Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// `grant_modules` と同じ module resolver に、stdout の capture と、一時 dir を `@data` に
     /// Read + Write + Create で grant した filesystem を足して渡す（EMB-AT-08 (e) の完了済みの外部 I/O の観測用）。
     /// stdout の buffer と dir を返す。`tag` は test ごとに別にする。
     fn emb08_grant_effects(
         context: &mut ExecutionContext,
         tag: &str,
-    ) -> (Arc<std::sync::Mutex<Vec<u8>>>, std::path::PathBuf) {
+    ) -> (Arc<std::sync::Mutex<Vec<u8>>>, Emb08Dir) {
         use crate::capability::{
             CapabilitySet, FilesystemCapability, FilesystemRoot, FsOperation, MountName,
             OsDirectoryHandle, SymlinkPolicy,
@@ -2146,7 +2162,7 @@ mod tests {
                 .unwrap()
                 .build(),
         );
-        (stdout, dir)
+        (stdout, Emb08Dir(dir))
     }
 
     /// ERI-AT-02（EMB-AT-08 (e)）: 2 回目の text の先頭に置く、完了済みの外部 I/O（stdout と filesystem の書き込み）。
@@ -2238,7 +2254,7 @@ mod tests {
     fn emb08_stop_fuel(engine: &Engine) -> (u64, u64, u64) {
         let run = |loops: u32| {
             let mut context = ExecutionContext::new();
-            emb08_grant_effects(&mut context, "stop");
+            let _effects = emb08_grant_effects(&mut context, "stop");
             emb_setup(engine, &mut context, EMB08_SETUP);
             let before = context.budget_usage().committed.fuel;
             let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(loops));
