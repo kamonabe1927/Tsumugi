@@ -293,7 +293,8 @@ impl LinkedScript {
 
 #[derive(Clone)]
 pub struct LinkRequest {
-    // sinkを持つEngineのlinkは、resolverを呼ぶときこの値を`execution_id`にした監査streamを出す。
+    // sinkを持つEngineのlinkは、resolverを呼ぶとき、またはimportを拒否するとき（resolver未grant・mount未登録の`Denied`）、
+    // この値を`execution_id`にした監査streamを出す。
     // hostが一意に生成し、runの`execution_id`・ほかのlinkの`operation_id`と同じ値にしない（engineは検査しない）。
     pub operation_id: ExecutionId,
     pub capabilities: CapabilitySet,
@@ -343,7 +344,7 @@ impl Engine {
 
 `ModuleId::new`は1..=1024 UTF-8 bytes、NULなしを受理する。resolverはcredential、query secret、絶対local pathをIDへ含めてはならない。
 
-`link`はEngine ID、language revision、backendの順に検証し、不一致なら対応する`LinkError`を返してresolverを呼ばない。Phase 2では全importを実行前にresolver capabilityで解決し、**循環・深度・module単体compile・hash**を検証する。static cross-module callable symbol/arityの検証はPhase 2のlink検証に含めず、export/symbolモデルが入る後続Phase（exportモデル導入スライス）へ移す。未解決のcross-module symbolはlinkで静的に落とさず、run時に`RuntimeError`（name error等）へ落ちる。resolver capabilityなしでimportがあればresolver call 0で terminal `Denied`とする。`cancellation`は`with_cancellation`で注入し、link開始前のcancelはresolver call 0で`Cancelled`。run中のdynamic importは禁止する。`LinkedScript`はlinkがresolverから読んだmodule sourceを内部に保持し、runはそのsourceからimportを展開する。runはresolver・filesystemからmoduleを読み直さない（[Capability Model仕様](capability-model.md) §10。保持は内部であり、本節の公開型のfieldは増やさない）。同じ`ExecutionContext`で、すでに展開したmoduleと同じ`ModuleId`・違う`source_hash`のmoduleを含む`LinkedScript`をrunすると、runの`Link`フェーズで1文も実行せずに失敗する（後勝ちにしない。同§10）。import 0件でも空graphを持つ。sinkを持つEngineのlinkはresolverを呼ぶとき、`LinkRequest.operation_id`を`execution_id`にした独立の監査stream（Started・resolveごとのhost-call triple・Terminal）をsinkへ出す（[決定性・実行時監査仕様](determinism-and-audit.md)第8節）。そのstreamの失敗（sinkの`Failed`・`Pending`、journalの拒否）では以降resolverを呼ばず`LinkError::AuditFailed { failure }`を返す。linkのstreamは`Pending`を待たない。`FeatureUnavailable`はPhase 2最終形でも列挙に残すが、import解決がEngine APIへ配線された後はimportを理由に返されない（到達しない保持variant）。
+`link`はEngine ID、language revision、backendの順に検証し、不一致なら対応する`LinkError`を返してresolverを呼ばない。Phase 2では全importを実行前にresolver capabilityで解決し、**循環・深度・module単体compile・hash**を検証する。static cross-module callable symbol/arityの検証はPhase 2のlink検証に含めず、export/symbolモデルが入る後続Phase（exportモデル導入スライス）へ移す。未解決のcross-module symbolはlinkで静的に落とさず、run時に`RuntimeError`（name error等）へ落ちる。resolver capabilityなしでimportがあればresolver call 0で terminal `Denied`とする（sinkを持つEngineでは、その前に下の拒否のstreamを出し、streamの失敗では`Denied`ではなく`LinkError::AuditFailed`を返す）。`cancellation`は`with_cancellation`で注入し、link開始前のcancelはresolver call 0で`Cancelled`。run中のdynamic importは禁止する。`LinkedScript`はlinkがresolverから読んだmodule sourceを内部に保持し、runはそのsourceからimportを展開する。runはresolver・filesystemからmoduleを読み直さない（[Capability Model仕様](capability-model.md) §10。保持は内部であり、本節の公開型のfieldは増やさない）。同じ`ExecutionContext`で、すでに展開したmoduleと同じ`ModuleId`・違う`source_hash`のmoduleを含む`LinkedScript`をrunすると、runの`Link`フェーズで1文も実行せずに失敗する（後勝ちにしない。同§10）。import 0件でも空graphを持つ。sinkを持つEngineのlinkはresolverを呼ぶとき、またはimportを拒否するとき（resolver未grant・mount未登録の`Denied`）、`LinkRequest.operation_id`を`execution_id`にした独立の監査stream（Started・resolveごとのhost-call triple・拒否したimportのhost-call triple・Terminal）をsinkへ出す（[決定性・実行時監査仕様](determinism-and-audit.md)第8節）。そのstreamの失敗（sinkの`Failed`・`Pending`、journalの拒否）では以降resolverを呼ばず`LinkError::AuditFailed { failure }`を返す。linkのstreamは`Pending`を待たない。`FeatureUnavailable`はPhase 2最終形でも列挙に残すが、import解決がEngine APIへ配線された後はimportを理由に返されない（到達しない保持variant）。
 
 `LinkRequest`はresolverへ渡すoperation ID、capability、[実行予算・協調実行仕様](execution-control.md)の有限`BudgetConfig`、cancellationを所有する。deadlineは`BudgetConfig.deadline`を使い、source/module/import count・bytesを同文書の`BudgetUsage`へ課金する。Phase 1/2のmeter実装を内部縦切りにしても、無制限limitや独立optional deadlineをpublic APIへ置かない。`create_execution`からlinkする場合も同じrequest budget/controlを共有し、別の計数系を作らない。
 
