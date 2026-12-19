@@ -3358,7 +3358,7 @@ parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback-scheduler-io 実装スライス（scheduler の `Engine` の `BudgetExceeded`・`DeadlineExceeded`・実行中の `Cancelled`・`Exited`・catch のあとの `Completed`・`Exited` のあと、完了済みの外部 I/O〔stdout・filesystem の書き込み〕が残ることを確かめる）" }
 acceptance = ["ERI-AT-01..03"]
 design_pr  = 798
-impl_pr    = 0
+impl_pr    = 800
 lineage    = "phase1-emb-gate-rollback-scheduler"
 order      = 68
 
