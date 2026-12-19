@@ -90,9 +90,9 @@ note   = "public example（examples/embed_host.rs）を cargo test が動かし�
 phase  = 1
 id     = "EMB-AT-02"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
-tests  = []
-open   = ["fix-execution-request-send-sync", "phase1-emb-gate-context-handle-not-send"]
-note   = "src/embedding.rs の config_and_outcome_types_are_send_sync は Engine・CompiledScript・LinkedScript などの Send・Sync だけを確かめる。Context/Handle の !Send・!Sync の assertion は無く（足すのは phase1-emb-gate-context-handle-not-send。週次計画 #753 P-3）、ExecutionRequest は Send・Sync でない（embedding-api の逸脱一覧の行）ので、部分の確認で「満たした」に数えない"
+tests  = ["src/embedding.rs::config_and_outcome_types_are_send_sync", "tests/engine_api.rs::emb_at_02_context_and_handle_are_not_send_nor_sync"]
+open   = ["fix-execution-request-send-sync", "placeholder-e10-scheduler-facade-unify"]
+note   = "(a)・(b) は facade の CompiledScript（EmbeddingCompiledScript）・LinkedScript を config_and_outcome_types_are_send_sync が、(c)・(d) は crate root の ExecutionContext・EmbeddingContext・ExecutionHandle を emb_at_02_context_and_handle_are_not_send_nor_sync が、どちらも compile 時に確かめる。ExecutionRequest は Send・Sync でない（embedding-api の逸脱一覧の行、fix-execution-request-send-sync）。scheduler の CompiledScript（crate root の CompiledScript）は !Send + !Sync で（同じ逸脱一覧の行）、placeholder-e10-scheduler-facade-unify（分割したらその後続）が done になっても、統合後の Compiled の Send + Sync を確かめるテストが行の tests に無いまま「満たした」に数えない"
 
 [[gate]]
 phase  = 1
