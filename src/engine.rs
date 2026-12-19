@@ -2080,6 +2080,110 @@ mod tests {
         assert_eq!(format!("{}", binding(context, "mark").unwrap()), "11");
     }
 
+    /// stdout を buffer へ写す test 用の `Output`（`tests/engine_api.rs` の `EmbGateCapture` と同じ形）。
+    struct Emb08Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl crate::capability::Output for Emb08Capture {
+        fn policy_id(&self) -> std::num::NonZeroU128 {
+            std::num::NonZeroU128::new(1).expect("non-zero")
+        }
+        fn write_all(&self, bytes: &[u8]) -> Result<(), crate::capability::AdapterError> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), crate::capability::AdapterError> {
+            Ok(())
+        }
+    }
+
+    /// `emb08_grant_effects` が作る一時 dir。drop で消す（test の最後に残さない）。
+    struct Emb08Dir(std::path::PathBuf);
+
+    impl std::ops::Deref for Emb08Dir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Emb08Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `grant_modules` と同じ module resolver に、stdout の capture と、一時 dir を `@data` に
+    /// Read + Write + Create で grant した filesystem を足して渡す（EMB-AT-08 (e) の完了済みの外部 I/O の観測用）。
+    /// stdout の buffer と dir を返す。`tag` は test ごとに別にする。
+    fn emb08_grant_effects(
+        context: &mut ExecutionContext,
+        tag: &str,
+    ) -> (Arc<std::sync::Mutex<Vec<u8>>>, Emb08Dir) {
+        use crate::capability::{
+            CapabilitySet, FilesystemCapability, FilesystemRoot, FsOperation, MountName,
+            OsDirectoryHandle, SymlinkPolicy,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("tsg-emb08-sched-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pid = std::num::NonZeroU128::new(1).expect("non-zero");
+        let ops: std::collections::BTreeSet<FsOperation> =
+            [FsOperation::Read, FsOperation::Write, FsOperation::Create]
+                .into_iter()
+                .collect();
+        let handle = OsDirectoryHandle::new(dir.clone(), pid, SymlinkPolicy::DenyAll);
+        let root = FilesystemRoot::new(
+            MountName::new("data").expect("mount"),
+            pid,
+            ops,
+            SymlinkPolicy::DenyAll,
+            Arc::new(handle),
+        )
+        .expect("root");
+        let sources = [
+            ("@default/a.tsg", "mark = mark + 1\n"),
+            ("@default/b.tsg", "mark = mark + 10\n"),
+        ]
+        .iter()
+        .map(|(id, body)| (id.to_string(), body.as_bytes().to_vec()))
+        .collect();
+        let stdout = Arc::new(std::sync::Mutex::new(Vec::new()));
+        context.set_capabilities(
+            CapabilitySet::builder()
+                .module_resolver(Arc::new(MemResolver(sources)))
+                .unwrap()
+                .stdout(Arc::new(Emb08Capture(Arc::clone(&stdout))))
+                .unwrap()
+                .filesystem(FilesystemCapability::new(vec![root]).expect("fs"))
+                .unwrap()
+                .build(),
+        );
+        (stdout, Emb08Dir(dir))
+    }
+
+    /// ERI-AT-02（EMB-AT-08 (e)）: 2 回目の text の先頭に置く、完了済みの外部 I/O（stdout と filesystem の書き込み）。
+    /// ERI-AT-03: production の差分は 0 行で、既存の assert の期待値は変えない。
+    const EMB08_EFFECTS: &str = "print(\"side\")\nwrite_file(\"@data/w.txt\", \"w\")\n";
+
+    /// (e) 完了済みの外部 I/O が terminal のあとも残る（stdout の `side` と `@data/w.txt` の `w`）。
+    fn emb08_assert_effects_remain(stdout: &Arc<std::sync::Mutex<Vec<u8>>>, dir: &std::path::Path) {
+        assert_eq!(
+            String::from_utf8(stdout.lock().unwrap().clone()).unwrap(),
+            "side\n"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("w.txt")).unwrap(), "w");
+    }
+
+    /// 文が走らない terminal では、完了済みの外部 I/O が無い（stdout が空で `w.txt` が無い）。
+    fn emb08_assert_no_effects(stdout: &Arc<std::sync::Mutex<Vec<u8>>>, dir: &std::path::Path) {
+        assert_eq!(stdout.lock().unwrap().len(), 0);
+        assert!(!dir.join("w.txt").exists());
+    }
+
     // ERS-AT-04（EMB-AT-08 (d)、scheduler の BudgetExceeded）
     #[test]
     fn emb_at_08_scheduler_budget_rolls_back_all_language_state() {
@@ -2095,10 +2199,10 @@ mod tests {
                 1_000_000,
             )),
         };
-        grant_modules(&mut context);
+        let (stdout, dir) = emb08_grant_effects(&mut context, "budget");
         emb_setup(&engine, &mut context, EMB08_SETUP);
         let before = emb08_state(&context);
-        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
         match emb_poll(&engine, &mut context, &text) {
             ExecutionOutcome::RuntimeError { error } => {
                 assert_eq!(
@@ -2111,6 +2215,10 @@ mod tests {
         }
         // 4 種（binding・captured cell・List/Dict・function）は context の直接読みで開始時点の値。
         assert_eq!(emb08_state(&context), before);
+        // (e) 完了済みの外部 I/O（stdout の `side` と `@data/w.txt` の `w`）は rollback のあとも残る。
+        // この case で `print`・`write_file` が terminal の前に完了したことの裏付けは、この stdout と file の
+        // 観測だけで、止めた位置の assert は無い（DeadlineExceeded・実行中の Cancelled と同じ強さではない）。
+        emb08_assert_effects_remain(&stdout, &dir);
         // module marker: 内部の reset_step_budget で fuel を戻してから再 import で観測する（テストの都合。
         // 戻したあとの execution は module marker を観測する手段で、戻さないままの再利用の裏付けではない）。
         context.evaluator.reset_step_budget();
@@ -2123,17 +2231,20 @@ mod tests {
         let engine = Engine::new();
         let clock = Arc::new(FakeClock::new());
         let mut context = deadline_context(&clock);
-        grant_modules(&mut context);
+        let (stdout, dir) = emb08_grant_effects(&mut context, "deadline");
         emb_setup(&engine, &mut context, EMB08_SETUP);
         let before = emb08_state(&context);
         let (before_loop, full, stop) = emb08_stop_fuel(&engine);
-        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
         let at = emb_deadline_mid_loop(&engine, &mut context, &clock, &text, stop);
         assert!(
             before_loop < at && at < full,
             "ループの途中: {before_loop} < {at} < {full}"
         );
         assert_eq!(emb08_state(&context), before);
+        // (e) 完了済みの外部 I/O（stdout の `side` と `@data/w.txt` の `w`）は rollback のあとも残る。
+        // `print`・`write_file` はループの手前で、上の `before_loop < at` が terminal の前に完了した裏付け。
+        emb08_assert_effects_remain(&stdout, &dir);
         // module marker: clock を deadline より前へ戻してから再 import で観測する（テストの都合）。
         clock.set(0);
         emb08_assert_module_marker_rolled_back(&engine, &mut context);
@@ -2143,10 +2254,10 @@ mod tests {
     fn emb08_stop_fuel(engine: &Engine) -> (u64, u64, u64) {
         let run = |loops: u32| {
             let mut context = ExecutionContext::new();
-            grant_modules(&mut context);
+            let _effects = emb08_grant_effects(&mut context, "stop");
             emb_setup(engine, &mut context, EMB08_SETUP);
             let before = context.budget_usage().committed.fuel;
-            let text = format!("{EMB08_MUTATE}{}", emb_work(loops));
+            let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(loops));
             assert_eq!(
                 emb_poll(engine, &mut context, &text),
                 ExecutionOutcome::Completed
@@ -2162,11 +2273,11 @@ mod tests {
     fn emb_at_08_scheduler_running_cancel_rolls_back_all_language_state() {
         let engine = Engine::new();
         let mut context = ExecutionContext::new();
-        grant_modules(&mut context);
+        let (stdout, dir) = emb08_grant_effects(&mut context, "cancel");
         emb_setup(&engine, &mut context, EMB08_SETUP);
         let before = emb08_state(&context);
         let (before_loop, full, stop) = emb08_stop_fuel(&engine);
-        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
         let at = emb_cancel_mid_loop(&engine, &mut context, &text, stop);
         assert!(
             before_loop < at && at < full,
@@ -2174,6 +2285,9 @@ mod tests {
         );
         // 4 種の直接読みは token の置き換えの前に行う。
         assert_eq!(emb08_state(&context), before);
+        // (e) 完了済みの外部 I/O（stdout の `side` と `@data/w.txt` の `w`）は rollback のあとも残る。
+        // `print`・`write_file` はループの手前で、上の `before_loop < at` が terminal の前に完了した裏付け。
+        emb08_assert_effects_remain(&stdout, &dir);
         // module marker: context の cancel token を新しいものに置き換えてから再 import で観測する
         // （テストの都合。reset_budget は fuel・heap の台帳と counters も作り直す）。同じ token のままの
         // 再利用の裏付けではない（fix-handle-execution-cancel-token の範囲）。
@@ -2198,10 +2312,10 @@ mod tests {
         let mut context = ExecutionContext {
             evaluator: Evaluator::with_budget(BudgetConfig::for_legacy(setup_fuel, 1_000_000)),
         };
-        grant_modules(&mut context);
+        let (stdout, dir) = emb08_grant_effects(&mut context, "link-charge");
         emb_setup(&engine, &mut context, EMB08_SETUP);
         let before = emb08_state(&context);
-        let text = format!("{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
+        let text = format!("{EMB08_EFFECTS}{EMB08_MUTATE}{}", emb_work(EMB_LOOPS));
         let script = engine.compile(&text).unwrap();
         // 合わせた上限で link_graph は通り、落ちるのは begin_execution_from_graph の課金である。
         assert!(link_graph(&script, &context.evaluator, false).is_ok());
@@ -2223,6 +2337,9 @@ mod tests {
         }
         // 4 種は context の直接読みで開始時点の値。
         assert_eq!(emb08_state(&context), before);
+        // (e) の観測: 文が走らないので、terminal の前に完了した外部 I/O が無い（stdout が空で `w.txt` が無い）。
+        // 「残る」の裏付けではなく、この落とし方（Link フェーズの課金の失敗）での観測に限る。
+        emb08_assert_no_effects(&stdout, &dir);
         // EMB-AT-07 (b) の local: fuel を戻す前に、この execution の script の関数の local が binding に
         // 無いことを読む。課金の失敗では文が走らないので、frame に入る前の terminal での観測で、
         // 実行中の frame の巻き戻しの裏付けではない。
