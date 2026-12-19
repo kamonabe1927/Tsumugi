@@ -1385,7 +1385,7 @@ order      = 100
 # rule_id・request_bytes・response_bytes・順序と閉じ方）。descriptor の metadata による引数・結果ごとの畳み（Q2・Q3・Q17・Q18 と Q21 の LengthOnly の部分）は
 # 後続の audit-host-function-metadata（下のエントリ、todo、lineage）へ移し、Capability Model の逸脱一覧に §11.3 の行を足した（Q23=A）。AHF-AT-02 に引数 20000 個の
 # 未 grant の呼び出しで 60 KiB 以下・Completed を確かめる 1 文を足した（Q24=A）。受入基準は AHF-AT-01..05 のまま。status・order は変えない。
-# 見積もり（設計し直し後）: src/ 約 150〜320 行（tree だけ）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。
+# 見積もり（設計し直し後）: src/ 約 150〜320 行（tree だけ）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。design_pr を設計し直しの PR #807 にした（前の設計 PR は #803）。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
@@ -1394,7 +1394,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-scope 実装スライス（登録 host function の呼び出しで host-call triple を出す）" }
 acceptance = ["AHF-AT-01..05"]
-design_pr  = 803
+design_pr  = 807
 depends_on = ["audit-host-boundary-scope", "fix-host-function-call-charge"]
 issues     = [773, 802, 806]
 order      = 132
