@@ -1376,7 +1376,7 @@ order      = 100
 # resume の文の再評価で同期の呼び出しが slot を置き換えてから止まると、別の呼び出しの length・response_bytes が出うる。その経路の受入基準も無い）になり閉じた
 # （このスライスの審査の疑いは #773 に続いて 2 件目）。needs-design issue #802 の判断 Q21=A（(a) では slot を読まず「数が無い値」として {type}・response_bytes 0。
 # 結果の数と byte は charge_host_call_result の直後にその呼び出しの中でだけ読む）・Q22=A（AHF-AT-04 に let x = g() + c() の再現テストを 1 文足す）を反映し、
-# #801 の commit を引き継いで設計し直した（設計 PR #NEWPR、main d279f20）。見積もりは変えない（受入基準 5 のまま）。
+# #801 の commit を引き継いで設計し直した（設計 PR #803、main d279f20）。見積もりは変えない（受入基準 5 のまま）。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
@@ -1385,7 +1385,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-scope 実装スライス（登録 host function の呼び出しで host-call triple を出す）" }
 acceptance = ["AHF-AT-01..05"]
-design_pr  = 801
+design_pr  = 803
 depends_on = ["audit-host-boundary-scope", "fix-host-function-call-charge"]
 issues     = [773, 802]
 order      = 132
