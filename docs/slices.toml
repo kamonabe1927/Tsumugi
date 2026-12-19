@@ -3344,11 +3344,19 @@ order      = 67
 #   phase1-emb-gate-rollback-mapped-terminals 68 → 69、fix-host-error-code-invalid-descriptor 69 → 70、fix-sync-run-concurrent-handle 70 → 86、fix-scheduler-context-reset-step-budget 86 → 88、fix-execution-budget-usage-fresh 88 → 90、fix-cancel-token-waker-recheck 90 → 91、fix-heap-charge-baseline-notify 91 → 92、fix-audit-error-field-truncate 92 → 93、fix-remove-tree-walk-budget 93 → 94、audit-remove-tree-count 94 → 95、fix-fs-metadata-host-error 95 → 97、fix-list-dir-bounded-entries 97 → 98、fix-env-key-audit-bytes 98 → 100、audit-yield-emission-engine-poll 100 → 110、fix-str-result-heap-track 110 → 116、fix-value-owned-string-clone 116 → 121、fix-closure-creation-walk 121 → 126、fix-env-binding-name-copy 126 → 127、fix-cli-input-budget 127 → 128、fix-link-audit-terminal-sink-panic 128 → 129、fix-host-unwind-payload-drop 129 → 130、fix-run-audit-sink-panic 130 → 131、audit-host-function-scope 131 → 132、audit-import-resolver-deny 132 → 133、audit-link-failed-terminal 133 → 134、audit-link-panic-triple 134 → 135、audit-handle-path-sink 135 → 136、budget-reservation-settle 136 → 137、fix-handle-execution-cancel-token 137 → 138、fix-run-audit-failure-outcome 138 → 139、fix-engine-config-audit-fields 139 → 140、fix-cli-repl-compile-diagnostics 140 → 143、fix-vm-dict-key-check-order 143 → 144、fix-journal-created-cells-heap-charge 144 → 145、phase-gates-b 145 → 146、phase-gates-c 146 → 147、placeholder-rev-007 147 → 148、placeholder-rev-010 148 → 149、placeholder-rev-011 149 → 152、placeholder-rev-014 152 → 154、placeholder-rev-016 154 → 155、placeholder-rev-019 155 → 156、placeholder-rev-024 156 → 157、placeholder-rev-025 157 → 158、placeholder-aud-021 158 → 159、placeholder-aud-022 159 → 160、placeholder-aud-045 160 → 161、placeholder-phase5-rest 161 → 162、placeholder-quality 162 → 163、robustness-seed-b 163 → 164、audit-queue-engine-limit 164 → 165、phase1-emb-gate-cli-exit-unreachable 165 → 166、cli-vm-engine-route 166 → 167、fix-remove-junction-contract3 167 → 168、audit-failed-terminal 168 → 169、record-replay-io-record 169 → 170、record-replay-io-replay 170 → 171、record-replay-fs 171 → 172、record-replay-host-fn-import 172 → 173、determinism-input-snapshot 173 → 174、placeholder-e10-scheduler-facade-unify 174 → 175。
 #   main fbe2733 の取り込み（PR #793 のレビュー d802af0 の指摘 1）での付け直し: main で fix-link-audit-terminal-sink-panic が done（order 126、impl_pr 792）になったので、
 #   126 を done の位置として飛ばし、そのスライスが本 PR で使っていた 129 を todo・ready の位置に戻して、相対順を保って付け直した（done の order は変えない）: fix-closure-creation-walk 126 → 127、fix-env-binding-name-copy 127 → 128、fix-cli-input-budget 128 → 129。
+# 設計（main 565c6c4）: 既存の統合テスト 1 つと単体テスト 4 つの 2 回目に print と write_file を置き、terminal のあと stdout と file が残ることを assert する形
+#   （判断の候補 Q1 の推奨 A。行の tests は変えず、note の本スライスの文を「確かめた」の文に置き換え、open から外す）。LinkError の 2 case は文が走らず
+#   terminal の前に外部 I/O が無いことを assert する形（Q2 の推奨 A）。設計役が一時的な変更で、5 つのテストとも期待どおりの観測で既存の assert が通ることを確かめた（commit していない）。
+#   見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +40〜80 行、tests/engine_api.rs +5〜15 行、受入基準 3（ERI-AT-01..03）。
+#   判断役が選択（PR #798、https://github.com/kamonabe1927/Tsumugi/pull/798#issuecomment-7860171697 ）: Q1=A・Q2=A（推奨どおり）。設計で守ることは spec の小節の決定記録。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler-io"
 title      = "scheduler の Engine の BudgetExceeded・DeadlineExceeded・実行中の Cancelled・Exited・catch のあとの Completed・Exited のあと、完了済みの外部 I/O（stdout・filesystem の書き込み）が残ることを確かめるテストを置く（embedding-api §10 規則 6・§15 EMB-AT-08 (e)、phase1-emb-gate-rollback-scheduler の引き継ぎ、PR #793）"
-status     = "todo"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback-scheduler-io 実装スライス（scheduler の `Engine` の `BudgetExceeded`・`DeadlineExceeded`・実行中の `Cancelled`・`Exited`・catch のあとの `Completed`・`Exited` のあと、完了済みの外部 I/O〔stdout・filesystem の書き込み〕が残ることを確かめる）" }
+acceptance = ["ERI-AT-01..03"]
+design_pr  = 798
 lineage    = "phase1-emb-gate-rollback-scheduler"
 order      = 68
 
