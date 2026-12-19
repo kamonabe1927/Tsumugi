@@ -1453,7 +1453,7 @@ issues     = [772, 775, 780]
 # audit-handle-path-sink 121 → 123、budget-reservation-settle 123 → 126、fix-handle-execution-cancel-token 126 → 127、fix-host-function-call-charge 127 → 128、fix-run-audit-failure-outcome 128 → 129、fix-engine-config-audit-fields 129 → 130、fix-cli-repl-compile-diagnostics 130 → 131、fix-vm-dict-key-check-order 131 → 132、fix-journal-created-cells-heap-charge 132 → 133、phase-gates-b 133 → 134、phase-gates-c 134 → 135、placeholder-rev-007 135 → 136、placeholder-rev-010 136 → 137、placeholder-rev-011 137 → 138、placeholder-rev-014 138 → 139、placeholder-rev-016 139 → 140、placeholder-rev-019 140 → 143、placeholder-rev-024 143 → 144、placeholder-rev-025 144 → 145、placeholder-aud-021 145 → 146、placeholder-aud-022 146 → 147、placeholder-aud-045 147 → 148、placeholder-phase5-rest 148 → 149、placeholder-quality 149 → 152、robustness-seed-b 152 → 154、audit-queue-engine-limit 154 → 155、phase1-emb-gate-cli-exit-unreachable 155 → 156、cli-vm-engine-route 156 → 157、fix-remove-junction-contract3 157 → 158、audit-failed-terminal 158 → 159、record-replay-io-record 159 → 160、record-replay-io-replay 160 → 161、record-replay-fs 161 → 162、record-replay-host-fn-import 162 → 163、determinism-input-snapshot 163 → 164。
 # order の付け直し: 121 → 123（audit-host-function-scope の設計し直しの PR（needs-design issue #773 の Q12=A）で、PR #764 の Q1=A のとおり fix-host-function-call-charge を audit-host-function-scope より前の 116 へ移したため。117〜130 のうち 118〜120・122・124・125 は done で動かさず、ready の audit-import-resolver-scope〔117〕も動かさない。todo どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 127 → 130（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
-# 設計 PR（main fdae203）で spec の小節と受入基準 AID-AT-01..05 を書き、ready にした。stream を開く条件（Q1）・拒否の triple の specifier と importer（Q2）・
+# 設計 PR #804（main fdae203）で spec の小節と受入基準 AID-AT-01..05 を書き、ready にした。stream を開く条件（Q1）・拒否の triple の specifier と importer（Q2）・
 # rule_id と error_code（Q3）・air_at_02_links_that_do_not_open_a_stream の期待値の変え方（Q4）は設計 PR の判断の候補で、小節は推奨案（Q1〜Q4 = A）のとおりに書いた:
 # sink を持つ Engine の link は resolver 未 grant・mount 未登録の Denied でも stream を開き、Started・拒否の triple（Deny・deny-by-default・Denied・code capability）・
 # Terminal(Denied) を出す。specifier は正規化できたものだけを置き、原文は置かない。order は変えない。
@@ -1466,6 +1466,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-deny 実装スライス（拒否された import（resolver 未 grant・mount 未登録の `Denied`）でも host-call triple を出す）" }
 acceptance = ["AID-AT-01..05"]
+design_pr  = 804
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 133
