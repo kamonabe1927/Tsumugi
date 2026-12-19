@@ -3348,6 +3348,7 @@ order      = 67
 #   （判断の候補 Q1 の推奨 A。行の tests は変えず、note の本スライスの文を「確かめた」の文に置き換え、open から外す）。LinkError の 2 case は文が走らず
 #   terminal の前に外部 I/O が無いことを assert する形（Q2 の推奨 A）。設計役が一時的な変更で、5 つのテストとも期待どおりの観測で既存の assert が通ることを確かめた（commit していない）。
 #   見積もり: src/ の production 0 行、src/engine.rs の #[cfg(test)] +40〜80 行、tests/engine_api.rs +5〜15 行、受入基準 3（ERI-AT-01..03）。
+#   判断役が選択（PR #798、https://github.com/kamonabe1927/Tsumugi/pull/798#issuecomment-7860171697 ）: Q1=A・Q2=A（推奨どおり）。設計で守ることは spec の小節の決定記録。
 [[slice]]
 id         = "phase1-emb-gate-rollback-scheduler-io"
 title      = "scheduler の Engine の BudgetExceeded・DeadlineExceeded・実行中の Cancelled・Exited・catch のあとの Completed・Exited のあと、完了済みの外部 I/O（stdout・filesystem の書き込み）が残ることを確かめるテストを置く（embedding-api §10 規則 6・§15 EMB-AT-08 (e)、phase1-emb-gate-rollback-scheduler の引き継ぎ、PR #793）"
