@@ -153,7 +153,7 @@ pub fn redact(policy: AuditValuePolicy, value: &Value) -> AuditValue {
 }
 
 /// 値の型名（本文を出さない安全な分類）。
-fn value_type_name(value: &Value) -> &'static str {
+pub(crate) fn value_type_name(value: &Value) -> &'static str {
     match value {
         Value::Int(_) => "int",
         Value::Float(_) => "float",

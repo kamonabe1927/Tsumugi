@@ -2085,6 +2085,269 @@ pub(crate) fn context_host_call_triple(
     ]
 }
 
+/// 登録 host function の値 1 つの監査上の要約（audit-host-function-scope）。値の本文は持たず、型名と、
+/// fix-host-function-call-charge の課金つきの走査が残した value unit 数（残っていなければ `None`）だけを持つ。
+/// 型名は [`crate::host_function::value_type_name`] の 1 段の `match` で求め、値をたどらない（Q12=A・Q17=B）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredValueShape {
+    /// 値の型名（`int`・`str`・`list` など）。
+    pub(crate) type_name: &'static str,
+    /// value unit 数（capability-model §11.2 規則3）。課金つきの走査を通っていない値は `None`。
+    pub(crate) units: Option<u64>,
+}
+
+impl RegisteredValueShape {
+    /// 値の型名と、残っている value unit 数から作る。
+    pub(crate) fn of(value: &Value, units: Option<u64>) -> Self {
+        Self {
+            type_name: crate::host_function::value_type_name(value),
+            units,
+        }
+    }
+}
+
+/// 登録 host function の呼び出し 1 件の request 側（`HostCallStarted`・`CapabilityDecision` の入力）。
+pub(crate) struct RegisteredHostCall<'a> {
+    /// host function の公開名。
+    pub(crate) name: &'a str,
+    /// 引数の要約（実際の引数の数だけ、左から右）。
+    pub(crate) arguments: Vec<RegisteredValueShape>,
+    /// 引数 index ごとの redaction policy（descriptor の `argument_audit`）。
+    pub(crate) argument_audit: &'a [crate::host_function::AuditValuePolicy],
+    /// grant 済みか（`false` は Deny）。
+    pub(crate) granted: bool,
+    /// fix-host-function-call-charge が課金した request の byte。
+    pub(crate) request_bytes: u64,
+}
+
+/// 登録 host function の呼び出し 1 件の結果（`HostCallFinished` の入力、audit-host-function-scope）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegisteredHostCallEnd {
+    /// 未 grant（Deny / `Denied` / `None` / `capability`）。
+    Denied,
+    /// grant 済みで結果が `Ok`（Allow / `Success` / `Committed`）。body は `result_audit` で畳む。
+    Success(RegisteredValueShape),
+    /// grant 済みで `Err`、または callback・`start` の後で止まった（Allow / `HostError` / `Unknown`）。
+    /// body は `Omitted { class: Body, original_bytes: 0 }`（Q4=A・Q13=A）。
+    HostError(Option<String>),
+    /// `start` の後に完了が分からないまま打ち切った（`Detached` / `Unknown` / error_code なし、§6.1）。
+    Detached,
+}
+
+/// 登録 host function の値 1 つを descriptor の `AuditValuePolicy` で畳む（audit-host-function-scope、
+/// Q2=A・Q3=A・Q17=B）。`Omit` → `Omitted { Body, 0 }`、`TypeOnly` → `{type}`、`LengthOnly` → 数があれば
+/// `{type, length}`・無ければ `{type}`。`original_bytes` は実際に出す Object の §9.2 encode 長。
+/// 値の本文は redaction policy の allow-list にかかわらず出さない。
+pub(crate) fn fold_registered_value(
+    policy: crate::host_function::AuditValuePolicy,
+    shape: RegisteredValueShape,
+) -> crate::audit::AuditField {
+    use crate::audit::cbor::measure;
+    use crate::audit::{AuditField, AuditFieldClass, AuditScalar, AuditValue};
+    use crate::host_function::AuditValuePolicy;
+    use std::collections::BTreeMap;
+
+    let public_scalar = |scalar: AuditScalar| {
+        let value = AuditValue::Scalar(scalar);
+        let original_bytes = measure(&value);
+        AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value,
+            original_bytes,
+        }
+    };
+    let length = match policy {
+        AuditValuePolicy::Omit => {
+            return AuditField::Omitted {
+                class: AuditFieldClass::Body,
+                original_bytes: 0,
+            };
+        }
+        AuditValuePolicy::TypeOnly => None,
+        AuditValuePolicy::LengthOnly => shape.units,
+    };
+    let mut object: BTreeMap<String, AuditField> = BTreeMap::new();
+    object.insert(
+        "type".to_string(),
+        public_scalar(AuditScalar::Utf8(shape.type_name.to_string())),
+    );
+    if let Some(length) = length {
+        // value unit 数は u64。i64 を超える数は飽和させる（max_host_calls・fuel で実際には届かない）。
+        let length = i64::try_from(length).unwrap_or(i64::MAX);
+        object.insert(
+            "length".to_string(),
+            public_scalar(AuditScalar::Int(length)),
+        );
+    }
+    let value = AuditValue::Object(object);
+    let original_bytes = measure(&value);
+    AuditField::Revealed {
+        class: AuditFieldClass::Public,
+        value,
+        original_bytes,
+    }
+}
+
+/// 登録 host function の `HostCallStarted` と `CapabilityDecision` を組む（audit-host-function-scope、§7.2・
+/// §8 規則3・§9.1）。cooperative の `Pending` はこの 2 つを `Yielded(HostCallPending)` より前に積み、
+/// `HostCallFinished`（[`registered_host_call_finished`]）を結果を script へ写すときに積む（Q5=A）。
+pub(crate) fn registered_host_call_head(
+    id: u64,
+    call: &RegisteredHostCall<'_>,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 2] {
+    use crate::audit::cbor::{SeqRef, measure};
+    use crate::audit::{
+        AuditEvent, AuditField, AuditFieldClass, AuditPayload, AuditValue, CapabilityDecisionKind,
+    };
+    use crate::host_function::AuditValuePolicy;
+    use std::collections::BTreeMap;
+
+    let (decision, rule_id) = if call.granted {
+        (CapabilityDecisionKind::Allow, "capability-granted")
+    } else {
+        (CapabilityDecisionKind::Deny, "deny-by-default")
+    };
+    let elements: Vec<AuditField> = call
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(index, shape)| {
+            let element_policy = call
+                .argument_audit
+                .get(index)
+                .copied()
+                .unwrap_or(AuditValuePolicy::Omit);
+            fold_registered_value(element_policy, *shape)
+        })
+        .collect();
+    let arguments_original_bytes = measure(&SeqRef(&elements));
+    let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    request_fields.insert("function".to_string(), identifier_field(policy, call.name));
+    request_fields.insert(
+        "arguments".to_string(),
+        AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value: AuditValue::Sequence(elements),
+            original_bytes: arguments_original_bytes,
+        },
+    );
+    request_fields.insert(
+        "body".to_string(),
+        AuditField::Omitted {
+            class: AuditFieldClass::Body,
+            original_bytes: 0,
+        },
+    );
+    let capability = REGISTERED_HOST_FUNCTION_CAPABILITY;
+    let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    resource_fields.insert(
+        "capability".to_string(),
+        identifier_field(policy, capability),
+    );
+    resource_fields.insert("action".to_string(), identifier_field(policy, call.name));
+    resource_fields.insert("rule_id".to_string(), identifier_field(policy, rule_id));
+    [
+        AuditEvent::HostCallStarted {
+            operation_id: id,
+            call_id: id,
+            function: call.name.to_string(),
+            request: AuditPayload {
+                fields: request_fields,
+            },
+            request_bytes: call.request_bytes,
+        },
+        AuditEvent::CapabilityDecision {
+            operation_id: id,
+            call_id: Some(id),
+            capability: capability.to_string(),
+            action: call.name.to_string(),
+            resource: AuditPayload {
+                fields: resource_fields,
+            },
+            decision,
+            rule_id: rule_id.to_string(),
+        },
+    ]
+}
+
+/// 登録 host function の `CapabilityDecision` の capability 名（`CapabilityKind::HostFunction` の snake_case）。
+const REGISTERED_HOST_FUNCTION_CAPABILITY: &str = "host_function";
+
+/// 登録 host function の `HostCallFinished` を組む（audit-host-function-scope、Q4=A・Q5=A・Q13=A・Q20=A）。
+///
+/// `response_bytes` は fix-host-function-call-charge が課金した（commit した）response の byte で、課金の
+/// 前に止まった呼び出し・`Err`・Deny・打ち切りでは呼び出し側が 0 を渡す。
+pub(crate) fn registered_host_call_finished(
+    id: u64,
+    end: &RegisteredHostCallEnd,
+    result_audit: crate::host_function::AuditValuePolicy,
+    response_bytes: u64,
+) -> crate::audit::AuditEvent {
+    use crate::audit::{
+        AuditEvent, AuditField, AuditFieldClass, AuditPayload, EffectStatus, HostCallOutcome,
+    };
+    use std::collections::BTreeMap;
+
+    let omitted = || AuditField::Omitted {
+        class: AuditFieldClass::Body,
+        original_bytes: 0,
+    };
+    let (outcome, effect_status, error_code, body) = match end {
+        RegisteredHostCallEnd::Denied => (
+            HostCallOutcome::Denied,
+            EffectStatus::None,
+            Some(crate::error::ErrorKind::Capability.as_str().to_string()),
+            omitted(),
+        ),
+        RegisteredHostCallEnd::Success(shape) => (
+            HostCallOutcome::Success,
+            EffectStatus::Committed,
+            None,
+            fold_registered_value(result_audit, *shape),
+        ),
+        RegisteredHostCallEnd::HostError(code) => (
+            HostCallOutcome::HostError,
+            EffectStatus::Unknown,
+            code.clone(),
+            omitted(),
+        ),
+        RegisteredHostCallEnd::Detached => (
+            HostCallOutcome::Detached,
+            EffectStatus::Unknown,
+            None,
+            omitted(),
+        ),
+    };
+    let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    response_fields.insert("body".to_string(), body);
+    AuditEvent::HostCallFinished {
+        operation_id: id,
+        call_id: id,
+        outcome,
+        response: AuditPayload {
+            fields: response_fields,
+        },
+        response_bytes,
+        error_code,
+        effect_status,
+    }
+}
+
+/// 登録 host function の呼び出し 1 件の triple を組む（同期と cooperative の `Ready`、audit-host-function-scope）。
+pub(crate) fn registered_host_call_triple(
+    id: u64,
+    call: &RegisteredHostCall<'_>,
+    end: &RegisteredHostCallEnd,
+    result_audit: crate::host_function::AuditValuePolicy,
+    response_bytes: u64,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 3] {
+    let [started, decision] = registered_host_call_head(id, call, policy);
+    let finished = registered_host_call_finished(id, end, result_audit, response_bytes);
+    [started, decision, finished]
+}
+
 /// import resolver の `resolve` 1 回（続く `read_chunk` の列を含む）の結果の要約（`audit-import-resolver-scope`、Q19=A）。
 ///
 /// source の byte も、source を借りる参照・lifetime も持たない。`Copy` かつ `'static` の型なので、
@@ -4676,5 +4939,227 @@ mod ahb_at_04_context_triple_tests {
         let policy = reveal("now", AuditDirection::Response, original - 1);
         let triple = context_host_call_triple(0, &now, &value, &policy);
         assert_eq!(omitted_bytes(response_body(&triple)), original);
+    }
+}
+
+#[cfg(test)]
+mod ahf_registered_triple_tests {
+    //! audit-host-function-scope の共有関数の単体テスト（AHF-AT-03 の前半）。
+    use super::*;
+    use crate::audit::cbor::{SeqRef, measure};
+    use crate::audit::{AuditEvent, AuditField, AuditFieldClass, AuditScalar, AuditValue};
+    use crate::host_function::AuditValuePolicy;
+
+    fn object(field: &AuditField) -> &std::collections::BTreeMap<String, AuditField> {
+        match field {
+            AuditField::Revealed {
+                class: AuditFieldClass::Public,
+                value: AuditValue::Object(map),
+                ..
+            } => map,
+            other => panic!("Public の Object を期待: {other:?}"),
+        }
+    }
+
+    fn original(field: &AuditField) -> u64 {
+        match field {
+            AuditField::Revealed { original_bytes, .. }
+            | AuditField::Omitted { original_bytes, .. }
+            | AuditField::HmacSha256 { original_bytes, .. } => *original_bytes,
+        }
+    }
+
+    /// 3 つの policy の畳み方と `original_bytes`（Q2=A・Q3=A）。
+    #[test]
+    fn ahf_at_03_fold_policies_and_original_bytes() {
+        let shape = RegisteredValueShape {
+            type_name: "str",
+            units: Some(6),
+        };
+        assert_eq!(
+            fold_registered_value(AuditValuePolicy::Omit, shape),
+            AuditField::Omitted {
+                class: AuditFieldClass::Body,
+                original_bytes: 0,
+            }
+        );
+        let type_only = fold_registered_value(AuditValuePolicy::TypeOnly, shape);
+        let map = object(&type_only);
+        assert_eq!(map.len(), 1);
+        let type_field = map.get("type").expect("type");
+        let type_scalar = AuditValue::Scalar(AuditScalar::Utf8("str".to_string()));
+        assert_eq!(
+            type_field,
+            &AuditField::Revealed {
+                class: AuditFieldClass::Public,
+                value: type_scalar.clone(),
+                original_bytes: measure(&type_scalar),
+            }
+        );
+        assert_eq!(
+            original(&type_only),
+            measure(&AuditValue::Object(map.clone()))
+        );
+        let length_only = fold_registered_value(AuditValuePolicy::LengthOnly, shape);
+        let map = object(&length_only);
+        let length_scalar = AuditValue::Scalar(AuditScalar::Int(6));
+        assert_eq!(
+            map.get("length"),
+            Some(&AuditField::Revealed {
+                class: AuditFieldClass::Public,
+                value: length_scalar.clone(),
+                original_bytes: measure(&length_scalar),
+            })
+        );
+        assert_eq!(map.get("type"), Some(type_field));
+        assert_eq!(
+            original(&length_only),
+            measure(&AuditValue::Object(map.clone()))
+        );
+    }
+
+    /// 数の無い値の `LengthOnly` は `TypeOnly` と同じ形・同じ長さ（Q17=B）。
+    #[test]
+    fn ahf_at_03_length_only_without_units_matches_type_only() {
+        for type_name in ["int", "str", "list", "dict", "function"] {
+            let missing = RegisteredValueShape {
+                type_name,
+                units: None,
+            };
+            let with_units = RegisteredValueShape {
+                type_name,
+                units: Some(3),
+            };
+            let length_only = fold_registered_value(AuditValuePolicy::LengthOnly, missing);
+            assert!(!object(&length_only).contains_key("length"));
+            assert_eq!(
+                length_only,
+                fold_registered_value(AuditValuePolicy::TypeOnly, missing)
+            );
+            // TypeOnly は数の有無で変わらない。
+            assert_eq!(
+                fold_registered_value(AuditValuePolicy::TypeOnly, with_units),
+                fold_registered_value(AuditValuePolicy::TypeOnly, missing)
+            );
+        }
+    }
+
+    /// triple の payload: arguments の要素数・`original_bytes`、resource、Deny と Detached の値（Q2〜Q5）。
+    #[test]
+    fn ahf_at_03_triple_payload_shapes() {
+        let policies = [
+            AuditValuePolicy::Omit,
+            AuditValuePolicy::TypeOnly,
+            AuditValuePolicy::LengthOnly,
+        ];
+        let call = RegisteredHostCall {
+            name: "lookup",
+            arguments: vec![
+                RegisteredValueShape::of(&Value::str_constant("secret".to_string()), Some(7)),
+                RegisteredValueShape::of(&Value::Int(3), Some(1)),
+                RegisteredValueShape::of(&Value::Int(4), Some(1)),
+            ],
+            argument_audit: &policies,
+            granted: false,
+            request_bytes: 6,
+        };
+        let policy = crate::audit::RedactionPolicy::default();
+        let triple = registered_host_call_triple(
+            5,
+            &call,
+            &RegisteredHostCallEnd::Denied,
+            AuditValuePolicy::LengthOnly,
+            0,
+            &policy,
+        );
+        let AuditEvent::HostCallStarted {
+            operation_id,
+            call_id,
+            request,
+            request_bytes,
+            ..
+        } = &triple[0]
+        else {
+            panic!("Started");
+        };
+        assert_eq!((*operation_id, *call_id, *request_bytes), (5, 5, 6));
+        let Some(AuditField::Revealed {
+            value: AuditValue::Sequence(elements),
+            original_bytes,
+            ..
+        }) = request.fields.get("arguments")
+        else {
+            panic!("arguments");
+        };
+        assert_eq!(elements.len(), 3);
+        assert_eq!(*original_bytes, measure(&SeqRef(elements)));
+        assert!(matches!(elements[0], AuditField::Omitted { .. }));
+        assert!(!object(&elements[1]).contains_key("length"));
+        assert!(object(&elements[2]).contains_key("length"));
+        assert_eq!(
+            request.fields.get("body"),
+            Some(&AuditField::Omitted {
+                class: AuditFieldClass::Body,
+                original_bytes: 0,
+            })
+        );
+        let AuditEvent::CapabilityDecision {
+            capability,
+            action,
+            decision,
+            rule_id,
+            call_id,
+            ..
+        } = &triple[1]
+        else {
+            panic!("Decision");
+        };
+        assert_eq!(capability, "host_function");
+        assert_eq!(action, "lookup");
+        assert_eq!(*decision, crate::audit::CapabilityDecisionKind::Deny);
+        assert_eq!(rule_id, "deny-by-default");
+        assert_eq!(*call_id, Some(5));
+        let AuditEvent::HostCallFinished {
+            outcome,
+            effect_status,
+            error_code,
+            response,
+            ..
+        } = &triple[2]
+        else {
+            panic!("Finished");
+        };
+        assert_eq!(*outcome, crate::audit::HostCallOutcome::Denied);
+        assert_eq!(*effect_status, crate::audit::EffectStatus::None);
+        assert_eq!(error_code.as_deref(), Some("capability"));
+        assert!(matches!(
+            response.fields.get("body"),
+            Some(AuditField::Omitted {
+                original_bytes: 0,
+                ..
+            })
+        ));
+        // Detached は Unknown・error_code なし。
+        let detached = registered_host_call_finished(
+            5,
+            &RegisteredHostCallEnd::Detached,
+            AuditValuePolicy::LengthOnly,
+            0,
+        );
+        assert!(matches!(
+            detached,
+            AuditEvent::HostCallFinished {
+                outcome: crate::audit::HostCallOutcome::Detached,
+                effect_status: crate::audit::EffectStatus::Unknown,
+                error_code: None,
+                ..
+            }
+        ));
+        // 本文（"secret"）はどの event の Debug にも、§9.2 で encode した byte 列にも出ない。
+        assert!(!format!("{triple:?}").contains("secret"));
+        for event in &triple {
+            let bytes = crate::audit::cbor::encode_to_vec(event).expect("encode");
+            assert!(!bytes.windows(6).any(|w| w == b"secret"));
+        }
     }
 }

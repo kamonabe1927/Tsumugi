@@ -1905,3 +1905,761 @@ try\n    exit(1)\ncatch e\n    let a = 1\nend\n";
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// audit-host-function-scope: 登録 host function の host-call triple（AHF-AT-01・02・03 の一部）
+// -----------------------------------------------------------------------------
+
+mod ahf {
+    use std::num::{NonZeroU64, NonZeroU128};
+    pub(super) use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) use tsumugi::{
+        AdapterError, AuditEnvelope, AuditEvent, AuditField, AuditFieldClass, AuditScalar,
+        AuditSink, AuditValue, AuditValuePolicy, BudgetConfig, BudgetResource,
+        CapabilityCallContext, CapabilityDecisionKind, CapabilitySet, CompileOptions,
+        CooperativeHostFunction, EffectStatus, EmbeddingContext, EmbeddingEngine, EmbeddingOutcome,
+        EmbeddingRequest, ExecutionId, FakeClock, HostArity, HostCallError, HostCallOutcome,
+        HostCallPoll, HostCost, HostFunction, HostFunctionDescriptor, HostFunctionId,
+        HostFunctionRegistry, InMemoryAuditSink, LinkRequest, MonotonicClock, Output,
+        RedactionPolicy, Source, SourceId, Value,
+    };
+
+    pub(super) fn hid(n: u128) -> HostFunctionId {
+        HostFunctionId::new(NonZeroU128::new(n).unwrap())
+    }
+
+    pub(super) fn desc(
+        id: u128,
+        name: &str,
+        arity: u16,
+        argument_audit: Vec<AuditValuePolicy>,
+        result_audit: AuditValuePolicy,
+        max_result_bytes: Option<u64>,
+    ) -> HostFunctionDescriptor {
+        HostFunctionDescriptor {
+            id: hid(id),
+            name: name.to_string(),
+            arity: HostArity::Exact(arity),
+            cost: HostCost {
+                max_result_bytes: max_result_bytes.and_then(NonZeroU64::new),
+                ..HostCost::default()
+            },
+            argument_audit,
+            result_audit,
+            may_block: false,
+        }
+    }
+
+    /// 同期の登録 host function。呼ばれた回数を数え、`results` の順に返す（尽きたら最後を繰り返す）。
+    pub(super) struct Scripted {
+        pub(super) descriptor: HostFunctionDescriptor,
+        pub(super) calls: Arc<AtomicUsize>,
+        pub(super) results: Vec<Out>,
+    }
+
+    /// host function の戻り値の指定（`Value` は `Send` でないので descriptor の側に値を持たない）。
+    #[derive(Clone)]
+    pub(super) enum Out {
+        Int(i64),
+        Str(String),
+        Err,
+    }
+
+    impl HostFunction for Scripted {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+
+        fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            match self
+                .results
+                .get(n)
+                .or(self.results.last())
+                .cloned()
+                .unwrap()
+            {
+                Out::Int(i) => Ok(Value::Int(i)),
+                Out::Str(s) => Ok(Value::str_constant(s)),
+                Out::Err => Err(HostCallError::Host {
+                    category: "boom".to_string(),
+                }),
+            }
+        }
+    }
+
+    /// `Ready(Ok(Int(1)))` を返す cooperative の host function（Deny の確かめに使う）。
+    pub(super) struct ReadyCoop {
+        pub(super) descriptor: HostFunctionDescriptor,
+        pub(super) starts: Arc<AtomicUsize>,
+    }
+
+    impl CooperativeHostFunction for ReadyCoop {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+
+        fn start(
+            &self,
+            _context: &mut CapabilityCallContext<'_>,
+            _arguments: &[Value],
+        ) -> HostCallPoll<Value> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            HostCallPoll::Ready(Ok(Value::Int(1)))
+        }
+    }
+
+    struct NullOutput;
+
+    impl Output for NullOutput {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::new(1).unwrap()
+        }
+        fn write_all(&self, _bytes: &[u8]) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    pub(super) fn caps(grants: &[u128], stdout: bool) -> CapabilitySet {
+        let mut b = CapabilitySet::builder();
+        for g in grants {
+            b = b.grant_host_function(hid(*g)).unwrap();
+        }
+        if stdout {
+            b = b.stdout(Arc::new(NullOutput)).unwrap();
+        }
+        b.build()
+    }
+
+    pub(super) struct Ran {
+        pub(super) outcome: EmbeddingOutcome,
+        pub(super) envelopes: Vec<AuditEnvelope>,
+    }
+
+    pub(super) fn run(
+        registry: HostFunctionRegistry,
+        capabilities: CapabilitySet,
+        text: &'static str,
+        policy: Option<RedactionPolicy>,
+        tweak: impl FnOnce(&mut BudgetConfig),
+    ) -> Ran {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let mut builder = EmbeddingEngine::builder()
+            .host_functions(registry)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>);
+        if let Some(policy) = policy {
+            builder = builder.audit_redaction_policy_for_test(policy);
+        }
+        let engine = builder.build().expect("build");
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("m").unwrap(), text),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile");
+        let clock = FakeClock::new();
+        let link_budget = BudgetConfig::standard(&clock).unwrap();
+        let linked = engine
+            .link(
+                &script,
+                LinkRequest::new(
+                    ExecutionId::new(1u128.try_into().unwrap()),
+                    CapabilitySet::empty(),
+                    link_budget,
+                ),
+            )
+            .expect("link");
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let mut budget = BudgetConfig::standard(clock.as_ref()).unwrap();
+        tweak(&mut budget);
+        let request = EmbeddingRequest::new(budget, clock)
+            .unwrap()
+            .with_execution_id(ExecutionId::new(3u128.try_into().unwrap()))
+            .with_capabilities(capabilities);
+        let mut ctx = EmbeddingContext::new(&engine);
+        let audited = engine.run_audited(&linked, &mut ctx, request);
+        Ran {
+            outcome: audited.outcome().cloned().expect("監査は成立する"),
+            envelopes: sink.snapshot(),
+        }
+    }
+
+    pub(super) fn triples(envelopes: &[AuditEnvelope]) -> Vec<[&AuditEvent; 3]> {
+        let events = super::host_call_events(envelopes);
+        assert_eq!(events.len() % 3, 0, "triple の倍数: {events:?}");
+        events
+            .chunks(3)
+            .map(|c| {
+                super::unpack_triple(c);
+                [c[0], c[1], c[2]]
+            })
+            .collect()
+    }
+
+    pub(super) fn op_id(t: &[&AuditEvent; 3]) -> u64 {
+        match t[0] {
+            AuditEvent::HostCallStarted { operation_id, .. } => *operation_id,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn function<'a>(t: &[&'a AuditEvent; 3]) -> &'a str {
+        match t[0] {
+            AuditEvent::HostCallStarted { function, .. } => function,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn request_bytes(t: &[&AuditEvent; 3]) -> u64 {
+        match t[0] {
+            AuditEvent::HostCallStarted { request_bytes, .. } => *request_bytes,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn arguments<'a>(t: &[&'a AuditEvent; 3]) -> &'a Vec<AuditField> {
+        match t[0] {
+            AuditEvent::HostCallStarted { request, .. } => match request.fields.get("arguments") {
+                Some(AuditField::Revealed {
+                    value: AuditValue::Sequence(items),
+                    ..
+                }) => items,
+                other => panic!("arguments: {other:?}"),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn decision<'a>(
+        t: &[&'a AuditEvent; 3],
+    ) -> (CapabilityDecisionKind, &'a str, &'a str, &'a str) {
+        match t[1] {
+            AuditEvent::CapabilityDecision {
+                decision,
+                capability,
+                action,
+                rule_id,
+                ..
+            } => (*decision, capability, action, rule_id),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn finished(
+        event: &AuditEvent,
+    ) -> (
+        HostCallOutcome,
+        EffectStatus,
+        Option<&str>,
+        u64,
+        &AuditField,
+    ) {
+        match event {
+            AuditEvent::HostCallFinished {
+                outcome,
+                effect_status,
+                error_code,
+                response_bytes,
+                response,
+                ..
+            } => (
+                *outcome,
+                *effect_status,
+                error_code.as_deref(),
+                *response_bytes,
+                response.fields.get("body").expect("body"),
+            ),
+            other => panic!("HostCallFinished を期待: {other:?}"),
+        }
+    }
+
+    pub(super) fn charged_sum(envelopes: &[AuditEnvelope], resource: BudgetResource) -> u64 {
+        envelopes
+            .iter()
+            .filter_map(|e| match &e.event {
+                AuditEvent::BudgetCharged {
+                    resource: r,
+                    committed_delta,
+                    ..
+                } if *r == resource => Some(*committed_delta),
+                _ => None,
+            })
+            .sum()
+    }
+
+    pub(super) fn omitted_body() -> AuditField {
+        AuditField::Omitted {
+            class: AuditFieldClass::Body,
+            original_bytes: 0,
+        }
+    }
+
+    /// `{type}` / `{type, length}` の Object を読む（length が無ければ `None`）。
+    pub(super) fn type_and_length(field: &AuditField) -> (String, Option<i64>) {
+        let AuditField::Revealed {
+            class: AuditFieldClass::Public,
+            value: AuditValue::Object(map),
+            ..
+        } = field
+        else {
+            panic!("Public の Object を期待: {field:?}");
+        };
+        let ty = match map.get("type") {
+            Some(AuditField::Revealed {
+                value: AuditValue::Scalar(AuditScalar::Utf8(s)),
+                ..
+            }) => s.clone(),
+            other => panic!("type: {other:?}"),
+        };
+        let len = map.get("length").map(|f| match f {
+            AuditField::Revealed {
+                value: AuditValue::Scalar(AuditScalar::Int(n)),
+                ..
+            } => *n,
+            other => panic!("length: {other:?}"),
+        });
+        assert!(map.len() == 1 + usize::from(len.is_some()));
+        (ty, len)
+    }
+
+    pub(super) fn may_remain(envelopes: &[AuditEnvelope]) -> bool {
+        super::terminal_may_remain(envelopes)
+    }
+
+    pub(super) fn fuel_of(outcome: &EmbeddingOutcome) -> u64 {
+        match outcome {
+            EmbeddingOutcome::Completed { usage }
+            | EmbeddingOutcome::RuntimeError { usage, .. }
+            | EmbeddingOutcome::Cancelled { usage }
+            | EmbeddingOutcome::DeadlineExceeded { usage } => usage.committed.fuel,
+            EmbeddingOutcome::BudgetExceeded { usage, .. } => usage.committed.fuel,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub(super) fn shared(_n: usize) -> Arc<AtomicUsize> {
+        Arc::new(AtomicUsize::new(0))
+    }
+}
+
+/// AHF-AT-01: 同期の Allow（成功と host error）。式 frame の経路、§7.3 の flush、operation_id の列、
+/// `request_bytes` / `response_bytes` と台帳の一致。
+#[test]
+fn ahf_at_01_sync_allow_and_host_error_triples() {
+    use ahf::*;
+    use std::sync::atomic::Ordering;
+    use tsumugi::{BudgetResource, HostFunctionRegistry};
+
+    // 1 回だけ成功する実行で request / response の byte と台帳を突き合わせる。
+    let calls = shared(0);
+    let registry = HostFunctionRegistry::builder()
+        .register(Arc::new(Scripted {
+            descriptor: desc(1, "greet", 1, vec![], tsumugi::AuditValuePolicy::Omit, None),
+            calls: Arc::clone(&calls),
+            results: vec![Out::Str("hello!".to_string())],
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let ran = run(
+        registry,
+        caps(&[1], false),
+        "let a = greet(\"abcd\")\n",
+        None,
+        |_| {},
+    );
+    assert!(matches!(ran.outcome, EmbeddingOutcome::Completed { .. }));
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 1);
+    let (outcome, effect, code, response_bytes, body) = finished(ts[0][2]);
+    assert_eq!(
+        (outcome, effect, code),
+        (HostCallOutcome::Success, EffectStatus::Committed, None)
+    );
+    assert_eq!(body, &omitted_body());
+    assert_eq!(
+        decision(&ts[0]),
+        (
+            CapabilityDecisionKind::Allow,
+            "host_function",
+            "greet",
+            "capability-granted"
+        )
+    );
+    assert_eq!(
+        request_bytes(&ts[0]),
+        charged_sum(&ran.envelopes, BudgetResource::HostRequestBytes)
+    );
+    assert_eq!(request_bytes(&ts[0]), 4);
+    assert_eq!(
+        response_bytes,
+        charged_sum(&ran.envelopes, BudgetResource::HostResponseBytes)
+    );
+    assert_eq!(response_bytes, 6);
+    assert!(may_remain(&ran.envelopes));
+
+    // 成功・host error・式 frame の経路（引数に呼び出しを含む call）と print を混ぜる。
+    let calls = shared(0);
+    let fails = shared(0);
+    let registry = HostFunctionRegistry::builder()
+        .register(Arc::new(Scripted {
+            descriptor: desc(1, "inc", 1, vec![], tsumugi::AuditValuePolicy::Omit, None),
+            calls: Arc::clone(&calls),
+            results: vec![Out::Int(1)],
+        }))
+        .unwrap()
+        .register(Arc::new(Scripted {
+            descriptor: desc(2, "bad", 0, vec![], tsumugi::AuditValuePolicy::Omit, None),
+            calls: Arc::clone(&fails),
+            results: vec![Out::Err],
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let text = "let a = inc(1)\nprint(a)\nlet b = inc(inc(2))\ntry\n  bad()\ncatch e\n  print(e[\"type\"])\nend\n";
+    let ran = run(registry, caps(&[1, 2], true), text, None, |_| {});
+    assert!(
+        matches!(ran.outcome, EmbeddingOutcome::Completed { .. }),
+        "{:?}",
+        ran.outcome
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(fails.load(Ordering::SeqCst), 1);
+    let ts = triples(&ran.envelopes);
+    let names: Vec<&str> = ts.iter().map(function).collect();
+    assert_eq!(names, ["inc", "print", "inc", "inc", "bad", "print"]);
+    let ids: Vec<u64> = ts.iter().map(op_id).collect();
+    assert_eq!(
+        ids,
+        [0, 1, 2, 3, 4, 5],
+        "fs・context builtin と同じ列で単調"
+    );
+    for t in ts.iter().filter(|t| function(t) == "inc") {
+        let (outcome, effect, code, _, _) = finished(t[2]);
+        assert_eq!(
+            (outcome, effect, code),
+            (HostCallOutcome::Success, EffectStatus::Committed, None)
+        );
+    }
+    let bad = ts.iter().find(|t| function(t) == "bad").unwrap();
+    let (outcome, effect, code, response_bytes, body) = finished(bad[2]);
+    assert_eq!(
+        (outcome, effect, code, response_bytes),
+        (
+            HostCallOutcome::HostError,
+            EffectStatus::Unknown,
+            Some("host"),
+            0
+        )
+    );
+    assert_eq!(body, &omitted_body());
+    assert_eq!(decision(bad).0, CapabilityDecisionKind::Allow);
+    assert!(may_remain(&ran.envelopes));
+    // §7.3: 各 HostCallStarted の直前までに、それより前の消費の BudgetCharged（fuel）が出ている。
+    let mut fuel_seen = false;
+    for e in &ran.envelopes {
+        match &e.event {
+            AuditEvent::BudgetCharged {
+                resource: BudgetResource::Fuel,
+                ..
+            } => fuel_seen = true,
+            AuditEvent::HostCallStarted { .. } => {
+                assert!(fuel_seen, "HostCallStarted の前に fuel の BudgetCharged");
+                fuel_seen = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// AHF-AT-02: Deny（同期・cooperative）、triple を出さない呼び出し、callback の後で止まる呼び出し、
+/// 未 grant を try / catch でまわす実行。
+#[test]
+fn ahf_at_02_deny_and_stops() {
+    use ahf::*;
+    use std::sync::atomic::Ordering;
+    use tsumugi::{BudgetResource, HostFunctionRegistry};
+
+    let registry = |calls: &Arc<std::sync::atomic::AtomicUsize>,
+                    starts: &Arc<std::sync::atomic::AtomicUsize>,
+                    result: Out,
+                    max_result_bytes: Option<u64>| {
+        HostFunctionRegistry::builder()
+            .register(Arc::new(Scripted {
+                descriptor: desc(
+                    1,
+                    "sync_fn",
+                    1,
+                    vec![],
+                    tsumugi::AuditValuePolicy::LengthOnly,
+                    max_result_bytes,
+                ),
+                calls: Arc::clone(calls),
+                results: vec![result],
+            }))
+            .unwrap()
+            .register_cooperative(Arc::new(ReadyCoop {
+                descriptor: desc(
+                    2,
+                    "coop_fn",
+                    1,
+                    vec![],
+                    tsumugi::AuditValuePolicy::Omit,
+                    None,
+                ),
+                starts: Arc::clone(starts),
+            }))
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+
+    // Deny（同期と cooperative）。arity の誤りは triple を出さない。
+    let calls = shared(0);
+    let starts = shared(0);
+    let text = "try\n  sync_fn(1)\ncatch e\n  let y = 0\nend\ntry\n  coop_fn(1)\ncatch e\n  let y = 0\nend\n";
+    let ran = run(
+        registry(&calls, &starts, Out::Int(1), None),
+        caps(&[], false),
+        text,
+        None,
+        |_| {},
+    );
+    assert!(matches!(ran.outcome, EmbeddingOutcome::Completed { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 2);
+    for t in &ts {
+        assert_eq!(
+            decision(t),
+            (
+                CapabilityDecisionKind::Deny,
+                "host_function",
+                function(t),
+                "deny-by-default"
+            )
+        );
+        let (outcome, effect, code, response_bytes, body) = finished(t[2]);
+        assert_eq!(
+            (outcome, effect, code, response_bytes),
+            (
+                HostCallOutcome::Denied,
+                EffectStatus::None,
+                Some("capability"),
+                0
+            )
+        );
+        assert_eq!(body, &omitted_body());
+    }
+    assert!(!may_remain(&ran.envelopes), "Deny だけなら false");
+
+    let text = "try\n  sync_fn(1, 2)\ncatch e\n  let y = 0\nend\ntry\n  coop_fn()\ncatch e\n  let y = 0\nend\n";
+    let ran = run(
+        registry(&calls, &starts, Out::Int(1), None),
+        caps(&[1, 2], false),
+        text,
+        None,
+        |_| {},
+    );
+    assert!(matches!(ran.outcome, EmbeddingOutcome::Completed { .. }));
+    assert!(
+        triples(&ran.envelopes).is_empty(),
+        "arity の誤りは triple なし"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+    // host call の回数の課金で止まる呼び出しは triple を出さない。
+    let ran = run(
+        registry(&calls, &starts, Out::Int(1), None),
+        caps(&[1, 2], false),
+        "sync_fn(1)\n",
+        None,
+        |b| b.max_host_calls = 0,
+    );
+    assert!(matches!(
+        ran.outcome,
+        EmbeddingOutcome::BudgetExceeded { .. }
+    ));
+    assert!(triples(&ran.envelopes).is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // callback の後で結果の上限で止まる（Q13=A、response_bytes は 0。Q20=A）。
+    let big = Out::Str("x".repeat(64));
+    let calls = shared(0);
+    let ran = run(
+        registry(&calls, &starts, big.clone(), Some(8)),
+        caps(&[1], false),
+        "sync_fn(1)\n",
+        None,
+        |_| {},
+    );
+    assert!(matches!(
+        ran.outcome,
+        EmbeddingOutcome::BudgetExceeded { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 1);
+    let (outcome, effect, code, response_bytes, body) = finished(ts[0][2]);
+    assert_eq!(
+        (outcome, effect, response_bytes),
+        (HostCallOutcome::HostError, EffectStatus::Unknown, 0)
+    );
+    assert!(code.is_some());
+    assert_eq!(body, &omitted_body());
+    assert_eq!(decision(&ts[0]).0, CapabilityDecisionKind::Allow);
+    assert!(may_remain(&ran.envelopes));
+
+    // callback の後で `track_result` の heap で止まる（response_bytes は課金した値。Q20=A）。
+    let huge = Out::Str("y".repeat(4096));
+    let calls = shared(0);
+    let ran = run(
+        registry(&calls, &starts, huge, None),
+        caps(&[1], false),
+        "sync_fn(1)\n",
+        None,
+        |b| b.max_live_heap_bytes = 2048,
+    );
+    assert!(
+        matches!(ran.outcome, EmbeddingOutcome::BudgetExceeded { .. }),
+        "{:?}",
+        ran.outcome
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 1);
+    let (outcome, effect, code, response_bytes, body) = finished(ts[0][2]);
+    assert_eq!(
+        (outcome, effect),
+        (HostCallOutcome::HostError, EffectStatus::Unknown)
+    );
+    assert!(code.is_some());
+    assert_eq!(body, &omitted_body());
+    assert_eq!(response_bytes, 4096);
+    assert_eq!(
+        response_bytes,
+        charged_sum(&ran.envelopes, BudgetResource::HostResponseBytes)
+    );
+    assert!(may_remain(&ran.envelopes));
+
+    // 関数本体の中で未 grant の呼び出しを try / catch でまわすと BudgetExceeded(HostCalls) で止まり、
+    // 配送された HostCallStarted は max_host_calls 以下。
+    let calls = shared(0);
+    let text = "fn spin()\n  while true\n    try\n      sync_fn(1)\n    catch e\n      let y = 0\n    end\n  end\nend\nspin()\n";
+    let ran = run(
+        registry(&calls, &starts, Out::Int(1), None),
+        caps(&[], false),
+        text,
+        None,
+        |b| b.max_host_calls = 5,
+    );
+    assert!(
+        matches!(&ran.outcome, EmbeddingOutcome::BudgetExceeded { .. }),
+        "{:?}",
+        ran.outcome
+    );
+    assert_eq!(
+        charged_sum(&ran.envelopes, BudgetResource::HostCalls),
+        5,
+        "HostCalls の上限で止まる"
+    );
+    let started = ran
+        .envelopes
+        .iter()
+        .filter(|e| matches!(e.event, AuditEvent::HostCallStarted { .. }))
+        .count();
+    assert!(started <= 5, "Started {started} 件");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// AHF-AT-03（統合）: descriptor の redaction metadata（`Omit` / `TypeOnly` / `LengthOnly`）、`redact` との一致、
+/// Deny の `LengthOnly` の要素が `{type, length}`、Deny の fuel が全部 `Omit` の登録と一致。
+#[test]
+fn ahf_at_03_descriptor_metadata_shapes() {
+    use ahf::*;
+    use tsumugi::host_function::{AuditValue as Redacted, redact};
+    use tsumugi::{AuditValuePolicy, HostFunctionRegistry, Value};
+
+    let result = Value::str_constant("result-value".to_string());
+    let build = |argument_audit: Vec<AuditValuePolicy>, result_audit: AuditValuePolicy| {
+        HostFunctionRegistry::builder()
+            .register(Arc::new(Scripted {
+                descriptor: desc(1, "meta", 3, argument_audit, result_audit, None),
+                calls: shared(0),
+                results: vec![Out::Str("result-value".to_string())],
+            }))
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+    let policies = vec![
+        AuditValuePolicy::Omit,
+        AuditValuePolicy::TypeOnly,
+        AuditValuePolicy::LengthOnly,
+    ];
+    let text = "let r = meta(\"aa\", 7, [1, \"bcd\", [2]])\n";
+    let list = |items: Vec<Value>| Value::List(tsumugi::value::Tracked::constant(items));
+    let third = list(vec![
+        Value::Int(1),
+        Value::str_constant("bcd".to_string()),
+        list(vec![Value::Int(2)]),
+    ]);
+    let expected_len = |v: &Value| match redact(AuditValuePolicy::LengthOnly, v) {
+        Redacted::TypeAndLength { length, .. } => length as i64,
+        other => panic!("{other:?}"),
+    };
+
+    for granted in [true, false] {
+        let grants: &[u128] = if granted { &[1] } else { &[] };
+        let script: &'static str = if granted {
+            text
+        } else {
+            "try\n  meta(\"aa\", 7, [1, \"bcd\", [2]])\ncatch e\n  let y = 0\nend\n"
+        };
+        let ran = run(
+            build(policies.clone(), AuditValuePolicy::LengthOnly),
+            caps(grants, false),
+            script,
+            None,
+            |_| {},
+        );
+        let ts = triples(&ran.envelopes);
+        assert_eq!(ts.len(), 1);
+        let args = arguments(&ts[0]);
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], omitted_body());
+        assert_eq!(type_and_length(&args[1]), ("int".to_string(), None));
+        assert_eq!(
+            type_and_length(&args[2]),
+            ("list".to_string(), Some(expected_len(&third)))
+        );
+        let (_, _, _, _, body) = finished(ts[0][2]);
+        if granted {
+            assert_eq!(
+                type_and_length(body),
+                ("str".to_string(), Some(expected_len(&result)))
+            );
+        } else {
+            assert_eq!(body, &omitted_body());
+            // Deny の実行の fuel は、argument_audit を全部 Omit にした登録と一致する（Q12=A）。
+            let omit = run(
+                build(vec![AuditValuePolicy::Omit; 3], AuditValuePolicy::Omit),
+                caps(grants, false),
+                script,
+                None,
+                |_| {},
+            );
+            assert_eq!(fuel_of(&ran.outcome), fuel_of(&omit.outcome));
+        }
+    }
+}

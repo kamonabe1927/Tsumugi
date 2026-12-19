@@ -1516,3 +1516,123 @@ mod ahb_at_04 {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// AHF-AT-03（audit-host-function-scope）: 登録 host function の値の本文は allow-list でも Revealed にならない
+// -----------------------------------------------------------------------------
+
+/// fake secret の本文を引数に受け取り、同じ本文を返す登録 host function。
+struct EchoSecret(tsumugi::HostFunctionDescriptor);
+
+impl tsumugi::HostFunction for EchoSecret {
+    fn descriptor(&self) -> &tsumugi::HostFunctionDescriptor {
+        &self.0
+    }
+
+    fn call(
+        &self,
+        _arguments: &[tsumugi::Value],
+    ) -> Result<tsumugi::Value, tsumugi::HostCallError> {
+        Ok(tsumugi::Value::str_constant(AHF_SECRET.to_string()))
+    }
+}
+
+const AHF_SECRET: &str = "fake-secret-AHF-7f3c";
+
+/// TM-AT-10・CAP-AT-22 の Phase 6 の分: request / response の field をすべて allow-list に入れ、
+/// `max_revealed_body_bytes` を十分にとっても、登録 host function の値の本文は監査に出ない。
+#[test]
+fn ahf_at_03_registered_values_never_revealed_by_allow_list() {
+    use tsumugi::{
+        AuditValuePolicy, HostArity, HostCost, HostFunctionDescriptor, HostFunctionId,
+        HostFunctionRegistry,
+    };
+    let id = HostFunctionId::new(NonZeroU128::new(1).unwrap());
+    let registry = HostFunctionRegistry::builder()
+        .register(Arc::new(EchoSecret(HostFunctionDescriptor {
+            id,
+            name: "echo".to_string(),
+            arity: HostArity::Exact(3),
+            cost: HostCost::default(),
+            argument_audit: vec![
+                AuditValuePolicy::Omit,
+                AuditValuePolicy::TypeOnly,
+                AuditValuePolicy::LengthOnly,
+            ],
+            result_audit: AuditValuePolicy::LengthOnly,
+            may_block: false,
+        })))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut keys = Vec::new();
+    for direction in [AuditDirection::Request, AuditDirection::Response] {
+        for field in ["body", "arguments", "function", "0", "1", "2"] {
+            keys.push(body_key("echo", direction, field));
+        }
+    }
+    let policy = reveal_policy(keys, 1 << 20);
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = EmbeddingEngine::builder()
+        .host_functions(registry)
+        .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+        .audit_redaction_policy_for_test(policy)
+        .build()
+        .expect("build");
+    let text: &'static str = "let s = \"fake-secret-AHF-7f3c\"\nlet r = echo(s, s, s)\n";
+    let script = engine
+        .compile(
+            Source::new(SourceId::new("m").unwrap(), text),
+            &CompileOptions {
+                retain_source: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile");
+    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+    let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
+    let linked = engine
+        .link(
+            &script,
+            LinkRequest::new(
+                ExecutionId::new(1u128.try_into().unwrap()),
+                CapabilitySet::empty(),
+                budget,
+            ),
+        )
+        .expect("link");
+    let request = EmbeddingRequest::new(budget, clock)
+        .unwrap()
+        .with_execution_id(ExecutionId::new(2u128.try_into().unwrap()))
+        .with_capabilities(
+            CapabilitySet::builder()
+                .grant_host_function(id)
+                .unwrap()
+                .build(),
+        );
+    let mut ctx = EmbeddingContext::new(&engine);
+    let audited = engine.run_audited(&linked, &mut ctx, request);
+    assert!(matches!(
+        audited.outcome(),
+        Some(EmbeddingOutcome::Completed { .. })
+    ));
+    let envelopes = sink.snapshot();
+    assert!(
+        envelopes
+            .iter()
+            .any(|e| matches!(e.event, AuditEvent::HostCallFinished { .. })),
+        "triple が出ている"
+    );
+    for e in &envelopes {
+        if let AuditEvent::HostCallStarted { request, .. } = &e.event {
+            assert_eq!(
+                request.fields.get("body"),
+                Some(&AuditField::Omitted {
+                    class: AuditFieldClass::Body,
+                    original_bytes: 0,
+                })
+            );
+        }
+    }
+    assert_no_substring(&envelopes, AHF_SECRET);
+}

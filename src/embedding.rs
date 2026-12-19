@@ -3554,7 +3554,21 @@ impl Engine {
                 SliceOutcome::YieldedHostCall { call_id } => {
                     match wait_for_host_call(context, call_id) {
                         Ok(()) => continue,
-                        Err(outcome) => break *outcome,
+                        Err(outcome) => {
+                            // 待ちの打ち切り（cancel・deadline・内部不整合）は `abort_session` →
+                            // `finalize_session` が開いた host call を閉じた `HostCallFinished` を積んでいる。
+                            // loop の flush を通らないので、Terminal より前にここで配送する
+                            // （audit-host-function-scope、Q5=A・Q7=A）。
+                            if let Err(failure) = delivery.flush_events(context, journal) {
+                                context.evaluator.clear_capabilities();
+                                context.evaluator.clear_host_registry();
+                                return AuditDrive::Failed {
+                                    withheld: crate::audit::terminal_outcome_from(&outcome, None),
+                                    failure,
+                                };
+                            }
+                            break *outcome;
+                        }
                     }
                 }
                 SliceOutcome::Terminal(Ok(())) => {
