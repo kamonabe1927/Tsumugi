@@ -3324,7 +3324,7 @@ parent     = "AUD-022"
 spec       = { doc = "docs/embedding-api.md", section = "phase1-emb-gate-rollback-scheduler-trace 実装スライス（scheduler の `Engine` の `BudgetExceeded`・`DeadlineExceeded`・実行中の `Cancelled`・Link フェーズの課金の失敗の `LinkError` のあと、別の probe の未捕捉 error の `trace` に前の execution の frame が現れないことを確かめる）" }
 acceptance = ["ERT-AT-01..03"]
 design_pr  = 797
-impl_pr    = 798
+impl_pr    = 799
 lineage    = "phase1-emb-gate-rollback-scheduler"
 order      = 67
 
