@@ -1367,10 +1367,15 @@ order      = 100
 # done を待つので、ready の 1 本と前後が入れ替わっても選ばれ方は変わらない。ほかの todo どうしの相対順は変えない。done の order は変えない）。
 # 見積もり（設計し直し後）: src/ 約 210〜400 行（tree だけ。VM は host function を build で拒否する）、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5。
 # order の付け直し: 126 → 129（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
+# ready にする設計 PR（main d279f20。fix-host-function-call-charge は done、impl_pr 791）: 前提 2 つ（Q1=A: triple の前に max_host_calls に数える、
+# Q12=A: 引数・結果の value unit 数を課金つきの走査で求め evaluator に残す）を今の main のコードで確かめ直し、満たされていた。走査は capability 判定の前に
+# あるので Deny の引数にも数が残り、Q18=A の Deny の LengthOnly の形を {type, length} に確定した。判断の候補 Q19（登録 host function の監査の値の serialize の
+# 延期先）・Q20（callback の後で response の検査で止まった呼び出しの response_bytes）を出し、小節は推奨案（A）のとおりに書いた。
+# 見積もりは変えない（src/ 約 210〜400 行、tree だけ、触る仕組みは登録 host function の host-call triple 1 つ、受入基準 5）。
 [[slice]]
 id         = "audit-host-function-scope"
 title      = "登録 host function の呼び出しで host-call triple を出す（determinism-and-audit §5・§8 規則3。fs 以外の host call の監査範囲の 2 本目）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-scope 実装スライス（登録 host function の呼び出しで host-call triple を出す）" }
