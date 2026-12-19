@@ -3115,7 +3115,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 - **範囲外**:
   - Started の ack の後の監査の失敗で Terminal を append しないこと（逸脱一覧の D-170 の link の文。audit-link-failed-terminal）。
   - resolver・`ModuleSource`・`knows_mount` の中の panic の triple（audit-link-panic-triple。`knows_mount` は resolver の method なので、Started の後の import でその中で panic すれば今と同じく `Terminal(InternalFailure)` だけになる）。
-  - malformed な specifier（`Resolve(invalid_import_specifier)`）と、最初の resolve より前の cycle・depth の失敗で stream を開かないこと。拒否（deny）ではなく、resolver を呼ばない link の失敗である（§8 の link の stream の段落は resolver を呼ぶ link を対象にする）。
+  - malformed な specifier（`Resolve(invalid_import_specifier)`）と、最初の resolve より前の cycle・depth の失敗で stream を開かないこと。拒否（deny）ではなく、resolver を呼ばない link の失敗である（§8 の link の stream の段落は resolver を呼ぶ link と import を拒否する link を対象にする）。
   - scheduler の handle の経路の link（sink を持たない。逸脱一覧の「scheduler の handle の経路…」の行のまま）。
   - `knows_mount` の呼び出しを host call として triple にすること（mount の判定は拒否の決め方で、resolver の呼び出しとして数えない。`max_host_calls` にも数えない）。
 - **観測される変化**: sink を持つ Engine で import を拒否された `Engine::link` が、`LinkRequest.operation_id` の stream（Started・拒否の triple・それまでの許可の triple・`Terminal(Denied)`）を sink に送るようになる。sink が `Failed`・`Pending` を返す・journal が拒否する Engine では、拒否された link の結果が `Denied` から `AuditFailed` に変わる。CLI は `SyncAuditSink` が常に `Ack` を返すので、`--allow-import-root` の無い CLI の結果・stderr・終了コードは変わらない（envelope は捨てられる）。resolver の呼び出しの回数（拒否は 0 回のまま）・課金の値・`LinkError::Denied` の `Denial` は変わらない。
