@@ -7565,6 +7565,40 @@ mod tests {
             assert!(eval.open_host_call.is_none());
         }
 
+        /// AHF-AT-05（PR #805 レビュー指摘 1）: 同じ script（同期と cooperative の登録 host function を呼ぶ）を
+        /// 監査を通さない評価器と監査の emission を立てた評価器で流し、値と `budget_usage()`（fuel・heap・host call
+        /// の回数と byte）が triple の有無で変わらないことを確かめる。
+        #[test]
+        fn ahf_at_05_audited_and_unaudited_agree_on_values_and_usage() {
+            let src = "let a = lookup(1, 2)\nlet b = fetch(3)\nlet c = lookup(a, fetch(4))\n";
+            let program = parse_program(src);
+            let run = |audited: bool| {
+                let (reg, caps, _lookup, _fetch) = registry_with_both();
+                let mut eval = Evaluator::new();
+                eval.set_host_registry(reg);
+                eval.set_capabilities(caps);
+                if audited {
+                    eval.enable_audit_emission();
+                }
+                eval.run(&program, src.len() as u64).expect("run");
+                let values: Vec<Option<Value>> =
+                    ["a", "b", "c"].iter().map(|n| eval.env.get(n)).collect();
+                let buffered = eval.audit_events.len();
+                (values, eval.budget_usage(), buffered)
+            };
+            let (plain_values, plain_usage, plain_buffered) = run(false);
+            let (audited_values, audited_usage, audited_buffered) = run(true);
+            assert_eq!(plain_buffered, 0, "監査なしは積まない");
+            assert!(
+                audited_buffered >= 12,
+                "4 呼び出し分の triple: {audited_buffered}"
+            );
+            assert_eq!(plain_values, audited_values);
+            assert!(plain_values.iter().all(Option::is_some));
+            assert_eq!(plain_usage, audited_usage);
+            assert!(plain_usage.committed.host_calls == 4);
+        }
+
         /// AHF-AT-04（unit）: 開いた host call は `finalize_session` で 1 回だけ閉じる。結果を受け取る前の
         /// 打ち切り（`abort_session`）は `Detached`、受け取った後・写す前の Terminal は結果の値（(a)）。
         #[test]
