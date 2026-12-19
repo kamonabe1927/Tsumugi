@@ -4750,11 +4750,12 @@ const EMB_SCHED_08_PROBE_BEFORE: &str = "let got = get()\n\
 const EMB_SCHED_08_PROBE_AFTER: &str = "let got = get()\n\
     if x != 5 or y != 7 or got != 2 or xs[0] != 9 or len(xs) != 3 or len(ys) != 1 or nested[0][0] != 8 or len(nested[0]) != 2 or d[\"b\"] != 2 or f() != 2\n  nope\nend\n";
 
-/// ERS-AT-03: scheduler の `Engine` の `create_execution`＋`poll` で、`Completed`・`Exited`・catch のあとの
+/// ERI-AT-01 / ERS-AT-03: scheduler の `Engine` の `create_execution`＋`poll` で、`Completed`・`Exited`・catch のあとの
 /// `Completed`・`Exited` は 5 種をすべて commit し、`RuntimeError`・`LinkError`（`link_graph` の失敗）は
 /// 5 種をすべて execution 開始時点へ戻す（`LinkError` で戻すのは、走らない書き換えの文と、その execution の
-/// Link で展開しかけた module marker）。(e) `RuntimeError`・`Completed` の 2 case では、完了済みの外部 I/O
-/// （stdout と filesystem の書き込み）が terminal のあとも残る。
+/// Link で展開しかけた module marker）。(e) `LinkError` 以外の 5 case では、完了済みの外部 I/O
+/// （stdout と filesystem の書き込み）が terminal のあとも残る。`LinkError` では文が走らず、terminal の前に
+/// 完了した外部 I/O が無い（stdout が空で file が無い）ことを観測する。
 #[test]
 fn emb_at_08_scheduler_terminals_commit_or_roll_back_all_language_state() {
     let engine = Engine::new();
@@ -4783,12 +4784,7 @@ fn emb_at_08_scheduler_terminals_commit_or_roll_back_all_language_state() {
             _ => "import \"b.tsg\"\n",
         };
         // (e) の case: 書き換えの前に、完了済みの外部 I/O（stdout と filesystem の書き込み）を置く。
-        let effects = match stop {
-            EmbSched08::Completed | EmbSched08::RuntimeError => {
-                "print(\"side\")\nwrite_file(\"@data/w.txt\", \"w\")\n"
-            }
-            _ => "",
-        };
+        let effects = "print(\"side\")\nwrite_file(\"@data/w.txt\", \"w\")\n";
         let mutate = match stop {
             EmbSched08::CaughtCompleted | EmbSched08::CaughtExited => EMB_SCHED_08_MUTATE_CAUGHT,
             _ => EMB_SCHED_08_MUTATE,
@@ -4816,8 +4812,13 @@ fn emb_at_08_scheduler_terminals_commit_or_roll_back_all_language_state() {
             _ => panic!("{case}: 2 回目: {outcome:?}"),
         }
         let second_stdout = rig.take_stdout();
-        if !effects.is_empty() {
-            // (e) 完了済みの外部 I/O は rollback（RuntimeError）でも commit（Completed）でも残る。
+        if stop == EmbSched08::LinkError {
+            // `link_graph` の失敗では文が走らず、terminal の前に完了した外部 I/O が無い（stdout が空で
+            // `w.txt` が無い）。「残る」の裏付けではなく、この落とし方での観測に限る。
+            assert_eq!(second_stdout, "", "{case}: 2 回目の stdout");
+            assert!(!rig.dir.join("w.txt").exists(), "{case}: w.txt は無い");
+        } else {
+            // (e) 完了済みの外部 I/O は rollback（RuntimeError）でも commit（Completed・Exited・catch のあと）でも残る。
             assert_eq!(second_stdout, "b\nside\n", "{case}: 2 回目の stdout");
             assert_eq!(
                 std::fs::read_to_string(rig.dir.join("w.txt")).expect("w.txt"),
