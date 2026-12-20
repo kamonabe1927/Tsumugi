@@ -1570,4 +1570,54 @@ mod air_at_05_tests {
         assert_eq!(link_error_exit_code(&LinkError::Cancelled), 1);
         assert_eq!(repl_link_error_exit_code(&LinkError::Cancelled), None);
     }
+
+    /// audit-import-resolver-deny AID-AT-05: `--allow-import-root` の無い CLI と同じ経路（resolver 未 grant）の
+    /// link は、`Denied` のまま（終了コード 1）で、拒否の stream（Started・拒否の triple・Terminal の 5 件）を
+    /// sink に送る。CLI の `SyncAuditSink` は常に `Ack` なので、CLI の結果・stderr・終了コードは変わらない。
+    #[test]
+    fn aid_at_05_cli_denied_import_sends_denial_stream() {
+        let budget_env = LegacyBudgetEnv { values: Vec::new() };
+        let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::new());
+        let source = "import \"m.tsg\"\n";
+
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = EmbeddingEngine::builder()
+            .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>)
+            .build()
+            .expect("build");
+        let run = execute_tree_source(
+            &engine,
+            source,
+            "t.tsg",
+            Vec::new(),
+            CapabilitySet::empty(),
+            &budget_env,
+            Arc::clone(&clock),
+        );
+        let TreeSourceRun::LinkFailed(error) = run else {
+            panic!("link が拒否されるはず");
+        };
+        assert!(matches!(error, LinkError::Denied(_)), "{error:?}");
+        assert_eq!(link_error_exit_code(&error), 1);
+        assert_eq!(sink.len(), 5, "tree: Started + 拒否の triple + Terminal");
+
+        // VM の file は同じ `Engine::link` を通り、`process::exit` するのでここでは流さない
+        // （tree と VM の stream の一致は AID-AT-01）。
+
+        // CLI と同じ `SyncAuditSink` の Engine では結果は同じ（envelope は捨てられる）。
+        let engine = cli_engine();
+        let run = execute_tree_source(
+            &engine,
+            source,
+            "t.tsg",
+            Vec::new(),
+            CapabilitySet::empty(),
+            &budget_env,
+            Arc::new(FakeClock::new()),
+        );
+        assert!(matches!(
+            run,
+            TreeSourceRun::LinkFailed(LinkError::Denied(_))
+        ));
+    }
 }

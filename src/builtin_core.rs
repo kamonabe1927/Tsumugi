@@ -2114,7 +2114,7 @@ pub(crate) struct ImportResolveSummary {
 /// 結果は byte を持たない要約（[`ImportResolveSummary`]）だけで受け取り、source の `&[u8]`・`&str` は取らない（Q19=A）。
 pub(crate) fn import_resolver_host_call_triple(
     id: u64,
-    specifier: &str,
+    specifier: Option<&str>,
     importer: Option<&str>,
     summary: ImportResolveSummary,
     policy: &crate::audit::RedactionPolicy,
@@ -2122,14 +2122,19 @@ pub(crate) fn import_resolver_host_call_triple(
     use crate::audit::cbor::measure;
     use crate::audit::{
         AuditDirection, AuditEvent, AuditField, AuditFieldClass, AuditFieldKey, AuditPayload,
-        AuditValue, CapabilityDecisionKind, EffectStatus, fold_body_field,
+        AuditValue, CapabilityDecisionKind, EffectStatus, HostCallOutcome, fold_body_field,
     };
     use std::collections::BTreeMap;
 
     const FUNCTION: &str = "resolve";
     const CAPABILITY: &str = "module_resolver";
     const ACTION: &str = "import";
-    const RULE_ID: &str = "capability-granted";
+    // 拒否（outcome = Denied）は fs・print などの拒否と同じ `deny-by-default`（Q3）。
+    let (decision, rule_id) = if summary.outcome == HostCallOutcome::Denied {
+        (CapabilityDecisionKind::Deny, "deny-by-default")
+    } else {
+        (CapabilityDecisionKind::Allow, "capability-granted")
+    };
 
     let body_key = |direction: AuditDirection| AuditFieldKey {
         operation: FUNCTION.to_string(),
@@ -2138,7 +2143,11 @@ pub(crate) fn import_resolver_host_call_triple(
     };
 
     // request: body（Omitted・0）、arguments（specifier [, importer]）、function。
-    let mut arguments: Vec<AuditField> = vec![identifier_field(policy, specifier)];
+    // specifier は拒否で正規化できなかったときだけ無い（原文は置かない）。
+    let mut arguments: Vec<AuditField> = specifier
+        .map(|specifier| identifier_field(policy, specifier))
+        .into_iter()
+        .collect();
     if let Some(importer) = importer {
         arguments.push(identifier_field(policy, importer));
     }
@@ -2166,8 +2175,10 @@ pub(crate) fn import_resolver_host_call_triple(
         identifier_field(policy, CAPABILITY),
     );
     resource_fields.insert("action".to_string(), identifier_field(policy, ACTION));
-    resource_fields.insert("rule_id".to_string(), identifier_field(policy, RULE_ID));
-    resource_fields.insert("specifier".to_string(), identifier_field(policy, specifier));
+    resource_fields.insert("rule_id".to_string(), identifier_field(policy, rule_id));
+    if let Some(specifier) = specifier {
+        resource_fields.insert("specifier".to_string(), identifier_field(policy, specifier));
+    }
 
     // response: 成功は読んだ source の byte 長と §9.2 encoding の長さ、それ以外は値なし（0、Q14・Q15・Q16）。
     let ImportResolveSummary {
@@ -2207,8 +2218,8 @@ pub(crate) fn import_resolver_host_call_triple(
             resource: AuditPayload {
                 fields: resource_fields,
             },
-            decision: CapabilityDecisionKind::Allow,
-            rule_id: RULE_ID.to_string(),
+            decision,
+            rule_id: rule_id.to_string(),
         },
         AuditEvent::HostCallFinished {
             operation_id: id,
