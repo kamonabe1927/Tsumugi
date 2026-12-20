@@ -1418,6 +1418,11 @@ order      = 132
 # 要素の畳みは audit-host-function-scope の Q2=A・Q3=A・Q17=B・Q21=A を当てる（Q27）。固定の形を期待する既存テスト 5 つの期待値を変える（Q28）。
 # 見積もり（設計後）: src/ 約 120〜260 行、触る仕組みは登録 host function の host-call triple の payload 1 つ（tree だけ）、受入基準 5（AHM-AT-01..05）。
 # 判断役が Q25〜Q28 = A と、レビューの指摘 2 から出した Q29 = A を選んだ（PR #812）。spec の小節の「判断の記録」に書いた。
+# PR #812 は審査の疑い（原則 1・3・9。関数本体の中では audit drain queue の byte 上限が効かず、metadata の byte が max_host_calls に比例して伸びうる。
+# 「累計は AuditBudget で有界」の記述が逸脱一覧 B-2 の行と食い違う）で閉じ、needs-design issue #814 で判断役が Q30=A・Q31=A を選んだ。
+# 設計し直しの PR（main 0550025）で反映した: execution ごとの metadata の要素の総数に定数の上限 MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION（4096）を置き、
+# 残りを超える呼び出しは引数も結果も固定の 1 つの Omitted にする（Q30）。累計の記述をトップレベルと関数本体の中に書き分け、確かめを AHM-AT-03 に足した（Q31）。
+# 見積もり（設計し直し後）: src/ 約 140〜300 行、触る仕組みは同じ 1 つ、受入基準 5 のまま。
 [[slice]]
 id         = "audit-host-function-metadata"
 title      = "登録 host function の host-call triple の payload に descriptor の redaction metadata（Omit / TypeOnly / LengthOnly）による引数・結果ごとの畳みを載せ、その量を 1 か所で縛る（Capability Model §11.3。audit-host-function-scope の Q23=A の後続）"
@@ -1429,7 +1434,7 @@ acceptance = ["AHM-AT-01..05"]
 design_pr  = 812
 depends_on = ["audit-host-function-scope"]
 lineage    = "audit-host-function-scope"
-issues     = [806]
+issues     = [806, 814]
 order      = 134
 
 # audit-host-boundary-scope の分割の 3 本目（spec「audit-host-boundary-scope のスライス分割」小節）。未設計。
