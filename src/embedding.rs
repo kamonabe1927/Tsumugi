@@ -1391,7 +1391,19 @@ impl Engine {
             Some(resolver) => Some(resolver),
             None => {
                 if script.has_imports() {
-                    return Err(LinkError::Denied(resolver_absent_denial()));
+                    // 拒否も link の stream に残す（§8 規則4）。resolver を呼ばず、課金より前。
+                    // specifier は先頭の import を正規化できたときだけ置き、原文は置かない（TM-010）。
+                    let first = script
+                        .import_specifiers()
+                        .first()
+                        .and_then(|(specifier, _)| {
+                            crate::module::normalize_import_specifier(specifier)
+                                .ok()
+                                .map(|(_, normalized)| normalized)
+                        });
+                    let denied = LinkError::Denied(resolver_absent_denial());
+                    emit_denied_import(audit, None, first.as_deref())?;
+                    return Err(denied);
                 }
                 None
             }
@@ -1568,7 +1580,23 @@ impl Engine {
             }
 
             // specifier を parse / 正規化する（malformed / mount は 2 channel 分離）。
-            let (module_id, normalized) = self.normalize_specifier(specifier, resolver)?;
+            let (module_id, normalized) = match self.normalize_specifier(specifier, resolver) {
+                Ok(pair) => pair,
+                Err(denied @ LinkError::Denied(_)) => {
+                    // mount 未登録の拒否も link の stream に残す（§8 規則4）。resolver は呼ばない。
+                    // `normalize_import_specifier` は純粋な関数で、ここへ来たなら成功している。
+                    let normalized = crate::module::normalize_import_specifier(specifier)
+                        .ok()
+                        .map(|(_, normalized)| normalized);
+                    emit_denied_import(
+                        audit,
+                        importer.map(ModuleId::as_str),
+                        normalized.as_deref(),
+                    )?;
+                    return Err(denied);
+                }
+                Err(other) => return Err(other),
+            };
 
             // この import の ID を importer / root の imports 列へ記録する（出現順）。
             out_imports.push(module_id.clone());
@@ -1613,7 +1641,7 @@ impl Engine {
             if let Some(audit) = audit.as_mut() {
                 let summary = summarize_import_resolve(&read);
                 audit
-                    .emit_triple(importer.map(ModuleId::as_str), &normalized, summary)
+                    .emit_triple(importer.map(ModuleId::as_str), Some(&normalized), summary)
                     .map_err(|failure| LinkError::AuditFailed { failure })?;
             }
             let bytes = read?;
@@ -1871,6 +1899,27 @@ fn link_error_audit_code(error: &LinkError) -> &'static str {
     }
 }
 
+/// import の拒否（resolver 未 grant・mount 未登録の `Denied`）を link の stream に残す。
+/// sink を持つ Engine だけが stream を開き、Started の ack の後に拒否の triple を積む。
+/// Started・triple の submit の失敗は `Denied` ではなく `AuditFailed` を返す（Q5）。
+fn emit_denied_import(
+    audit: &mut Option<LinkAudit>,
+    importer: Option<&str>,
+    specifier: Option<&str>,
+) -> Result<(), LinkError> {
+    if let Some(audit) = audit.as_mut() {
+        audit
+            .ensure_started()
+            .map_err(|failure| LinkError::AuditFailed { failure })?;
+        let denied = LinkError::Denied(resolver_absent_denial());
+        let summary = summarize_import_resolve(&Err(denied));
+        audit
+            .emit_triple(importer, specifier, summary)
+            .map_err(|failure| LinkError::AuditFailed { failure })?;
+    }
+    Ok(())
+}
+
 /// `resolve` 1 回（続く `read_chunk` の列を含む）の結果を、byte を持たない要約へ写す（Q19=A）。
 ///
 /// link の監査で resolver の結果を triple の値へ写すのはこの関数 1 つだけである。source は借用で
@@ -1896,6 +1945,13 @@ fn summarize_import_resolve(
                 original_bytes,
             }
         }
+        Err(error @ LinkError::Denied(_)) => ImportResolveSummary {
+            outcome: HostCallOutcome::Denied,
+            error_code: Some(link_error_audit_code(error)),
+            response_bytes: 0,
+            utf8: false,
+            original_bytes: 0,
+        },
         Err(LinkError::Cancelled) => ImportResolveSummary {
             outcome: HostCallOutcome::Cancelled,
             error_code: None,
@@ -2178,7 +2234,7 @@ impl LinkAudit {
     fn emit_triple(
         &mut self,
         importer: Option<&str>,
-        specifier: &str,
+        specifier: Option<&str>,
         summary: crate::builtin_core::ImportResolveSummary,
     ) -> Result<(), crate::audit::AuditFailure> {
         // triple 単位で §11 の容量 reserve を確認する（§8 規則3）。

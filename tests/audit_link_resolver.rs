@@ -454,8 +454,9 @@ fn air_at_02_failure_terminals() {
     }
 }
 
-/// AIR-AT-02: stream を開かない link（import 0 件・resolver 未 grant・mount 未登録・step 0 の cancel・
-/// sink の無い Engine）は sink に 1 件も送らない。resolve の後の import の mount 未登録は stream を開く。
+/// AIR-AT-02: stream を開かない link（import 0 件・step 0 の cancel・sink の無い Engine）は sink に
+/// 1 件も送らない。拒否された import の link（resolver 未 grant・mount 未登録）は stream を開く
+/// （audit-import-resolver-deny。AID-AT-01・02 で確かめる）。
 #[test]
 fn air_at_02_links_that_do_not_open_a_stream() {
     for backend in [Backend::TreeWalk, Backend::VmExperimental] {
@@ -470,10 +471,7 @@ fn air_at_02_links_that_do_not_open_a_stream() {
             .expect("link");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // resolver 未 grant の Denied。
         let script = compile(&engine, "import \"a.tsg\"\n");
-        let result = engine.link(&script, request(3002, CapabilitySet::empty()));
-        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
 
         // step 0 の cancel。
         let (resolver, calls) = resolver_ab();
@@ -486,21 +484,13 @@ fn air_at_02_links_that_do_not_open_a_stream() {
         assert!(matches!(result, Err(LinkError::Cancelled)), "{result:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // mount 未登録（最初の resolve より前）。
-        let (resolver, calls) = ScriptResolver::from_sources(&[]);
-        let resolver = resolver.with_known_mounts(&["default"]);
-        let script = compile(&engine, "import \"@nomount/a.tsg\"\n");
-        let result = engine.link(&script, request(3004, resolver.capabilities()));
-        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             sink.len(),
             0,
             "stream を開かない link は envelope を 1 件も送らない"
         );
 
-        // resolve の後の import の mount 未登録: Started・それまでの triple・Terminal(Denied)。
-        // 拒否された import の triple は出さない。
+        // resolve の後の import の mount 未登録: Started・それまでの triple・拒否の triple・Terminal(Denied)。
         let (resolver, calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
         let resolver = resolver.with_known_mounts(&["default"]);
         let script = compile(&engine, "import \"a.tsg\"\nimport \"@nomount/b.tsg\"\n");
@@ -512,7 +502,11 @@ fn air_at_02_links_that_do_not_open_a_stream() {
             .into_iter()
             .filter(|e| e.execution_id == id(3005))
             .collect();
-        assert_eq!(envelopes.len(), 5, "Started + triple 1 組 + Terminal");
+        assert_eq!(
+            envelopes.len(),
+            8,
+            "Started + 許可の triple + 拒否の triple + Terminal"
+        );
         assert!(matches!(
             terminal_of(&envelopes),
             AuditEvent::Terminal {
@@ -888,5 +882,282 @@ fn lsp_at_04_ordinary_paths_unchanged() {
             AuditFailure::Sink
         );
         assert_eq!(sink.submits(), 1);
+    }
+}
+
+// --- audit-import-resolver-deny（AID-AT-01〜05）: 拒否された import でも host-call triple を出す ---
+
+/// 拒否の triple 1 組（`base` から 3 event）を検証する。`specifier` が `None` なら置かない。
+fn assert_deny_triple(
+    envelopes: &[AuditEnvelope],
+    base: usize,
+    call: u64,
+    specifier: Option<&str>,
+    importer: Option<&str>,
+) {
+    let AuditEvent::HostCallStarted {
+        operation_id,
+        call_id,
+        function,
+        request,
+        request_bytes,
+    } = &envelopes[base].event
+    else {
+        panic!("HostCallStarted のはず");
+    };
+    assert_eq!((*operation_id, *call_id), (call, call));
+    assert_eq!(function, "resolve");
+    assert_eq!(*request_bytes, 0);
+    let mut want_args: Vec<String> = specifier.iter().map(|s| s.to_string()).collect();
+    if specifier.is_some()
+        && let Some(importer) = importer
+    {
+        want_args.push(importer.to_string());
+    }
+    assert_eq!(arguments_of(request), want_args);
+    assert_eq!(omitted_body(&request.fields["body"]), 0);
+
+    let AuditEvent::CapabilityDecision {
+        operation_id,
+        call_id,
+        capability,
+        action,
+        resource,
+        decision,
+        rule_id,
+    } = &envelopes[base + 1].event
+    else {
+        panic!("CapabilityDecision のはず");
+    };
+    assert_eq!((*operation_id, *call_id), (call, Some(call)));
+    assert_eq!(capability, "module_resolver");
+    assert_eq!(action, "import");
+    assert_eq!(*decision, CapabilityDecisionKind::Deny);
+    assert_eq!(rule_id, "deny-by-default");
+    assert_eq!(utf8_of(&resource.fields["rule_id"]), "deny-by-default");
+    match specifier {
+        Some(specifier) => {
+            assert_eq!(resource.fields.len(), 4);
+            assert_eq!(utf8_of(&resource.fields["specifier"]), specifier);
+        }
+        None => {
+            assert_eq!(resource.fields.len(), 3);
+            assert!(!resource.fields.contains_key("specifier"));
+        }
+    }
+
+    let AuditEvent::HostCallFinished {
+        operation_id,
+        call_id,
+        outcome,
+        response,
+        response_bytes,
+        error_code,
+        effect_status,
+    } = &envelopes[base + 2].event
+    else {
+        panic!("HostCallFinished のはず");
+    };
+    assert_eq!((*operation_id, *call_id), (call, call));
+    assert_eq!(*outcome, HostCallOutcome::Denied);
+    assert_eq!(*effect_status, EffectStatus::None);
+    assert_eq!(error_code.as_deref(), Some("capability"));
+    assert_eq!(*response_bytes, 0);
+    assert_eq!(omitted_body(&response.fields["body"]), 0);
+}
+
+fn assert_denied_terminal(envelopes: &[AuditEnvelope], zero_usage: bool) {
+    match terminal_of(envelopes) {
+        AuditEvent::Terminal {
+            outcome,
+            import_graph_hash,
+            usage,
+            ..
+        } => {
+            assert_eq!(*outcome, TerminalOutcome::Denied);
+            assert_eq!(*import_graph_hash, None);
+            if zero_usage {
+                assert_eq!(*usage, tsumugi::budget::BudgetUsage::default());
+            }
+        }
+        other => panic!("Terminal のはず: {other:?}"),
+    }
+    assert_eq!(
+        error_code_of(terminal_of(envelopes)),
+        Some(("capability".to_string(), "capability".to_string()))
+    );
+}
+
+fn deny_without_resolver(backend: Backend, text: &'static str) -> Vec<AuditEnvelope> {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, text);
+    let result = engine.link(&script, request(5001, CapabilitySet::empty()));
+    match result {
+        Err(LinkError::Denied(_)) => {}
+        other => panic!("Denied のはず: {other:?}"),
+    }
+    let envelopes = sink.snapshot();
+    for (index, envelope) in envelopes.iter().enumerate() {
+        assert_eq!(envelope.execution_id, id(5001));
+        assert_eq!(envelope.sequence, index as u64);
+    }
+    envelopes
+}
+
+/// AID-AT-01: resolver 未 grant の拒否は、Started・拒否の triple・Terminal(Denied) の 5 件（tree と VM）。
+#[test]
+fn aid_at_01_resolver_not_granted_denial_stream() {
+    let mut streams = Vec::new();
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let envelopes = deny_without_resolver(backend, "import \"a.tsg\"\nimport \"b.tsg\"\n");
+        assert_eq!(envelopes.len(), 5);
+        assert!(matches!(
+            envelopes[0].event,
+            AuditEvent::ExecutionStarted { .. }
+        ));
+        assert_deny_triple(&envelopes, 1, 0, Some("@default/a.tsg"), None);
+        assert_denied_terminal(&envelopes, true);
+        streams.push(envelopes);
+    }
+    // 先頭の specifier が malformed（絶対 path）なら、原文を置かず specifier が無い。
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let envelopes = deny_without_resolver(backend, "import \"/etc/secret.tsg\"\n");
+        assert_eq!(envelopes.len(), 5);
+        assert_deny_triple(&envelopes, 1, 0, None, None);
+        assert_denied_terminal(&envelopes, true);
+    }
+    // tree と VM は Started の `backend` 以外 byte まで同じ。
+    let mut vm = streams.pop().expect("vm");
+    let tree = streams.pop().expect("tree");
+    if let AuditEvent::ExecutionStarted { backend, .. } = &mut vm[0].event {
+        *backend = Backend::TreeWalk;
+    }
+    assert_eq!(tree, vm);
+}
+
+/// AID-AT-02: mount 未登録の拒否。(a) 最初の resolve より前は 5 件、(b) resolve の後は 8 件。
+#[test]
+fn aid_at_02_unregistered_mount_denial_stream() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+
+        // (a) 最初の resolve より前。resolver は 0 回。
+        let (resolver, calls) = ScriptResolver::from_sources(&[]);
+        let resolver = resolver.with_known_mounts(&["default"]);
+        let script = compile(&engine, "import \"@nomount/a.tsg\"\n");
+        let result = engine.link(&script, request(6001, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let envelopes: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.execution_id == id(6001))
+            .collect();
+        assert_eq!(envelopes.len(), 5);
+        assert_deny_triple(&envelopes, 1, 0, Some("@nomount/a.tsg"), None);
+        assert_denied_terminal(&envelopes, false);
+
+        // (b) resolve の後。resolver は 1 回。拒否の triple は許可の triple の次の番号。
+        let (resolver, calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+        let resolver = resolver.with_known_mounts(&["default"]);
+        let script = compile(&engine, "import \"a.tsg\"\nimport \"@nomount/b.tsg\"\n");
+        let result = engine.link(&script, request(6002, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::Denied(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let envelopes: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.execution_id == id(6002))
+            .collect();
+        assert_eq!(envelopes.len(), 8);
+        assert!(matches!(
+            &envelopes[2].event,
+            AuditEvent::CapabilityDecision {
+                decision: CapabilityDecisionKind::Allow,
+                ..
+            }
+        ));
+        // importer は root なので arguments は要素 1 個。
+        assert_deny_triple(&envelopes, 4, 1, Some("@nomount/b.tsg"), None);
+        assert_denied_terminal(&envelopes, false);
+    }
+}
+
+/// AID-AT-03: stream を開かない link（import 0 件・step 0 の cancel・malformed な specifier の `Resolve`）。
+#[test]
+fn aid_at_03_links_that_still_do_not_open_a_stream() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+
+        // import 0 件（resolver 未 grant でも Denied にならない）。
+        let script = compile(&engine, "let x = 1\n");
+        engine
+            .link(&script, request(7001, CapabilitySet::empty()))
+            .expect("link");
+
+        // step 0 の cancel（import があり resolver 未 grant でも、拒否より前に Cancelled）。
+        let script = compile(&engine, "import \"a.tsg\"\n");
+        let token = tsumugi::budget::CancellationToken::new();
+        token.cancel();
+        let result = engine.link(
+            &script,
+            request(7002, CapabilitySet::empty()).with_cancellation(token),
+        );
+        assert!(matches!(result, Err(LinkError::Cancelled)), "{result:?}");
+
+        // malformed な specifier（resolver を grant している）の `Resolve`。
+        let (resolver, calls) = resolver_ab();
+        let script = compile(&engine, "import \"/abs.tsg\"\n");
+        let result = engine.link(&script, request(7003, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::Resolve(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(sink.len(), 0, "stream を開かない link は 1 件も送らない");
+    }
+}
+
+fn deny_with_plan(
+    backend: Backend,
+    plan: Vec<Reply>,
+) -> (Result<tsumugi::LinkedScript, LinkError>, Arc<PlanSink>) {
+    let sink = PlanSink::new(plan);
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, "import \"a.tsg\"\n");
+    let result = engine.link(&script, request(8001, CapabilitySet::empty()));
+    (result, sink)
+}
+
+/// AID-AT-04: 拒否の link の監査の失敗は `Denied` ではなく `AuditFailed` を返す。
+#[test]
+fn aid_at_04_audit_failures_on_denial() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        // Started が Failed: 拒否の triple は submit しない（Started と emergency の Terminal の 2 回）。
+        let (result, sink) = deny_with_plan(backend, vec![Reply::Fail]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert!(
+            sink.snapshot()
+                .iter()
+                .all(|e| !matches!(e.event, AuditEvent::HostCallStarted { .. })),
+            "拒否の triple は submit しない"
+        );
+
+        // Started が Pending: submit は 1 回だけ。
+        let (result, sink) = deny_with_plan(backend, vec![Reply::Pending]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(sink.submits(), 1);
+
+        // 拒否の triple の submit が Failed（Started(1) の後の 1 つ目の submit）。以後 submit しない。
+        let (result, sink) = deny_with_plan(backend, vec![Reply::Ack, Reply::Fail]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(sink.snapshot().len(), 1, "Started だけ ack された");
+        assert_eq!(sink.submits(), 2, "Failed の後の submit は 0 回");
+
+        // 拒否の triple の submit が Pending。以後 submit しない。
+        let (result, sink) = deny_with_plan(backend, vec![Reply::Ack, Reply::Pending]);
+        assert_eq!(audit_failed(result), AuditFailure::Sink);
+        assert_eq!(sink.submits(), 2, "Pending の後の submit は 0 回");
     }
 }

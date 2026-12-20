@@ -1461,12 +1461,13 @@ issues     = [772, 775, 780]
 [[slice]]
 id         = "audit-import-resolver-deny"
 title      = "拒否された import（resolver 未 grant・mount 未登録の Denied）でも host-call triple を出す（determinism-and-audit §8 規則4。audit-import-resolver-scope の審査の引き継ぎ）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-import-resolver-deny 実装スライス（拒否された import（resolver 未 grant・mount 未登録の `Denied`）でも host-call triple を出す）" }
 acceptance = ["AID-AT-01..05"]
 design_pr  = 804
+impl_pr    = 808
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 133
