@@ -1531,7 +1531,7 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-link-failed-terminal 実装スライス（link の stream が Started の ack の後の監査の失敗で返るとき、Terminal を journal に append してから返す）" }
 acceptance = ["LFT-AT-01..05"]
 design_pr  = 809
-impl_pr    = PRNUM
+impl_pr    = 813
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 135
