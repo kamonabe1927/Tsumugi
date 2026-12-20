@@ -1420,7 +1420,7 @@ order      = 132
 # 判断役が Q25〜Q28 = A と、レビューの指摘 2 から出した Q29 = A を選んだ（PR #812）。spec の小節の「判断の記録」に書いた。
 # PR #812 は審査の疑い（原則 1・3・9。関数本体の中では audit drain queue の byte 上限が効かず、metadata の byte が max_host_calls に比例して伸びうる。
 # 「累計は AuditBudget で有界」の記述が逸脱一覧 B-2 の行と食い違う）で閉じ、needs-design issue #814 で判断役が Q30=A・Q31=A を選んだ。
-# 設計し直しの PR（main 0550025）で反映した: execution ごとの metadata の要素の総数に定数の上限 MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION（4096）を置き、
+# 設計し直しの PR #815（main 0550025）で反映した: execution ごとの metadata の要素の総数に定数の上限 MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION（4096）を置き、
 # 残りを超える呼び出しは引数も結果も固定の 1 つの Omitted にする（Q30）。累計の記述をトップレベルと関数本体の中に書き分け、確かめを AHM-AT-03 に足した（Q31）。
 # 見積もり（設計し直し後）: src/ 約 140〜300 行、触る仕組みは同じ 1 つ、受入基準 5 のまま。
 [[slice]]
@@ -1431,7 +1431,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-metadata 実装スライス（登録 host function の host-call triple に descriptor の redaction metadata による引数・結果ごとの畳みを載せ、その量を 1 か所で縛る）" }
 acceptance = ["AHM-AT-01..05"]
-design_pr  = 812
+design_pr  = 815
 depends_on = ["audit-host-function-scope"]
 lineage    = "audit-host-function-scope"
 issues     = [806, 814]
