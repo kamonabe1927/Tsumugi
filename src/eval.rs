@@ -101,6 +101,21 @@ pub(crate) fn audit_yield_reason_for_pause() -> crate::audit::AuditYieldReason {
     crate::audit::AuditYieldReason::HostPaused
 }
 
+/// cooperative の adapter の `Err` を、`finish_cooperative_result` と同じ写像で error kind の文字列へ写す
+/// （audit-host-function-scope、`finalize_session` で未消費の結果を閉じるとき。Q8=A）。evaluator の状態を変えない。
+fn adapter_error_code(error: &crate::capability::AdapterError) -> &'static str {
+    match error {
+        crate::capability::AdapterError::Control(stop) => {
+            crate::budget::control_stop_to_error(*stop, 0, 0)
+                .kind()
+                .map_or(crate::error::ErrorKind::Internal.as_str(), |kind| {
+                    kind.as_str()
+                })
+        }
+        _ => crate::error::ErrorKind::Host.as_str(),
+    }
+}
+
 /// 登録 host function の呼び出しごとに、課金つきの走査で 1 回だけ求めた value unit 数と byte
 /// （fix-host-function-call-charge、capability-model §11.2 規則3・6）。監査の sink の有無と
 /// `AuditValuePolicy` によらず同じ値を残す。audit-host-function-scope の host-call triple が読む。
@@ -129,6 +144,14 @@ struct PendingHostCall {
     call_id: u64,
     /// 型消去済み ticket。handle が引き取るまで保持する（引き取り後は `None`）。
     ticket: Option<crate::host_pending::TicketErased>,
+}
+
+/// 開いた host call（audit-host-function-scope、Q5=A・Q7=A）: cooperative の登録 host function が `Pending` を
+/// 返し、`HostCallStarted`・`CapabilityDecision` を積んだが `HostCallFinished` をまだ積んでいないもの。
+/// `finish_cooperative_result` で閉じるか、閉じないまま Terminal へ進むなら `finalize_session` が 1 回だけ閉じる。
+struct OpenHostCall {
+    /// triple の operation_id（= call_id、Q6=A）。
+    operation_id: u64,
 }
 
 /// 明示 frame stack 上で 1 文を実行した結果、driver がどう遷移するか（REV-015 Slice 3 PR-b）。
@@ -632,13 +655,14 @@ pub struct Evaluator {
     /// へ渡す。トップレベル driver（`run_slice`）では true、関数本体・callback（`drive_call_body`）
     /// では false。
     can_yield_ctx: bool,
-    /// host-call に発番する call_id の次値（REV-015 Slice 5、設計 §4.7）。単調増加。
-    next_host_call_id: u64,
+    /// 開いた host call（audit-host-function-scope）。cooperative の `Pending` で立て、`HostCallFinished` を
+    /// 積むときに外す。cooperative の call_id は host call 全体の operation_id と同じ値（Q6=A）。
+    open_host_call: Option<OpenHostCall>,
     /// host-call lifecycle 監査 event（§7.2 CBOR tag 1/2/3）に発番する operation_id の次値
     /// （Phase 6、設計 determinism-and-audit.md §7.2/§8）。execution ごとに 0 始まりで単調増加し、
     /// 1 host call の triple（`HostCallStarted` / `CapabilityDecision` / `HostCallFinished`）へ
     /// 同値を operation_id / call_id 兼用で使う。REPL 再利用で巻き戻さないよう `reset_budget` で
-    /// 0 へ戻す。`next_host_call_id`（cooperative host-call の call_id、Slice 5）とは別概念。
+    /// 0 へ戻す。cooperative の call_id もこの値を使う（audit-host-function-scope、Q6=A）。
     next_host_operation_id: u64,
     /// yield/resume lifecycle 監査 event（§7.2 CBOR tag 5/6）の pair の状態（poll_index の発番・
     /// 直前の yield の事由と poll_index・backpressure の退避 slot。Phase 6 B-1、§7.2/§8）。
@@ -774,7 +798,7 @@ impl Evaluator {
             pending_host_call: None,
             // 既定は yield 不可（同期経路。run_driver が slice 開始時に設定する）。
             can_yield_ctx: false,
-            next_host_call_id: 0,
+            open_host_call: None,
             // host-call lifecycle 監査（Phase 6）。execution ごとに 0 始まり。
             next_host_operation_id: 0,
             // yield/resume lifecycle 監査（Phase 6）。execution ごとに 0 始まり。
@@ -1792,6 +1816,8 @@ impl Evaluator {
             self.frames.truncate(base_depth);
         }
         // 中断した host-call pending も捨てる（ticket cancel は呼び出し側が済ませる）。
+        // 開いた host call を閉じるのは finalize_session だけ（session の無い呼び出しでは開いていない）。
+        self.open_host_call = None;
         self.pending_host_call = None;
         self.resumed_host_call = None;
         self.yield_for_host_call = false;
@@ -1817,6 +1843,9 @@ impl Evaluator {
             }
             self.forget_graph_modules(&session.newly_expanded);
         }
+        // 開いた host call が残ったまま Terminal へ進むなら、捨てる前に 1 回だけ閉じる
+        // （audit-host-function-scope、Q7=A・Q8=A・Q10=A・Q21=A）。
+        self.close_open_host_call();
         // Terminal で未消費の host call の結果と pending を捨てる（§10 規則7、TM-020）。
         // 残すと同じ context の次の execution の最初の cooperative 呼び出しが、call_id も grant も
         // 照らさずに前の execution の結果を受け取る。ticket は drop で cancel され遅着の結果は破棄される。
@@ -1824,6 +1853,103 @@ impl Evaluator {
         self.resumed_host_call = None;
         self.yield_for_host_call = false;
         self.yield_for_audit_queue = false;
+    }
+
+    /// 開いた host call を `HostCallFinished` で閉じる（audit-host-function-scope、`finalize_session` の中だけで呼ぶ）。
+    ///
+    /// (a) resume で受け取った結果が未消費で残っていれば（call_id が同じ）、その結果から値を出す（Q8=A）。
+    /// その結果は `finish_cooperative_result` の課金を通っていないので、`host_call_units` の slot は読まず
+    /// （Q21=A）、`response_bytes` は 0（Q20=A）。response の body は policy によらず `Omitted`（Q23=A）。
+    /// (b) それ以外は `Detached` / `Unknown`（§6.1）。
+    fn close_open_host_call(&mut self) {
+        let Some(open) = self.open_host_call.take() else {
+            return;
+        };
+        let end = match self.resumed_host_call.as_ref() {
+            Some((call_id, result)) if *call_id == open.operation_id => match result {
+                Ok(_) => crate::builtin_core::RegisteredHostCallEnd::Success,
+                Err(error) => crate::builtin_core::RegisteredHostCallEnd::HostError(Some(
+                    adapter_error_code(error).to_string(),
+                )),
+            },
+            _ => crate::builtin_core::RegisteredHostCallEnd::Detached,
+        };
+        let finished =
+            crate::builtin_core::registered_host_call_finished(open.operation_id, &end, 0);
+        self.push_audit_event(finished);
+    }
+
+    /// 登録 host function の request 側の要約を組む（audit-host-function-scope）。`request_bytes` は、この呼び出しの
+    /// `charge_host_call_arguments` が成功した直後の slot から読む（その後でだけ呼ぶ）。引数の値・数は読まない（Q23=A）。
+    fn registered_host_call<'a>(
+        &self,
+        name: &'a str,
+        granted: bool,
+    ) -> crate::builtin_core::RegisteredHostCall<'a> {
+        crate::builtin_core::RegisteredHostCall {
+            name,
+            granted,
+            request_bytes: self.host_call_units.as_ref().map_or(0, |u| u.request_bytes),
+        }
+    }
+
+    /// 未 grant の登録 host function の Deny の triple を積む（audit-host-function-scope、Q4=A）。
+    fn emit_registered_deny(&mut self, name: &str, line: usize) -> Result<(), TsumugiError> {
+        let operation_id = self.alloc_host_call_operation_id(line)?;
+        let call = self.registered_host_call(name, false);
+        let triple = crate::builtin_core::registered_host_call_triple(
+            operation_id,
+            &call,
+            &crate::builtin_core::RegisteredHostCallEnd::Denied,
+            0,
+            self.redaction_policy(),
+        );
+        self.push_host_call_events(triple);
+        Ok(())
+    }
+
+    /// callback・`start` の後の登録 host function の結果を、結果の課金（fix-host-function-call-charge）と
+    /// `track_result` まで通し、監査の終わり方と課金した response の byte を返す（audit-host-function-scope）。
+    ///
+    /// 課金した response の byte は、この呼び出しの `charge_host_call_result` が `Ok` を返した直後にだけ
+    /// slot から読む（Q21=A）。課金の前に止まったら `response_bytes` は 0、`track_result` の heap で
+    /// 止まったら課金済みの値（Q20=A）。callback の後で止まった呼び出しは `HostError`（Q13=A）。
+    fn settle_registered_result(
+        &mut self,
+        result: Result<Value, TsumugiError>,
+        max_result_bytes: Option<std::num::NonZeroU64>,
+        line: usize,
+    ) -> (
+        Result<Value, TsumugiError>,
+        crate::builtin_core::RegisteredHostCallEnd,
+        u64,
+    ) {
+        use crate::builtin_core::RegisteredHostCallEnd;
+        let code = |error: &TsumugiError| error.kind().map(|kind| kind.as_str().to_string());
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                let end = RegisteredHostCallEnd::HostError(code(&error));
+                return (Err(error), end, 0);
+            }
+        };
+        if let Err(error) = self.charge_host_call_result(&value, max_result_bytes, line) {
+            let end = RegisteredHostCallEnd::HostError(code(&error));
+            return (Err(error), end, 0);
+        }
+        let response_bytes = self
+            .host_call_units
+            .as_ref()
+            .and_then(|u| u.response_bytes)
+            .unwrap_or(0);
+        match self.budget.track_result(value, ExecutionPhase::Run) {
+            Ok(value) => (Ok(value), RegisteredHostCallEnd::Success, response_bytes),
+            Err(stop) => {
+                let error = self.control_stop_to_error(stop, line);
+                let end = RegisteredHostCallEnd::HostError(code(&error));
+                (Err(error), end, response_bytes)
+            }
+        }
     }
 
     /// graph から展開した module を未展開へ戻し、imported module record token を release する
@@ -3068,8 +3194,9 @@ impl Evaluator {
                 CallTarget::Host => self.charge(ChargeKind::Invocation, line)?,
                 CallTarget::Cooperative => {
                     // resume 中の格納結果は charge と引数の評価より前に消費する（同期経路と同じ）。
-                    if let Some((_call_id, result)) = self.resumed_host_call.take() {
-                        let value = self.finish_cooperative_result(name, result, line)?;
+                    if let Some((call_id, result)) = self.resumed_host_call.take() {
+                        let value =
+                            self.finish_cooperative_result(name, call_id, None, result, line)?;
                         return self.finish_expr_frame(value);
                     }
                     self.charge(ChargeKind::Invocation, line)?;
@@ -4585,33 +4712,54 @@ impl Evaluator {
         arg_values: &[Value],
         line: usize,
     ) -> Result<Value, TsumugiError> {
-        // registry と capability を分けて借用するため、registry の Arc を clone してから
-        // consult する（`self` の他 field と借用が競合しないようにする）。
+        // §7.3: host call の開始前に accumulator を flush する（audit-host-function-scope）。
+        self.flush_charges_before_host_call();
         // host call attempt（§4.1、F-2c Q1 = A）: 引数の評価の後、grant 検査より前。
         self.charge(ChargeKind::HostCallAttempt, line)?;
         self.charge_host_call_arguments(arg_values, line)?;
+        // registry と capability を分けて借用するため、registry の Arc を clone してから
+        // consult する（`self` の他 field と借用が競合しないようにする）。
         let registry = std::sync::Arc::clone(&self.host_registry);
-        let Some(function) = crate::host_function::authorize_host_call(
+        let function = match crate::host_function::authorize_host_call(
             &registry,
             &self.capabilities,
             name,
             arg_values.len(),
             line,
-        )?
-        else {
+        ) {
+            Ok(Some(function)) => function,
             // contains_name が true のため必ず Some（None は未登録名のみ）。
-            return Ok(Value::Null);
+            Ok(None) => return Ok(Value::Null),
+            Err(error) => {
+                // 未 grant は Deny の triple を積む。arity の誤りは triple を出さない（Q4=A）。
+                if error.kind() == Some(crate::error::ErrorKind::Capability)
+                    && registry.lookup_by_name(name).is_some()
+                {
+                    self.emit_registered_deny(name, line)?;
+                }
+                return Err(error);
+            }
         };
         let cost = function.descriptor().cost;
         self.charge_host_cost(&cost, arg_values.len(), line)?;
-        let value =
-            crate::host_function::invoke_host_function(function.as_ref(), name, arg_values, line)?;
-        self.charge_host_call_result(&value, cost.max_result_bytes, line)?;
-        // host function が生成した untracked な値を tracked 化しつつ heap 課金する
-        // （builtin dispatch 境界と同じ扱い）。
-        self.budget
-            .track_result(value, ExecutionPhase::Run)
-            .map_err(|stop| self.control_stop_to_error(stop, line))
+        // callback の前に発番する（callback の前に止まった呼び出しは triple を出さない）。
+        let operation_id = self.alloc_host_call_operation_id(line)?;
+        let call = self.registered_host_call(name, true);
+        let invoked =
+            crate::host_function::invoke_host_function(function.as_ref(), name, arg_values, line);
+        // 結果の課金と、host function が生成した untracked な値の tracked 化・heap 課金（builtin dispatch
+        // 境界と同じ扱い）。callback の後で止まっても triple を積んでから返す（Q13=A）。
+        let (result, end, response_bytes) =
+            self.settle_registered_result(invoked, cost.max_result_bytes, line);
+        let triple = crate::builtin_core::registered_host_call_triple(
+            operation_id,
+            &call,
+            &end,
+            response_bytes,
+            self.redaction_policy(),
+        );
+        self.push_host_call_events(triple);
+        result
     }
 
     /// 登録 host function の引数を課金つきで走査し（1 / node）、引数ごとの value unit 数と request の
@@ -4822,8 +4970,8 @@ impl Evaluator {
     ) -> Result<Value, TsumugiError> {
         // resume: この文の再評価で、先に Pending した cooperative host-call に到達した。adapter を
         // 二度 dispatch せず格納結果を式結果へ写す（§4.7、単一 pending 前提で最初の 1 件を消費）。
-        if let Some((_call_id, result)) = self.resumed_host_call.take() {
-            return self.finish_cooperative_result(name, result, line);
+        if let Some((call_id, result)) = self.resumed_host_call.take() {
+            return self.finish_cooperative_result(name, call_id, None, result, line);
         }
 
         self.charge(ChargeKind::Invocation, line)?;
@@ -4845,29 +4993,41 @@ impl Evaluator {
     ) -> Result<Value, TsumugiError> {
         // capability / arity を検査して adapter を取り出す（registry の Arc を clone して借用衝突を
         // 避ける）。grant 不足は capability error、arity 不一致は argument error（どちらも catch 可能）。
+        // §7.3: host call の開始前に accumulator を flush する（audit-host-function-scope）。
+        self.flush_charges_before_host_call();
         // host call attempt（§4.1、F-2c Q1 = A）: 引数の評価の後、grant 検査より前。
         self.charge(ChargeKind::HostCallAttempt, line)?;
         // 引数の走査 → host-call 回数と request の byte（capability 判定の前、§6.1。
         // fix-host-function-call-charge）。resume では払い直さない（`start` の時に払い済み）。
         self.charge_host_call_arguments(&arg_values, line)?;
         let registry = std::sync::Arc::clone(&self.host_registry);
-        let Some(function) = crate::host_function::resolve_cooperative_call(
+        let function = match crate::host_function::resolve_cooperative_call(
             &registry,
             &self.capabilities,
             name,
             arg_values.len(),
             line,
-        )?
-        else {
+        ) {
+            Ok(Some(function)) => function,
             // contains_cooperative_name が true のため None にはならない（防御的に Null）。
-            return Ok(Value::Null);
+            Ok(None) => return Ok(Value::Null),
+            Err(error) => {
+                // 未 grant は Deny の triple を積む。arity の誤りは triple を出さない（Q4=A）。
+                if error.kind() == Some(crate::error::ErrorKind::Capability)
+                    && registry.lookup_cooperative(name).is_some()
+                {
+                    self.emit_registered_deny(name, line)?;
+                }
+                return Err(error);
+            }
         };
         // `HostCost` の fuel（capability と arity の検査の後・`start` の前、§11.2 規則2）。
         let cost = function.descriptor().cost;
         self.charge_host_cost(&cost, arg_values.len(), line)?;
 
-        let call_id = self.next_host_call_id;
-        self.next_host_call_id = self.next_host_call_id.wrapping_add(1);
+        // call_id は host call 全体の operation_id（Q6=A）。`Ready`・`Pending` のどちらでも `start` の前に発番する。
+        let call_id = self.alloc_host_call_operation_id(line)?;
+        let call = self.registered_host_call(name, true);
         // may_yield はトップレベル（driver 上の呼び出しの外）の yield 可能な driver だけ
         // （tree-expr-continuation-e1、execution-control §14「can_yield の伝播」）。関数本体の中で
         // Pending を返す adapter は従来どおり規約違反（catch 不能 InternalControl）になる。
@@ -4887,7 +5047,13 @@ impl Evaluator {
 
         match poll {
             crate::host_pending::HostCallPoll::Ready(result) => {
-                self.finish_cooperative_result(name, result, line)
+                // `Ready` は同期と同じく結果が決まってから 3 event をまとめて積む（Q5=A）。
+                let head = crate::builtin_core::registered_host_call_head(
+                    call_id,
+                    &call,
+                    self.redaction_policy(),
+                );
+                self.finish_cooperative_result(name, call_id, Some(head), result, line)
             }
             crate::host_pending::HostCallPoll::Pending(ticket) => {
                 if !may_yield {
@@ -4897,8 +5063,32 @@ impl Evaluator {
                     let stop = crate::budget::ControlStop::InternalFailure(
                         crate::budget::InternalFailure::CooperativeAdapterYieldInSyncContext,
                     );
-                    return Err(self.control_stop_to_error(stop, line));
+                    let error = self.control_stop_to_error(stop, line);
+                    // error が決まった時点で 3 event をまとめて積む（Q5=A、Allow / HostError / Unknown）。
+                    let end = crate::builtin_core::RegisteredHostCallEnd::HostError(
+                        error.kind().map(|kind| kind.as_str().to_string()),
+                    );
+                    let triple = crate::builtin_core::registered_host_call_triple(
+                        call_id,
+                        &call,
+                        &end,
+                        0,
+                        self.redaction_policy(),
+                    );
+                    self.push_host_call_events(triple);
+                    return Err(error);
                 }
+                // `HostCallStarted`・`CapabilityDecision` を `Yielded(HostCallPending)` より前に積み、
+                // 開いた host call として持つ（Q5=A・Q7=A）。`HostCallFinished` は結果を写すときに積む。
+                let head = crate::builtin_core::registered_host_call_head(
+                    call_id,
+                    &call,
+                    self.redaction_policy(),
+                );
+                self.push_host_call_events(head);
+                self.open_host_call = Some(OpenHostCall {
+                    operation_id: call_id,
+                });
                 // 文/反復境界での Pending。pending_host_call を立て、ticket を型消去して保持する。
                 // yield_for_host_call を立てて driver まで巻き戻し、同じ文を resume 時に再評価する。
                 let erased = crate::host_pending::TicketErased::new(ticket);
@@ -4924,29 +5114,46 @@ impl Evaluator {
     /// - [`AdapterError::Control`] → [`crate::budget::control_stop_to_error`] 経由の catch 不能
     ///   terminal（`Cancelled`/`DeadlineExceeded`/`BudgetExceeded`/`InternalControl`）。
     /// - その他（`Host`/`SecureResolutionUnsupported`/…） → catch 可能な `host` error。
+    ///
+    /// 監査（audit-host-function-scope）: `head` が `Some`（`Ready`）なら `HostCallStarted`・`CapabilityDecision` を
+    /// 積んでから、`None`（resume）なら開いた host call を外してから、値を script へ写す前に同じ `operation_id` の
+    /// `HostCallFinished` を積む（Q5=A）。
     fn finish_cooperative_result(
         &mut self,
         name: &str,
+        operation_id: u64,
+        head: Option<[crate::audit::AuditEvent; 2]>,
         result: Result<Value, crate::capability::AdapterError>,
         line: usize,
     ) -> Result<Value, TsumugiError> {
-        match result {
-            Ok(value) => {
-                let max_result_bytes = self
-                    .host_registry
-                    .lookup_cooperative(name)
-                    .and_then(|function| function.descriptor().cost.max_result_bytes);
-                self.charge_host_call_result(&value, max_result_bytes, line)?;
-                self.budget
-                    .track_result(value, ExecutionPhase::Run)
-                    .map_err(|stop| self.control_stop_to_error(stop, line))
-            }
+        if self
+            .open_host_call
+            .as_ref()
+            .is_some_and(|open| open.operation_id == operation_id)
+        {
+            self.open_host_call = None;
+        }
+        let max_result_bytes = self
+            .host_registry
+            .lookup_cooperative(name)
+            .and_then(|function| function.descriptor().cost.max_result_bytes);
+        let invoked = match result {
+            Ok(value) => Ok(value),
             Err(crate::capability::AdapterError::Control(stop)) => {
                 Err(self.control_stop_to_error(stop, line))
             }
             // 回復可能な host 失敗は catch 可能な `host` error へ写す（第11.2節 規則5）。
             Err(_other) => Err(TsumugiError::host_adapter_failed(line, name, "host")),
+        };
+        let (result, end, response_bytes) =
+            self.settle_registered_result(invoked, max_result_bytes, line);
+        if let Some(head) = head {
+            self.push_host_call_events(head);
         }
+        let finished =
+            crate::builtin_core::registered_host_call_finished(operation_id, &end, response_bytes);
+        self.push_host_call_events([finished]);
+        result
     }
 }
 
@@ -7255,6 +7462,153 @@ mod tests {
             let mut eval = Evaluator::new();
             eval.abort_session();
             assert_host_call_state_dropped(&eval);
+        }
+
+        /// 監査の buffer の `HostCallFinished` を (operation_id, outcome) の列で返す。
+        fn finished_events(eval: &Evaluator) -> Vec<(u64, crate::audit::HostCallOutcome)> {
+            eval.audit_events
+                .iter()
+                .filter_map(|e| match e {
+                    crate::audit::AuditEvent::HostCallFinished {
+                        operation_id,
+                        outcome,
+                        ..
+                    } => Some((*operation_id, *outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// AHF-AT-05: 監査を通さない実行（CLI の shim・scheduler の handle の経路と同じく emission を立てない
+        /// 評価器）では、登録 host function（同期と cooperative の `Pending`）を呼んでも buffer に積まれない。
+        #[test]
+        fn ahf_at_05_unaudited_execution_buffers_nothing() {
+            let (reg, caps, _lookup, _fetch) = registry_with_both();
+            let src = "let a = lookup(1, 2)\nlet b = fetch(3)\n";
+            let program = parse_program(src);
+            let mut eval = Evaluator::new();
+            eval.set_host_registry(reg);
+            eval.set_capabilities(caps);
+            eval.run(&program, src.len() as u64).expect("run");
+            assert_eq!(eval.audit_buffered_counts(), (0, 0));
+
+            let (mut eval, call_id) = evaluator_yielded_on_fetch("let r = fetch()\n");
+            assert_eq!(
+                call_id, 0,
+                "call_id は host call 全体の operation_id（Q6=A）"
+            );
+            assert_eq!(eval.audit_buffered_counts(), (0, 0));
+            eval.cancellation_token().cancel();
+            assert!(matches!(
+                eval.run_slice(u64::MAX),
+                SliceOutcome::Terminal(Err(_))
+            ));
+            assert_eq!(eval.audit_buffered_counts(), (0, 0));
+            assert!(eval.open_host_call.is_none());
+        }
+
+        /// AHF-AT-05（PR #805 レビュー指摘 1）: 同じ script（同期と cooperative の登録 host function を呼ぶ）を
+        /// 監査を通さない評価器と監査の emission を立てた評価器で流し、値と `budget_usage()`（fuel・heap・host call
+        /// の回数と byte）が triple の有無で変わらないことを確かめる。
+        #[test]
+        fn ahf_at_05_audited_and_unaudited_agree_on_values_and_usage() {
+            let src = "let a = lookup(1, 2)\nlet b = fetch(3)\nlet c = lookup(a, fetch(4))\n";
+            let program = parse_program(src);
+            let run = |audited: bool| {
+                let (reg, caps, _lookup, _fetch) = registry_with_both();
+                let mut eval = Evaluator::new();
+                eval.set_host_registry(reg);
+                eval.set_capabilities(caps);
+                if audited {
+                    eval.enable_audit_emission();
+                }
+                eval.run(&program, src.len() as u64).expect("run");
+                let values: Vec<Option<Value>> =
+                    ["a", "b", "c"].iter().map(|n| eval.env.get(n)).collect();
+                let buffered = eval.audit_events.len();
+                (values, eval.budget_usage(), buffered)
+            };
+            let (plain_values, plain_usage, plain_buffered) = run(false);
+            let (audited_values, audited_usage, audited_buffered) = run(true);
+            assert_eq!(plain_buffered, 0, "監査なしは積まない");
+            assert!(
+                audited_buffered >= 12,
+                "4 呼び出し分の triple: {audited_buffered}"
+            );
+            assert_eq!(plain_values, audited_values);
+            assert!(plain_values.iter().all(Option::is_some));
+            assert_eq!(plain_usage, audited_usage);
+            assert!(plain_usage.committed.host_calls == 4);
+        }
+
+        /// AHF-AT-04（unit）: 開いた host call は `finalize_session` で 1 回だけ閉じる。結果を受け取る前の
+        /// 打ち切り（`abort_session`）は `Detached`、受け取った後・写す前の Terminal は結果の値（(a)）。
+        #[test]
+        fn ahf_at_04_open_host_call_closed_once_in_finalize_session() {
+            use crate::audit::HostCallOutcome;
+            // (b) 受け取る前に打ち切る。
+            let (mut eval, call_id) = evaluator_yielded_on_fetch("let r = fetch()\n");
+            eval.audit_emission_enabled = true;
+            eval.abort_session();
+            assert_eq!(
+                finished_events(&eval),
+                vec![(call_id, HostCallOutcome::Detached)]
+            );
+            assert!(eval.open_host_call.is_none());
+
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(PendingCoop {
+                    descriptor: descriptor(8, "fetch", Arity::Exact(0)),
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let caps = CapabilitySet::builder()
+                .grant_host_function(hid(8))
+                .unwrap()
+                .build();
+            for consume in [false, true] {
+                let src = "let r = fetch()\nlet q = r\n";
+                let program = parse_program(src);
+                let mut eval = Evaluator::new();
+                eval.set_host_registry(Arc::new(registry.clone()));
+                eval.set_capabilities(caps.clone());
+                eval.enable_audit_emission();
+                eval.begin_execution(&program, src.len() as u64, false)
+                    .expect("begin");
+                let SliceOutcome::YieldedHostCall { call_id: id } = eval.run_slice(u64::MAX) else {
+                    panic!("YieldedHostCall");
+                };
+                assert_eq!(id, call_id);
+                let ticket = eval.take_pending_ticket().expect("ticket");
+                if consume {
+                    PENDING_COMPLETERS
+                        .with(|c| c.borrow_mut().pop())
+                        .expect("completer")
+                        .complete(Ok(Value::Int(42)));
+                    let result = ticket.try_take_value().expect("完了済み");
+                    eval.resume_host_call(id, result).expect("resume");
+                    eval.cancellation_token().cancel();
+                    // (a): 注入の後・写す前に先頭の checkpoint で Terminal。結果から Success で閉じる。
+                    assert!(matches!(
+                        eval.run_slice(u64::MAX),
+                        SliceOutcome::Terminal(Err(_))
+                    ));
+                    assert_eq!(finished_events(&eval), vec![(id, HostCallOutcome::Success)]);
+                } else {
+                    // (b): 結果を受け取らずに打ち切る（`wait_for_host_call` の cancel と同じ道）。
+                    ticket.cancel();
+                    eval.abort_session();
+                    assert_eq!(
+                        finished_events(&eval),
+                        vec![(id, HostCallOutcome::Detached)]
+                    );
+                }
+                // 閉じ直さない。
+                eval.abort_session();
+                assert_eq!(finished_events(&eval).len(), 1);
+                assert!(eval.open_host_call.is_none());
+            }
         }
 
         /// host function の引数の評価中のエラーと、grant 不足・arity 違反は、同期経路と同じエラー・

@@ -2085,6 +2085,152 @@ pub(crate) fn context_host_call_triple(
     ]
 }
 
+/// 登録 host function の呼び出し 1 件の request 側（`HostCallStarted`・`CapabilityDecision` の入力、
+/// audit-host-function-scope）。引数の値・数・型名・value unit 数は持たない（Q23=A）。
+pub(crate) struct RegisteredHostCall<'a> {
+    /// host function の公開名（`validate_callable_name` で 1..=64 byte）。
+    pub(crate) name: &'a str,
+    /// grant 済みか（`false` は Deny）。
+    pub(crate) granted: bool,
+    /// fix-host-function-call-charge が課金した request の byte。
+    pub(crate) request_bytes: u64,
+}
+
+/// 登録 host function の呼び出し 1 件の結果（`HostCallFinished` の入力、audit-host-function-scope）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RegisteredHostCallEnd {
+    /// 未 grant（Deny / `Denied` / `None` / `capability`）。
+    Denied,
+    /// grant 済みで結果が `Ok`（Allow / `Success` / `Committed`）。
+    Success,
+    /// grant 済みで `Err`、または callback・`start` の後で止まった（Allow / `HostError` / `Unknown`、Q4=A・Q13=A）。
+    HostError(Option<String>),
+    /// `start` の後に完了が分からないまま打ち切った（`Detached` / `Unknown` / error_code なし、§6.1）。
+    Detached,
+}
+
+/// 登録 host function の triple の値の field（request の `arguments`・`body`、response の `body`）。
+///
+/// descriptor の `argument_audit`・`result_audit`、引数の数・値、redaction policy の allow-list によらず
+/// 常に `Omitted { class: Body, original_bytes: 0 }`（Q23=A。宣言より狭い側。引数・結果ごとの畳みは
+/// audit-host-function-metadata）。値をたどらず、payload の大きさは script の決める量に結びつかない。
+fn registered_value_omitted() -> crate::audit::AuditField {
+    crate::audit::AuditField::Omitted {
+        class: crate::audit::AuditFieldClass::Body,
+        original_bytes: 0,
+    }
+}
+
+/// 登録 host function の `CapabilityDecision` の capability 名（`CapabilityKind::HostFunction` の snake_case）。
+const REGISTERED_HOST_FUNCTION_CAPABILITY: &str = "host_function";
+
+/// 登録 host function の `HostCallStarted` と `CapabilityDecision` を組む（audit-host-function-scope、§7.2・
+/// §8 規則3）。cooperative の `Pending` はこの 2 つを `Yielded(HostCallPending)` より前に積み、
+/// `HostCallFinished`（[`registered_host_call_finished`]）を結果を script へ写すときに積む（Q5=A）。
+pub(crate) fn registered_host_call_head(
+    id: u64,
+    call: &RegisteredHostCall<'_>,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 2] {
+    use crate::audit::{AuditEvent, AuditField, AuditPayload, CapabilityDecisionKind};
+    use std::collections::BTreeMap;
+
+    let (decision, rule_id) = if call.granted {
+        (CapabilityDecisionKind::Allow, "capability-granted")
+    } else {
+        (CapabilityDecisionKind::Deny, "deny-by-default")
+    };
+    let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    request_fields.insert("function".to_string(), identifier_field(policy, call.name));
+    request_fields.insert("arguments".to_string(), registered_value_omitted());
+    request_fields.insert("body".to_string(), registered_value_omitted());
+    let capability = REGISTERED_HOST_FUNCTION_CAPABILITY;
+    let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    resource_fields.insert(
+        "capability".to_string(),
+        identifier_field(policy, capability),
+    );
+    resource_fields.insert("action".to_string(), identifier_field(policy, call.name));
+    resource_fields.insert("rule_id".to_string(), identifier_field(policy, rule_id));
+    [
+        AuditEvent::HostCallStarted {
+            operation_id: id,
+            call_id: id,
+            function: call.name.to_string(),
+            request: AuditPayload {
+                fields: request_fields,
+            },
+            request_bytes: call.request_bytes,
+        },
+        AuditEvent::CapabilityDecision {
+            operation_id: id,
+            call_id: Some(id),
+            capability: capability.to_string(),
+            action: call.name.to_string(),
+            resource: AuditPayload {
+                fields: resource_fields,
+            },
+            decision,
+            rule_id: rule_id.to_string(),
+        },
+    ]
+}
+
+/// 登録 host function の `HostCallFinished` を組む（audit-host-function-scope、Q4=A・Q5=A・Q13=A・Q20=A・Q23=A）。
+///
+/// `response_bytes` は fix-host-function-call-charge が課金した（commit した）response の byte で、課金の
+/// 前に止まった呼び出し・`Err`・Deny・打ち切りでは呼び出し側が 0 を渡す。response の `body` は outcome に
+/// よらず `Omitted { class: Body, original_bytes: 0 }`。
+pub(crate) fn registered_host_call_finished(
+    id: u64,
+    end: &RegisteredHostCallEnd,
+    response_bytes: u64,
+) -> crate::audit::AuditEvent {
+    use crate::audit::{AuditEvent, AuditField, AuditPayload, EffectStatus, HostCallOutcome};
+    use std::collections::BTreeMap;
+
+    let (outcome, effect_status, error_code) = match end {
+        RegisteredHostCallEnd::Denied => (
+            HostCallOutcome::Denied,
+            EffectStatus::None,
+            Some(crate::error::ErrorKind::Capability.as_str().to_string()),
+        ),
+        RegisteredHostCallEnd::Success => (HostCallOutcome::Success, EffectStatus::Committed, None),
+        RegisteredHostCallEnd::HostError(code) => (
+            HostCallOutcome::HostError,
+            EffectStatus::Unknown,
+            code.clone(),
+        ),
+        RegisteredHostCallEnd::Detached => (HostCallOutcome::Detached, EffectStatus::Unknown, None),
+    };
+    let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
+    response_fields.insert("body".to_string(), registered_value_omitted());
+    AuditEvent::HostCallFinished {
+        operation_id: id,
+        call_id: id,
+        outcome,
+        response: AuditPayload {
+            fields: response_fields,
+        },
+        response_bytes,
+        error_code,
+        effect_status,
+    }
+}
+
+/// 登録 host function の呼び出し 1 件の triple を組む（同期と cooperative の `Ready`、audit-host-function-scope）。
+pub(crate) fn registered_host_call_triple(
+    id: u64,
+    call: &RegisteredHostCall<'_>,
+    end: &RegisteredHostCallEnd,
+    response_bytes: u64,
+    policy: &crate::audit::RedactionPolicy,
+) -> [crate::audit::AuditEvent; 3] {
+    let [started, decision] = registered_host_call_head(id, call, policy);
+    let finished = registered_host_call_finished(id, end, response_bytes);
+    [started, decision, finished]
+}
+
 /// import resolver の `resolve` 1 回（続く `read_chunk` の列を含む）の結果の要約（`audit-import-resolver-scope`、Q19=A）。
 ///
 /// source の byte も、source を借りる参照・lifetime も持たない。`Copy` かつ `'static` の型なので、
@@ -4687,5 +4833,160 @@ mod ahb_at_04_context_triple_tests {
         let policy = reveal("now", AuditDirection::Response, original - 1);
         let triple = context_host_call_triple(0, &now, &value, &policy);
         assert_eq!(omitted_bytes(response_body(&triple)), original);
+    }
+}
+
+#[cfg(test)]
+mod ahf_registered_triple_tests {
+    //! audit-host-function-scope の共有の組み立て関数の単体テスト（AHF-AT-02・AHF-AT-03 の一部）。
+    use super::*;
+    use crate::audit::{
+        AuditEvent, AuditField, AuditFieldClass, CapabilityDecisionKind, EffectStatus,
+        HostCallOutcome, NORMAL_EVENT_MAX_BYTES, RedactionPolicy, queue_envelope_overhead_bytes,
+        queued_event_bytes,
+    };
+
+    fn omitted() -> AuditField {
+        AuditField::Omitted {
+            class: AuditFieldClass::Body,
+            original_bytes: 0,
+        }
+    }
+
+    /// 値の field はどれも `Omitted { Body, 0 }`。resource・rule・error_code の値（Q4=A・Q23=A）。
+    #[test]
+    fn ahf_at_03_triple_payload_is_fixed_shape() {
+        let policy = RedactionPolicy::default();
+        for granted in [true, false] {
+            let call = RegisteredHostCall {
+                name: "lookup",
+                granted,
+                request_bytes: 6,
+            };
+            let end = if granted {
+                RegisteredHostCallEnd::Success
+            } else {
+                RegisteredHostCallEnd::Denied
+            };
+            let triple = registered_host_call_triple(5, &call, &end, 9, &policy);
+            let AuditEvent::HostCallStarted {
+                operation_id,
+                call_id,
+                request,
+                request_bytes,
+                ..
+            } = &triple[0]
+            else {
+                panic!("Started");
+            };
+            assert_eq!((*operation_id, *call_id, *request_bytes), (5, 5, 6));
+            assert_eq!(request.fields.len(), 3);
+            assert_eq!(request.fields.get("arguments"), Some(&omitted()));
+            assert_eq!(request.fields.get("body"), Some(&omitted()));
+            let AuditEvent::CapabilityDecision {
+                capability,
+                action,
+                decision,
+                rule_id,
+                call_id,
+                resource,
+                ..
+            } = &triple[1]
+            else {
+                panic!("Decision");
+            };
+            assert_eq!(capability, "host_function");
+            assert_eq!(action, "lookup");
+            assert_eq!(*call_id, Some(5));
+            assert_eq!(resource.fields.len(), 3);
+            let (expected_decision, expected_rule) = if granted {
+                (CapabilityDecisionKind::Allow, "capability-granted")
+            } else {
+                (CapabilityDecisionKind::Deny, "deny-by-default")
+            };
+            assert_eq!(*decision, expected_decision);
+            assert_eq!(rule_id, expected_rule);
+            let AuditEvent::HostCallFinished {
+                outcome,
+                effect_status,
+                error_code,
+                response,
+                response_bytes,
+                ..
+            } = &triple[2]
+            else {
+                panic!("Finished");
+            };
+            assert_eq!(response.fields.len(), 1);
+            assert_eq!(response.fields.get("body"), Some(&omitted()));
+            assert_eq!(*response_bytes, 9);
+            if granted {
+                assert_eq!(*outcome, HostCallOutcome::Success);
+                assert_eq!(*effect_status, EffectStatus::Committed);
+                assert_eq!(*error_code, None);
+            } else {
+                assert_eq!(*outcome, HostCallOutcome::Denied);
+                assert_eq!(*effect_status, EffectStatus::None);
+                assert_eq!(error_code.as_deref(), Some("capability"));
+            }
+        }
+        for (end, outcome, code) in [
+            (
+                RegisteredHostCallEnd::HostError(Some("host".to_string())),
+                HostCallOutcome::HostError,
+                Some("host"),
+            ),
+            (
+                RegisteredHostCallEnd::Detached,
+                HostCallOutcome::Detached,
+                None,
+            ),
+        ] {
+            let AuditEvent::HostCallFinished {
+                outcome: got,
+                effect_status,
+                error_code,
+                response,
+                ..
+            } = registered_host_call_finished(1, &end, 0)
+            else {
+                panic!("Finished");
+            };
+            assert_eq!(got, outcome);
+            assert_eq!(effect_status, EffectStatus::Unknown);
+            assert_eq!(error_code.as_deref(), code);
+            assert_eq!(response.fields.get("body"), Some(&omitted()));
+        }
+    }
+
+    /// 1 呼び出しの 3 event は、64 byte の登録名と最大の整数でも §7.2 の通常 event の 60 KiB より
+    /// 桁違いに小さく、縮退に頼らない（Q23=A・Q24=A）。引数は組み立ての入力に無い。
+    #[test]
+    fn ahf_at_02_registered_events_fit_normal_event_max_bytes() {
+        let name = "n".repeat(64);
+        let call = RegisteredHostCall {
+            name: &name,
+            granted: false,
+            request_bytes: u64::MAX,
+        };
+        let overhead =
+            queue_envelope_overhead_bytes(crate::embedding::LanguageRevision::CURRENT.as_str());
+        let policy = RedactionPolicy::default();
+        for end in [
+            RegisteredHostCallEnd::Denied,
+            RegisteredHostCallEnd::Success,
+            RegisteredHostCallEnd::HostError(Some(
+                crate::error::ErrorKind::InternalControl
+                    .as_str()
+                    .to_string(),
+            )),
+            RegisteredHostCallEnd::Detached,
+        ] {
+            for event in registered_host_call_triple(u64::MAX, &call, &end, u64::MAX, &policy) {
+                let total = overhead + queued_event_bytes(&event);
+                assert!(total <= 1024, "{total} byte: {event:?}");
+                assert!(total < NORMAL_EVENT_MAX_BYTES);
+            }
+        }
     }
 }

@@ -24,6 +24,8 @@ use tsumugi::{
 
 thread_local! {
     static COMPLETERS: RefCell<Vec<HostCallCompleter<Value>>> = const { RefCell::new(Vec::new()) };
+    /// `Fetch::start` が受け取った `CapabilityCallContext::call_id()`（audit-host-function-scope、AHF-AT-04）。
+    static CALL_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 fn take_completer() -> Option<HostCallCompleter<Value>> {
@@ -70,9 +72,10 @@ impl CooperativeHostFunction for Fetch {
 
     fn start(
         &self,
-        _context: &mut CapabilityCallContext<'_>,
+        context: &mut CapabilityCallContext<'_>,
         _arguments: &[Value],
     ) -> HostCallPoll<Value> {
+        CALL_IDS.with(|c| c.borrow_mut().push(context.call_id()));
         let n = self.starts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         match self.mode {
             Mode::Ready(v) => HostCallPoll::Ready(Ok(Value::Int(v))),
@@ -556,4 +559,457 @@ fn wait_checks_at_park_interval_not_in_a_busy_loop() {
         );
         let _ = take_completer();
     }
+}
+
+// -----------------------------------------------------------------------------
+// AHF-AT-04（audit-host-function-scope）: cooperative の順序と call_id、打ち切りと (a) で閉じる
+// -----------------------------------------------------------------------------
+
+/// `now()` のたびに、stash された completer があれば `complete`（`Some` のとき）してから `token` を cancel する
+/// clock（時刻やスレッドに頼らず、待ちの打ち切り・注入の後の cancel を決定的に起こす）。
+struct ActClock {
+    clock_id: u64,
+    now_ns: AtomicU64,
+    complete: Option<i64>,
+    token: Option<CancellationToken>,
+}
+
+impl ActClock {
+    fn new(complete: Option<i64>, token: Option<CancellationToken>) -> Self {
+        Self {
+            clock_id: FakeClock::new().clock_id(),
+            now_ns: AtomicU64::new(0),
+            complete,
+            token,
+        }
+    }
+}
+
+impl MonotonicClock for ActClock {
+    fn clock_id(&self) -> u64 {
+        self.clock_id
+    }
+
+    fn now(&self) -> MonotonicInstant {
+        if let Some(completer) = take_completer() {
+            match self.complete {
+                Some(v) => completer.complete(Ok(Value::Int(v))),
+                None => COMPLETERS.with(|c| c.borrow_mut().push(completer)),
+            }
+            if let Some(token) = &self.token {
+                token.cancel();
+            }
+        }
+        let prev = self.now_ns.fetch_add(1_000, Ordering::Relaxed);
+        self.instant_at(prev)
+    }
+}
+
+/// 監査の event を短い名前の列にする（host call と yield / resume と Terminal だけ）。
+fn ahf_kinds(envelopes: &[AuditEnvelope]) -> Vec<(&'static str, Option<u64>)> {
+    envelopes
+        .iter()
+        .filter_map(|e| match &e.event {
+            AuditEvent::HostCallStarted { operation_id, .. } => {
+                Some(("started", Some(*operation_id)))
+            }
+            AuditEvent::CapabilityDecision { operation_id, .. } => {
+                Some(("decision", Some(*operation_id)))
+            }
+            AuditEvent::Yielded {
+                reason: AuditYieldReason::HostCallPending { call_id },
+                ..
+            } => Some(("yielded", Some(*call_id))),
+            AuditEvent::Resumed { .. } => Some(("resumed", None)),
+            AuditEvent::HostCallFinished { operation_id, .. } => {
+                Some(("finished", Some(*operation_id)))
+            }
+            AuditEvent::Terminal { .. } => Some(("terminal", None)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ahf_finished(
+    envelopes: &[AuditEnvelope],
+    id: u64,
+) -> Vec<(
+    tsumugi::HostCallOutcome,
+    tsumugi::EffectStatus,
+    u64,
+    tsumugi::AuditField,
+)> {
+    envelopes
+        .iter()
+        .filter_map(|e| match &e.event {
+            AuditEvent::HostCallFinished {
+                operation_id,
+                outcome,
+                effect_status,
+                response_bytes,
+                response,
+                ..
+            } if *operation_id == id => Some((
+                *outcome,
+                *effect_status,
+                *response_bytes,
+                response.fields.get("body").cloned().expect("body"),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ahf_may_remain(envelopes: &[AuditEnvelope]) -> bool {
+    match &envelopes.last().expect("Terminal").event {
+        AuditEvent::Terminal {
+            host_effects_may_remain,
+            ..
+        } => *host_effects_may_remain,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ahf_assert_finished_at_most_once(envelopes: &[AuditEnvelope]) {
+    let mut seen = std::collections::BTreeSet::new();
+    for e in envelopes {
+        if let AuditEvent::HostCallFinished { operation_id, .. } = &e.event {
+            assert!(
+                seen.insert(*operation_id),
+                "{operation_id} の Finished が 2 件"
+            );
+        }
+    }
+}
+
+// AHF-AT-04: Ready は triple、Pending は Started → Decision → Yielded → Resumed → Finished。call_id は一致する。
+#[test]
+fn ahf_at_04_cooperative_order_and_call_id() {
+    let s = setup(Mode::Ready(5), true, None);
+    let mut ctx = EmbeddingContext::new(&s.engine);
+    let clock: Arc<dyn MonotonicClock> = Arc::new(TestClock::new(1_000));
+    run(&s, "let r = fetch()\n", &mut ctx, request(clock, None));
+    let events = s.sink.as_ref().unwrap().snapshot();
+    assert_eq!(
+        ahf_kinds(&events),
+        vec![
+            ("started", Some(0)),
+            ("decision", Some(0)),
+            ("finished", Some(0)),
+            ("terminal", None)
+        ]
+    );
+    assert_eq!(
+        ahf_finished(&events, 0)[0].0,
+        tsumugi::HostCallOutcome::Success
+    );
+
+    CALL_IDS.with(|c| c.borrow_mut().clear());
+    let s = setup(Mode::Pending, true, None);
+    let mut ctx = EmbeddingContext::new(&s.engine);
+    let clock: Arc<dyn MonotonicClock> = Arc::new(TestClock::completing(1_000, 0, Ok(41)));
+    let outcome = run(
+        &s,
+        "mark(1)\nlet r = fetch()\n",
+        &mut ctx,
+        request(clock, None),
+    );
+    assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
+    let events = s.sink.as_ref().unwrap().snapshot();
+    let adapter_id = CALL_IDS.with(|c| c.borrow().clone());
+    assert_eq!(adapter_id, vec![1], "mark が 0 を使う");
+    assert_eq!(
+        ahf_kinds(&events),
+        vec![
+            ("started", Some(0)),
+            ("decision", Some(0)),
+            ("finished", Some(0)),
+            ("started", Some(1)),
+            ("decision", Some(1)),
+            ("yielded", Some(1)),
+            ("resumed", None),
+            ("finished", Some(1)),
+            ("terminal", None)
+        ]
+    );
+    let finished = ahf_finished(&events, 1);
+    assert_eq!(
+        (finished[0].0, finished[0].1),
+        (
+            tsumugi::HostCallOutcome::Success,
+            tsumugi::EffectStatus::Committed
+        )
+    );
+    assert!(ahf_may_remain(&events));
+}
+
+// AHF-AT-04: cancel と deadline で待ちを打ち切ると、Terminal の前に Detached / Unknown で閉じる。
+#[test]
+fn ahf_at_04_wait_abort_closes_detached() {
+    for deadline in [false, true] {
+        let s = setup(Mode::Pending, true, None);
+        let mut ctx = EmbeddingContext::new(&s.engine);
+        let token = CancellationToken::new();
+        let clock: Arc<dyn MonotonicClock> = if deadline {
+            Arc::new(TestClock::new(1_000_000_000))
+        } else {
+            Arc::new(ActClock::new(None, Some(token.clone())))
+        };
+        let outcome = run(
+            &s,
+            "let r = fetch()\n",
+            &mut ctx,
+            request(clock, Some(token)),
+        );
+        if deadline {
+            assert!(matches!(outcome, EmbeddingOutcome::DeadlineExceeded { .. }));
+        } else {
+            assert!(
+                matches!(outcome, EmbeddingOutcome::Cancelled { .. }),
+                "{outcome:?}"
+            );
+        }
+        let _ = take_completer();
+        let events = s.sink.as_ref().unwrap().snapshot();
+        assert_eq!(
+            ahf_kinds(&events),
+            vec![
+                ("started", Some(0)),
+                ("decision", Some(0)),
+                ("yielded", Some(0)),
+                ("finished", Some(0)),
+                ("terminal", None)
+            ],
+            "deadline={deadline}"
+        );
+        let finished = ahf_finished(&events, 0);
+        assert_eq!(
+            (finished[0].0, finished[0].1, finished[0].2),
+            (
+                tsumugi::HostCallOutcome::Detached,
+                tsumugi::EffectStatus::Unknown,
+                0
+            )
+        );
+        assert!(ahf_may_remain(&events));
+    }
+}
+
+// AHF-AT-04 (a): 完了した結果を resume で受け取り、写す前の slice の先頭の checkpoint で cancel する。
+#[test]
+fn ahf_at_04_unconsumed_result_closed_from_result() {
+    let s = setup(Mode::Pending, true, None);
+    let mut ctx = EmbeddingContext::new(&s.engine);
+    let token = CancellationToken::new();
+    let clock: Arc<dyn MonotonicClock> = Arc::new(ActClock::new(Some(41), Some(token.clone())));
+    let outcome = run(
+        &s,
+        "let r = fetch()\nmark(r)\n",
+        &mut ctx,
+        request(clock, Some(token)),
+    );
+    assert!(
+        matches!(outcome, EmbeddingOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
+    assert!(s.marks.lock().unwrap().is_empty());
+    let events = s.sink.as_ref().unwrap().snapshot();
+    let kinds = ahf_kinds(&events);
+    let resumed = kinds
+        .iter()
+        .position(|k| k.0 == "resumed")
+        .expect("Resumed");
+    let finished = kinds
+        .iter()
+        .position(|k| *k == ("finished", Some(0)))
+        .expect("Finished");
+    assert!(resumed < finished && finished < kinds.len() - 1);
+    ahf_assert_finished_at_most_once(&events);
+    let f = ahf_finished(&events, 0);
+    assert_eq!(
+        (f[0].0, f[0].1),
+        (
+            tsumugi::HostCallOutcome::Success,
+            tsumugi::EffectStatus::Committed
+        )
+    );
+    assert!(ahf_may_remain(&events));
+}
+
+/// 呼ぶたびに長さの違う Str を返す同期の `g`（1 回目 3 byte、2 回目 50 byte）。
+struct GrowingStr {
+    descriptor: HostFunctionDescriptor,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HostFunction for GrowingStr {
+    fn descriptor(&self) -> &HostFunctionDescriptor {
+        &self.descriptor
+    }
+
+    fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let len = if n == 0 { 3 } else { 50 };
+        Ok(Value::str_constant("g".repeat(len)))
+    }
+}
+
+// AHF-AT-04 (a)（Q21=A・Q22=A）: resume の文の再評価で同期の `g` が slot を置き換えてから止まっても、
+// `c` の Finished は slot を読まない（response body は `Omitted`・response_bytes 0）。
+#[test]
+fn ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result() {
+    let g_calls = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let mut g_desc = descriptor(2, "g", 0, false);
+    g_desc.cost = HostCost {
+        max_result_bytes: std::num::NonZeroU64::new(10),
+        ..HostCost::default()
+    };
+    let mut c_desc = descriptor(1, "c", 0, true);
+    c_desc.result_audit = AuditValuePolicy::LengthOnly;
+    let registry = HostFunctionRegistry::builder()
+        .register_cooperative(Arc::new(Fetch {
+            descriptor: c_desc,
+            starts: Arc::clone(&starts),
+            mode: Mode::Pending,
+        }))
+        .unwrap()
+        .register(Arc::new(GrowingStr {
+            descriptor: g_desc,
+            calls: Arc::clone(&g_calls),
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let sink = Arc::new(ScriptedAuditSink::new([]));
+    let engine = EmbeddingEngine::builder()
+        .host_functions(registry)
+        .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+        .build()
+        .unwrap();
+    let s = Setup {
+        engine,
+        starts,
+        marks: Arc::new(Mutex::new(Vec::new())),
+        sink: Some(sink),
+    };
+    let mut ctx = EmbeddingContext::new(&s.engine);
+    let clock: Arc<dyn MonotonicClock> = Arc::new(ActClock::new(Some(41), None));
+    let outcome = run(&s, "let x = g() + c()\n", &mut ctx, request(clock, None));
+    assert!(
+        matches!(outcome, EmbeddingOutcome::BudgetExceeded { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(g_calls.load(Ordering::SeqCst), 2);
+    let events = s.sink.as_ref().unwrap().snapshot();
+    ahf_assert_finished_at_most_once(&events);
+    // operation_id: g（1 回目）= 0、c = 1、g（2 回目）= 2。
+    let kinds = ahf_kinds(&events);
+    let resumed = kinds
+        .iter()
+        .position(|k| k.0 == "resumed")
+        .expect("Resumed");
+    let c_finished = kinds
+        .iter()
+        .position(|k| *k == ("finished", Some(1)))
+        .expect("c の Finished");
+    assert!(resumed < c_finished && c_finished < kinds.len() - 1);
+    let c = ahf_finished(&events, 1);
+    assert_eq!(c.len(), 1);
+    assert_eq!(
+        (c[0].0, c[0].1, c[0].2),
+        (
+            tsumugi::HostCallOutcome::Success,
+            tsumugi::EffectStatus::Committed,
+            0
+        )
+    );
+    // response body は result_audit（LengthOnly）によらず Omitted（Q23=A）。
+    assert_eq!(
+        c[0].3,
+        tsumugi::AuditField::Omitted {
+            class: tsumugi::AuditFieldClass::Body,
+            original_bytes: 0,
+        }
+    );
+    let g2 = ahf_finished(&events, 2);
+    assert_eq!(
+        (g2[0].0, g2[0].1, g2[0].2),
+        (
+            tsumugi::HostCallOutcome::HostError,
+            tsumugi::EffectStatus::Unknown,
+            0
+        )
+    );
+    assert!(matches!(
+        g2[0].3,
+        tsumugi::AuditField::Omitted {
+            original_bytes: 0,
+            ..
+        }
+    ));
+    let g1 = ahf_finished(&events, 0);
+    assert_eq!((g1[0].0, g1[0].2), (tsumugi::HostCallOutcome::Success, 3));
+}
+
+// AHF-AT-05: 同じ script・同じ結果で、descriptor を全部 Omit にした登録と全部 LengthOnly にした登録の fuel が一致し、
+// 監査付き（`run_audited`）と記録を残さない sink の `Engine::run` でも一致する。
+#[test]
+fn ahf_at_05_fuel_independent_of_policy_and_sink() {
+    let mut fuels = Vec::new();
+    for policy in [AuditValuePolicy::Omit, AuditValuePolicy::LengthOnly] {
+        for audited in [false, true] {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let mut f = descriptor(1, "fetch", 0, true);
+            f.result_audit = policy;
+            let mut m = descriptor(2, "mark", 1, false);
+            m.argument_audit = vec![policy];
+            m.result_audit = policy;
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(Fetch {
+                    descriptor: f,
+                    starts: Arc::clone(&starts),
+                    mode: Mode::Ready(7),
+                }))
+                .unwrap()
+                .register(Arc::new(Mark {
+                    descriptor: m,
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let sink = Arc::new(ScriptedAuditSink::new([]));
+            let engine = if audited {
+                EmbeddingEngine::builder()
+                    .host_functions(registry)
+                    .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+                    .build()
+                    .unwrap()
+            } else {
+                EmbeddingEngine::builder()
+                    .host_functions(registry)
+                    .audit_sink(Arc::new(tsumugi::SyncAuditSink::new()) as Arc<dyn AuditSink>)
+                    .build()
+                    .unwrap()
+            };
+            let s = Setup {
+                engine,
+                starts,
+                marks: Arc::new(Mutex::new(Vec::new())),
+                sink: audited.then_some(sink),
+            };
+            let mut ctx = EmbeddingContext::new(&s.engine);
+            let clock: Arc<dyn MonotonicClock> = Arc::new(TestClock::new(1_000));
+            let outcome = run(
+                &s,
+                "let r = fetch()\nmark([r, \"abc\", [1, 2]])\n",
+                &mut ctx,
+                request(clock, None),
+            );
+            assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
+            fuels.push(fuel(&usage_of(&outcome)));
+        }
+    }
+    assert!(fuels.windows(2).all(|w| w[0] == w[1]), "{fuels:?}");
 }
