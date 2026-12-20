@@ -2124,3 +2124,87 @@ fn lrb_at_05_handle_link_charges_request_budget() {
         "超過した module で link が止まる"
     );
 }
+
+/// audit-host-function-scope（AHF-AT-04 の scheduler の分）: `start` が受け取った call_id を記録して `Pending` を返す。
+struct CallIdRecorder {
+    descriptor: HostFunctionDescriptor,
+    seen: Arc<Mutex<Vec<u64>>>,
+}
+
+impl CooperativeHostFunction for CallIdRecorder {
+    fn descriptor(&self) -> &HostFunctionDescriptor {
+        &self.descriptor
+    }
+
+    fn start(
+        &self,
+        context: &mut CapabilityCallContext<'_>,
+        _arguments: &[Value],
+    ) -> HostCallPoll<Value> {
+        self.seen.lock().unwrap().push(context.call_id());
+        let (ticket, completer): (HostCallTicket<Value>, HostCallCompleter<Value>) =
+            new_ticket::<Value>(1);
+        PENDING_COMPLETERS.with(|c| c.borrow_mut().push(completer));
+        HostCallPoll::Pending(ticket)
+    }
+}
+
+/// 同期の登録 host function（`Null` を返す）。
+struct SyncNull(HostFunctionDescriptor);
+
+impl tsumugi::HostFunction for SyncNull {
+    fn descriptor(&self) -> &HostFunctionDescriptor {
+        &self.0
+    }
+
+    fn call(&self, _arguments: &[Value]) -> Result<Value, tsumugi::HostCallError> {
+        Ok(Value::Null)
+    }
+}
+
+/// AHF-AT-04（Q6=A）: scheduler の handle の経路（監査なし）でも、cooperative の call_id は host call 全体の
+/// operation_id で、同期の呼び出しが 0 を使ったあとの cooperative は 1。`YieldReason::HostCallPending` と
+/// `CapabilityCallContext::call_id()` が同じ値。新しく作った context で 1 回だけ流す前提の値。
+#[test]
+fn ahf_at_04_scheduler_call_id_is_host_call_operation_id() {
+    let engine = Engine::with_limits(limits(1, 0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registry = HostFunctionRegistry::builder()
+        .register(Arc::new(SyncNull(HostFunctionDescriptor {
+            may_block: false,
+            ..coop_descriptor(2, "sync_host")
+        })))
+        .unwrap()
+        .register_cooperative(Arc::new(CallIdRecorder {
+            descriptor: coop_descriptor(1, "slow_host"),
+            seen: Arc::clone(&seen),
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let caps = CapabilitySet::builder()
+        .grant_host_function(host_fn_id(1))
+        .unwrap()
+        .grant_host_function(host_fn_id(2))
+        .unwrap()
+        .build();
+    let script = engine
+        .compile("sync_host()\nlet x = slow_host()\n")
+        .unwrap();
+    let mut ctx = coop_context(Arc::new(registry), caps);
+    let mut handle = engine
+        .create_execution(&script, &mut ctx, ExecutionRequest::new())
+        .expect("active");
+    let result = handle.poll(PollSlice::default()).unwrap();
+    let PollResult::Yielded {
+        reason: YieldReason::HostCallPending { call_id },
+        ..
+    } = result
+    else {
+        panic!("HostCallPending を期待: {result:?}");
+    };
+    assert_eq!(call_id, 1);
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+    drop(handle);
+    let _ = take_stashed_completer();
+}

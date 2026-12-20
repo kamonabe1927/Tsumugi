@@ -39,7 +39,10 @@ fn ehx_at_01_example_runs_and_reports_stdout_outcome_and_audit_events() {
     // flush が入り、BudgetCharged が 1 件増えた（9 → 10。`print` の triple は上の filter で除く）。
     // fix-host-function-call-charge で登録 host function `double` の呼び出しが host-call 回数を払うように
     // なり、`HostCalls` の行が 1 件増えた（10 → 11。execution-control の同名小節の「課金の変化」）。
-    expected.extend(std::iter::repeat_n("BudgetCharged", 11));
+    // audit-host-function-scope で登録 host function の呼び出しの開始前にも §7.3 の flush が入り、
+    // BudgetCharged が 1 件増えた（11 → 12。`double` の triple は上の filter で除く。determinism-and-audit の
+    // 同名小節の「観測される変化」）。
+    expected.extend(std::iter::repeat_n("BudgetCharged", 12));
     expected.push("Terminal");
     assert_eq!(kinds, expected);
     assert_eq!(report.first_events.first(), Some(&"ExecutionStarted"));
