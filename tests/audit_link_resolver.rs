@@ -1161,3 +1161,99 @@ fn aid_at_04_audit_failures_on_denial() {
         assert_eq!(sink.submits(), 2, "Pending の後の submit は 0 回");
     }
 }
+
+// LFT-AT-04（既存の期待値を変えない）は、このファイルの AIR-AT-01〜04・AID-AT-01〜04・LSP-AT-01〜04・
+// `panic_after_started_closes_with_internal_failure_terminal`、`src/main.rs` の AIR-AT-05・AID-AT-05、
+// `tests/audit_reentrancy.rs` を無改変で通すことで確かめる（audit-link-failed-terminal）。
+
+/// `max_events: 2` の Engine（Started は入るが、triple の reserve が通らない。audit-link-failed-terminal）。
+fn small_budget_engine(backend: Backend, sink: Arc<dyn AuditSink>) -> EmbeddingEngine {
+    EmbeddingEngine::builder()
+        .config(EngineConfig {
+            backend,
+            language_revision: LanguageRevision::CURRENT,
+            audit_sink: None,
+            audit_slice_fuel: None,
+        })
+        .allow_experimental_backend(true)
+        .audit_sink(sink)
+        .audit_budget_for_test(tsumugi::audit::AuditBudget {
+            max_events: 2,
+            ..tsumugi::audit::AuditBudget::default()
+        })
+        .build()
+        .expect("engine")
+}
+
+const SINGLE_IMPORT: &str = "import \"a.tsg\"\n";
+
+/// LFT-AT-01: Started の ack の後の、sink 側でない監査の失敗（§11 の予算の超過）では、emergency slot の
+/// `Terminal(AuditFailure)` を journal に append して sink へ 1 回送ってから `AuditFailed` を返す。
+/// (b) その閉じる Terminal の submit で sink が panic すると `InternalFailure` になる。
+#[test]
+fn lft_at_01_non_sink_failure_sends_audit_failure_terminal() {
+    let mut observed = Vec::new();
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = small_budget_engine(backend, sink.clone() as Arc<dyn AuditSink>);
+        let script = compile(&engine, SINGLE_IMPORT);
+        let (resolver, _calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+        let result = engine.link(&script, request(9101, resolver.capabilities()));
+        assert_eq!(audit_failed(result), AuditFailure::BudgetExceeded);
+        let stream: Vec<_> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.execution_id == id(9101))
+            .collect();
+        assert_eq!(stream.len(), 2, "Started と Terminal の 2 件: {stream:?}");
+        assert_eq!(stream[0].sequence, 0);
+        assert!(matches!(
+            stream[0].event,
+            AuditEvent::ExecutionStarted { .. }
+        ));
+        assert_eq!(stream[1].sequence, 1);
+        match &stream[1].event {
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                error: None,
+                import_graph_hash: None,
+                usage,
+                ..
+            } => {
+                // link の台帳の値（root source と root の AST node の課金を含む）。
+                assert_eq!(usage.committed.source_count, 1);
+                assert_eq!(usage.committed.source_bytes, SINGLE_IMPORT.len() as u64);
+                assert!(
+                    usage.committed.fuel > 0,
+                    "root の AST node の課金: {usage:?}"
+                );
+            }
+            other => panic!("Terminal(AuditFailure) のはず: {other:?}"),
+        }
+        let terminals = stream
+            .iter()
+            .filter(|e| matches!(e.event, AuditEvent::Terminal { .. }))
+            .count();
+        assert_eq!(terminals, 1, "Terminal は 1 件だけ");
+
+        // (b) 閉じる Terminal の submit（2 回目）で sink が panic する。
+        let panic_sink = PlanSink::new(vec![Reply::Ack, Reply::Panic]);
+        let engine = small_budget_engine(backend, panic_sink.clone() as Arc<dyn AuditSink>);
+        let script = compile(&engine, SINGLE_IMPORT);
+        let (resolver, _calls) = ScriptResolver::from_sources(&[("@default/a.tsg", A_SRC)]);
+        let caps = resolver.capabilities();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.link(&script, request(9102, caps))
+        }));
+        let panicked = outcome.expect("unwind が Engine::link の外へ出ない");
+        assert_internal_failure(&panicked);
+        assert_eq!(
+            panic_sink.submits(),
+            2,
+            "Started と閉じる Terminal の 2 回（再送・再生成しない）"
+        );
+
+        observed.push((normalized_backend(stream), panic_sink.snapshot().len()));
+    }
+    assert_eq!(observed[0], observed[1], "tree と VM で一致");
+}

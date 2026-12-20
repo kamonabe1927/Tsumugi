@@ -1313,9 +1313,19 @@ impl Engine {
         script: &CompiledScript,
         request: LinkRequest,
     ) -> Result<LinkedScript, LinkError> {
+        self.link_with_audit(script, request).0
+    }
+
+    /// [`Engine::link`] の本体。戻り値と、link の監査 stream（開いたときだけ）を返す
+    /// （`#[cfg(test)]` のテストが journal の Terminal を読むための crate 内の口）。
+    pub(crate) fn link_with_audit(
+        &self,
+        script: &CompiledScript,
+        request: LinkRequest,
+    ) -> (Result<LinkedScript, LinkError>, Option<LinkAudit>) {
         // sink callback の中からの同じ Engine への再入は、何も実行せずに拒否する（§10）。
         if crate::audit::reject_sink_callback_reentry(self.id) {
-            return Err(sink_reentry_link_error());
+            return (Err(sink_reentry_link_error()), None);
         }
         // linker の unwind panic を host boundary で捕捉する（第11節 規則1）。link 中の panic は
         // `LinkError::InternalFailure` へ写す（規則2）。payload / backtrace は含めない（規則3）。
@@ -1337,27 +1347,36 @@ impl Engine {
                 safe_message: internal_fault_message(fault_id),
             })
         });
-        // Started を出した stream は Terminal で閉じる。監査の失敗で止めた stream には出さない。
-        if let Some(audit) = audit.as_mut()
-            && audit.started
-            && !audit.broken
-            && let Err(failure) = audit.finish(&result, ledger.usage())
-        {
-            // sink の panic は下で `InternalFailure` にするので、ここでは `AuditFailed` にしない。
-            if audit.sink_panic_fault.is_none() {
-                return Err(LinkError::AuditFailed { failure });
+        // Started を出した stream は Terminal で閉じる。`finish` の失敗はその場で返さずに保持し、
+        // 下の閉じる処理を通してから返す。
+        let mut audit_failure = None;
+        if let Some(audit) = audit.as_mut() {
+            if audit.started
+                && !audit.broken
+                && let Err(failure) = audit.finish(&result, ledger.usage())
+            {
+                audit_failure = Some(failure);
+            }
+            // Started の後の監査の失敗で Terminal の無い stream を、emergency slot の
+            // `Terminal(AuditFailure)` で閉じる（§8 規則10・§10.1）。閉じる処理の失敗が優先する。
+            if let Err(failure) = audit.close_unterminated(ledger.usage()) {
+                audit_failure = Some(failure);
             }
         }
         // sink callback が unwind panic していたら、本体・Terminal の結果より優先して
         // `InternalFailure` にする（第11節 規則1〜3。`AuditFailed` は sink の失敗、`InternalFailure` は
         // host boundary で捕捉した panic。payload は含めない）。
         if let Some(fault_id) = audit.as_ref().and_then(|audit| audit.sink_panic_fault) {
-            return Err(LinkError::InternalFailure {
+            let error = LinkError::InternalFailure {
                 fault_id,
                 safe_message: internal_fault_message(fault_id),
-            });
+            };
+            return (Err(error), audit);
         }
-        result
+        if let Some(failure) = audit_failure {
+            return (Err(LinkError::AuditFailed { failure }), audit);
+        }
+        (result, audit)
     }
 
     fn link_inner(
@@ -2056,10 +2075,16 @@ pub(crate) struct LinkAudit {
     broken: bool,
     /// sink が `Pending` を返した（以降は emergency slot の Terminal も submit しない）。
     pending_seen: bool,
+    /// sink が一度でも `Ack` 以外（`Failed`・不正 ack・`Pending`・panic）を返した。立っていれば
+    /// 閉じる処理の `Terminal(AuditFailure)` を sink へ submit しない（journal にだけ置く）。
+    sink_not_acked: bool,
     /// sink callback の unwind panic を捕まえたときの fault ID（以降は sink を呼ばない）。
     sink_panic_fault: Option<u128>,
     /// 次の triple の番号（0 起点。operation_id と call_id に同じ値を使う）。
     next_call: u64,
+    /// journal へ append した Terminal の outcome（テストが journal を読むための口）。
+    #[cfg(test)]
+    journal_terminal: Option<crate::audit::TerminalOutcome>,
 }
 
 impl Engine {
@@ -2080,8 +2105,11 @@ impl Engine {
             started: false,
             broken: false,
             pending_seen: false,
+            sink_not_acked: false,
             sink_panic_fault: None,
             next_call: 0,
+            #[cfg(test)]
+            journal_terminal: None,
         })
     }
 }
@@ -2127,6 +2155,7 @@ impl LinkAudit {
             Err(fault_id) => {
                 self.sink_panic_fault.get_or_insert(fault_id);
                 self.pending_seen = true;
+                self.sink_not_acked = true;
                 return Err(AuditFailure::Sink);
             }
         };
@@ -2136,10 +2165,14 @@ impl LinkAudit {
             {
                 Ok(())
             }
-            AuditSubmit::Ack(_) | AuditSubmit::Failed(_) => Err(AuditFailure::Sink),
+            AuditSubmit::Ack(_) | AuditSubmit::Failed(_) => {
+                self.sink_not_acked = true;
+                Err(AuditFailure::Sink)
+            }
             AuditSubmit::Pending(ticket) => {
                 ticket.cancel();
                 self.pending_seen = true;
+                self.sink_not_acked = true;
                 Err(AuditFailure::Sink)
             }
         }
@@ -2216,6 +2249,7 @@ impl LinkAudit {
                     .append_terminal(&self.envelope(sequence, terminal.clone()))
                 {
                     Ok(terminal_sequence) => {
+                        self.record_journal_terminal(&terminal);
                         if !self.pending_seen {
                             let _ = self.submit(
                                 self.envelope(terminal_sequence, terminal),
@@ -2326,9 +2360,51 @@ impl LinkAudit {
                 return Err(failure);
             }
         };
+        self.record_journal_terminal(&envelope.event);
         self.submit(envelope, terminal_sequence).inspect_err(|_| {
             self.broken = true;
         })
+    }
+
+    /// Started の後の監査の失敗で Terminal の無いまま止まった stream を、emergency slot の
+    /// `Terminal(AuditFailure)` で閉じる（§8 規則10・§10.1）。journal が Started でない・Terminal
+    /// 済みの stream には何もしない。sink がそれまでにすべて `Ack` を返していたときだけ、その
+    /// Terminal を sink へ 1 回 submit する（submit の失敗は戻り値に出さない。sink の panic は
+    /// `sink_panic_fault` に残る）。`Err` は journal への append の失敗（sequence の overflow）だけ。
+    fn close_unterminated(&mut self, usage: BudgetUsage) -> Result<(), crate::audit::AuditFailure> {
+        use crate::audit::{AuditEvent, TerminalOutcome};
+        if !self.journal.is_started() || self.journal.is_terminated() {
+            return Ok(());
+        }
+        self.broken = true;
+        let terminal = AuditEvent::Terminal {
+            outcome: TerminalOutcome::AuditFailure,
+            error: None,
+            usage,
+            import_graph_hash: None,
+            context_committed: false,
+            host_effects_may_remain: false,
+        };
+        let sequence = self.journal.next_sequence();
+        let terminal_sequence = self
+            .journal
+            .append_terminal(&self.envelope(sequence, terminal.clone()))?;
+        self.record_journal_terminal(&terminal);
+        if !self.sink_not_acked {
+            let _ = self.submit(
+                self.envelope(terminal_sequence, terminal),
+                terminal_sequence,
+            );
+        }
+        Ok(())
+    }
+
+    /// journal へ append した Terminal の outcome を控える（`#[cfg(test)]` だけ）。
+    fn record_journal_terminal(&mut self, _event: &crate::audit::AuditEvent) {
+        #[cfg(test)]
+        if let crate::audit::AuditEvent::Terminal { outcome, .. } = _event {
+            self.journal_terminal = Some(outcome.clone());
+        }
     }
 }
 
@@ -13655,5 +13731,426 @@ mod hfc_tests {
                 }
             }
         }
+    }
+}
+
+/// audit-link-failed-terminal（LFT-AT-02・03・05）: link の stream が Started の後の監査の失敗で返るとき、
+/// journal に Terminal がちょうど 1 件あることを、`Engine::link_with_audit` の journal から確かめる。
+#[cfg(test)]
+mod lft_tests {
+    use super::*;
+    use crate::audit::{
+        AuditAck, AuditEnvelope, AuditEvent, AuditFailure, AuditSink, AuditSinkError, AuditSubmit,
+        AuditTicket, AuditWaker, TerminalOutcome,
+    };
+    use crate::budget::{BudgetConfig, FakeClock};
+    use crate::capability::{
+        AdapterError, CapabilityCallContext, CapabilitySet, DataClassification, ModuleChunk,
+        ModuleResolver, ModuleSource, ResolveRequest, ResolvedModule,
+    };
+    use std::collections::VecDeque;
+    use std::num::{NonZeroU128, NonZeroUsize};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// submit ごとの応答。
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        Ack,
+        Fail,
+        /// `through_sequence` がずれた `Ack`（不正 ack）。
+        BadAck,
+        Pending,
+        Panic,
+    }
+
+    /// 応答の計画に従い、submit の回数と `Ack` した envelope を記録する sink（計画が尽きたら `Ack`）。
+    struct PlanSink {
+        plan: Mutex<VecDeque<Reply>>,
+        submits: AtomicUsize,
+        acked: Mutex<Vec<AuditEnvelope>>,
+    }
+
+    impl PlanSink {
+        fn new(plan: Vec<Reply>) -> Arc<Self> {
+            Arc::new(Self {
+                plan: Mutex::new(plan.into()),
+                submits: AtomicUsize::new(0),
+                acked: Mutex::new(Vec::new()),
+            })
+        }
+        fn submits(&self) -> usize {
+            self.submits.load(Ordering::SeqCst)
+        }
+        /// Started の `backend` を揃えた ack 済みの列（tree と VM の比較用）。
+        fn acked_normalized(&self) -> Vec<AuditEnvelope> {
+            let mut envelopes = self.acked.lock().expect("sink").clone();
+            if let Some(AuditEvent::ExecutionStarted { backend, .. }) =
+                envelopes.first_mut().map(|e| &mut e.event)
+            {
+                *backend = Backend::TreeWalk;
+            }
+            envelopes
+        }
+    }
+
+    impl AuditSink for PlanSink {
+        fn submit(&self, batch: Arc<[AuditEnvelope]>, _waker: AuditWaker) -> AuditSubmit {
+            self.submits.fetch_add(1, Ordering::SeqCst);
+            let Some(last) = batch.last() else {
+                return AuditSubmit::Failed(AuditSinkError::Protocol);
+            };
+            let reply = self
+                .plan
+                .lock()
+                .expect("sink")
+                .pop_front()
+                .unwrap_or(Reply::Ack);
+            match reply {
+                Reply::Ack => {
+                    self.acked
+                        .lock()
+                        .expect("sink")
+                        .extend(batch.iter().cloned());
+                    AuditSubmit::Ack(AuditAck {
+                        execution_id: last.execution_id,
+                        through_sequence: last.sequence,
+                    })
+                }
+                Reply::Fail => AuditSubmit::Failed(AuditSinkError::Permanent),
+                Reply::BadAck => AuditSubmit::Ack(AuditAck {
+                    execution_id: last.execution_id,
+                    through_sequence: last.sequence + 1,
+                }),
+                Reply::Pending => AuditSubmit::Pending(AuditTicket::new()),
+                Reply::Panic => panic!("injected audit sink panic (test only)"),
+            }
+        }
+    }
+
+    struct InMemorySource {
+        bytes: Vec<u8>,
+        offset: usize,
+    }
+    impl ModuleSource for InMemorySource {
+        fn read_chunk(
+            &mut self,
+            _context: &mut CapabilityCallContext<'_>,
+            max_bytes: NonZeroUsize,
+        ) -> Result<ModuleChunk, AdapterError> {
+            if self.offset >= self.bytes.len() {
+                return Ok(ModuleChunk::Eof);
+            }
+            let end = (self.offset + max_bytes.get()).min(self.bytes.len());
+            let chunk = self.bytes[self.offset..end].to_vec();
+            self.offset = end;
+            Ok(ModuleChunk::Bytes(chunk))
+        }
+    }
+
+    /// `@default/a.tsg`・`@default/b.tsg` を返す resolver。`panic` なら resolve の中で panic する。
+    struct Resolver {
+        panic: bool,
+    }
+    impl ModuleResolver for Resolver {
+        fn policy_id(&self) -> NonZeroU128 {
+            NonZeroU128::new(96).expect("non-zero")
+        }
+        fn knows_mount(&self, mount: &str) -> bool {
+            mount == "default"
+        }
+        fn resolve(
+            &self,
+            _context: &mut CapabilityCallContext<'_>,
+            request: ResolveRequest<'_>,
+        ) -> Result<ResolvedModule, AdapterError> {
+            assert!(!self.panic, "injected resolver panic (test only)");
+            let text = match request.specifier {
+                "@default/a.tsg" => "let a1 = 1\n",
+                "@default/b.tsg" => "let b1 = 2\n",
+                _ => return Err(AdapterError::Host("not found".to_string())),
+            };
+            Ok(ResolvedModule {
+                id: ModuleId::new(request.specifier)
+                    .map_err(|e| AdapterError::Host(format!("bad id: {e:?}")))?,
+                source: Box::new(InMemorySource {
+                    bytes: text.as_bytes().to_vec(),
+                    offset: 0,
+                }),
+                classification: DataClassification::Public,
+            })
+        }
+    }
+
+    /// 全 link で同じ clock domain を使う（Started の `budget.deadline` が tree と VM で同じ値になる）。
+    fn clock() -> &'static FakeClock {
+        static CLOCK: std::sync::OnceLock<FakeClock> = std::sync::OnceLock::new();
+        CLOCK.get_or_init(FakeClock::new)
+    }
+
+    const TWO_IMPORTS: &str = "import \"a.tsg\"\nimport \"b.tsg\"\n";
+
+    /// link の結果・sink の submit の回数・ack された列・journal の Terminal（`is_terminated` と outcome）。
+    type Observed = (
+        Result<(), String>,
+        usize,
+        Vec<AuditEnvelope>,
+        bool,
+        Option<TerminalOutcome>,
+    );
+
+    /// `plan` の sink の Engine で `source` を link する。`resolver` が `None` なら resolver を grant しない。
+    fn link(
+        backend: Backend,
+        plan: Vec<Reply>,
+        source: &'static str,
+        resolver: Option<Resolver>,
+    ) -> (Result<LinkedScript, LinkError>, Arc<PlanSink>, LinkAudit) {
+        let sink = PlanSink::new(plan);
+        let engine = Engine::builder()
+            .config(EngineConfig {
+                backend,
+                language_revision: LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+            .build()
+            .expect("build");
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("root").expect("id"), source),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile");
+        let capabilities = match resolver {
+            Some(resolver) => CapabilitySet::builder()
+                .module_resolver(Arc::new(resolver))
+                .expect("grant")
+                .build(),
+            None => CapabilitySet::empty(),
+        };
+        let request = LinkRequest::new(
+            ExecutionId::new(std::num::NonZeroU128::new(4242).expect("non-zero")),
+            capabilities,
+            BudgetConfig::standard(clock()).expect("budget"),
+        );
+        let (result, audit) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            engine.link_with_audit(&script, request)
+        }))
+        .expect("unwind が Engine::link の外へ出ない");
+        (result, sink, audit.expect("link の stream を開く"))
+    }
+
+    fn observe(
+        result: &Result<LinkedScript, LinkError>,
+        sink: &PlanSink,
+        audit: &LinkAudit,
+    ) -> Observed {
+        let result = match result {
+            Ok(_) => Ok(()),
+            Err(LinkError::InternalFailure { fault_id, .. }) => {
+                assert_ne!(*fault_id, 0);
+                Err("InternalFailure".to_string())
+            }
+            Err(error) => Err(format!("{error:?}")),
+        };
+        (
+            result,
+            sink.submits(),
+            sink.acked_normalized(),
+            audit.journal.is_terminated(),
+            audit.journal_terminal.clone(),
+        )
+    }
+
+    fn sink_failed() -> Result<(), String> {
+        Err(format!(
+            "{:?}",
+            LinkError::AuditFailed {
+                failure: AuditFailure::Sink
+            }
+        ))
+    }
+
+    /// 2 つの import の link の 7 回目の submit（2 組目の `HostCallFinished`）を `reply` にする。
+    fn seventh(reply: Reply) -> Vec<Reply> {
+        let mut plan = vec![Reply::Ack; 6];
+        plan.push(reply);
+        plan
+    }
+
+    /// LFT-AT-02 の (a) の link（LFT-AT-05 でも使う）。
+    fn lft_02_a(backend: Backend) -> Observed {
+        let (result, sink, audit) = link(
+            backend,
+            seventh(Reply::Fail),
+            TWO_IMPORTS,
+            Some(Resolver { panic: false }),
+        );
+        observe(&result, &sink, &audit)
+    }
+
+    /// LFT-AT-02: sink が `Ack` 以外を返した stream は journal に `Terminal(AuditFailure)` を置き、
+    /// sink へ送らない。
+    #[test]
+    fn lft_at_02_non_ack_stream_terminal_only_in_journal() {
+        let mut observed = Vec::new();
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let mut per_backend = Vec::new();
+            for (reply, expected) in [
+                (Reply::Fail, sink_failed()),
+                (Reply::BadAck, sink_failed()),
+                (Reply::Pending, sink_failed()),
+                (Reply::Panic, Err("InternalFailure".to_string())),
+            ] {
+                let (result, sink, audit) = link(
+                    backend,
+                    seventh(reply),
+                    TWO_IMPORTS,
+                    Some(Resolver { panic: false }),
+                );
+                let seen = observe(&result, &sink, &audit);
+                assert_eq!(seen.0, expected, "{reply:?}");
+                assert_eq!(seen.1, 7, "{reply:?}: Terminal を sink へ送らない");
+                assert_eq!(seen.2.len(), 6, "{reply:?}");
+                assert!(seen.3, "{reply:?}: journal に Terminal がある");
+                assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure), "{reply:?}");
+                per_backend.push(seen);
+            }
+            // 拒否の link（resolver 未 grant）の拒否の triple の 1 つ目の submit が Failed。
+            let (result, sink, audit) =
+                link(backend, vec![Reply::Ack, Reply::Fail], TWO_IMPORTS, None);
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, sink_failed());
+            assert_eq!(seen.1, 2, "Failed の後の submit は 0 回");
+            assert!(seen.3);
+            assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure));
+            per_backend.push(seen);
+            observed.push(per_backend);
+        }
+        assert_eq!(observed[0], observed[1], "tree と VM で一致");
+    }
+
+    /// LFT-AT-03: journal の Terminal は 1 件だけ（閉じる処理は Terminal のある stream に 2 件目を置かない）。
+    #[test]
+    fn lft_at_03_single_terminal() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            // (a) Terminal の submit が Failed（`finish` が append 済み）: outcome は Completed のまま。
+            // Started(1) + triple 2 組(6) + Terminal(1) の 8 回目。
+            let mut plan = vec![Reply::Ack; 7];
+            plan.push(Reply::Fail);
+            let (result, sink, audit) =
+                link(backend, plan, TWO_IMPORTS, Some(Resolver { panic: false }));
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, sink_failed());
+            assert_eq!(seen.1, 8);
+            assert!(seen.3);
+            assert_eq!(seen.4, Some(TerminalOutcome::Completed));
+
+            // (b) Started の submit が Failed: `ensure_started` の 1 件（AuditFailure）で、submit は 2 回のまま。
+            let (result, sink, audit) = link(
+                backend,
+                vec![Reply::Fail],
+                TWO_IMPORTS,
+                Some(Resolver { panic: false }),
+            );
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, sink_failed());
+            assert_eq!(seen.1, 2);
+            assert!(seen.3);
+            assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure));
+
+            // (c) resolver が panic する: `finish` の InternalFailure の 1 件。
+            let (result, sink, audit) = link(
+                backend,
+                Vec::new(),
+                TWO_IMPORTS,
+                Some(Resolver { panic: true }),
+            );
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, Err("InternalFailure".to_string()));
+            assert_eq!(seen.1, 2, "Started と Terminal");
+            assert!(seen.3);
+            assert_eq!(seen.4, Some(TerminalOutcome::InternalFailure));
+        }
+    }
+
+    /// LFT-AT-01 の link（`max_events: 2`。Started は入るが triple の reserve が通らない）。
+    fn lft_01(backend: Backend) -> Observed {
+        let sink = PlanSink::new(Vec::new());
+        let engine = Engine::builder()
+            .config(EngineConfig {
+                backend,
+                language_revision: LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+            .audit_budget_for_test(crate::audit::AuditBudget {
+                max_events: 2,
+                ..crate::audit::AuditBudget::default()
+            })
+            .build()
+            .expect("build");
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("root").expect("id"), "import \"a.tsg\"\n"),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile");
+        let capabilities = CapabilitySet::builder()
+            .module_resolver(Arc::new(Resolver { panic: false }))
+            .expect("grant")
+            .build();
+        let request = LinkRequest::new(
+            ExecutionId::new(NonZeroU128::new(4243).expect("non-zero")),
+            capabilities,
+            BudgetConfig::standard(clock()).expect("budget"),
+        );
+        let (result, audit) = engine.link_with_audit(&script, request);
+        let audit = audit.expect("link の stream を開く");
+        observe(&result, &sink, &audit)
+    }
+
+    /// LFT-AT-05: LFT-AT-01 の link と LFT-AT-02 の (a) の link を tree と VM に流し、戻り値・submit の
+    /// 回数・ack された列（Started の `backend` を除く）・journal の Terminal の outcome が一致する。
+    #[test]
+    fn lft_at_05_tree_vm_differential() {
+        let tree = (lft_01(Backend::TreeWalk), lft_02_a(Backend::TreeWalk));
+        let vm = (
+            lft_01(Backend::VmExperimental),
+            lft_02_a(Backend::VmExperimental),
+        );
+        // LFT-AT-01 の link は Started と閉じる Terminal(AuditFailure) の 2 件が sink に届く。
+        assert_eq!(
+            tree.0.0,
+            Err(format!(
+                "{:?}",
+                LinkError::AuditFailed {
+                    failure: AuditFailure::BudgetExceeded
+                }
+            ))
+        );
+        assert_eq!(tree.0.1, 2);
+        assert_eq!(tree.0.2.len(), 2);
+        assert!(matches!(
+            tree.0.2[1].event,
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                ..
+            }
+        ));
+        assert_eq!(tree.0.4, Some(TerminalOutcome::AuditFailure));
+        assert_eq!(tree.1.4, Some(TerminalOutcome::AuditFailure));
+        assert_eq!(tree, vm, "tree と VM で一致");
     }
 }
