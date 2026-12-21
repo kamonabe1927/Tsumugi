@@ -3302,7 +3302,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-handle-path-sink 実装スライス（scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8・§10・§10.1 を、scheduler の `Engine`（`src/engine.rs`、crate root の `Engine`）の `create_execution`・`start`・`ExecutionHandle` の経路に当てる。audit-yield-emission-engine-poll の設計（PR #688 の判断 Q1=A）で前提として分けたスライスで、E10（2 つの `Engine` の統合）の監査の部分に当たる。統合そのものは行わない。下の実装範囲・受入基準は、判断の候補 Q1〜Q6 を推奨案 A とした形で書いてある。Q1〜Q6 はまだ決まっておらず、設計 PR で判断役が選ぶ。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8・§10・§10.1 を、scheduler の `Engine`（`src/engine.rs`、crate root の `Engine`）の `create_execution`・`start`・`ExecutionHandle` の経路に当てる。audit-yield-emission-engine-poll の設計（PR #688 の判断 Q1=A）で前提として分けたスライスで、E10（2 つの `Engine` の統合）の監査の部分に当たる。統合そのものは行わない。下の実装範囲・受入基準は、判断の候補 Q1〜Q6 を推奨案 A とした形で書いてある。Q1〜Q6 はまだ決まっておらず、設計 PR #820 で判断役が選ぶ。
 
 設計時点（main `15eb880`）の事実（探し方: `src/engine.rs` を `poll`・`drive_one_slice`・`link_graph`・`Drop` まで通して読み、監査の部品は `src/embedding.rs` の `run_audited_inner` から `AuditDelivery` まで、`src/eval.rs` を `audit`・`finalize_session` の語で grep して読んだ。探し方は 1 種類ずつなので、別の名前で監査の状態に触れる箇所は残りうる）:
 
