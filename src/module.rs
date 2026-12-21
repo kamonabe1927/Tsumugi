@@ -72,6 +72,8 @@ pub struct GraphModule {
 #[derive(Debug, Default)]
 pub struct GraphModules {
     modules: HashMap<crate::embedding::ModuleId, GraphModule>,
+    /// link が確かめた graph の hash（scheduler の handle の経路が入れる）。
+    pub(crate) graph_hash: Option<[u8; 32]>,
 }
 
 impl GraphModules {
@@ -110,7 +112,10 @@ impl GraphModules {
                 },
             );
         }
-        let graph = Self { modules };
+        let graph = Self {
+            modules,
+            ..Self::default()
+        };
         for (id, _) in import_ids(root)? {
             graph.require(&id)?;
         }

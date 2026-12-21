@@ -18,14 +18,19 @@
 //! scheduler・admission queue・backpressure（Slice 5）、cancellation / pause / resume の
 //! 実効化（Slice 4。型は骨格のみ）、capability set・host injection（Phase 2）、`exit()` の
 //! 構造化 [`ExecutionOutcome::Exited`]（REV-023）。これらを表す `CapabilitySet` /
-//! `ExecutionId` / `LinkOptions` / admission slot などの型は、実装が伴うまで公開しない。
+//! `LinkOptions` / admission slot などの型は、実装が伴うまで公開しない。
+
+mod audit_drive;
 
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
+use self::audit_drive::{EngineAudit, HandleAudit};
 use crate::ast::Program;
+use crate::audit::{AuditFailure, AuditSink};
 use crate::budget::BudgetUsage;
+use crate::embedding::ExecutionId;
 use crate::error::TsumugiError;
 use crate::eval::{Evaluator, RunPhase, SliceOutcome};
 use crate::host_pending::{ExecutionWaker, TicketErased};
@@ -46,6 +51,8 @@ pub use crate::scheduler::{AdmissionPhase, EngineLimits, StartError};
 #[derive(Clone)]
 pub struct Engine {
     shared: Arc<SchedulerShared>,
+    /// 監査の設定（[`Self::with_audit_sink`] だけが持つ。clone で共有する）。
+    audit: Option<Arc<EngineAudit>>,
 }
 
 impl Engine {
@@ -53,6 +60,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(SchedulerShared::new()),
+            audit: None,
         }
     }
 
@@ -62,6 +70,29 @@ impl Engine {
     pub fn with_limits(limits: EngineLimits) -> Self {
         Self {
             shared: Arc::new(SchedulerShared::with_limits(limits)),
+            audit: None,
+        }
+    }
+
+    /// 監査 sink を持つ実行エンジンを作成する（determinism-and-audit §8・§10）。
+    ///
+    /// この Engine の [`Self::create_execution`] / [`Self::start`] は
+    /// [`ExecutionRequest::with_execution_id`] を必須にし、handle の event を sink へ配送する。ack を
+    /// 待つ間の [`ExecutionHandle::poll`] は [`YieldReason::AuditBackpressure`] を返し、監査の失敗は
+    /// [`ExecutionOutcome::AuditFailure`] で終わる。同期の [`Self::execute`] 系は ID を渡せないので、
+    /// 文を実行せずに `Err` を返す。
+    pub fn with_audit_sink(limits: EngineLimits, sink: Arc<dyn AuditSink>) -> Self {
+        Self::with_audit(limits, sink, crate::audit::AuditBudget::default())
+    }
+
+    fn with_audit(
+        limits: EngineLimits,
+        sink: Arc<dyn AuditSink>,
+        budget: crate::audit::AuditBudget,
+    ) -> Self {
+        Self {
+            shared: Arc::new(SchedulerShared::with_limits(limits)),
+            audit: Some(Arc::new(EngineAudit::new(sink, budget))),
         }
     }
 
@@ -76,6 +107,12 @@ impl Engine {
     /// source の長さと fuel は lex の前に、AST node の fuel は parse の後に払い、超過は run の
     /// 超過と同じ文言の [`TsumugiError`] 1 件で返す。
     pub fn compile(&self, source: &str) -> Result<CompiledScript, Vec<TsumugiError>> {
+        if self.audit.as_ref().is_some_and(|a| a.rejects_reentry()) {
+            return Err(vec![TsumugiError::internal(
+                0,
+                "監査 sink の callback の中から同じ Engine を使えません",
+            )]);
+        }
         let mut ledger = crate::budget::BudgetLedger::new(
             crate::embedding::CompileOptions::default().budget,
             crate::budget::CancellationToken::new(),
@@ -126,9 +163,10 @@ impl Engine {
         context: &'c mut ExecutionContext,
         request: ExecutionRequest,
     ) -> Result<ExecutionHandle<'e, 's, 'c>, StartError> {
+        self.check_audit_start(&request)?;
         // admit を context 借用より前に呼ぶ（backpressure => handle 無し・context 不変、AC-1）。
         let slot = self.shared.admit(AdmissionPhase::Created)?;
-        Ok(Self::new_handle(
+        self.attach_audit(Self::new_handle(
             Arc::clone(&self.shared),
             slot,
             AdmissionPhase::Created,
@@ -150,8 +188,9 @@ impl Engine {
         context: &'c mut ExecutionContext,
         request: ExecutionRequest,
     ) -> Result<ExecutionHandle<'e, 's, 'c>, StartError> {
+        self.check_audit_start(&request)?;
         let slot = self.shared.admit(AdmissionPhase::Linked)?;
-        Ok(Self::new_handle(
+        self.attach_audit(Self::new_handle(
             Arc::clone(&self.shared),
             slot,
             AdmissionPhase::Linked,
@@ -190,6 +229,7 @@ impl Engine {
             outcome: None,
             repl_submission: false,
             started: false,
+            audit: None,
             shared,
             slot_id,
             slot_state,
@@ -280,6 +320,11 @@ impl Engine {
                         ExecutionOutcome::DeadlineExceeded => {
                             Err(TsumugiError::deadline_exceeded(0))
                         }
+                        // sink を持つ Engine の同期経路は handle を作る前に拒否する。
+                        ExecutionOutcome::AuditFailure { error } => Err(TsumugiError::internal(
+                            0,
+                            format!("監査に失敗しました: {error:?}"),
+                        )),
                     };
                 }
                 Ok(PollResult::Yielded { .. }) | Ok(PollResult::Paused { .. }) => continue,
@@ -414,19 +459,25 @@ impl Default for ExecutionContext {
 ///
 /// PR-a では budget は `ExecutionContext` 内の評価器が既に保持する `BudgetConfig`
 /// （legacy 環境変数由来）を使うため、本型は最小の骨格に留める。仕様の
-/// `execution_id` / `capabilities` / `arguments` / `budget` / `cancellation` は、
-/// scheduler・capability（Slice 4/5・Phase 2）と一体で導入する。
+/// `capabilities` / `arguments` / `budget` / `cancellation` は持たない。
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionRequest {
-    // PR-a では field を持たない。将来 budget/capability/cancellation を追加する際、
-    // 既存呼び出しを壊さないよう `ExecutionRequest::new()` を入口として維持する。
-    _private: (),
+    /// 監査 event の相関 ID（determinism-and-audit §7.1）。sink を持つ Engine では必須。
+    execution_id: Option<ExecutionId>,
 }
 
 impl ExecutionRequest {
     /// 既定の実行リクエストを作る。
     pub fn new() -> Self {
-        Self { _private: () }
+        Self::default()
+    }
+
+    /// 監査 event の相関に使う execution ID を設定する。
+    ///
+    /// [`Engine::with_audit_sink`] の Engine では必須で、sink の無い Engine では使わない。
+    pub fn with_execution_id(mut self, execution_id: ExecutionId) -> Self {
+        self.execution_id = Some(execution_id);
+        self
     }
 }
 
@@ -470,11 +521,8 @@ pub enum ExecutionState {
 ///
 /// `AuditBackpressure`（仕様 §9 / §10.2）は Phase 6 B-1 で追加した: audit sink が batch を
 /// `Pending` にしたとき execution を実際に `Yielded(AuditBackpressure)` へ遷移させ、ack で
-/// resume する。この variant を返すのは **facade（`embedding.rs`）の監査付き poll driver** で
-/// あり（sink を持つのは facade だけ、`docs/determinism-and-audit.md` §14）、scheduler engine
-/// （本 `engine.rs::Engine`）の poll はまだ返さない。したがって「返り得ない公開 variant（dead
-/// variant）」ではなく、facade driver 経由で returnable な公開 variant である（設計 B-0 §5/§7）。
-/// scheduler engine 側で返すのは E10 統合後。
+/// resume する。[`ExecutionHandle::poll`] がこれを返すのは [`Engine::with_audit_sink`] の Engine
+/// だけである（`docs/determinism-and-audit.md` §10）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YieldReason {
     /// admission queue で active slot の空きを待っている（Slice 5、設計 §4.1/§4.6）。
@@ -508,11 +556,11 @@ pub enum YieldReason {
     SchedulerPreempted,
     /// audit sink が batch を `Pending` にしたため execution が停止している（§10.2、Phase 6 B-1）。
     ///
-    /// 監査付き facade の poll driver が、sink の `AuditSubmit::Pending` を観測したときこの理由で
-    /// yield する。ack が ticket へ格納される（または同一 batch 再送で Ack される）と resume する。
-    /// deadline/cancel は backpressure 中も監視し、永久 `Pending` で deadline へ達した場合は
-    /// `AuditFailure::BackpressureDeadline` の terminal になる（§10.2、script の Deadline より優先）。
-    /// scheduler engine の poll は本 variant をまだ返さない（sink を持たない、§14）。
+    /// sink の `AuditSubmit::Pending` のほか、audit drain queue が上限に達したときもこの理由で
+    /// yield する。ack が ticket へ格納されると handle の waker が鳴り、次の poll で resume する
+    /// （再送はしない）。待つ ack の無い queue 上限の yield では、返す前に waker を 1 回鳴らす。
+    /// deadline/cancel は待ちの間も poll が監視し、ack の無いまま待ちを終えたら
+    /// [`ExecutionOutcome::AuditFailure`]（`BackpressureDeadline`）の terminal になる（§10.2）。
     AuditBackpressure,
 }
 
@@ -576,7 +624,8 @@ pub enum HandleError {
 /// スクリプト実行の terminal payload（第9節 `ExecutionOutcome`）。
 ///
 /// 到達し得るのは、正常完了 `Completed`、実行中失敗 `RuntimeError`、Link 中失敗
-/// `LinkError`、協調停止 `Cancelled`、deadline 超過 `DeadlineExceeded` の 5 種。`Cancelled` /
+/// `LinkError`、協調停止 `Cancelled`、deadline 超過 `DeadlineExceeded` と、sink を持つ Engine の
+/// 監査の失敗 `AuditFailure` の 6 種。`Cancelled` /
 /// `DeadlineExceeded` は catch 不能 terminal 信号（REV-015 Slice 4）で、tree evaluator が
 /// [`crate::error::ErrorKind::Cancelled`] / [`crate::error::ErrorKind::DeadlineExceeded`] を
 /// surface したときに [`ExecutionHandle::poll`] がこの専用 variant へ写す（`RuntimeError` に
@@ -601,6 +650,11 @@ pub enum ExecutionOutcome {
     /// 実行 deadline を超過して停止した（REV-015 Slice 4、§7 / §8）。
     /// language-state は実行開始時点へ rollback 済み（§10 規則3）。
     DeadlineExceeded,
+    /// 監査が失敗したため fail-closed で終了した（determinism-and-audit §10.1）。
+    ///
+    /// script の結果によらず成功として扱わない。language-state は rollback するが、script が完了した
+    /// 後の配送の失敗では commit 済みで戻らない。
+    AuditFailure { error: AuditFailure },
 }
 
 /// 実行を進める handle（第9節 `ExecutionHandle`）。
@@ -613,6 +667,8 @@ pub struct ExecutionHandle<'engine, 'script, 'context> {
     context: &'context mut ExecutionContext,
     #[allow(dead_code)]
     request: ExecutionRequest,
+    /// 監査の状態（sink を持つ Engine の handle だけ）。
+    audit: Option<Box<HandleAudit>>,
     state: ExecutionState,
     outcome: Option<ExecutionOutcome>,
     /// REPL の 1 入力（[`Engine::execute_repl_submission`]）か。true なら Link の失敗も
@@ -696,7 +752,11 @@ impl ExecutionHandle<'_, '_, '_> {
     /// §4.2）。slice fuel を使い切ると [`PollResult::Yielded`]（`SliceFuelExhausted`）を返し、
     /// 評価器の永続 continuation に状態が残る。次の poll で続きから resume する。terminal に
     /// 達すると [`PollResult::Terminal`] を返す。terminal 後の poll は [`HandleError::Terminal`]。
+    ///
+    /// sink を持つ Engine では、区切りごとに監査 event を配送し、sink の ack を待つ間は
+    /// [`YieldReason::AuditBackpressure`] を返す（determinism-and-audit §10）。
     pub fn poll(&mut self, slice: PollSlice) -> Result<PollResult, HandleError> {
+        self.reject_sink_reentry("poll")?;
         // (1) terminal guard / (2) paused guard（設計 §4.3）。
         match &self.state {
             ExecutionState::Terminal => return Err(HandleError::Terminal),
@@ -708,7 +768,14 @@ impl ExecutionHandle<'_, '_, '_> {
             }
             _ => {}
         }
+        if self.audit.is_some() {
+            return self.poll_audited(slice);
+        }
+        self.poll_step(slice)
+    }
 
+    /// [`Self::poll`] の step 3 以降。
+    fn poll_step(&mut self, slice: PollSlice) -> Result<PollResult, HandleError> {
         // (3) AdmissionQueued: cancel/deadline checkpoint → 昇格確認（設計 §4.3 step 3）。
         if let ExecutionState::Yielded(YieldReason::AdmissionQueued { resume_to }) = self.state {
             // queue 待ち中の cancel/deadline を発火する（§4.6）。AdmissionQueued は
@@ -815,6 +882,15 @@ impl ExecutionHandle<'_, '_, '_> {
                     usage,
                 })
             }
+            // audit drain queue が上限に達した。slice 境界の通常 yield と同じく末尾へ回す。
+            SlicePoll::YieldedAuditQueue => {
+                self.shared.run_turn_rotate(self.slot_id);
+                self.state = ExecutionState::Yielded(YieldReason::AuditBackpressure);
+                Ok(PollResult::Yielded {
+                    reason: YieldReason::AuditBackpressure,
+                    usage,
+                })
+            }
             // cooperative host-call が Pending を返した（設計 §4.3 step 6 host-pending 分岐）。
             // ticket を評価器から移送して handle が保持し、handle の waker を ticket へ登録する。
             // run-turn から外して run_turn_registered=false に戻す（再 Ready は waker 後の次 poll
@@ -868,8 +944,12 @@ impl ExecutionHandle<'_, '_, '_> {
     /// handle 由来の操作は cancel と waker invocation だけ（§9.1）。terminal state では
     /// [`HandleError::Terminal`]、それ以外（非 pending を含む）は no-op 成功。
     pub fn set_waker(&mut self, waker: Option<ExecutionWaker>) -> Result<(), HandleError> {
+        self.reject_sink_reentry("set_waker")?;
         if self.state == ExecutionState::Terminal {
             return Err(HandleError::Terminal);
+        }
+        if let Some(audit) = &self.audit {
+            audit.set_waker(waker.clone());
         }
         // cancel waker 連携: 設定した waker を cancel token へ登録する（解除時は登録しない）。
         if let Some(waker) = &waker {
@@ -899,6 +979,17 @@ impl ExecutionHandle<'_, '_, '_> {
         None
     }
 
+    /// sink の callback の中からの handle の操作を拒否する（determinism-and-audit §10）。
+    fn reject_sink_reentry(&self, operation: &'static str) -> Result<(), HandleError> {
+        if self.audit.as_ref().is_some_and(|a| a.rejects_reentry()) {
+            return Err(HandleError::InvalidState {
+                operation,
+                state: self.state.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// terminal state をセットして [`PollResult::Terminal`] を組み立てる（§8 / §15.3）。
     ///
     /// Terminal に達した時点で admission slot（active / queue）を 1 回だけ解放する（§9.2 `Terminal`、
@@ -907,10 +998,18 @@ impl ExecutionHandle<'_, '_, '_> {
     /// `SlotState` の Released 判定で no-op になり二重解放しない。
     fn finish_terminal(&mut self, outcome: ExecutionOutcome) -> PollResult {
         let usage = self.context.budget_usage();
+        // 監査付きでは Terminal の配送が済んでから確定する（determinism-and-audit §10）。
+        if self.audit.is_none() {
+            self.settle_terminal(&outcome);
+        }
+        PollResult::Terminal { outcome, usage }
+    }
+
+    /// Terminal を確定し、admission slot を解放する。
+    fn settle_terminal(&mut self, outcome: &ExecutionOutcome) {
         self.state = ExecutionState::Terminal;
         self.outcome = Some(outcome.clone());
         self.slot.release();
-        PollResult::Terminal { outcome, usage }
     }
 
     /// host 要求による pause（第9節、REV-015 Slice 4）。
@@ -923,6 +1022,7 @@ impl ExecutionHandle<'_, '_, '_> {
     /// 登録済みなら queue から外し（他の handle の poll を止めない）、resume まで戻らない
     /// （§9.2 / §9.3 / §11）。deadline は pause 中も進む（clock を止めない）。
     pub fn pause(&mut self) -> Result<(), HandleError> {
+        self.reject_sink_reentry("pause")?;
         if self.state == ExecutionState::Terminal {
             return Err(HandleError::Terminal);
         }
@@ -955,6 +1055,7 @@ impl ExecutionHandle<'_, '_, '_> {
     /// run-turn に触れず、次の `poll` の step 3〜5 で扱う。`Terminal` は `HandleError::Terminal`、
     /// それ以外の非 Paused は `InvalidState`。
     pub fn resume(&mut self) -> Result<(), HandleError> {
+        self.reject_sink_reentry("resume")?;
         match &self.state {
             ExecutionState::Terminal => Err(HandleError::Terminal),
             ExecutionState::Paused(paused) => {
@@ -1000,7 +1101,9 @@ impl ExecutionHandle<'_, '_, '_> {
     fn drive_one_slice(&mut self, slice_fuel: u64) -> SlicePoll {
         let source_bytes = self.script.source_bytes;
         let repl_submission = self.repl_submission;
-
+        if let Some(audit) = self.audit.as_mut() {
+            audit.slice_ran = true;
+        }
         if !self.started {
             // 初回 poll: link + Link フェーズ課金 + root frame push。まだ 1 文も実行しない。
             // handle 経路のすべての execution は transaction（submission journal を開始時点で
@@ -1012,12 +1115,16 @@ impl ExecutionHandle<'_, '_, '_> {
                 Ok(graph) => graph,
                 Err(outcome) => return SlicePoll::Terminal(outcome),
             };
-            match self.context.evaluator.begin_execution_from_graph(
+            let begun = self.context.evaluator.begin_execution_from_graph(
                 program,
                 source_bytes,
                 true,
                 &graph,
-            ) {
+            );
+            if let Some(audit) = self.audit.as_mut() {
+                audit.note_link(!matches!(begun, Err((RunPhase::Link, _))), graph.graph_hash);
+            }
+            match begun {
                 Ok(()) => {
                     self.started = true;
                 }
@@ -1047,10 +1154,8 @@ impl ExecutionHandle<'_, '_, '_> {
             SliceOutcome::YieldedSliceFuel => SlicePoll::YieldedSliceFuel,
             SliceOutcome::YieldedHostCall { call_id } => SlicePoll::YieldedHostCall { call_id },
             SliceOutcome::YieldedExplicit => SlicePoll::YieldedExplicit,
-            // audit drain queue 上限の yield（Phase 6 B-2）は監査付き embedding facade が計器を
-            // 張った実行でだけ起きる。engine-poll 経路は計器を張らないので到達しないが、到達した
-            // 場合も slice 境界の通常 yield と同じく次の poll で resume させる。
-            SliceOutcome::YieldedAuditQueue => SlicePoll::YieldedSliceFuel,
+            // audit drain queue 上限の yield（Phase 6 B-2）。計器を張る監査付きの handle でだけ起きる。
+            SliceOutcome::YieldedAuditQueue => SlicePoll::YieldedAuditQueue,
             SliceOutcome::Terminal(Ok(())) => SlicePoll::Terminal(ExecutionOutcome::Completed),
             // 実行フェーズの失敗（transaction は commit/rollback を run_slice が済ませている）。
             // cancel / deadline は catch 不能 terminal 信号なので専用 outcome へ写し、
@@ -1075,7 +1180,8 @@ impl ExecutionHandle<'_, '_, '_> {
 /// import が無ければ空の graph を返す（resolver は呼ばない）。import があれば、context に grant された
 /// `module_resolver` で [`crate::embedding::Engine::link`] と同じ規則（cancel の観測 → resolver 未 grant は
 /// resolver 呼び出し 0 回の `Denied` → graph の解決・UTF-8 検証・module 単体 compile）を通す。
-/// 失敗は terminal outcome にして返し、1 文も実行しない。
+/// 失敗は terminal outcome にして返し、1 文も実行しない。`BudgetExceeded` の、
+/// 畳む前の resource は評価器に控える（監査の Terminal が使う）。
 fn link_graph(
     script: &CompiledScript,
     evaluator: &Evaluator,
@@ -1123,11 +1229,16 @@ fn link_graph(
     )
     .with_cancellation(evaluator.cancellation_token());
     let linked = engine.link(&compiled, request).map_err(|error| {
+        if let crate::embedding::LinkError::BudgetExceeded(exceeded) = &error {
+            evaluator.note_budget_resource(exceeded.resource);
+        }
         link_failure_outcome(error, evaluator.budget_usage().committed.fuel, &fail)
     })?;
-    linked
+    let mut graph = linked
         .graph_modules(&script.program)
-        .map_err(|_| internal("link が確かめた graph と import が合いません"))
+        .map_err(|_| internal("link が確かめた graph と import が合いません"))?;
+    graph.graph_hash = Some(*linked.import_graph().graph_hash.as_bytes());
+    Ok(graph)
 }
 
 /// link の失敗を handle の terminal outcome へ写す（execution-control §1.1）。
@@ -1206,6 +1317,8 @@ fn link_failure_outcome(
 enum SlicePoll {
     /// slice fuel を使い切って協調停止した。continuation は評価器に残る。
     YieldedSliceFuel,
+    /// audit drain queue が上限に達して協調停止した（監査付きの handle だけ）。
+    YieldedAuditQueue,
     /// cooperative host-call が `Pending` を返して停止した（Slice 5、設計 §4.4/§4.7）。
     YieldedHostCall { call_id: u64 },
     /// 明示 yield（本 Slice では未 trigger、設計 §4.7）。
@@ -1289,7 +1402,8 @@ fn emb_at_04_same_context_start_is_rejected_by_borrow() {}
 impl Drop for ExecutionHandle<'_, '_, '_> {
     /// 非 terminal handle の drop 時に cancel を linearize し、host-call を detach し、
     /// language-state を rollback する（REV-015 Slice 5、設計 §4.8）。panic / blocking I/O を
-    /// しない。audit 実発行（orphan-audit queue / `AuditUnavailable`）は Phase 6 で追補する。
+    /// しない。監査 event を配送し切れなければ、その Engine の以後の開始を `AuditUnavailable` で
+    /// 拒否する（orphan-audit queue は無い）。
     fn drop(&mut self) {
         // terminal に到達済みなら何もしない（slot は finish_terminal で解放済み。field drop は no-op）。
         if self.state == ExecutionState::Terminal {
@@ -1306,12 +1420,20 @@ impl Drop for ExecutionHandle<'_, '_, '_> {
         // 3. language-state rollback + continuation 破棄（step 3、Finding 6）。rollback 要否は
         //    abort_session 内部の self.session 有無で自己判定する（started は見ない）。
         self.context.evaluator.abort_session();
-        // 4. logical Terminal(Cancelled) append は context 側の cancel 済み状態で満たす。context は
-        //    poison しない（正常な cancel 終了、§4.8 step 4 / §10 規則4）。
+        // 4. 監査付きなら、残りの event と Terminal を待たずに配送する（determinism-and-audit §10）。
+        //    context は poison しない（正常な cancel 終了、§4.8 step 4 / §10 規則4）。
+        if let Some(audit) = self.audit.as_mut() {
+            audit.finish_dropped(&mut self.context.evaluator);
+            self.context.evaluator.end_handle_audit();
+        }
         // 5. slot 解放は末尾 field `slot: AdmissionSlot` の drop で 1 個だけ行われる（step 5、§4.1）。
-        //    Terminal の handle は finish_terminal で解放済みで、この drop 経路には来ない。
+        //    Terminal の handle は settle_terminal で解放済みで、この drop 経路には来ない。
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/handle_audit_sink.rs"]
+mod handle_audit_sink;
 
 /// fix-handle-execution-rollback（HER-AT-01..04）: handle 経路の失敗の terminal と drop で
 /// language-state が execution 開始時点へ戻ることを、評価器の binding を直接読んで確かめる。
@@ -2357,5 +2479,491 @@ mod tests {
         // 入る前の terminal での観測で、実行中の frame の巻き戻しの裏付けではない。fuel を戻したあとの
         // probe で、EMB-AT-07 の (a) の裏付けでもない。
         emb_assert_trace_probe_then_completed(&engine, &mut context);
+    }
+
+    // =========================================================================
+    // audit-handle-path-sink（HPS-AT-01・03・04・05）: 公開 API から届かない case
+    // （予算・deadline・journal・監査の予算）。残りは `tests/audit_handle_path.rs`。
+    // =========================================================================
+
+    use crate::audit::{
+        AuditBudget, AuditEnvelope, AuditEvent, AuditYieldReason, HostCallOutcome, TerminalOutcome,
+    };
+
+    use super::handle_audit_sink::{
+        HandleSink, Reply, assert_stream, backpressure_yields, execution_id, outcome_of,
+    };
+
+    const HPS_LOOP: &str = "let i = 0\nwhile i < 30\n  i = i + 1\nend\n";
+
+    fn hps_request() -> ExecutionRequest {
+        ExecutionRequest::new().with_execution_id(execution_id(7))
+    }
+
+    fn hps_engine(sink: &Arc<HandleSink>, change: impl FnOnce(&mut AuditBudget)) -> Engine {
+        let mut budget = AuditBudget::default();
+        change(&mut budget);
+        let sink = Arc::clone(sink) as Arc<dyn AuditSink>;
+        Engine::with_audit(EngineLimits::default(), sink, budget)
+    }
+
+    /// journal に append した envelope。
+    fn journal(engine: &Engine) -> Vec<AuditEnvelope> {
+        let audit = engine.audit.as_ref().unwrap();
+        audit.journal_log.lock().unwrap().clone()
+    }
+
+    fn hps_waiting(result: &PollResult) -> bool {
+        matches!(
+            result,
+            PollResult::Yielded {
+                reason: YieldReason::AuditBackpressure,
+                ..
+            }
+        )
+    }
+
+    const BACKPRESSURE_DEADLINE: ExecutionOutcome = ExecutionOutcome::AuditFailure {
+        error: AuditFailure::BackpressureDeadline,
+    };
+
+    #[test]
+    fn hps_at_01_deadline_and_budget_terminals() {
+        // slice の間の deadline。
+        let sink = HandleSink::acking();
+        let engine = hps_engine(&sink, |_| {});
+        let clock = Arc::new(FakeClock::new());
+        clock.set(5);
+        let mut context = deadline_context(&clock);
+        let script = engine.compile(HPS_LOOP).unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        handle.poll(PollSlice { max_fuel: 16 }).unwrap();
+        clock.advance(31 * 1_000_000_000);
+        assert_eq!(
+            poll_to_terminal(&mut handle),
+            ExecutionOutcome::DeadlineExceeded
+        );
+        let log = sink.log();
+        assert_eq!(outcome_of(&log), TerminalOutcome::DeadlineExceeded);
+        assert!(log.iter().all(|e| e.timestamp.unix_nanoseconds == 5));
+
+        // 実行中の超過と、同じ context の次の execution の link の import の本数の超過。
+        let sink = HandleSink::acking();
+        let engine = hps_engine(&sink, |_| {});
+        let mut config = BudgetConfig::for_legacy(1_000_000, 2);
+        config.max_import_count = 1;
+        let mut context = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        grant_modules(&mut context);
+        for (text, resource) in [
+            (
+                "let xs = [1, 2, 3]\n",
+                crate::budget::BudgetResource::CollectionElements,
+            ),
+            (
+                "import \"a.tsg\"\nimport \"b.tsg\"\n",
+                crate::budget::BudgetResource::ImportCount,
+            ),
+        ] {
+            let before = sink.submits();
+            let script = engine.compile(text).unwrap();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            poll_to_terminal(&mut handle);
+            assert_eq!(
+                outcome_of(&sink.log()[before..]),
+                TerminalOutcome::BudgetExceeded(resource)
+            );
+        }
+    }
+
+    #[test]
+    fn hps_at_03_queue_limit_yields_audit_backpressure_with_one_pair() {
+        #[derive(Default)]
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl crate::host_pending::Wake for Flag {
+            fn wake(&self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        for reply in [Reply::Ack, Reply::Pend] {
+            let sink = HandleSink::new(move |_| reply);
+            // 1 文ごとに上限へ達する大きさにする。
+            let engine = hps_engine(&sink, |budget| budget.max_pending_bytes = 1);
+            let mut context = ExecutionContext::new();
+            let script = engine.compile(HPS_LOOP).unwrap();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            let flag = Arc::new(Flag::default());
+            let wake = Arc::clone(&flag) as Arc<dyn crate::host_pending::Wake>;
+            handle.set_waker(Some(ExecutionWaker::new(wake))).unwrap();
+            let take = || flag.0.swap(false, std::sync::atomic::Ordering::SeqCst);
+            // waker だけで動く host（`AuditBackpressure` は waker が鳴るまで poll しない）。
+            let mut backpressure = 0;
+            let outcome = loop {
+                take();
+                match handle.poll(PollSlice::default()).unwrap() {
+                    PollResult::Terminal { outcome, .. } => break outcome,
+                    result => {
+                        assert!(hps_waiting(&result), "{result:?}");
+                        backpressure += 1;
+                        if !take() {
+                            assert!(sink.ack() && take(), "host が起きない");
+                        }
+                    }
+                }
+            };
+            assert_eq!(outcome, ExecutionOutcome::Completed);
+            assert!(backpressure > 1);
+            let log = sink.log();
+            assert_eq!(outcome_of(&log), TerminalOutcome::Completed);
+            // queue 上限の区切りでは、`Pending` でも組は増えない（開始と terminal の区切りの分だけ増える）。
+            let pairs = backpressure_yields(&log);
+            let sink = HandleSink::acking();
+            let engine = hps_engine(&sink, |budget| budget.max_pending_bytes = 1);
+            let mut context = ExecutionContext::new();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            while !matches!(
+                handle.poll(PollSlice::default()).unwrap(),
+                PollResult::Terminal { .. }
+            ) {}
+            let base = backpressure_yields(&sink.log());
+            assert!(base > 1);
+            let extra = if reply == Reply::Pend { 2 } else { 0 };
+            assert_eq!(pairs, base + extra);
+        }
+    }
+
+    /// 最初の slice の後の、最初の ack の待ちまで進める。
+    fn hps_poll_until_slice_wait(handle: &mut ExecutionHandle<'_, '_, '_>, sink: &HandleSink) {
+        while handle.usage().committed.fuel == 0 {
+            assert!(hps_waiting(
+                &handle.poll(PollSlice { max_fuel: 16 }).unwrap()
+            ));
+            if handle.usage().committed.fuel == 0 {
+                assert!(sink.ack());
+            }
+        }
+    }
+
+    #[test]
+    fn hps_at_03_deadline_while_waiting() {
+        let slice = PollSlice { max_fuel: 16 };
+        let past = 31 * 1_000_000_000;
+        let run = |drive: &mut dyn FnMut(
+            &mut ExecutionHandle<'_, '_, '_>,
+            &HandleSink,
+            &FakeClock,
+        ) -> ExecutionOutcome| {
+            let sink = HandleSink::pending();
+            let engine = hps_engine(&sink, |_| {});
+            let clock = Arc::new(FakeClock::new());
+            let mut context = deadline_context(&clock);
+            let script = engine.compile(HPS_LOOP).unwrap();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            hps_poll_until_slice_wait(&mut handle, &sink);
+            let outcome = drive(&mut handle, &sink, &clock);
+            let submitted = sink.submits();
+            assert_eq!(handle.poll(slice), Err(HandleError::Terminal));
+            drop(handle);
+            assert_eq!(sink.submits(), submitted, "終わった後に submit しない");
+            let recorded = assert_stream(&journal(&engine));
+            (outcome, recorded)
+        };
+        let terminal = |handle: &mut ExecutionHandle<'_, '_, '_>| match handle.poll(slice) {
+            Ok(PollResult::Terminal { outcome, .. }) => outcome,
+            other => panic!("terminal を期待: {other:?}"),
+        };
+        // Terminal が submit されるまで ack を続ける。
+        let decide = |handle: &mut ExecutionHandle<'_, '_, '_>, sink: &HandleSink| {
+            while !matches!(sink.events().last(), Some(AuditEvent::Terminal { .. })) {
+                sink.ack();
+                assert!(matches!(handle.poll(slice), Ok(PollResult::Yielded { .. })));
+            }
+        };
+
+        // 結果が決まる前の deadline。
+        let (outcome, recorded) = run(&mut |handle, _, clock| {
+            clock.advance(past);
+            terminal(handle)
+        });
+        assert_eq!(outcome, BACKPRESSURE_DEADLINE);
+        assert!(matches!(
+            recorded,
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                context_committed: false,
+                error: None,
+                ..
+            }
+        ));
+
+        // `Cancelled` に決まった後は待ち、deadline で終わる。journal の Terminal は増えない。
+        let (outcome, recorded) = run(&mut |handle, sink, clock| {
+            handle.cancellation_token().cancel();
+            decide(handle, sink);
+            for _ in 0..3 {
+                assert!(hps_waiting(&handle.poll(slice).unwrap()));
+            }
+            clock.advance(past);
+            terminal(handle)
+        });
+        assert_eq!(outcome, BACKPRESSURE_DEADLINE);
+        assert!(matches!(
+            recorded,
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::Cancelled,
+                ..
+            }
+        ));
+
+        // `DeadlineExceeded` に決まった後は、次の poll までの ack で分かれる。
+        for acked in [true, false] {
+            let (outcome, _) = run(&mut |handle, sink, clock| {
+                sink.ack();
+                clock.advance(past);
+                decide(handle, sink);
+                if acked {
+                    assert!(sink.ack());
+                }
+                terminal(handle)
+            });
+            let expected = if acked {
+                ExecutionOutcome::DeadlineExceeded
+            } else {
+                BACKPRESSURE_DEADLINE
+            };
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[test]
+    fn hps_at_04_journal_has_one_terminal_after_failure() {
+        let is_charge = |e: &AuditEnvelope| matches!(e.event, AuditEvent::BudgetCharged { .. });
+        // commit の後の `BudgetCharged` の配送が失敗する。
+        let sink = HandleSink::new(move |e| {
+            if is_charge(e) {
+                Reply::Fail
+            } else {
+                Reply::Ack
+            }
+        });
+        let engine = hps_engine(&sink, |_| {});
+        let mut context = ExecutionContext::new();
+        let script = engine.compile("let a = 1\n").unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        assert!(matches!(
+            poll_to_terminal(&mut handle),
+            ExecutionOutcome::AuditFailure {
+                error: AuditFailure::Sink
+            }
+        ));
+        drop(handle);
+        assert!(matches!(binding(&context, "a"), Some(Value::Int(1))));
+        assert!(matches!(
+            assert_stream(&journal(&engine)),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                context_committed: true,
+                import_graph_hash: Some(_),
+                ..
+            }
+        ));
+
+        // commit の前の失敗。
+        let mut context = prepared(&Engine::new(), ExecutionContext::new());
+        let sink = HandleSink::new(move |e| {
+            if is_charge(e) {
+                Reply::Fail
+            } else {
+                Reply::Ack
+            }
+        });
+        let engine = hps_engine(&sink, |_| {});
+        let script = engine.compile(FAILING).unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        poll_to_terminal(&mut handle);
+        drop(handle);
+        assert_rolled_back(&context);
+        assert!(matches!(
+            assert_stream(&journal(&engine)),
+            AuditEvent::Terminal {
+                outcome: TerminalOutcome::AuditFailure,
+                context_committed: false,
+                ..
+            }
+        ));
+
+        // `Yielded(HostCallPending)` の配送が `Pending` のまま cancel する。
+        let sink = HandleSink::new(|e| match &e.event {
+            AuditEvent::Yielded {
+                reason: AuditYieldReason::HostCallPending { .. },
+                ..
+            } => Reply::Pend,
+            _ => Reply::Ack,
+        });
+        let engine = hps_engine(&sink, |_| {});
+        let mut context = host_context();
+        let script = engine.compile("let r = h()\n").unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        let slice = PollSlice::default();
+        assert!(hps_waiting(&handle.poll(slice).unwrap()));
+        let submitted = sink.submits();
+        handle.cancellation_token().cancel();
+        assert_eq!(poll_to_terminal(&mut handle), BACKPRESSURE_DEADLINE);
+        assert_eq!(sink.submits(), submitted);
+        let journal = journal(&engine);
+        assert_eq!(outcome_of(&journal), TerminalOutcome::AuditFailure);
+        assert!(matches!(
+            journal[journal.len() - 2].event,
+            AuditEvent::HostCallFinished {
+                outcome: HostCallOutcome::Detached,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hps_at_04_audit_budget_overflow_submits_failure_terminal_once() {
+        for reply in [Reply::Ack, Reply::Pend] {
+            let sink = HandleSink::new(move |_| reply);
+            let engine = hps_engine(&sink, |budget| budget.max_events = 8);
+            let mut context = ExecutionContext::new();
+            let script = engine.compile(HPS_LOOP).unwrap();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            let outcome = loop {
+                match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
+                    PollResult::Terminal { outcome, .. } => break outcome,
+                    _ => {
+                        sink.ack();
+                    }
+                }
+            };
+            assert_eq!(
+                outcome,
+                ExecutionOutcome::AuditFailure {
+                    error: AuditFailure::BudgetExceeded
+                }
+            );
+            assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
+            assert_eq!(sink.log(), journal(&engine));
+        }
+
+        // drop の中の超過。届いていた ack を取ってから、残りの event が入り切らない。
+        let sink = HandleSink::new(|e| {
+            if e.sequence == 1 {
+                Reply::Pend
+            } else {
+                Reply::Ack
+            }
+        });
+        let engine = hps_engine(&sink, |budget| budget.max_events = 3);
+        let script = engine.compile(HPS_LOOP).unwrap();
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        assert!(hps_waiting(
+            &handle.poll(PollSlice { max_fuel: 16 }).unwrap()
+        ));
+        assert!(sink.ack());
+        drop(handle);
+        assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
+        let mut fresh = ExecutionContext::new();
+        assert!(
+            engine
+                .create_execution(&script, &mut fresh, hps_request())
+                .is_ok(),
+            "Engine は続けて使える"
+        );
+    }
+
+    #[test]
+    fn hps_at_04_unwound_poll_drops_as_internal_failure() {
+        /// `now()` で panic する clock。
+        struct PanicClock(Arc<FakeClock>, std::sync::atomic::AtomicBool);
+        impl crate::budget::MonotonicClock for PanicClock {
+            fn clock_id(&self) -> u64 {
+                self.0.clock_id()
+            }
+            fn now(&self) -> crate::budget::MonotonicInstant {
+                assert!(
+                    !self.1.load(std::sync::atomic::Ordering::SeqCst),
+                    "injected clock panic (test only)"
+                );
+                self.0.now()
+            }
+        }
+        let sink = HandleSink::acking();
+        let engine = hps_engine(&sink, |_| {});
+        let script = engine.compile(HPS_LOOP).unwrap();
+        let inner = Arc::new(FakeClock::new());
+        let config = BudgetConfig::standard(inner.as_ref()).unwrap();
+        let clock = Arc::new(PanicClock(inner, false.into()));
+        let mut evaluator = Evaluator::with_budget(config);
+        evaluator.set_deadline_clock(clock.clone());
+        let mut context = ExecutionContext { evaluator };
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        clock.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        let slice = PollSlice { max_fuel: 16 };
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.poll(slice)));
+        assert!(unwound.is_err());
+        clock.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            handle.poll(slice),
+            Err(HandleError::InvalidState { .. })
+        ));
+        drop(handle);
+        assert_eq!(outcome_of(&sink.log()), TerminalOutcome::InternalFailure);
+    }
+
+    #[test]
+    fn hps_at_05_sinkless_engine_keeps_audit_buffer_empty() {
+        let mut context = ExecutionContext::new();
+        let sink = HandleSink::acking();
+        let audited = hps_engine(&sink, |_| {});
+        let plain = Engine::new();
+        let script = plain.compile(HPS_LOOP).unwrap();
+        // 監査付きの execution に使った context（完了と drop）も、sink の無い Engine では溜めない。
+        for (engine, polls) in [
+            (&plain, None),
+            (&audited, None),
+            (&audited, Some(1)),
+            (&plain, None),
+        ] {
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            match polls {
+                None => {
+                    poll_to_terminal(&mut handle);
+                }
+                Some(_) => {
+                    handle.poll(PollSlice { max_fuel: 16 }).unwrap();
+                }
+            }
+            drop(handle);
+            assert!(context.evaluator.drain_audit_events().is_empty());
+            assert_eq!(context.evaluator.audit_queue_bytes(), None);
+        }
     }
 }

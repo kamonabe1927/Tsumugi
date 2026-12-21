@@ -12,7 +12,7 @@
 //! - [`AdmissionSlot`]: handle が所有する RAII 解放トークン。drop で所有 slot を 1 個だけ解放する。
 //! - [`SlotState`]: handle が poll 時に lock なしで「自分が Active へ昇格したか」を観測する
 //!   read-only ミラー（書き込みは必ず `SchedulerShared` の Mutex クリティカルセクション内、Finding 5）。
-//! - [`StartError`]: admission の失敗（backpressure / config / 同期 run の多重実行）。
+//! - [`StartError`]: admission の失敗（backpressure / config / 同期 run の多重実行 / 監査）。
 //!
 //! # host pending との境界（FEAT-002 で差し替え）
 //!
@@ -241,6 +241,19 @@ pub enum StartError {
     /// 本 FEAT では variant を定義するが検出ロジックは配線しない（単一 execution の同期入口は
     /// 構造的にこの状況を起こさない）。複数 active を同期入口から起こせる将来 Phase で配線する。
     ConcurrentRunRequiresPolling,
+    /// request が不正（sink を持つ Engine で `execution_id` が無い）。slot も context も変えない。
+    InvalidRequest {
+        field: &'static str,
+        code: &'static str,
+    },
+    /// handle の drop で配送し切れなかった監査 event があり、この Engine は新しい execution を
+    /// 監査できない（determinism-and-audit §10）。
+    AuditUnavailable,
+    /// 内部障害。sink の callback の中からの再入の拒否を含む（determinism-and-audit §10）。
+    InternalFailure {
+        fault_id: u128,
+        safe_message: String,
+    },
 }
 
 impl SchedulerShared {

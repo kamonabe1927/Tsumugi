@@ -1625,13 +1625,14 @@ order      = 110
 [[slice]]
 id         = "audit-handle-path-sink"
 title      = "scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す（determinism-and-audit §1.1・§8・§10。E10 統合の監査の部分）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-handle-path-sink 実装スライス（scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す）" }
 acceptance = ["HPS-AT-01..05"]
 depends_on = ["B-1"]
 design_pr  = 820
+impl_pr    = 823
 order      = 137
 
 # issue #525（kamonabe、仕分け「受け入れ」、「優先」）から作った VM parity フェーズ（loop-runbook §6.7）の最初の 2 本。

@@ -11,6 +11,10 @@
 #![allow(clippy::result_unit_err)]
 #![allow(clippy::len_without_is_empty)]
 
+// tests/support の共有の部品を `#[cfg(test)]` からも使うため、crate 自身を外からの名前で参照できるようにする。
+#[cfg(test)]
+extern crate self as tsumugi;
+
 pub mod ast;
 pub mod audit;
 pub mod budget;
@@ -185,7 +189,7 @@ pub use stable_error::{ErrorCode, ErrorMessageId, StableError, StableFrame};
 // Phase 6 実行時監査（audit）の公開型（A-1 スライス、`docs/determinism-and-audit.md`
 // §7/§8/§10/§11）。schema v1 の envelope/event、sink 契約、監査予算を crate root へ公開する。
 // alpha facade と名前衝突しないため、そのままの名前で re-export する。opt-in: sink を
-// `EngineBuilder::audit_sink` で設定しない限り emission は起きない（§1.1 の sink 必須は後続）。
+// `EngineBuilder::audit_sink` か `Engine::with_audit_sink` で設定しない限り emission は起きない。
 pub use audit::{
     AuditAck, AuditBudget, AuditConfigError, AuditDirection, AuditEnvelope, AuditError,
     AuditErrorPayload, AuditEvent, AuditFailure, AuditField, AuditFieldClass, AuditFieldKey,
