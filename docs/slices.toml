@@ -1620,7 +1620,7 @@ order      = 110
 # order の付け直し: 130 → 133（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 136 → 137（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # 設計した（main 15eb880）: src/ 約 600〜900 行、触る仕組みは handle の経路の監査の駆動 1 つ、受入基準 5。drop の orphan-audit queue と Link フェーズの
-# resolver の triple は、大きさ（§14.1）のため audit-handle-orphan-queue・audit-handle-link-resolver に分ける案にした（判断の候補 Q3・Q6）。
+# resolver の triple は、大きさ（§14.1）のため audit-handle-orphan-queue・audit-handle-link-resolver に分けた（判断役が選択（PR #820）Q3=A・Q6=A）。
 [[slice]]
 id         = "audit-handle-path-sink"
 title      = "scheduler の handle の経路に audit sink を配線し、Started・Terminal と既存の event を出す（determinism-and-audit §1.1・§8・§10。E10 統合の監査の部分）"
@@ -3953,7 +3953,7 @@ spec_slice = "determinism Slice 4"
 depends_on = ["record-replay-host-fn-import"]
 order      = 175
 
-# audit-handle-path-sink の設計で分けた 2 本（判断の候補 Q3・Q6 の推奨案）。未設計。lineage は付けない（大きさで分けたスライスで、前提の見直し・
+# audit-handle-path-sink の設計で分けた 2 本（判断役が選択（PR #820）Q3=A・Q6=A）。未設計。lineage は付けない（大きさで分けたスライスで、前提の見直し・
 # 審査の引き継ぎのどちらでもない。先例 audit-handle-path-sink）。order は付け直しをせず、空いている末尾の 177・178 に置いた。
 # 1 本目: handle の drop で sink が Pending の journal を Engine の bounded orphan-audit queue へ移し、満杯のときだけ AuditUnavailable にする
 #   （audit-handle-path-sink では queue を持たず、配送し切れない drop が 1 回あれば Engine が新しい execution を拒否する）。
