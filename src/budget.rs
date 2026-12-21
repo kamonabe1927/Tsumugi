@@ -1324,6 +1324,11 @@ impl BudgetLedger {
         self.clock = Some(clock);
     }
 
+    /// 注入済みの clock の現在値（ns）。clock が無ければ `None`（監査の envelope の `timestamp` 用）。
+    pub(crate) fn clock_nanos(&self) -> Option<u64> {
+        self.clock.as_ref().map(|clock| clock.now().as_nanos())
+    }
+
     /// 注入する deadline clock がこの台帳の deadline と同じ domain（`clock_id` 一致）か検証する
     /// （REV-015 E11）。
     ///

@@ -2354,6 +2354,12 @@ pub(crate) fn reject_sink_callback_reentry(engine: EngineId) -> bool {
     })
 }
 
+/// この thread が `engine` の sink callback の中にいるか。再入の印は立てない（handle の drop 用。
+/// drop は拒否する入口ではないので、外側の execution を失敗にしない）。
+pub(crate) fn in_sink_callback(engine: EngineId) -> bool {
+    SINK_CALLBACK_STACK.with(|stack| stack.borrow().iter().any(|entry| entry.engine == engine))
+}
+
 /// `sink.submit` を再入 guard の中で呼ぶ（§10）。
 ///
 /// callback から戻ったとき `engine` への再入が試みられていれば、sink が返した値（`Ack` でも）

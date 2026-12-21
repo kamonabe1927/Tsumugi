@@ -11,6 +11,10 @@
 #![allow(clippy::result_unit_err)]
 #![allow(clippy::len_without_is_empty)]
 
+// tests/support の共有の部品を `#[cfg(test)]` からも使うため、crate 自身を外からの名前で参照できるようにする。
+#[cfg(test)]
+extern crate self as tsumugi;
+
 pub mod ast;
 pub mod audit;
 pub mod budget;

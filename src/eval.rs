@@ -1063,6 +1063,17 @@ impl Evaluator {
         self.pending_exit.take()
     }
 
+    /// 別の台帳（handle の Link フェーズの link）で超過した resource を控える。
+    pub(crate) fn note_budget_resource(&self, resource: crate::budget::BudgetResource) {
+        self.last_budget_resource.set(Some(resource));
+    }
+
+    /// 記録済みの `exit` コードを消費せずに読む（監査の Terminal 用。host は後から
+    /// [`Self::take_pending_exit`] で読む）。
+    pub(crate) fn pending_exit(&self) -> Option<u8> {
+        self.pending_exit
+    }
+
     /// 直近の登録 host function の呼び出しで残した value unit 数と byte（fix-host-function-call-charge）。
     /// audit-host-function-scope の host-call triple が読む。
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1460,6 +1471,42 @@ impl Evaluator {
         self.audit_queue = Some(crate::audit::AuditQueueMeter::new(limit, envelope_overhead));
         self.audit_queue_progress = false;
         self.yield_for_audit_queue = false;
+    }
+
+    /// scheduler の handle の経路の監査付き execution を始める（audit-handle-path-sink）。
+    ///
+    /// この経路は budget を据え直さないので、監査の状態だけを execution の開始の値へ戻し
+    /// （accumulator に残る前の execution の分は捨てる）、emission と queue の計器を立てる。
+    /// 使用量・heap の台帳・token は変えない。
+    pub(crate) fn begin_handle_audit(
+        &mut self,
+        limit: u64,
+        envelope_overhead: u64,
+        policy: crate::audit::RedactionPolicy,
+    ) {
+        self.last_budget_resource.set(None);
+        self.next_host_operation_id = 0;
+        self.audited_host_elements_left =
+            crate::builtin_core::MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION;
+        self.yield_pairs.reset();
+        self.host_effects_may_remain = false;
+        self.end_handle_audit();
+        self.enable_audit_emission();
+        self.set_audit_queue(limit, envelope_overhead);
+        self.set_redaction_policy(policy);
+    }
+
+    /// handle の経路の監査付き execution を終える。残りの event を捨て、同じ context を sink の無い
+    /// Engine で使っても buffer が増えないようにする。
+    pub(crate) fn end_handle_audit(&mut self) {
+        self.audit_events.clear();
+        drop(self.drain_budget_charges());
+        self.clear_audit_queue();
+    }
+
+    /// 注入済みの deadline clock の現在値（ns）。
+    pub(crate) fn deadline_clock_nanos(&self) -> Option<u64> {
+        self.budget.clock_nanos()
     }
 
     /// audit drain queue 計器を外す（sink 無し経路と同じ「計上・判定なし」へ戻す）。

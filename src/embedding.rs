@@ -96,7 +96,7 @@ impl EngineId {
     ///
     /// 永続化・secret には使わない表示専用 identity である。process をまたいで
     /// 一意性を要求しない（仕様: 永続 identity には使わない）。
-    fn allocate() -> Self {
+    pub(crate) fn allocate() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         // 上位 64bit に固定の nonce を混ぜ、0 を避けつつ 128bit 空間へ広げる。
@@ -4374,7 +4374,7 @@ fn terminal_from_run_error(
 ///
 /// `usage` は commit / rollback 後の値、`pending_exit` は `ErrorKind::ProcessExit` のときに backend
 /// から取り出した `exit` のコード。
-fn terminal_outcome(
+pub(crate) fn terminal_outcome(
     error: TsumugiError,
     usage: BudgetUsage,
     pending_exit: Option<u8>,
@@ -4416,7 +4416,7 @@ fn terminal_outcome(
 /// [`crate::determinism`] に集約しており、本定数も同じ Slice 1 primitive として相互参照する。
 /// Phase 6 で rules を跨いだ差分を検出するための revision。本スライスは監査 envelope の
 /// `ExecutionStarted.rules_revision` に載せる固定値だけを持つ（配線は後続スライス）。
-const DETERMINISM_RULES_REVISION: u32 = 1;
+pub(crate) const DETERMINISM_RULES_REVISION: u32 = 1;
 
 /// 監査付き実行（[`Engine::run_audited`]）の結果（Phase 6 A-1、§8/§10.1）。
 ///
@@ -4755,7 +4755,9 @@ fn outcome_usage(outcome: &ExecutionOutcome) -> BudgetUsage {
 /// A-1 では redaction policy 本体を実装しないため、`ExecutionError` の既存 secret-free field
 /// （`code` の安定文字列・行番号・trace の関数名）だけを写す。source 本文・host response・
 /// 自由文の生 message は載せない（§9）。success 系 terminal は `None`。
-fn audit_error_payload_from(outcome: &ExecutionOutcome) -> Option<crate::audit::AuditErrorPayload> {
+pub(crate) fn audit_error_payload_from(
+    outcome: &ExecutionOutcome,
+) -> Option<crate::audit::AuditErrorPayload> {
     use crate::audit::{AuditError, AuditErrorPayload, AuditFrame};
     let error = match outcome {
         ExecutionOutcome::RuntimeError { error, .. }
@@ -4809,7 +4811,7 @@ fn sink_reentry_link_error() -> LinkError {
 }
 
 /// 相関用の非ゼロ fault ID を発番する。
-fn next_fault_id() -> u128 {
+pub(crate) fn next_fault_id() -> u128 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed) as u128
@@ -4818,7 +4820,7 @@ fn next_fault_id() -> u128 {
 /// fault ID を埋め込んだ secret-free な内部障害メッセージ（第11節 規則3）。
 ///
 /// panic payload / native backtrace は決して含めない。相関のための fault ID だけを載せる。
-fn internal_fault_message(fault_id: u128) -> String {
+pub(crate) fn internal_fault_message(fault_id: u128) -> String {
     format!("内部障害が発生しました (fault_id={fault_id})")
 }
 
@@ -4827,7 +4829,7 @@ fn internal_fault_message(fault_id: u128) -> String {
 /// panic を捕まえたら発番済みの非ゼロ fault ID を `Err` で返す。panic payload / native
 /// backtrace は呼び出し元へ渡さない（規則3）。`std::process::abort`（`panic=abort`）・OOM・
 /// stack overflow abort は捕捉できない（規則4。最終防御は別 process 隔離）。
-fn catch_host_unwind<F, T>(f: F) -> Result<T, u128>
+pub(crate) fn catch_host_unwind<F, T>(f: F) -> Result<T, u128>
 where
     F: FnOnce() -> T + UnwindSafe,
 {
