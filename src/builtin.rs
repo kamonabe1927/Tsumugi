@@ -338,8 +338,8 @@ impl Evaluator {
             let fs_result = dispatched_fs.outcome;
             // Phase 6（§7.2/§8）: filesystem は唯一の tree host-call 境界なので、ここで
             // host-call lifecycle triple（HostCallStarted → CapabilityDecision →
-            // HostCallFinished）を監査バッファへ積む。buffer は監査付き facade が drain
-            // するときだけ emission され、sink 無し経路は drain しない（opt-in、byte 不変）。
+            // HostCallFinished）を監査バッファへ積む。buffer は監査付きの経路（facade・
+            // sink を持つ handle）が drain するときだけ emission され、sink 無し経路は drain しない（opt-in、byte 不変）。
             // 既存の制御フロー（成功時 response byte 課金・error 伝播）は triple を積んだ後
             // も厳密に保つため、`fs_result` を `?` で畳む前に triple を構築・push する。
             if emits_triple {

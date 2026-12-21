@@ -1324,6 +1324,11 @@ impl BudgetLedger {
         self.clock = Some(clock);
     }
 
+    /// 注入済みの clock の現在値（ns）。clock が無ければ `None`（監査の envelope の `timestamp` 用）。
+    pub(crate) fn clock_nanos(&self) -> Option<u64> {
+        self.clock.as_ref().map(|clock| clock.now().as_nanos())
+    }
+
     /// 注入する deadline clock がこの台帳の deadline と同じ domain（`clock_id` 一致）か検証する
     /// （REV-015 E11）。
     ///
@@ -2752,7 +2757,7 @@ impl BudgetLedger {
     /// 集約済み `BudgetCharged` 監査 event を drain して返す（§7.3 / §8 規則 7）。
     ///
     /// アキュムレータを flush し、確定済み + 残り進行中グループを決定的順序で返して内部状態を
-    /// 空にする。embedding facade の監査経路が Terminal 直前に 1 回呼び、返った event を journal
+    /// 空にする。監査付きの経路が slice・terminal の区切りで呼び、返った event を journal
     /// へ `append_normal` する。sink 無し経路は呼ばない（emission ゼロ・挙動不変）。
     pub(crate) fn drain_budget_charges(&mut self) -> Vec<crate::audit::AuditEvent> {
         self.accumulator.borrow_mut().flush()

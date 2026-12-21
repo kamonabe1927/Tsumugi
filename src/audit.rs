@@ -938,8 +938,8 @@ pub fn budget_resource_from_error_kind(kind: crate::error::ErrorKind) -> Option<
 ///
 /// 同じ poll 内の同 `resource`・同 `reason` の charge/release を 1 グループへ足し、flush で
 /// 各グループを **既存の** [`AuditEvent::BudgetCharged`]（新 event 型は作らない）1 件へ畳む。
-/// 加算は常に走ってよい軽量操作で、観測挙動を変えない。emission するのは embedding facade の
-/// 監査経路（sink 設定時）だけで、[`Self::flush`] の結果を journal へ `append_normal` する。
+/// 加算は常に走ってよい軽量操作で、観測挙動を変えない。emission するのは監査付きの経路
+/// （sink を持つ facade・scheduler の handle）だけで、[`Self::flush`] の結果を journal へ `append_normal` する。
 ///
 /// # flush 点（§7.3）
 ///
@@ -1602,7 +1602,7 @@ pub(crate) fn fit_terminal_envelope_with(
 ///
 /// queue は「生成済みだが sink の ack をまだ得ていない通常 event」の推定 encoded byte 合計。
 /// `bytes` は backend の buffer（host-call triple・`Yielded`/`Resumed`・buffer へ移った
-/// `BudgetCharged`）に積んだ時点で加算し、facade が sink の ack を得た時点で減算する（drain 済み・
+/// `BudgetCharged`）に積んだ時点で加算し、監査付きの経路が sink の ack を得た時点で減算する（drain 済み・
 /// in-flight の event も ack まで queue に残る）。accumulator 内の確定済み `BudgetCharged` は
 /// [`crate::budget::BudgetLedger::audit_finalized_charge_bytes`] の合計を判定時に足す。
 /// tree（`Evaluator`）と VM（`Vm`）が同じ型・同じ関数で持つ（片方だけ直る差を作らない）。
@@ -1954,7 +1954,7 @@ impl AuditJournal {
     ///
     /// A-1 では faithful な pre-effect reservation（reserve 失敗時に外部効果自体を拒否する）は
     /// retry/backpressure スライスへ延期し、ここは drain 時の容量チェックとして機能する。収まら
-    /// なければ監査付き facade は triple を 1 件も出さず `AuditFailure::BudgetExceeded` へ落ちる。
+    /// なければ監査付きの経路は triple を 1 件も出さず `AuditFailure::BudgetExceeded` へ落ちる。
     pub fn can_reserve_host_call(&self) -> bool {
         if self.terminated {
             return false;
@@ -2083,9 +2083,9 @@ struct AuditTicketState {
 /// backpressure 時の wake ハンドル（§10）。`Arc<dyn Wake>` を包み `Send + Sync`・`Clone`。
 ///
 /// sink の completer が ack/error を [`AuditTicket`] へ格納したとき `wake()` を呼び、作成 thread
-/// の次回 poll を促す。A-1 の同期 driver では poll が `register_waker` 後に `try_take` を
-/// ポーリングするため wake が無くても前進できるが（scope 3）、将来の非同期 sink 連携のため
-/// [`crate::host_pending::Wake`] 雛形の実配線を持つ。
+/// の次回 poll を促す。facade の同期 driver では poll が `register_waker` 後に `try_take` を
+/// ポーリングするため wake が無くても前進できるが（scope 3）、scheduler の handle の経路は
+/// この wake で host に次の `poll` を促す。
 #[derive(Clone)]
 pub struct AuditWaker {
     inner: Arc<dyn crate::host_pending::Wake>,
@@ -2123,9 +2123,9 @@ impl std::fmt::Debug for AuditWaker {
     }
 }
 
-/// pending batch の ticket（§10）。sink が `Pending` を返したとき facade driver が保持する。
+/// pending batch の ticket（§10）。sink が `Pending` を返したとき facade driver か scheduler の handle が保持する。
 ///
-/// 雛形は [`crate::host_pending::HostCallTicket`]。facade driver は backpressure 進入時に
+/// 雛形は [`crate::host_pending::HostCallTicket`]。どちらも backpressure 進入時に
 /// [`Self::register_waker`] し、各 poll ステップで [`Self::try_take`] を駆動する。sink 側は
 /// 対になる [`AuditCompleter`] で ack/error を一度だけ格納する。
 #[derive(Clone)]
@@ -2340,7 +2340,7 @@ impl Drop for SinkCallbackGuard {
 /// この thread が `engine` の sink callback の中にいるなら、その要素に再入の印を立てて
 /// `true` を返す（§10）。入れ子の下の要素も対象で、列の先頭だけを見ない。
 ///
-/// facade の公開入口は、最初にこれを呼び、`true` なら何も実行せずに拒否する。
+/// facade の公開入口と、scheduler の `Engine`・`ExecutionHandle` の入口は、最初にこれを呼び、`true` なら何も実行せずに拒否する。
 pub(crate) fn reject_sink_callback_reentry(engine: EngineId) -> bool {
     SINK_CALLBACK_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
@@ -2352,6 +2352,12 @@ pub(crate) fn reject_sink_callback_reentry(engine: EngineId) -> bool {
             None => false,
         }
     })
+}
+
+/// この thread が `engine` の sink callback の中にいるか。再入の印は立てない（handle の drop 用。
+/// drop は拒否する入口ではないので、外側の execution を失敗にしない）。
+pub(crate) fn in_sink_callback(engine: EngineId) -> bool {
+    SINK_CALLBACK_STACK.with(|stack| stack.borrow().iter().any(|entry| entry.engine == engine))
 }
 
 /// `sink.submit` を再入 guard の中で呼ぶ（§10）。
