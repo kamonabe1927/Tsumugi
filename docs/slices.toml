@@ -1572,12 +1572,13 @@ order      = 135
 [[slice]]
 id         = "audit-link-panic-triple"
 title      = "link の stream で resolver・ModuleSource の呼び出しの中で panic したとき、その resolve の host-call triple を閉じてから Terminal を出す（determinism-and-audit §8 規則3。audit-import-resolver-scope の審査の引き継ぎ）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-link-panic-triple 実装スライス（link の stream で resolver・`ModuleSource` の呼び出しが panic したとき、その `resolve` の host-call triple を閉じてから Terminal を出す）" }
 acceptance = ["LPT-AT-01..05"]
 design_pr  = 819
+impl_pr    = 821
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 136
