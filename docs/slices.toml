@@ -1577,6 +1577,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-link-panic-triple 実装スライス（link の stream で resolver・`ModuleSource` の呼び出しが panic したとき、その `resolve` の host-call triple を閉じてから Terminal を出す）" }
 acceptance = ["LPT-AT-01..05"]
+design_pr  = 819
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 136

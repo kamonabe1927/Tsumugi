@@ -3258,7 +3258,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-link-panic-triple 実装スライス（link の stream で resolver・`ModuleSource` の呼び出しが panic したとき、その `resolve` の host-call triple を閉じてから Terminal を出す）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。逸脱一覧の「Started の ack の後に resolver・`ModuleSource` の呼び出しの中で panic した link は `Terminal(InternalFailure)` だけを出し、panic したその `resolve` の host-call triple を出さない」の行を解消する。§8 規則3（import resolver を含む host request は lifecycle 3 event）を、facade の `Engine::link` の panic の経路に当てる。audit-import-resolver-scope の審査の引き継ぎ（設計 PR #777 の審査 https://github.com/kamonabe1927/Tsumugi/pull/777#issuecomment-7769562075 ）で足したスライスで、`lineage = "audit-import-resolver-scope"`。判断の候補 Q1〜Q4 をこの設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、判断役の選択を「決定記録」に反映する。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。逸脱一覧の「Started の ack の後に resolver・`ModuleSource` の呼び出しの中で panic した link は `Terminal(InternalFailure)` だけを出し、panic したその `resolve` の host-call triple を出さない」の行を解消する。§8 規則3（import resolver を含む host request は lifecycle 3 event）を、facade の `Engine::link` の panic の経路に当てる。audit-import-resolver-scope の審査の引き継ぎ（設計 PR #777 の審査 https://github.com/kamonabe1927/Tsumugi/pull/777#issuecomment-7769562075 ）で足したスライスで、`lineage = "audit-import-resolver-scope"`。判断の候補 Q1〜Q4 を設計 PR #819 に出した。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、判断役の選択を「決定記録」に反映する。
 
 設計時点（main `d6b9a29`）の事実（探し方: `src/embedding.rs` の `Engine::link` から `resolve_module_imports`・`impl LinkAudit` までを呼ばれる順に読んだ。link の中の panic を確かめる既存テストは `src/` と `tests/` を `panic!(`・`PanicInRead`・`panic: true` で grep した。加えて、下の「捕捉の位置」の変更だけを手元で当てて `cargo test --no-fail-fast` を全件流し、落ちるテストを数えた。変更は PR に含めない）:
 
@@ -3293,7 +3293,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **LPT-AT-05（tree と VM の差分・既存の期待）**: LPT-AT-01 と LPT-AT-02 の link を tree と VM に流し、戻り値の variant と envelope の列（Started の `backend` を除く）が一致する（[開発ループ手順書](loop-runbook.md) §14.1 の差分テストへの追加）。上の「既存テストへの影響」の 2 か所を除き、`tests/audit_link_resolver.rs`・`src/embedding.rs`・`src/main.rs` の AIR・AID・LSP・LFT の各テストが無改変で通る。
 - **想定の変更規模**: `src/` 約 15〜50 行（`src/embedding.rs` の `resolve_and_read` の呼び出しの捕捉と doc comment、`ImportResolveSummary` の doc comment）。テスト 約 180〜320 行。触る仕組みは link の監査の panic の経路 1 つ、受入基準 5。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B2（capability dispatcher → host adapter。panic する resolver・`ModuleSource`）と B5（audit sink へ送る event が増える）。§10 の TM-011（host call を監査から隠す）が直す対象で、LPT-AT-01・02 が panic した呼び出しも triple に残ることを確かめる。TM-014・TM-015（host のコードの panic を `InternalFailure` に変換）は LPT-AT-01・04、TM-010・TM-023（event・error への漏れ）は payload を載せない規則と LPT-AT-04 で確かめる。新しい TM-ID は足さない。
-- **決定記録**: 判断役の選択待ち（Q1〜Q4。判断の候補は設計 PR のコメント）。
+- **決定記録**: 判断役の選択待ち（Q1〜Q4。判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/819#issuecomment-7905071367 ）。
 
 ### Slice 6: VM conformance
 
