@@ -2086,7 +2086,8 @@ pub(crate) fn context_host_call_triple(
 }
 
 /// 登録 host function の呼び出し 1 件の request 側（`HostCallStarted`・`CapabilityDecision` の入力、
-/// audit-host-function-scope）。引数の値・数・型名・value unit 数は持たない（Q23=A）。
+/// audit-host-function-scope）。引数の値は持たず、descriptor が宣言した範囲へ畳んだ field
+/// （[`RegisteredHostValues`]、audit-host-function-metadata）だけを持つ。
 pub(crate) struct RegisteredHostCall<'a> {
     /// host function の公開名（`validate_callable_name` で 1..=64 byte）。
     pub(crate) name: &'a str,
@@ -2094,30 +2095,123 @@ pub(crate) struct RegisteredHostCall<'a> {
     pub(crate) granted: bool,
     /// fix-host-function-call-charge が課金した request の byte。
     pub(crate) request_bytes: u64,
+    /// request の `arguments` の field（[`registered_host_values`] が決めたもの）。
+    pub(crate) arguments: crate::audit::AuditField,
 }
 
 /// 登録 host function の呼び出し 1 件の結果（`HostCallFinished` の入力、audit-host-function-scope）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RegisteredHostCallEnd {
     /// 未 grant（Deny / `Denied` / `None` / `capability`）。
     Denied,
-    /// grant 済みで結果が `Ok`（Allow / `Success` / `Committed`）。
-    Success,
+    /// grant 済みで結果が `Ok`（Allow / `Success` / `Committed`）。値は response の `body`
+    /// （[`registered_value_field`]、audit-host-function-metadata）。
+    Success(crate::audit::AuditField),
     /// grant 済みで `Err`、または callback・`start` の後で止まった（Allow / `HostError` / `Unknown`、Q4=A・Q13=A）。
     HostError(Option<String>),
     /// `start` の後に完了が分からないまま打ち切った（`Detached` / `Unknown` / error_code なし、§6.1）。
     Detached,
 }
 
-/// 登録 host function の triple の値の field（request の `arguments`・`body`、response の `body`）。
+/// 引数ごとの要素の列を監査に載せる、1 呼び出しの引数の数の上限（audit-host-function-metadata、Q25=A）。
 ///
-/// descriptor の `argument_audit`・`result_audit`、引数の数・値、redaction policy の allow-list によらず
-/// 常に `Omitted { class: Body, original_bytes: 0 }`（Q23=A。宣言より狭い側。引数・結果ごとの畳みは
-/// audit-host-function-metadata）。値をたどらず、payload の大きさは script の決める量に結びつかない。
+/// 1 event の大きさを script の決める引数の数から切り離し、§7.2 の縮退に頼らず 60 KiB に収める。
+pub(crate) const MAX_AUDITED_HOST_ARGUMENTS: usize = 256;
+
+/// 1 execution で監査に載せる引数・結果の要素の総数の上限（audit-host-function-metadata、Q30=A）。
+///
+/// 関数本体の中では audit drain queue の byte 上限が効かないので、metadata が足す byte を呼び出しの回数に
+/// よらない定数で縛る。
+pub(crate) const MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION: usize = 4096;
+
+/// 値を監査へ載せないときの field（request の `body`、`Omit`、上限を超えた呼び出し、`Ok` でない response）。
 fn registered_value_omitted() -> crate::audit::AuditField {
     crate::audit::AuditField::Omitted {
         class: crate::audit::AuditFieldClass::Body,
         original_bytes: 0,
+    }
+}
+
+/// `value` を `Public` の `Revealed` で包む。`original_bytes` は `value` の §9.2 encode 長（Q27=A）。
+fn registered_revealed(value: crate::audit::AuditValue) -> crate::audit::AuditField {
+    crate::audit::AuditField::Revealed {
+        class: crate::audit::AuditFieldClass::Public,
+        original_bytes: crate::audit::cbor::measure(&value),
+        value,
+    }
+}
+
+/// 登録 host function の引数・結果 1 つを descriptor の policy で畳む（audit-host-function-metadata、Q27=A）。
+///
+/// 本文は allow-list によらず出さない。`units` は課金つきの走査で求めた value unit 数で、無い（未消費の
+/// 結果）か `i64` に収まらない（Q29=A）なら `LengthOnly` でも型名だけにする。値はたどらない。
+pub(crate) fn registered_value_field(
+    policy: crate::host_function::AuditValuePolicy,
+    value: &Value,
+    units: Option<u64>,
+) -> crate::audit::AuditField {
+    use crate::audit::{AuditScalar, AuditValue};
+    use crate::host_function::AuditValuePolicy;
+
+    let length = match policy {
+        AuditValuePolicy::Omit => return registered_value_omitted(),
+        AuditValuePolicy::TypeOnly => None,
+        AuditValuePolicy::LengthOnly => units.and_then(|units| i64::try_from(units).ok()),
+    };
+    let scalar = |scalar| registered_revealed(AuditValue::Scalar(scalar));
+    let type_name = crate::host_function::value_type_name(value).to_string();
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("type".to_string(), scalar(AuditScalar::Utf8(type_name)));
+    if let Some(length) = length {
+        fields.insert("length".to_string(), scalar(AuditScalar::Int(length)));
+    }
+    registered_revealed(AuditValue::Object(fields))
+}
+
+/// 登録 host function の呼び出し 1 件の、監査に載せる値の決まり（[`registered_host_values`] の結果）。
+#[derive(Debug, PartialEq)]
+pub(crate) struct RegisteredHostValues {
+    /// request の `arguments` の field。
+    pub(crate) arguments: crate::audit::AuditField,
+    /// response の `body` に使う policy。固定の形にする呼び出しでは `Omit`。
+    pub(crate) result_audit: crate::host_function::AuditValuePolicy,
+}
+
+/// 登録 host function の呼び出し 1 件の引数を畳み、結果の policy を決める（audit-host-function-metadata）。
+/// 監査に載せる metadata の量を縛るのはここだけで、Allow・Deny・cooperative のどの呼び出しも通る。
+///
+/// 引数の数が [`MAX_AUDITED_HOST_ARGUMENTS`] を超えるか、要素の数（引数の数 + 結果の 1）が execution の
+/// 残り `remaining` を超える呼び出しは、引数も結果も `Omitted { class: Body, original_bytes: 0 }` にして
+/// `remaining` を減らさない。それ以外は要素の数を `remaining` から引く。`units` は引数ごとの value unit 数。
+pub(crate) fn registered_host_values(
+    descriptor: &crate::host_function::HostFunctionDescriptor,
+    arguments: &[Value],
+    units: &[u64],
+    remaining: &mut usize,
+) -> RegisteredHostValues {
+    let left = if arguments.len() <= MAX_AUDITED_HOST_ARGUMENTS {
+        remaining.checked_sub(arguments.len() + 1)
+    } else {
+        None
+    };
+    let Some(left) = left else {
+        return RegisteredHostValues {
+            arguments: registered_value_omitted(),
+            result_audit: crate::host_function::AuditValuePolicy::Omit,
+        };
+    };
+    *remaining = left;
+    let elements = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let policy = descriptor.argument_policy(index);
+            registered_value_field(policy, value, units.get(index).copied())
+        })
+        .collect();
+    RegisteredHostValues {
+        arguments: registered_revealed(crate::audit::AuditValue::Sequence(elements)),
+        result_audit: descriptor.result_audit,
     }
 }
 
@@ -2129,7 +2223,7 @@ const REGISTERED_HOST_FUNCTION_CAPABILITY: &str = "host_function";
 /// `HostCallFinished`（[`registered_host_call_finished`]）を結果を script へ写すときに積む（Q5=A）。
 pub(crate) fn registered_host_call_head(
     id: u64,
-    call: &RegisteredHostCall<'_>,
+    call: RegisteredHostCall<'_>,
     policy: &crate::audit::RedactionPolicy,
 ) -> [crate::audit::AuditEvent; 2] {
     use crate::audit::{AuditEvent, AuditField, AuditPayload, CapabilityDecisionKind};
@@ -2142,7 +2236,7 @@ pub(crate) fn registered_host_call_head(
     };
     let mut request_fields: BTreeMap<String, AuditField> = BTreeMap::new();
     request_fields.insert("function".to_string(), identifier_field(policy, call.name));
-    request_fields.insert("arguments".to_string(), registered_value_omitted());
+    request_fields.insert("arguments".to_string(), call.arguments);
     request_fields.insert("body".to_string(), registered_value_omitted());
     let capability = REGISTERED_HOST_FUNCTION_CAPABILITY;
     let mut resource_fields: BTreeMap<String, AuditField> = BTreeMap::new();
@@ -2179,8 +2273,8 @@ pub(crate) fn registered_host_call_head(
 /// 登録 host function の `HostCallFinished` を組む（audit-host-function-scope、Q4=A・Q5=A・Q13=A・Q20=A・Q23=A）。
 ///
 /// `response_bytes` は fix-host-function-call-charge が課金した（commit した）response の byte で、課金の
-/// 前に止まった呼び出し・`Err`・Deny・打ち切りでは呼び出し側が 0 を渡す。response の `body` は outcome に
-/// よらず `Omitted { class: Body, original_bytes: 0 }`。
+/// 前に止まった呼び出し・`Err`・Deny・打ち切りでは呼び出し側が 0 を渡す。response の `body` は
+/// `Success` が持つ field で、それ以外は `Omitted { class: Body, original_bytes: 0 }`。
 pub(crate) fn registered_host_call_finished(
     id: u64,
     end: &RegisteredHostCallEnd,
@@ -2195,7 +2289,9 @@ pub(crate) fn registered_host_call_finished(
             EffectStatus::None,
             Some(crate::error::ErrorKind::Capability.as_str().to_string()),
         ),
-        RegisteredHostCallEnd::Success => (HostCallOutcome::Success, EffectStatus::Committed, None),
+        RegisteredHostCallEnd::Success(_) => {
+            (HostCallOutcome::Success, EffectStatus::Committed, None)
+        }
         RegisteredHostCallEnd::HostError(code) => (
             HostCallOutcome::HostError,
             EffectStatus::Unknown,
@@ -2204,7 +2300,11 @@ pub(crate) fn registered_host_call_finished(
         RegisteredHostCallEnd::Detached => (HostCallOutcome::Detached, EffectStatus::Unknown, None),
     };
     let mut response_fields: BTreeMap<String, AuditField> = BTreeMap::new();
-    response_fields.insert("body".to_string(), registered_value_omitted());
+    let body = match end {
+        RegisteredHostCallEnd::Success(body) => body.clone(),
+        _ => registered_value_omitted(),
+    };
+    response_fields.insert("body".to_string(), body);
     AuditEvent::HostCallFinished {
         operation_id: id,
         call_id: id,
@@ -2221,7 +2321,7 @@ pub(crate) fn registered_host_call_finished(
 /// 登録 host function の呼び出し 1 件の triple を組む（同期と cooperative の `Ready`、audit-host-function-scope）。
 pub(crate) fn registered_host_call_triple(
     id: u64,
-    call: &RegisteredHostCall<'_>,
+    call: RegisteredHostCall<'_>,
     end: &RegisteredHostCallEnd,
     response_bytes: u64,
     policy: &crate::audit::RedactionPolicy,
@@ -4845,6 +4945,7 @@ mod ahf_registered_triple_tests {
         HostCallOutcome, NORMAL_EVENT_MAX_BYTES, RedactionPolicy, queue_envelope_overhead_bytes,
         queued_event_bytes,
     };
+    use crate::host_function::{AuditValuePolicy, HostFunctionDescriptor};
 
     fn omitted() -> AuditField {
         AuditField::Omitted {
@@ -4853,22 +4954,53 @@ mod ahf_registered_triple_tests {
         }
     }
 
-    /// 値の field はどれも `Omitted { Body, 0 }`。resource・rule・error_code の値（Q4=A・Q23=A）。
+    fn descriptor(arity: u16, audit: AuditValuePolicy) -> HostFunctionDescriptor {
+        HostFunctionDescriptor {
+            id: crate::capability::HostFunctionId::new(std::num::NonZeroU128::MIN),
+            name: "n".repeat(64),
+            arity: crate::host_function::Arity::Exact(arity),
+            cost: crate::host_function::HostCost::default(),
+            argument_audit: vec![audit; usize::from(arity)],
+            result_audit: audit,
+            may_block: false,
+        }
+    }
+
+    /// 型名が最長（`"function"`）の値。
+    fn function_value() -> Value {
+        Value::Fn {
+            id: crate::value::FunctionId(1),
+            def: std::rc::Rc::new(crate::value::FnDef {
+                name: "f".to_string(),
+                params: vec![],
+                body: std::rc::Rc::from(vec![]),
+            }),
+            captured: std::rc::Rc::new(std::collections::HashMap::new()),
+            header: Value::fn_header_untracked(),
+            retain_tokens: Vec::new(),
+        }
+    }
+
+    /// `arguments` と `Success` の `body` は渡した field のまま、それ以外の値の field は `Omitted { Body, 0 }`。
+    /// resource・rule・error_code の値（Q4=A）。
     #[test]
     fn ahf_at_03_triple_payload_is_fixed_shape() {
         let policy = RedactionPolicy::default();
+        let arguments = registered_revealed(crate::audit::AuditValue::Sequence(vec![omitted()]));
+        let body = registered_value_field(AuditValuePolicy::LengthOnly, &Value::Null, Some(1));
         for granted in [true, false] {
             let call = RegisteredHostCall {
                 name: "lookup",
                 granted,
                 request_bytes: 6,
+                arguments: arguments.clone(),
             };
             let end = if granted {
-                RegisteredHostCallEnd::Success
+                RegisteredHostCallEnd::Success(body.clone())
             } else {
                 RegisteredHostCallEnd::Denied
             };
-            let triple = registered_host_call_triple(5, &call, &end, 9, &policy);
+            let triple = registered_host_call_triple(5, call, &end, 9, &policy);
             let AuditEvent::HostCallStarted {
                 operation_id,
                 call_id,
@@ -4881,7 +5013,7 @@ mod ahf_registered_triple_tests {
             };
             assert_eq!((*operation_id, *call_id, *request_bytes), (5, 5, 6));
             assert_eq!(request.fields.len(), 3);
-            assert_eq!(request.fields.get("arguments"), Some(&omitted()));
+            assert_eq!(request.fields.get("arguments"), Some(&arguments));
             assert_eq!(request.fields.get("body"), Some(&omitted()));
             let AuditEvent::CapabilityDecision {
                 capability,
@@ -4918,7 +5050,8 @@ mod ahf_registered_triple_tests {
                 panic!("Finished");
             };
             assert_eq!(response.fields.len(), 1);
-            assert_eq!(response.fields.get("body"), Some(&omitted()));
+            let expected_body = if granted { &body } else { &omitted() };
+            assert_eq!(response.fields.get("body"), Some(expected_body));
             assert_eq!(*response_bytes, 9);
             if granted {
                 assert_eq!(*outcome, HostCallOutcome::Success);
@@ -4959,22 +5092,29 @@ mod ahf_registered_triple_tests {
         }
     }
 
-    /// 1 呼び出しの 3 event は、64 byte の登録名と最大の整数でも §7.2 の通常 event の 60 KiB より
-    /// 桁違いに小さく、縮退に頼らない（Q23=A・Q24=A）。引数は組み立ての入力に無い。
+    /// 上限個の `LengthOnly` 要素（最長の型名・最大の length）、64 byte の登録名、最大の整数でも、3 event は
+    /// §7.2 の通常 event の 60 KiB に収まり、縮退（`function` の `Omitted`）に頼らない（AHM-AT-03）。
     #[test]
     fn ahf_at_02_registered_events_fit_normal_event_max_bytes() {
-        let name = "n".repeat(64);
-        let call = RegisteredHostCall {
-            name: &name,
-            granted: false,
-            request_bytes: u64::MAX,
-        };
+        let descriptor = descriptor(256, AuditValuePolicy::LengthOnly);
+        let max = i64::MAX as u64;
+        let arguments = vec![function_value(); MAX_AUDITED_HOST_ARGUMENTS];
+        let units = vec![max; MAX_AUDITED_HOST_ARGUMENTS];
+        let mut left = MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION;
+        let values = registered_host_values(&descriptor, &arguments, &units, &mut left);
+        let element = registered_value_field(values.result_audit, &function_value(), Some(max));
+        let element_bytes = crate::audit::cbor::measure(&element);
+        assert!(element_bytes <= 84, "要素 1 つ {element_bytes} byte");
+        // 要素の列の包み（1 呼び出し 20 byte 以下）と合わせた execution ごとの最悪値（Q30=A）。
+        let wrapped = crate::audit::cbor::measure(&values.arguments);
+        assert!(wrapped <= 256 * element_bytes + 20, "{wrapped}");
+        assert!(4096 * (element_bytes + 20) <= 420 * 1024);
         let overhead =
             queue_envelope_overhead_bytes(crate::embedding::LanguageRevision::CURRENT.as_str());
         let policy = RedactionPolicy::default();
         for end in [
             RegisteredHostCallEnd::Denied,
-            RegisteredHostCallEnd::Success,
+            RegisteredHostCallEnd::Success(element),
             RegisteredHostCallEnd::HostError(Some(
                 crate::error::ErrorKind::InternalControl
                     .as_str()
@@ -4982,10 +5122,97 @@ mod ahf_registered_triple_tests {
             )),
             RegisteredHostCallEnd::Detached,
         ] {
-            for event in registered_host_call_triple(u64::MAX, &call, &end, u64::MAX, &policy) {
+            let call = RegisteredHostCall {
+                name: &descriptor.name,
+                granted: false,
+                request_bytes: u64::MAX,
+                arguments: values.arguments.clone(),
+            };
+            for event in registered_host_call_triple(u64::MAX, call, &end, u64::MAX, &policy) {
                 let total = overhead + queued_event_bytes(&event);
-                assert!(total <= 1024, "{total} byte: {event:?}");
-                assert!(total < NORMAL_EVENT_MAX_BYTES);
+                assert!(total <= NORMAL_EVENT_MAX_BYTES, "{total} byte");
+                let mut shrunk = event.clone();
+                crate::audit::shrink_event_to_fit(&mut shrunk, overhead);
+                assert_eq!(shrunk, event, "縮退しない");
+            }
+        }
+    }
+
+    /// AHM-AT-03（Q29=A）: `i64::MAX` ちょうどは `{type, length}`、1 多ければ `TypeOnly` と同じ形。引数と結果の両方。
+    #[test]
+    fn ahm_at_03_length_that_does_not_fit_i64_becomes_type_only() {
+        let value = Value::Int(1);
+        let max = i64::MAX as u64;
+        let type_only = registered_value_field(AuditValuePolicy::TypeOnly, &value, Some(1));
+        let fits = registered_value_field(AuditValuePolicy::LengthOnly, &value, Some(max));
+        assert_ne!(fits, type_only);
+        let AuditField::Revealed {
+            value: crate::audit::AuditValue::Object(fields),
+            ..
+        } = &fits
+        else {
+            panic!("{fits:?}");
+        };
+        assert_eq!(
+            fields.get("length"),
+            Some(&registered_revealed(crate::audit::AuditValue::Scalar(
+                crate::audit::AuditScalar::Int(i64::MAX)
+            )))
+        );
+        let over = registered_value_field(AuditValuePolicy::LengthOnly, &value, Some(max + 1));
+        assert_eq!(over, type_only);
+
+        let descriptor = descriptor(2, AuditValuePolicy::LengthOnly);
+        let mut left = MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION;
+        let arguments = [value.clone(), value];
+        let values = registered_host_values(&descriptor, &arguments, &[max, max + 1], &mut left);
+        assert_eq!(
+            values.arguments,
+            registered_revealed(crate::audit::AuditValue::Sequence(vec![fits, type_only]))
+        );
+    }
+
+    /// AHM-AT-03（Q25=A・Q30=A）: 1 呼び出しの上限と execution の残りの境界。固定の形の呼び出しは残りを減らさない。
+    #[test]
+    fn ahm_at_03_limits_at_the_boundary() {
+        let descriptor = descriptor(300, AuditValuePolicy::LengthOnly);
+        let fixed = RegisteredHostValues {
+            arguments: omitted(),
+            result_audit: AuditValuePolicy::Omit,
+        };
+        let judge = |count: usize, mut left: usize| {
+            let arguments = vec![Value::Null; count];
+            let values =
+                registered_host_values(&descriptor, &arguments, &vec![1; count], &mut left);
+            (values, left)
+        };
+        // (引数の数, 残り) → 残り。`None` は固定の形。
+        for (count, left, expected) in [
+            (256, 4096, Some(3839)),
+            (257, 4096, None),
+            (3, 4, Some(0)),
+            (3, 3, None),
+            (0, 1, Some(0)),
+            (0, 0, None),
+        ] {
+            let (values, after) = judge(count, left);
+            match expected {
+                Some(expected) => {
+                    assert_eq!(after, expected, "{count} / {left}");
+                    assert_eq!(values.result_audit, AuditValuePolicy::LengthOnly);
+                    let AuditField::Revealed {
+                        value: crate::audit::AuditValue::Sequence(items),
+                        ..
+                    } = &values.arguments
+                    else {
+                        panic!("{:?}", values.arguments);
+                    };
+                    assert_eq!(items.len(), count);
+                }
+                None => {
+                    assert_eq!(after, left, "残りは減らない: {count} / {left}");
+                    assert_eq!(values, fixed);
+                }
             }
         }
     }

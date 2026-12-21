@@ -15,6 +15,9 @@ use std::num::NonZeroU128;
 use std::sync::Arc;
 
 use tsumugi::{AuditDirection, AuditFieldKey, AuditScalar, AuditValue, RedactionMode};
+
+#[path = "support/host_metadata.rs"]
+mod host_metadata;
 use tsumugi::{
     AuditEvent, AuditField, AuditFieldClass, AuditSink, BudgetConfig, CapabilityDecisionKind,
     CapabilitySet, CompileOptions, EmbeddingContext, EmbeddingEngine, EmbeddingOutcome,
@@ -1540,7 +1543,8 @@ impl tsumugi::HostFunction for EchoSecret {
 const AHF_SECRET: &str = "fake-secret-AHF-7f3c";
 
 /// TM-AT-10・CAP-AT-22 の Phase 6 の分: request / response の field をすべて allow-list に入れ、
-/// `max_revealed_body_bytes` を十分にとっても、登録 host function の値の本文は監査に出ない。
+/// `max_revealed_body_bytes` を十分にとっても、登録 host function の値の本文は監査に出ない（AHM-AT-05: 出るのは
+/// descriptor が宣言した型名と value unit 数だけ）。
 #[test]
 fn ahf_at_03_registered_values_never_revealed_by_allow_list() {
     use tsumugi::{
@@ -1623,18 +1627,24 @@ fn ahf_at_03_registered_values_never_revealed_by_allow_list() {
             .any(|e| matches!(e.event, AuditEvent::HostCallFinished { .. })),
         "triple が出ている"
     );
-    let omitted = AuditField::Omitted {
-        class: AuditFieldClass::Body,
-        original_bytes: 0,
-    };
+    // 出るのは宣言した型名と value unit 数だけ（node 1 + 本文の byte 長、AHM-AT-05）。
+    let units = Some(1 + AHF_SECRET.len() as i64);
+    let arguments = host_metadata::sequence(vec![
+        host_metadata::omitted(),
+        host_metadata::typed("str", None),
+        host_metadata::typed("str", units),
+    ]);
     for e in &envelopes {
         match &e.event {
             AuditEvent::HostCallStarted { request, .. } => {
-                assert_eq!(request.fields.get("body"), Some(&omitted));
-                assert_eq!(request.fields.get("arguments"), Some(&omitted));
+                assert_eq!(request.fields.get("body"), Some(&host_metadata::omitted()));
+                assert_eq!(request.fields.get("arguments"), Some(&arguments));
             }
             AuditEvent::HostCallFinished { response, .. } => {
-                assert_eq!(response.fields.get("body"), Some(&omitted));
+                assert_eq!(
+                    response.fields.get("body"),
+                    Some(&host_metadata::typed("str", units))
+                );
             }
             _ => {}
         }
