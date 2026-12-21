@@ -1426,12 +1426,13 @@ order      = 132
 [[slice]]
 id         = "audit-host-function-metadata"
 title      = "登録 host function の host-call triple の payload に descriptor の redaction metadata（Omit / TypeOnly / LengthOnly）による引数・結果ごとの畳みを載せ、その量を 1 か所で縛る（Capability Model §11.3。audit-host-function-scope の Q23=A の後続）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-host-function-metadata 実装スライス（登録 host function の host-call triple に descriptor の redaction metadata による引数・結果ごとの畳みを載せ、その量を 1 か所で縛る）" }
 acceptance = ["AHM-AT-01..05"]
 design_pr  = 815
+impl_pr    = 817
 depends_on = ["audit-host-function-scope"]
 lineage    = "audit-host-function-scope"
 issues     = [806, 814]
