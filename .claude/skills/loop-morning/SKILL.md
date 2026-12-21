@@ -16,6 +16,8 @@ description: Tsumugi 開発ループの「朝の点検」（毎朝 1 回の定�
 1. 手順書 §2 のとおり clone し、アカウントを確かめ、`python3 .claude/skills/loop-advance/scripts/state.py` を実行する。`halt` が空でなければ何もせずに終了する
 2. 読む: tsumugi の `CLAUDE.md`、`docs/loop-guard.md`、`docs/manifesto.md`、`docs/documentation-guide.md`、手順書 §11・§12・§15
 
+準備で停止しなかった場合、手順書「非公開の観測」が有効なら summary で未結合理由をローカル集計する。以下の各 Agent 呼出を begin と end で挟む。事後点検は morning として PM 側だけに記録し、通常レビューを含め役への入力には何も追加しない。集計は投稿や判定に含めない。
+
 ## 2. 事後点検（手順書 §11）
 
 1. 前日にマージされた PR を集める: `gh api "repos/kamonabe1927/Tsumugi/pulls?state=closed&sort=updated&direction=desc&per_page=100"` から `merged_at` が前日（手順書 §11 の範囲）のもの
