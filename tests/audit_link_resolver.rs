@@ -606,27 +606,244 @@ fn air_at_03_audit_failures() {
     }
 }
 
-/// Started の後に `ModuleSource` が panic した link は、`Terminal(InternalFailure)` で閉じてから
-/// `LinkError::InternalFailure` を返す（panic した `resolve` の triple は出さない。範囲外の取り残し）。
+/// LPT-AT-01 の link の結果を 5 件の stream として検証し、envelope 列を返す。
+fn assert_panic_triple(
+    result: Result<tsumugi::LinkedScript, LinkError>,
+    envelopes: &[AuditEnvelope],
+) {
+    match result {
+        Err(LinkError::InternalFailure { fault_id, .. }) => assert_ne!(fault_id, 0),
+        other => panic!("InternalFailure のはず: {:?}", other.map(|_| ())),
+    }
+    assert_eq!(envelopes.len(), 5, "Started + triple 3 + Terminal");
+    for (index, envelope) in envelopes.iter().enumerate() {
+        assert_eq!(envelope.sequence, index as u64);
+    }
+    match &envelopes[1].event {
+        AuditEvent::HostCallStarted {
+            operation_id,
+            call_id,
+            function,
+            request,
+            request_bytes,
+        } => {
+            assert_eq!((*operation_id, *call_id), (0, 0));
+            assert_eq!(function, "resolve");
+            assert_eq!(*request_bytes, 0);
+            assert_eq!(arguments_of(request), ["@default/a.tsg"]);
+            assert_eq!(omitted_body(&request.fields["body"]), 0);
+        }
+        other => panic!("HostCallStarted のはず: {other:?}"),
+    }
+    match &envelopes[2].event {
+        AuditEvent::CapabilityDecision {
+            operation_id,
+            call_id,
+            capability,
+            action,
+            resource,
+            decision,
+            rule_id,
+        } => {
+            assert_eq!((*operation_id, *call_id), (0, Some(0)));
+            assert_eq!(capability, "module_resolver");
+            assert_eq!(action, "import");
+            assert_eq!(*decision, CapabilityDecisionKind::Allow);
+            assert_eq!(rule_id, "capability-granted");
+            assert_eq!(resource.fields.len(), 4);
+            assert_eq!(utf8_of(&resource.fields["capability"]), "module_resolver");
+            assert_eq!(utf8_of(&resource.fields["action"]), "import");
+            assert_eq!(utf8_of(&resource.fields["rule_id"]), "capability-granted");
+            assert_eq!(utf8_of(&resource.fields["specifier"]), "@default/a.tsg");
+        }
+        other => panic!("CapabilityDecision のはず: {other:?}"),
+    }
+    match &envelopes[3].event {
+        AuditEvent::HostCallFinished {
+            outcome,
+            effect_status,
+            response_bytes,
+            response,
+            error_code,
+            operation_id,
+            call_id,
+        } => {
+            assert_eq!((*operation_id, *call_id), (0, 0));
+            assert_eq!(*outcome, HostCallOutcome::HostError);
+            assert_eq!(*effect_status, EffectStatus::None);
+            assert_eq!(*response_bytes, 0);
+            assert_eq!(omitted_body(&response.fields["body"]), 0);
+            assert_eq!(error_code.as_deref(), Some("internal"));
+        }
+        other => panic!("HostCallFinished のはず: {other:?}"),
+    }
+    assert!(matches!(
+        terminal_of(envelopes),
+        AuditEvent::Terminal {
+            outcome: TerminalOutcome::InternalFailure,
+            error: None,
+            import_graph_hash: None,
+            ..
+        }
+    ));
+}
+
+fn panic_behaviors() -> [Behavior; 3] {
+    [
+        Behavior::PanicInResolve,
+        Behavior::PanicInRead,
+        Behavior::PanicAfterFirstChunk(A_SRC.as_bytes().to_vec()),
+    ]
+}
+
+/// LPT-AT-01: panic した `resolve` の triple を閉じてから `Terminal(InternalFailure)` を出す。
+/// (a) `resolve`、(b) 最初の `read_chunk`、(c) 1 つ目の chunk の後の `read_chunk` で同じ。
 #[test]
-fn panic_after_started_closes_with_internal_failure_terminal() {
+fn lpt_at_01_panic_closes_resolve_triple() {
     for backend in [Backend::TreeWalk, Backend::VmExperimental] {
-        let (result, envelopes) = link_one(backend, Behavior::PanicInRead, |_| {}, None);
-        assert!(
-            matches!(result, Err(LinkError::InternalFailure { .. })),
-            "{result:?}"
+        let mut streams = Vec::new();
+        for behavior in panic_behaviors() {
+            let (result, envelopes) = link_one(backend, behavior, |_| {}, None);
+            assert_panic_triple(result, &envelopes);
+            streams.push(envelopes);
+        }
+        assert_eq!(
+            streams[0][1..4],
+            streams[1][1..4],
+            "triple は (a)(b) で同じ"
         );
-        assert_eq!(envelopes.len(), 2, "Started + Terminal だけ");
+        assert_eq!(
+            streams[0][1..4],
+            streams[2][1..4],
+            "triple は (a)(c) で同じ"
+        );
+    }
+}
+
+/// root が a・c を、a が b を import し、b の `read_chunk` が panic する link。
+fn link_panic_in_b(
+    backend: Backend,
+) -> (
+    Result<tsumugi::LinkedScript, LinkError>,
+    Vec<AuditEnvelope>,
+    usize,
+) {
+    let sink = Arc::new(InMemoryAuditSink::new());
+    let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+    let script = compile(&engine, "import \"a.tsg\"\nimport \"c.tsg\"\n");
+    let (resolver, calls) = ScriptResolver::new(vec![
+        (
+            "@default/a.tsg",
+            Behavior::Ok(b"import \"b.tsg\"\n".to_vec()),
+        ),
+        ("@default/b.tsg", Behavior::PanicInRead),
+        ("@default/c.tsg", Behavior::Ok(A_SRC.as_bytes().to_vec())),
+    ]);
+    let result = engine.link(&script, request(2003, resolver.capabilities()));
+    (result, sink.snapshot(), calls.load(Ordering::SeqCst))
+}
+
+/// LPT-AT-02: 前の `resolve` が成功した後の panic。
+#[test]
+fn lpt_at_02_panic_after_earlier_resolve() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let (result, envelopes, calls) = link_panic_in_b(backend);
+        assert!(matches!(result, Err(LinkError::InternalFailure { .. })));
+        assert_eq!(calls, 2, "c は resolve されない");
+        assert_eq!(envelopes.len(), 8);
+        assert!(matches!(
+            &envelopes[3].event,
+            AuditEvent::HostCallFinished {
+                outcome: HostCallOutcome::Success,
+                ..
+            }
+        ));
+        match &envelopes[4].event {
+            AuditEvent::HostCallStarted {
+                operation_id,
+                call_id,
+                request,
+                ..
+            } => {
+                assert_eq!((*operation_id, *call_id), (1, 1));
+                assert_eq!(arguments_of(request), ["@default/b.tsg", "@default/a.tsg"]);
+            }
+            other => panic!("HostCallStarted のはず: {other:?}"),
+        }
+        assert!(matches!(
+            &envelopes[6].event,
+            AuditEvent::HostCallFinished {
+                operation_id: 1,
+                call_id: 1,
+                outcome: HostCallOutcome::HostError,
+                error_code: Some(code),
+                ..
+            } if code == "internal"
+        ));
         assert!(matches!(
             terminal_of(&envelopes),
             AuditEvent::Terminal {
                 outcome: TerminalOutcome::InternalFailure,
-                error: None,
-                import_graph_hash: None,
                 ..
             }
         ));
     }
+}
+
+/// LPT-AT-04: payload の文字列は戻り値にも envelope にも漏れず、続く link は成功する。
+#[test]
+fn lpt_at_04_no_leak_and_engine_stays_usable() {
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = engine(backend, sink.clone() as Arc<dyn AuditSink>);
+        let script = compile(&engine, "import \"a.tsg\"\n");
+        let (resolver, _) = ScriptResolver::new(vec![("@default/a.tsg", Behavior::PanicInResolve)]);
+        let result = engine.link(&script, request(2004, resolver.capabilities()));
+        assert!(matches!(result, Err(LinkError::InternalFailure { .. })));
+        let seen = format!("{:?}{:?}", result.map(|_| ()), sink.snapshot());
+        assert!(!seen.contains("SECRET-MARKER-7f3a"), "{seen}");
+        assert!(sink.snapshot().len() == 5);
+        let (ok_resolver, _) = resolver_ab();
+        let ok = engine.link(
+            &script_for_ab(&engine),
+            request(2005, ok_resolver.capabilities()),
+        );
+        assert!(ok.is_ok(), "{:?}", ok.map(|_| ()));
+    }
+}
+
+fn script_for_ab(engine: &EmbeddingEngine) -> EmbeddingCompiledScript {
+    compile(engine, ROOT)
+}
+
+/// LPT-AT-05: LPT-AT-01 と LPT-AT-02 の link を tree と VM に流し、戻り値の variant と envelope の列
+/// （Started の `backend` を除く）が一致する。
+#[test]
+fn lpt_at_05_tree_vm_differential() {
+    fn normalize(mut envelopes: Vec<AuditEnvelope>) -> Vec<AuditEnvelope> {
+        if let AuditEvent::ExecutionStarted { backend, .. } = &mut envelopes[0].event {
+            *backend = Backend::TreeWalk;
+        }
+        envelopes
+    }
+    for behavior in panic_behaviors() {
+        let (tree_result, tree) = link_one(Backend::TreeWalk, behavior.clone(), |_| {}, None);
+        let (vm_result, vm) = link_one(Backend::VmExperimental, behavior, |_| {}, None);
+        assert!(matches!(
+            tree_result,
+            Err(LinkError::InternalFailure { .. })
+        ));
+        assert!(matches!(vm_result, Err(LinkError::InternalFailure { .. })));
+        assert_eq!(normalize(tree), normalize(vm));
+    }
+    let (tree_result, tree, _) = link_panic_in_b(Backend::TreeWalk);
+    let (vm_result, vm, _) = link_panic_in_b(Backend::VmExperimental);
+    assert!(matches!(
+        tree_result,
+        Err(LinkError::InternalFailure { .. })
+    ));
+    assert!(matches!(vm_result, Err(LinkError::InternalFailure { .. })));
+    assert_eq!(normalize(tree), normalize(vm));
 }
 
 /// AIR-AT-04: 同じ sink で link と run を続けても、run の stream（`execution_id` で絞る）は resolver の
