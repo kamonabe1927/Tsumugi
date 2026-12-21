@@ -22,6 +22,9 @@ use tsumugi::{
     SourceId, Value, new_ticket,
 };
 
+#[path = "support/host_metadata.rs"]
+mod host_metadata;
+
 thread_local! {
     static COMPLETERS: RefCell<Vec<HostCallCompleter<Value>>> = const { RefCell::new(Vec::new()) };
     /// `Fetch::start` が受け取った `CapabilityCallContext::call_id()`（audit-host-function-scope、AHF-AT-04）。
@@ -855,9 +858,17 @@ impl HostFunction for GrowingStr {
 }
 
 // AHF-AT-04 (a)（Q21=A・Q22=A）: resume の文の再評価で同期の `g` が slot を置き換えてから止まっても、
-// `c` の Finished は slot を読まない（response body は `Omitted`・response_bytes 0）。
+// `c` の Finished は slot を読まない（response body は型名だけ・response_bytes 0）。
+//
+// AHM-AT-02: `c` の結果は value unit 数を持たないので、`LengthOnly` でも `TypeOnly` の登録と同じ `{type}` になる。
 #[test]
 fn ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result() {
+    for policy in [AuditValuePolicy::LengthOnly, AuditValuePolicy::TypeOnly] {
+        ahf_reevaluated_sync_call_with(policy);
+    }
+}
+
+fn ahf_reevaluated_sync_call_with(policy: AuditValuePolicy) {
     let g_calls = Arc::new(AtomicUsize::new(0));
     let starts = Arc::new(AtomicUsize::new(0));
     let mut g_desc = descriptor(2, "g", 0, false);
@@ -866,7 +877,7 @@ fn ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result() {
         ..HostCost::default()
     };
     let mut c_desc = descriptor(1, "c", 0, true);
-    c_desc.result_audit = AuditValuePolicy::LengthOnly;
+    c_desc.result_audit = policy;
     let registry = HostFunctionRegistry::builder()
         .register_cooperative(Arc::new(Fetch {
             descriptor: c_desc,
@@ -924,14 +935,7 @@ fn ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result() {
             0
         )
     );
-    // response body は result_audit（LengthOnly）によらず Omitted（Q23=A）。
-    assert_eq!(
-        c[0].3,
-        tsumugi::AuditField::Omitted {
-            class: tsumugi::AuditFieldClass::Body,
-            original_bytes: 0,
-        }
-    );
+    assert_eq!(c[0].3, host_metadata::typed("int", None), "{policy:?}");
     let g2 = ahf_finished(&events, 2);
     assert_eq!(
         (g2[0].0, g2[0].1, g2[0].2),
@@ -952,14 +956,20 @@ fn ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result() {
     assert_eq!((g1[0].0, g1[0].2), (tsumugi::HostCallOutcome::Success, 3));
 }
 
-// AHF-AT-05: 同じ script・同じ結果で、descriptor を全部 Omit にした登録と全部 LengthOnly にした登録の fuel が一致し、
-// 監査付き（`run_audited`）と記録を残さない sink の `Engine::run` でも一致する。
+// AHF-AT-05: 同じ script・同じ結果で、descriptor を全部 Omit・TypeOnly・LengthOnly にした登録の値と
+// budget のカウンタ（fuel を含む）が一致し、
+// 監査付き（`run_audited`）と記録を残さない sink の `Engine::run` でも一致する（AHM-AT-04）。
 #[test]
 fn ahf_at_05_fuel_independent_of_policy_and_sink() {
-    let mut fuels = Vec::new();
-    for policy in [AuditValuePolicy::Omit, AuditValuePolicy::LengthOnly] {
+    let mut results = Vec::new();
+    for policy in [
+        AuditValuePolicy::Omit,
+        AuditValuePolicy::TypeOnly,
+        AuditValuePolicy::LengthOnly,
+    ] {
         for audited in [false, true] {
             let starts = Arc::new(AtomicUsize::new(0));
+            let marks = Arc::new(Mutex::new(Vec::new()));
             let mut f = descriptor(1, "fetch", 0, true);
             f.result_audit = policy;
             let mut m = descriptor(2, "mark", 1, false);
@@ -974,7 +984,7 @@ fn ahf_at_05_fuel_independent_of_policy_and_sink() {
                 .unwrap()
                 .register(Arc::new(Mark {
                     descriptor: m,
-                    seen: Arc::new(Mutex::new(Vec::new())),
+                    seen: Arc::clone(&marks),
                 }))
                 .unwrap()
                 .build()
@@ -996,20 +1006,146 @@ fn ahf_at_05_fuel_independent_of_policy_and_sink() {
             let s = Setup {
                 engine,
                 starts,
-                marks: Arc::new(Mutex::new(Vec::new())),
+                marks,
                 sink: audited.then_some(sink),
             };
             let mut ctx = EmbeddingContext::new(&s.engine);
             let clock: Arc<dyn MonotonicClock> = Arc::new(TestClock::new(1_000));
             let outcome = run(
                 &s,
-                "let r = fetch()\nmark([r, \"abc\", [1, 2]])\n",
+                "let r = fetch()\nmark([r, \"abc\", [1, 2]])\nmark(r)\n",
                 &mut ctx,
                 request(clock, None),
             );
             assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
-            fuels.push(fuel(&usage_of(&outcome)));
+            let marks = s.marks.lock().unwrap().clone();
+            assert_eq!(marks, vec![7]);
+            results.push((usage_of(&outcome), marks));
         }
     }
-    assert!(fuels.windows(2).all(|w| w[0] == w[1]), "{fuels:?}");
+    assert!(results.windows(2).all(|w| w[0] == w[1]), "{results:?}");
+}
+
+/// 引数を `argument_audit` で宣言した cooperative `fetch`（id=1）だけの、監査付きの `Setup`。
+fn ahm_setup(mode: Mode, argument_audit: Vec<AuditValuePolicy>, sync_wide: bool) -> Setup {
+    let arity = u16::try_from(argument_audit.len()).unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let mut f = descriptor(1, "fetch", arity, true);
+    f.argument_audit = argument_audit.clone();
+    f.result_audit = AuditValuePolicy::LengthOnly;
+    let mut builder = HostFunctionRegistry::builder()
+        .register_cooperative(Arc::new(Fetch {
+            descriptor: f,
+            starts: Arc::clone(&starts),
+            mode,
+        }))
+        .unwrap();
+    if sync_wide {
+        let mut m = descriptor(2, "mark", arity, false);
+        m.argument_audit = argument_audit;
+        m.result_audit = AuditValuePolicy::LengthOnly;
+        builder = builder
+            .register(Arc::new(Mark {
+                descriptor: m,
+                seen: Arc::clone(&marks),
+            }))
+            .unwrap();
+    }
+    let sink = Arc::new(ScriptedAuditSink::new([]));
+    let engine = EmbeddingEngine::builder()
+        .host_functions(builder.build().unwrap())
+        .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+        .build()
+        .unwrap();
+    Setup {
+        engine,
+        starts,
+        marks,
+        sink: Some(sink),
+    }
+}
+
+/// 呼び出しごとの（request の `arguments`、response の `body`）。
+fn ahm_values(envelopes: &[AuditEnvelope]) -> Vec<(tsumugi::AuditField, tsumugi::AuditField)> {
+    let mut arguments = Vec::new();
+    let mut bodies = Vec::new();
+    for e in envelopes {
+        match &e.event {
+            AuditEvent::HostCallStarted { request, .. } => {
+                arguments.push(request.fields["arguments"].clone());
+            }
+            AuditEvent::HostCallFinished { response, .. } => {
+                bodies.push(response.fields["body"].clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(arguments.len(), bodies.len());
+    arguments.into_iter().zip(bodies).collect()
+}
+
+// AHM-AT-01: cooperative の `Ready` と `Pending`（resume の後の通常の消費）も、引数と結果を descriptor どおりに畳む。
+#[test]
+fn ahm_at_01_cooperative_follows_descriptor_metadata() {
+    use host_metadata::{omitted, sequence, typed};
+    let policies = vec![
+        AuditValuePolicy::Omit,
+        AuditValuePolicy::TypeOnly,
+        AuditValuePolicy::LengthOnly,
+    ];
+    for mode in [Mode::Ready(41), Mode::Pending] {
+        let s = ahm_setup(mode, policies.clone(), false);
+        let mut ctx = EmbeddingContext::new(&s.engine);
+        let clock: Arc<dyn MonotonicClock> = Arc::new(ActClock::new(Some(41), None));
+        let text = "let r = fetch(\"aa\", 7, [1, \"bcd\", [2]])\n";
+        let outcome = run(&s, text, &mut ctx, request(clock, None));
+        assert!(matches!(outcome, EmbeddingOutcome::Completed { .. }));
+        assert_eq!(
+            ahm_values(&s.sink.as_ref().unwrap().snapshot()),
+            vec![(
+                sequence(vec![omitted(), typed("int", None), typed("list", Some(8))]),
+                typed("int", Some(1))
+            )]
+        );
+    }
+}
+
+// AHM-AT-03（Q30=A）: execution ごとの要素の総数の上限を超えた後は、grant 済みの同期・cooperative の `Ready`・
+// トップレベルの `Pending`（resume の後の通常の消費）のどれも、引数と結果の両方が `Omitted`。同じ context の
+// 次の実行では要素の列に戻る。
+#[test]
+fn ahm_at_03_calls_over_the_execution_limit_are_fixed_shape() {
+    use host_metadata::{omitted, sequence, typed};
+    let args = vec!["1"; 256].join(", ");
+    let text: &'static str = format!(
+        "let i = 0\nwhile i < 16\n  mark({args})\n  i = i + 1\nend\nlet r = fetch({args})\n"
+    )
+    .leak();
+    let element = typed("int", Some(1));
+    let listed = sequence(vec![element.clone(); 256]);
+    for mode in [Mode::Ready(41), Mode::Pending] {
+        let s = ahm_setup(mode, vec![AuditValuePolicy::LengthOnly; 256], true);
+        let mut ctx = EmbeddingContext::new(&s.engine);
+        for round in 1..=2 {
+            let clock: Arc<dyn MonotonicClock> = Arc::new(ActClock::new(Some(41), None));
+            let outcome = run(&s, text, &mut ctx, request(clock, None));
+            assert!(
+                matches!(outcome, EmbeddingOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+            let values = ahm_values(&s.sink.as_ref().unwrap().snapshot());
+            assert_eq!(values.len(), 17 * round);
+            let values = &values[17 * (round - 1)..];
+            for (i, (arguments, body)) in values.iter().enumerate() {
+                if i < 15 {
+                    assert_eq!(arguments, &listed, "{round} 回目の実行の {i}");
+                    assert_eq!(body, &typed("null", Some(1)));
+                } else {
+                    // 15 は同期の `mark`、16 は cooperative の `fetch`。
+                    assert_eq!((arguments, body), (&omitted(), &omitted()), "{i}");
+                }
+            }
+        }
+    }
 }

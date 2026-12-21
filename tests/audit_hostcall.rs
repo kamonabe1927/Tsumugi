@@ -18,6 +18,9 @@ use tsumugi::{
     ScriptedAuditSink, ScriptedResponse, Source, SourceId, SymlinkPolicy, TerminalOutcome,
 };
 
+#[path = "support/host_metadata.rs"]
+mod host_metadata;
+
 // -----------------------------------------------------------------------------
 // ヘルパ
 // -----------------------------------------------------------------------------
@@ -2552,12 +2555,19 @@ fn ahf_at_02_deny_and_stops() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// AHF-AT-03（統合）: descriptor の redaction metadata（`Omit` / `TypeOnly` / `LengthOnly`）によらない固定の形。
-/// request の `arguments`・`body` と response の `body` はどれも `Omitted { Body, 0 }` で、全部 `Omit` の登録と
-/// triple の 3 event が一致する。Deny の `arguments` も同じ `Omitted` で、fuel は全部 `Omit` の登録と一致する（Q23=A・Q12=A）。
+/// `Omit` / `TypeOnly` / `LengthOnly` の 3 引数の policy（AHM-AT-01・02）。
+fn ahm_policies() -> Vec<tsumugi::AuditValuePolicy> {
+    use tsumugi::AuditValuePolicy::{LengthOnly, Omit, TypeOnly};
+    vec![Omit, TypeOnly, LengthOnly]
+}
+
+/// AHF-AT-03・AHM-AT-01・AHM-AT-02（同期）: `arguments` は descriptor の `argument_audit` どおりの要素の列、
+/// `Ok` の response の `body` は `result_audit` どおりの形。Deny も `arguments` は同じ形で、fuel は全部 `Omit` の
+/// 登録と一致する。
 #[test]
-fn ahf_at_03_fixed_shape_regardless_of_descriptor_metadata() {
+fn ahf_at_03_shape_follows_descriptor_metadata() {
     use ahf::*;
+    use host_metadata::{omitted, sequence, typed};
     use tsumugi::{AuditValuePolicy, HostFunctionRegistry};
 
     let build = |argument_audit: Vec<AuditValuePolicy>, result_audit: AuditValuePolicy| {
@@ -2571,17 +2581,6 @@ fn ahf_at_03_fixed_shape_regardless_of_descriptor_metadata() {
             .build()
             .unwrap()
     };
-    let policies = vec![
-        AuditValuePolicy::Omit,
-        AuditValuePolicy::TypeOnly,
-        AuditValuePolicy::LengthOnly,
-    ];
-    let triple_events = |ran: &Ran| -> Vec<AuditEvent> {
-        triples(&ran.envelopes)
-            .iter()
-            .flat_map(|t| t.iter().map(|e| (*e).clone()))
-            .collect()
-    };
 
     for granted in [true, false] {
         let grants: &[u128] = if granted { &[1] } else { &[] };
@@ -2591,7 +2590,7 @@ fn ahf_at_03_fixed_shape_regardless_of_descriptor_metadata() {
             "try\n  meta(\"aa\", 7, [1, \"bcd\", [2]])\ncatch e\n  let y = 0\nend\n"
         };
         let ran = run(
-            build(policies.clone(), AuditValuePolicy::LengthOnly),
+            build(ahm_policies(), AuditValuePolicy::LengthOnly),
             caps(grants, false),
             script,
             None,
@@ -2601,28 +2600,241 @@ fn ahf_at_03_fixed_shape_regardless_of_descriptor_metadata() {
         let ts = triples(&ran.envelopes);
         assert_eq!(ts.len(), 1);
         let (arguments, request_body) = request_values(&ts[0]);
+        // 入れ子の List: List 1 + Int 1 + Str (1 + 3) + (List 1 + Int 1)。
         assert_eq!(
             arguments,
-            &omitted_body(),
-            "要素の列・型名・length を持たない"
+            &sequence(vec![omitted(), typed("int", None), typed("list", Some(8))])
         );
-        assert_eq!(request_body, &omitted_body());
+        assert_eq!(request_body, &omitted());
         let (_, _, _, _, response_body) = finished(ts[0][2]);
-        assert_eq!(response_body, &omitted_body());
+        let expected = if granted {
+            typed("str", Some(13))
+        } else {
+            omitted()
+        };
+        assert_eq!(response_body, &expected);
+
         let omit = run(
-            build(vec![AuditValuePolicy::Omit; 3], AuditValuePolicy::Omit),
+            build(vec![], AuditValuePolicy::Omit),
             caps(grants, false),
             script,
             None,
             |_| {},
         );
-        assert_eq!(
-            triple_events(&ran),
-            triple_events(&omit),
-            "全部 Omit の登録と triple が一致する（granted = {granted}）"
-        );
+        let ts = triples(&omit.envelopes);
+        assert_eq!(request_values(&ts[0]).0, &sequence(vec![omitted(); 3]));
+        assert_eq!(finished(ts[0][2]).4, &omitted());
         assert_eq!(fuel_of(&ran.outcome), fuel_of(&omit.outcome));
     }
+}
+
+/// AHM-AT-01: `Err` の結果と、callback の後で `max_result_bytes` で止まった呼び出しの response の `body` は、
+/// `result_audit` が `LengthOnly` でも `Omitted`。request の `arguments` は要素の列のまま。
+#[test]
+fn ahm_at_01_failed_result_has_no_metadata() {
+    use ahf::*;
+    use host_metadata::{omitted, sequence, typed};
+    use tsumugi::{AuditValuePolicy, HostFunctionRegistry};
+
+    for (result, completes) in [(Out::Err, true), (Out::Str("too long".to_string()), false)] {
+        let policy = AuditValuePolicy::LengthOnly;
+        let registry = HostFunctionRegistry::builder()
+            .register(Arc::new(Scripted {
+                descriptor: desc(1, "f", 1, vec![policy], policy, Some(3)),
+                calls: shared(0),
+                results: vec![result],
+            }))
+            .unwrap()
+            .build()
+            .unwrap();
+        let script = "try\n  f(\"ab\")\ncatch e\n  let y = 0\nend\n";
+        let ran = run(registry, caps(&[1], false), script, None, |_| {});
+        assert_eq!(
+            matches!(ran.outcome, EmbeddingOutcome::Completed { .. }),
+            completes,
+            "{:?}",
+            ran.outcome
+        );
+        let ts = triples(&ran.envelopes);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(
+            request_values(&ts[0]).0,
+            &sequence(vec![typed("str", Some(3))])
+        );
+        let (outcome, _, _, _, body) = finished(ts[0][2]);
+        assert_eq!(outcome, HostCallOutcome::HostError);
+        assert_eq!(body, &omitted());
+    }
+}
+
+/// AHM-AT-02: 未 grant の同期・cooperative の呼び出しは、引数の数が arity と合わなくても同じ規則の要素の列に
+/// なる（`argument_audit` の範囲外の index は `Omitted`）。`length` はその呼び出しの value unit 数。
+#[test]
+fn ahm_at_02_deny_arguments_follow_descriptor() {
+    use ahf::*;
+    use host_metadata::{omitted, sequence, typed};
+    use tsumugi::{AuditValuePolicy, HostFunctionRegistry};
+
+    let result = AuditValuePolicy::LengthOnly;
+    let registry = HostFunctionRegistry::builder()
+        .register(Arc::new(Scripted {
+            descriptor: desc(1, "sync", 3, ahm_policies(), result, None),
+            calls: shared(0),
+            results: vec![Out::Int(0)],
+        }))
+        .unwrap()
+        .register_cooperative(Arc::new(ReadyCoop {
+            descriptor: desc(2, "coop", 3, ahm_policies(), result, None),
+            starts: shared(0),
+        }))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut text = String::new();
+    for name in ["sync", "coop"] {
+        for args in ["1, 2, \"abc\"", "1, \"x\"", "1, 2, [3], \"over\""] {
+            text += &format!("try\n  {name}({args})\ncatch e\n  let y = 0\nend\n");
+        }
+    }
+    let ran = run(registry, caps(&[], false), &text, None, |_| {});
+    assert!(matches!(ran.outcome, EmbeddingOutcome::Completed { .. }));
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 6);
+    let expected = [
+        sequence(vec![omitted(), typed("int", None), typed("str", Some(4))]),
+        sequence(vec![omitted(), typed("str", None)]),
+        sequence(vec![
+            omitted(),
+            typed("int", None),
+            typed("list", Some(2)),
+            omitted(),
+        ]),
+    ];
+    for (i, t) in ts.iter().enumerate() {
+        assert_eq!(function(t), if i < 3 { "sync" } else { "coop" });
+        assert_eq!(decision(t).0, CapabilityDecisionKind::Deny);
+        assert_eq!(request_values(t).0, &expected[i % 3], "{i}");
+        assert_eq!(finished(t[2]).4, &omitted());
+    }
+}
+
+/// `count` 個の `1` を渡す呼び出し。
+fn ahm_call(name: &str, count: usize) -> String {
+    format!("{name}({})", vec!["1"; count].join(", "))
+}
+
+/// AHM-AT-03（Q25=A）: 引数が上限の 256 個なら要素の列、257 個なら 1 つの `Omitted`（Allow と Deny の両方）。
+/// 257 個の呼び出しは結果も `Omitted`（要素の総数に数えない呼び出しは要素を 1 つも載せない）。
+#[test]
+fn ahm_at_03_argument_count_limit() {
+    use ahf::*;
+    use host_metadata::{omitted, sequence, typed};
+    use tsumugi::{AuditValuePolicy, HostFunctionRegistry};
+
+    for (count, listed) in [(256_u16, true), (257, false)] {
+        for granted in [true, false] {
+            let policy = AuditValuePolicy::LengthOnly;
+            let audit = vec![policy; usize::from(count)];
+            let registry = HostFunctionRegistry::builder()
+                .register(Arc::new(Scripted {
+                    descriptor: desc(1, "f", count, audit, policy, None),
+                    calls: shared(0),
+                    results: vec![Out::Int(0)],
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let call = ahm_call("f", usize::from(count));
+            let text = format!("try\n  {call}\ncatch e\n  let y = 0\nend\n");
+            let grants: &[u128] = if granted { &[1] } else { &[] };
+            let ran = run(registry, caps(grants, false), &text, None, |_| {});
+            assert!(matches!(ran.outcome, EmbeddingOutcome::Completed { .. }));
+            let ts = triples(&ran.envelopes);
+            assert_eq!(ts.len(), 1);
+            let element = typed("int", Some(1));
+            let arguments = if listed {
+                sequence(vec![element.clone(); usize::from(count)])
+            } else {
+                omitted()
+            };
+            assert_eq!(request_values(&ts[0]).0, &arguments, "{count} {granted}");
+            let body = if listed && granted {
+                element
+            } else {
+                omitted()
+            };
+            assert_eq!(finished(ts[0][2]).4, &body, "{count} {granted}");
+        }
+    }
+}
+
+/// AHM-AT-03（Q30=A・Q31=A）: 関数本体の中で引数 256 個の未 grant の呼び出しをくり返しても、sink に届く要素の
+/// 総数は execution ごとの上限 4096 以下。上限を超える呼び出しは固定の形で残りを減らさず、残りに収まる
+/// 小さい呼び出しはその後も要素の列になる。
+#[test]
+fn ahm_at_03_elements_per_execution_are_bounded_inside_function_body() {
+    use ahf::*;
+    use host_metadata::{field_len, omitted, sequence, typed};
+    use tsumugi::{AuditValue, AuditValuePolicy, HostFunctionRegistry};
+
+    let policy = AuditValuePolicy::LengthOnly;
+    let mut builder = HostFunctionRegistry::builder();
+    for (id, name, arity) in [(1, "many", 256_u16), (2, "one", 1)] {
+        let audit = vec![policy; usize::from(arity)];
+        builder = builder
+            .register(Arc::new(Scripted {
+                descriptor: desc(id, name, arity, audit, policy, None),
+                calls: shared(0),
+                results: vec![Out::Int(0)],
+            }))
+            .unwrap();
+    }
+    let many = ahm_call("many", 256);
+    let text = format!(
+        "fn work()\n  let i = 0\n  while i < 40\n    try\n      {many}\n    catch e\n      let a = 1\n    end\n    i = i + 1\n  end\n  try\n    one(1)\n  catch e\n    let a = 1\n  end\nend\nwork()\n"
+    );
+    let ran = run(
+        builder.build().unwrap(),
+        caps(&[], false),
+        &text,
+        None,
+        |_| {},
+    );
+    assert!(
+        matches!(ran.outcome, EmbeddingOutcome::Completed { .. }),
+        "{:?}",
+        ran.outcome
+    );
+    let ts = triples(&ran.envelopes);
+    assert_eq!(ts.len(), 41);
+    let element = typed("int", Some(1));
+    let mut elements = 0;
+    let mut metadata_bytes = 0;
+    for (i, t) in ts.iter().enumerate() {
+        let (arguments, _) = request_values(t);
+        let body = finished(t[2]).4;
+        let expected = match i {
+            0..15 => sequence(vec![element.clone(); 256]),
+            40 => sequence(vec![element.clone()]),
+            _ => omitted(),
+        };
+        assert_eq!(arguments, &expected, "{i} 回目");
+        if let AuditField::Revealed {
+            value: AuditValue::Sequence(items),
+            ..
+        } = arguments
+        {
+            elements += items.len();
+        }
+        elements += usize::from(matches!(body, AuditField::Revealed { .. }));
+        for field in [arguments, body] {
+            metadata_bytes += field_len(field) - field_len(&omitted());
+        }
+    }
+    // `MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION`（crate 内部の定数）。
+    assert!(elements <= 4096, "{elements}");
+    assert_eq!(elements, 15 * 256 + 1);
+    assert!(metadata_bytes <= 420 * 1024, "{metadata_bytes} byte");
 }
 
 /// AHF-AT-02（Q24=A）: 引数 20000 個の未 grant の呼び出しの後に grant 済みの呼び出しをしても、event は

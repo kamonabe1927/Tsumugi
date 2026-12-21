@@ -152,6 +152,8 @@ struct PendingHostCall {
 struct OpenHostCall {
     /// triple の operation_id（= call_id、Q6=A）。
     operation_id: u64,
+    /// response の `body` に使う policy（`start` の時に決めたもの。audit-host-function-metadata）。
+    result_audit: crate::host_function::AuditValuePolicy,
 }
 
 /// 明示 frame stack 上で 1 文を実行した結果、driver がどう遷移するか（REV-015 Slice 3 PR-b）。
@@ -664,6 +666,9 @@ pub struct Evaluator {
     /// 同値を operation_id / call_id 兼用で使う。REPL 再利用で巻き戻さないよう `reset_budget` で
     /// 0 へ戻す。cooperative の call_id もこの値を使う（audit-host-function-scope、Q6=A）。
     next_host_operation_id: u64,
+    /// この execution で監査に載せてよい登録 host function の引数・結果の要素の残り
+    /// （audit-host-function-metadata、Q30=A）。sink の有無によらず同じに減らす。
+    audited_host_elements_left: usize,
     /// yield/resume lifecycle 監査 event（§7.2 CBOR tag 5/6）の pair の状態（poll_index の発番・
     /// 直前の yield の事由と poll_index・backpressure の退避 slot。Phase 6 B-1、§7.2/§8）。
     /// VM（`Vm`）と同じ型 [`crate::audit::AuditYieldPairs`] で持ち（audit-vm-triple-c）、
@@ -801,6 +806,8 @@ impl Evaluator {
             open_host_call: None,
             // host-call lifecycle 監査（Phase 6）。execution ごとに 0 始まり。
             next_host_operation_id: 0,
+            audited_host_elements_left:
+                crate::builtin_core::MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION,
             // yield/resume lifecycle 監査（Phase 6）。execution ごとに 0 始まり。
             yield_pairs: crate::audit::AuditYieldPairs::default(),
             audit_events: Vec::new(),
@@ -873,6 +880,8 @@ impl Evaluator {
         // host-call lifecycle 監査（Phase 6）の id counter と buffer も execution ごとに戻す。
         // REPL 再利用で operation_id を巻き戻し、前実行の triple を持ち越さない（§7.2/§8）。
         self.next_host_operation_id = 0;
+        self.audited_host_elements_left =
+            crate::builtin_core::MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION;
         // yield/resume lifecycle 監査（Phase 6）の poll_index と buffer も execution ごとに戻す。
         // REPL 再利用で poll_index を巻き戻し、前実行の pending resume / yield event を持ち越さない。
         self.yield_pairs.reset();
@@ -908,6 +917,8 @@ impl Evaluator {
             .begin_repl_submission(config, Some(clock), cancellation);
         self.last_budget_resource.set(None);
         self.next_host_operation_id = 0;
+        self.audited_host_elements_left =
+            crate::builtin_core::MAX_AUDITED_HOST_VALUE_ELEMENTS_PER_EXECUTION;
         self.yield_pairs.reset();
         self.audit_events.clear();
         self.host_effects_may_remain = false;
@@ -1859,7 +1870,8 @@ impl Evaluator {
     ///
     /// (a) resume で受け取った結果が未消費で残っていれば（call_id が同じ）、その結果から値を出す（Q8=A）。
     /// その結果は `finish_cooperative_result` の課金を通っていないので、`host_call_units` の slot は読まず
-    /// （Q21=A）、`response_bytes` は 0（Q20=A）。response の body は policy によらず `Omitted`（Q23=A）。
+    /// （Q21=A）、`response_bytes` は 0（Q20=A）。response の body は `start` の時に決めた policy で畳み、
+    /// value unit 数が無いので `LengthOnly` でも型名だけにする（audit-host-function-metadata、Q27=A）。
     /// (b) それ以外は `Detached` / `Unknown`（§6.1）。
     fn close_open_host_call(&mut self) {
         let Some(open) = self.open_host_call.take() else {
@@ -1867,7 +1879,9 @@ impl Evaluator {
         };
         let end = match self.resumed_host_call.as_ref() {
             Some((call_id, result)) if *call_id == open.operation_id => match result {
-                Ok(_) => crate::builtin_core::RegisteredHostCallEnd::Success,
+                Ok(value) => crate::builtin_core::RegisteredHostCallEnd::Success(
+                    crate::builtin_core::registered_value_field(open.result_audit, value, None),
+                ),
                 Err(error) => crate::builtin_core::RegisteredHostCallEnd::HostError(Some(
                     adapter_error_code(error).to_string(),
                 )),
@@ -1879,27 +1893,51 @@ impl Evaluator {
         self.push_audit_event(finished);
     }
 
-    /// 登録 host function の request 側の要約を組む（audit-host-function-scope）。`request_bytes` は、この呼び出しの
-    /// `charge_host_call_arguments` が成功した直後の slot から読む（その後でだけ呼ぶ）。引数の値・数は読まない（Q23=A）。
+    /// 登録 host function の request 側の要約と、結果に使う policy を組む（audit-host-function-scope・
+    /// audit-host-function-metadata）。`request_bytes` と引数ごとの value unit 数は、この呼び出しの
+    /// `charge_host_call_arguments` が成功した直後の slot から読む（その後でだけ、1 呼び出しに 1 回呼ぶ）。
     fn registered_host_call<'a>(
-        &self,
+        &mut self,
         name: &'a str,
+        descriptor: &crate::host_function::HostFunctionDescriptor,
+        arg_values: &[Value],
         granted: bool,
-    ) -> crate::builtin_core::RegisteredHostCall<'a> {
-        crate::builtin_core::RegisteredHostCall {
+    ) -> (
+        crate::builtin_core::RegisteredHostCall<'a>,
+        crate::host_function::AuditValuePolicy,
+    ) {
+        let (units, request_bytes) = self
+            .host_call_units
+            .as_ref()
+            .map_or((&[][..], 0), |u| (&u.argument_units[..], u.request_bytes));
+        let values = crate::builtin_core::registered_host_values(
+            descriptor,
+            arg_values,
+            units,
+            &mut self.audited_host_elements_left,
+        );
+        let call = crate::builtin_core::RegisteredHostCall {
             name,
             granted,
-            request_bytes: self.host_call_units.as_ref().map_or(0, |u| u.request_bytes),
-        }
+            request_bytes,
+            arguments: values.arguments,
+        };
+        (call, values.result_audit)
     }
 
     /// 未 grant の登録 host function の Deny の triple を積む（audit-host-function-scope、Q4=A）。
-    fn emit_registered_deny(&mut self, name: &str, line: usize) -> Result<(), TsumugiError> {
+    fn emit_registered_deny(
+        &mut self,
+        name: &str,
+        descriptor: &crate::host_function::HostFunctionDescriptor,
+        arg_values: &[Value],
+        line: usize,
+    ) -> Result<(), TsumugiError> {
         let operation_id = self.alloc_host_call_operation_id(line)?;
-        let call = self.registered_host_call(name, false);
+        let (call, _) = self.registered_host_call(name, descriptor, arg_values, false);
         let triple = crate::builtin_core::registered_host_call_triple(
             operation_id,
-            &call,
+            call,
             &crate::builtin_core::RegisteredHostCallEnd::Denied,
             0,
             self.redaction_policy(),
@@ -1914,10 +1952,13 @@ impl Evaluator {
     /// 課金した response の byte は、この呼び出しの `charge_host_call_result` が `Ok` を返した直後にだけ
     /// slot から読む（Q21=A）。課金の前に止まったら `response_bytes` は 0、`track_result` の heap で
     /// 止まったら課金済みの値（Q20=A）。callback の後で止まった呼び出しは `HostError`（Q13=A）。
+    /// `Success` の response の `body` は、同じ点で読んだ結果の value unit 数と `result_audit` で畳む
+    /// （audit-host-function-metadata）。
     fn settle_registered_result(
         &mut self,
         result: Result<Value, TsumugiError>,
         max_result_bytes: Option<std::num::NonZeroU64>,
+        result_audit: crate::host_function::AuditValuePolicy,
         line: usize,
     ) -> (
         Result<Value, TsumugiError>,
@@ -1937,13 +1978,16 @@ impl Evaluator {
             let end = RegisteredHostCallEnd::HostError(code(&error));
             return (Err(error), end, 0);
         }
-        let response_bytes = self
-            .host_call_units
-            .as_ref()
-            .and_then(|u| u.response_bytes)
-            .unwrap_or(0);
+        let (result_units, response_bytes) = self.host_call_units.as_ref().map_or((None, 0), |u| {
+            (u.result_units, u.response_bytes.unwrap_or(0))
+        });
+        let body = crate::builtin_core::registered_value_field(result_audit, &value, result_units);
         match self.budget.track_result(value, ExecutionPhase::Run) {
-            Ok(value) => (Ok(value), RegisteredHostCallEnd::Success, response_bytes),
+            Ok(value) => (
+                Ok(value),
+                RegisteredHostCallEnd::Success(body),
+                response_bytes,
+            ),
             Err(stop) => {
                 let error = self.control_stop_to_error(stop, line);
                 let end = RegisteredHostCallEnd::HostError(code(&error));
@@ -4733,9 +4777,9 @@ impl Evaluator {
             Err(error) => {
                 // 未 grant は Deny の triple を積む。arity の誤りは triple を出さない（Q4=A）。
                 if error.kind() == Some(crate::error::ErrorKind::Capability)
-                    && registry.lookup_by_name(name).is_some()
+                    && let Some(function) = registry.lookup_by_name(name)
                 {
-                    self.emit_registered_deny(name, line)?;
+                    self.emit_registered_deny(name, function.descriptor(), arg_values, line)?;
                 }
                 return Err(error);
             }
@@ -4744,16 +4788,17 @@ impl Evaluator {
         self.charge_host_cost(&cost, arg_values.len(), line)?;
         // callback の前に発番する（callback の前に止まった呼び出しは triple を出さない）。
         let operation_id = self.alloc_host_call_operation_id(line)?;
-        let call = self.registered_host_call(name, true);
+        let (call, result_audit) =
+            self.registered_host_call(name, function.descriptor(), arg_values, true);
         let invoked =
             crate::host_function::invoke_host_function(function.as_ref(), name, arg_values, line);
         // 結果の課金と、host function が生成した untracked な値の tracked 化・heap 課金（builtin dispatch
         // 境界と同じ扱い）。callback の後で止まっても triple を積んでから返す（Q13=A）。
         let (result, end, response_bytes) =
-            self.settle_registered_result(invoked, cost.max_result_bytes, line);
+            self.settle_registered_result(invoked, cost.max_result_bytes, result_audit, line);
         let triple = crate::builtin_core::registered_host_call_triple(
             operation_id,
-            &call,
+            call,
             &end,
             response_bytes,
             self.redaction_policy(),
@@ -5014,9 +5059,9 @@ impl Evaluator {
             Err(error) => {
                 // 未 grant は Deny の triple を積む。arity の誤りは triple を出さない（Q4=A）。
                 if error.kind() == Some(crate::error::ErrorKind::Capability)
-                    && registry.lookup_cooperative(name).is_some()
+                    && let Some(function) = registry.lookup_cooperative(name)
                 {
-                    self.emit_registered_deny(name, line)?;
+                    self.emit_registered_deny(name, function.descriptor(), &arg_values, line)?;
                 }
                 return Err(error);
             }
@@ -5027,7 +5072,8 @@ impl Evaluator {
 
         // call_id は host call 全体の operation_id（Q6=A）。`Ready`・`Pending` のどちらでも `start` の前に発番する。
         let call_id = self.alloc_host_call_operation_id(line)?;
-        let call = self.registered_host_call(name, true);
+        let (call, result_audit) =
+            self.registered_host_call(name, function.descriptor(), &arg_values, true);
         // may_yield はトップレベル（driver 上の呼び出しの外）の yield 可能な driver だけ
         // （tree-expr-continuation-e1、execution-control §14「can_yield の伝播」）。関数本体の中で
         // Pending を返す adapter は従来どおり規約違反（catch 不能 InternalControl）になる。
@@ -5050,10 +5096,16 @@ impl Evaluator {
                 // `Ready` は同期と同じく結果が決まってから 3 event をまとめて積む（Q5=A）。
                 let head = crate::builtin_core::registered_host_call_head(
                     call_id,
-                    &call,
+                    call,
                     self.redaction_policy(),
                 );
-                self.finish_cooperative_result(name, call_id, Some(head), result, line)
+                self.finish_cooperative_result(
+                    name,
+                    call_id,
+                    Some((head, result_audit)),
+                    result,
+                    line,
+                )
             }
             crate::host_pending::HostCallPoll::Pending(ticket) => {
                 if !may_yield {
@@ -5070,7 +5122,7 @@ impl Evaluator {
                     );
                     let triple = crate::builtin_core::registered_host_call_triple(
                         call_id,
-                        &call,
+                        call,
                         &end,
                         0,
                         self.redaction_policy(),
@@ -5082,12 +5134,13 @@ impl Evaluator {
                 // 開いた host call として持つ（Q5=A・Q7=A）。`HostCallFinished` は結果を写すときに積む。
                 let head = crate::builtin_core::registered_host_call_head(
                     call_id,
-                    &call,
+                    call,
                     self.redaction_policy(),
                 );
                 self.push_host_call_events(head);
                 self.open_host_call = Some(OpenHostCall {
                     operation_id: call_id,
+                    result_audit,
                 });
                 // 文/反復境界での Pending。pending_host_call を立て、ticket を型消去して保持する。
                 // yield_for_host_call を立てて driver まで巻き戻し、同じ文を resume 時に再評価する。
@@ -5117,22 +5170,28 @@ impl Evaluator {
     ///
     /// 監査（audit-host-function-scope）: `head` が `Some`（`Ready`）なら `HostCallStarted`・`CapabilityDecision` を
     /// 積んでから、`None`（resume）なら開いた host call を外してから、値を script へ写す前に同じ `operation_id` の
-    /// `HostCallFinished` を積む（Q5=A）。
+    /// `HostCallFinished` を積む（Q5=A）。response の `body` の policy は `start` の時に決めたもの（`Ready` は `head` と
+    /// 一緒に受け取り、resume は開いた host call が持つ）を使い、descriptor から引き直さない（audit-host-function-metadata）。
     fn finish_cooperative_result(
         &mut self,
         name: &str,
         operation_id: u64,
-        head: Option<[crate::audit::AuditEvent; 2]>,
+        head: Option<(
+            [crate::audit::AuditEvent; 2],
+            crate::host_function::AuditValuePolicy,
+        )>,
         result: Result<Value, crate::capability::AdapterError>,
         line: usize,
     ) -> Result<Value, TsumugiError> {
-        if self
+        let open = self
             .open_host_call
-            .as_ref()
-            .is_some_and(|open| open.operation_id == operation_id)
-        {
-            self.open_host_call = None;
-        }
+            .take_if(|open| open.operation_id == operation_id);
+        let (head, result_audit) = match (head, open) {
+            (Some((head, result_audit)), _) => (Some(head), result_audit),
+            (None, Some(open)) => (None, open.result_audit),
+            // resume では必ず開いた host call がある（防御的に、載せない側へ倒す）。
+            (None, None) => (None, crate::host_function::AuditValuePolicy::Omit),
+        };
         let max_result_bytes = self
             .host_registry
             .lookup_cooperative(name)
@@ -5146,7 +5205,7 @@ impl Evaluator {
             Err(_other) => Err(TsumugiError::host_adapter_failed(line, name, "host")),
         };
         let (result, end, response_bytes) =
-            self.settle_registered_result(invoked, max_result_bytes, line);
+            self.settle_registered_result(invoked, max_result_bytes, result_audit, line);
         if let Some(head) = head {
             self.push_host_call_events(head);
         }
