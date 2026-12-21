@@ -99,7 +99,7 @@ AI エージェント・人間のどちらも、新しい情報を書く前に�
   - リポジトリ所有者（kamonabe）によるマージ
   - ループの PR が [開発ループの守り](loop-guard.md) §6「マージの条件」（CI 成功・別エージェントのレビューで指摘なし・審査役の `manifesto-gate` で適合・kamonabe が止めていない等）をすべて満たしたときに、エージェントが行うマージ。人間の承認は待たない
 - 凍結ファイル（[マニフェスト](manifesto.md)・[開発ループの守り](loop-guard.md)・`CLAUDE.md`・`.github/` 配下など。正本は [`.github/frozen-paths.txt`](../.github/frozen-paths.txt)）を変える PR は、[開発ループの守り](loop-guard.md) §3.1 の条件が要る。
-- ループが同時に開いておける PR は、`loop:design` 1 本・`loop:impl` 1 本までとする（`loop:revert` は数えない）。
+- ループが同時に開いておける PR は、`loop:design` 1 本・`loop:impl` 1 本までとする（`loop:revert` と、`loop:paused` の付いた一時停止の PR〔[開発ループ手順書](loop-runbook.md) §6.6〕は数えない）。
 
 | 遷移 | 行う PR | PR に含めるもの |
 |---|---|---|
@@ -129,7 +129,7 @@ main 上の `status` には承認済みの状態だけを書く。設計中・�
 PR・issue とスライスは次の命名で紐付ける。
 
 - ブランチ: `docs/<スライスID>`（設計 PR）、`feat/<スライスID>` または `fix/<スライスID>`（実装 PR）。prefix はワークスペース共通の Git 運用ルールに合わせる
-- ラベル: `loop:design`、`loop:impl`、`loop:revert`（事後点検による取り消し）、`needs-design`、`loop:drift`（文書と実装のずれの記録。[開発ループ手順書](loop-runbook.md)「整合点検」）、`loop:plan`（週次計画と月次の振り返り。[開発ループ手順書](loop-runbook.md)「週次計画」）。kamonabe だけが付けるラベル: `frozen-ok`・`manifesto-change`・`loop:halt`（[開発ループの守り](loop-guard.md) §3.2・§8）
+- ラベル: `loop:design`、`loop:impl`、`loop:revert`（事後点検による取り消し）、`needs-design`、`loop:drift`（文書と実装のずれの記録。[開発ループ手順書](loop-runbook.md)「整合点検」）、`loop:plan`（週次計画と月次の振り返り。[開発ループ手順書](loop-runbook.md)「週次計画」）、`loop:running`（作業中の目印。同 §4）、`loop:stuck`（完了できなかった PR。[開発ループの守り](loop-guard.md) §7、手順書 §6.1 の 5）、`loop:paused`（一時停止。手順書 §6.6）、`loop:triaged`（仕分け済みの issue。手順書 §8）。kamonabe だけが付けるラベル: `frozen-ok`・`manifesto-change`・`loop:halt`（[開発ループの守り](loop-guard.md) §3.2・§8）
 - issue タイトル: `[needs-design] <スライスID>: <止まった理由の要約>`
 
 ### ready の条件（Definition of Ready）

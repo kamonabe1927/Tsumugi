@@ -262,8 +262,8 @@ print(f"result: {1 + 2}")
 
 **WRONG:**
 ```
-print("hello, #{name}")     # ERROR: this is Ruby syntax, not tsumugi
-print(f"hello, #{name}")    # ERROR: use {name} not #{name}
+print("hello, #{name}")     # no error, but not interpolated: prints "hello, #{name}"
+print(f"hello, #{name}")    # no error, but "#" stays: prints "hello, #world"; use {name}
 ```
 
 ### Error Handling
@@ -545,7 +545,7 @@ catch e
     print(f"caught: {e}")
     # structured access via index
     print(e["type"])       # e.g. "zero_division"
-    print(e["message"])    # e.g. "division by zero"
+    print(e["message"])    # e.g. "ゼロ除算"
     print(e["line"])       # line number (integer)
 end
 ```
