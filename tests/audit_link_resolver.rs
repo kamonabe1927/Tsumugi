@@ -619,18 +619,45 @@ fn assert_panic_triple(
     for (index, envelope) in envelopes.iter().enumerate() {
         assert_eq!(envelope.sequence, index as u64);
     }
-    assert!(matches!(
-        &envelopes[1].event,
-        AuditEvent::HostCallStarted { function, .. } if function == "resolve"
-    ));
-    assert!(matches!(
-        &envelopes[2].event,
+    match &envelopes[1].event {
+        AuditEvent::HostCallStarted {
+            operation_id,
+            call_id,
+            function,
+            request,
+            request_bytes,
+        } => {
+            assert_eq!((*operation_id, *call_id), (0, 0));
+            assert_eq!(function, "resolve");
+            assert_eq!(*request_bytes, 0);
+            assert_eq!(arguments_of(request), ["@default/a.tsg"]);
+            assert_eq!(omitted_body(&request.fields["body"]), 0);
+        }
+        other => panic!("HostCallStarted のはず: {other:?}"),
+    }
+    match &envelopes[2].event {
         AuditEvent::CapabilityDecision {
-            decision: CapabilityDecisionKind::Allow,
+            operation_id,
+            call_id,
+            capability,
+            action,
+            resource,
+            decision,
             rule_id,
-            ..
-        } if rule_id == "capability-granted"
-    ));
+        } => {
+            assert_eq!((*operation_id, *call_id), (0, Some(0)));
+            assert_eq!(capability, "module_resolver");
+            assert_eq!(action, "import");
+            assert_eq!(*decision, CapabilityDecisionKind::Allow);
+            assert_eq!(rule_id, "capability-granted");
+            assert_eq!(resource.fields.len(), 4);
+            assert_eq!(utf8_of(&resource.fields["capability"]), "module_resolver");
+            assert_eq!(utf8_of(&resource.fields["action"]), "import");
+            assert_eq!(utf8_of(&resource.fields["rule_id"]), "capability-granted");
+            assert_eq!(utf8_of(&resource.fields["specifier"]), "@default/a.tsg");
+        }
+        other => panic!("CapabilityDecision のはず: {other:?}"),
+    }
     match &envelopes[3].event {
         AuditEvent::HostCallFinished {
             outcome,
@@ -638,8 +665,10 @@ fn assert_panic_triple(
             response_bytes,
             response,
             error_code,
-            ..
+            operation_id,
+            call_id,
         } => {
+            assert_eq!((*operation_id, *call_id), (0, 0));
             assert_eq!(*outcome, HostCallOutcome::HostError);
             assert_eq!(*effect_status, EffectStatus::None);
             assert_eq!(*response_bytes, 0);

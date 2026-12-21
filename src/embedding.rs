@@ -14190,6 +14190,8 @@ mod lft_tests {
                 ))
             );
             assert_eq!(seen.2.len(), 2);
+            assert!(seen.3, "journal に Terminal がある");
+            assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure));
             assert!(matches!(
                 seen.2[1].event,
                 AuditEvent::Terminal {
@@ -14203,30 +14205,41 @@ mod lft_tests {
     /// LPT-AT-04 の sink を持たない Engine: 同じ捕捉を通り `InternalFailure` を返す（event は出ない）。
     #[test]
     fn lpt_at_04_engine_without_sink_returns_internal_failure() {
-        let engine = Engine::builder().build_for_link().expect("build");
-        let script = engine
-            .compile(
-                Source::new(SourceId::new("root").expect("id"), "import \"a.tsg\"\n"),
-                &CompileOptions {
-                    retain_source: true,
-                    ..CompileOptions::default()
-                },
-            )
-            .expect("compile");
-        let capabilities = CapabilitySet::builder()
-            .module_resolver(Arc::new(Resolver { panic: true }))
-            .expect("grant")
-            .build();
-        let request = LinkRequest::new(
-            ExecutionId::new(NonZeroU128::new(4245).expect("non-zero")),
-            capabilities,
-            BudgetConfig::standard(clock()).expect("budget"),
-        );
-        let (result, audit) = engine.link_with_audit(&script, request);
-        assert!(
-            matches!(result, Err(LinkError::InternalFailure { fault_id, .. }) if fault_id != 0)
-        );
-        assert!(audit.is_none(), "sink が無ければ stream を持たない");
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = Engine::builder()
+                .config(EngineConfig {
+                    backend,
+                    language_revision: LanguageRevision::CURRENT,
+                    audit_sink: None,
+                    audit_slice_fuel: None,
+                })
+                .allow_experimental_backend(true)
+                .build_for_link()
+                .expect("build");
+            let script = engine
+                .compile(
+                    Source::new(SourceId::new("root").expect("id"), "import \"a.tsg\"\n"),
+                    &CompileOptions {
+                        retain_source: true,
+                        ..CompileOptions::default()
+                    },
+                )
+                .expect("compile");
+            let capabilities = CapabilitySet::builder()
+                .module_resolver(Arc::new(Resolver { panic: true }))
+                .expect("grant")
+                .build();
+            let request = LinkRequest::new(
+                ExecutionId::new(NonZeroU128::new(4245).expect("non-zero")),
+                capabilities,
+                BudgetConfig::standard(clock()).expect("budget"),
+            );
+            let (result, audit) = engine.link_with_audit(&script, request);
+            assert!(
+                matches!(result, Err(LinkError::InternalFailure { fault_id, .. }) if fault_id != 0)
+            );
+            assert!(audit.is_none(), "sink が無ければ stream を持たない");
+        }
     }
 
     /// LFT-AT-01 の link（`max_events: 2`。Started は入るが triple の reserve が通らない）。
