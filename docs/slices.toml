@@ -1566,12 +1566,18 @@ order      = 135
 # order の付け直し: 126 → 127（audit-host-function-scope の設計し直しの PR（needs-design issue #773 の Q12=A）で、PR #764 の Q1=A のとおり fix-host-function-call-charge を audit-host-function-scope より前の 116 へ移したため。117〜130 のうち 118〜120・122・124・125 は done で動かさず、ready の audit-import-resolver-scope〔117〕も動かさない。todo どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 129 → 132（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 135 → 136（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
+# 設計 PR（2026-12-21）で ready にした。resolve_module_imports の resolve_and_read の呼び出しを catch_host_unwind で囲み、panic を LinkError::InternalFailure の Err にして、
+# 失敗した resolve と同じ経路（要約 → triple → Terminal）を通す。triple を adapter の呼び出しの前から積む形（A-1 の timing）は範囲外のまま。
+# 見積もり（設計後）: src/ 約 15〜50 行、触る仕組みは link の監査の panic の経路 1 つ、受入基準 LPT-AT-01..05 の 5。
 [[slice]]
 id         = "audit-link-panic-triple"
 title      = "link の stream で resolver・ModuleSource の呼び出しの中で panic したとき、その resolve の host-call triple を閉じてから Terminal を出す（determinism-and-audit §8 規則3。audit-import-resolver-scope の審査の引き継ぎ）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-link-panic-triple 実装スライス（link の stream で resolver・`ModuleSource` の呼び出しが panic したとき、その `resolve` の host-call triple を閉じてから Terminal を出す）" }
+acceptance = ["LPT-AT-01..05"]
+design_pr  = 819
 depends_on = ["audit-import-resolver-scope"]
 lineage    = "audit-import-resolver-scope"
 order      = 136
