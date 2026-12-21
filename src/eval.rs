@@ -53,8 +53,8 @@ pub enum SliceOutcome {
     /// audit drain queue が `max_pending_bytes` に達し、トップレベルの文/反復境界で yield した
     /// （Phase 6 B-2、`docs/determinism-and-audit.md` §10.2・§14「B-2 実装スライス」）。
     ///
-    /// 監査付き facade が [`Evaluator::set_audit_queue`] で上限を設定した実行でだけ起きる。
-    /// facade は buffer を flush して queue を 0 へ戻し、次の `run_slice` で resume する。
+    /// 監査付きの経路（facade・sink を持つ handle）が [`Evaluator::set_audit_queue`] で上限を設定した
+    /// 実行でだけ起きる。その経路は buffer を flush して queue を 0 へ戻し、次の `run_slice` で resume する。
     /// 監査 event 上は `AuditBackpressure` の `Yielded`/`Resumed` として記録される。
     YieldedAuditQueue,
     /// terminal に到達した（旧 `Some(result)` に相当）。transaction は commit / rollback 済み。
@@ -69,8 +69,8 @@ pub enum SliceOutcome {
 ///
 /// 設計 §7.2 の `AuditYieldReason` のうち、ここで写すのは tree evaluator の `run_slice` が
 /// 返しうる 3 変種だけである。`AdmissionQueued` / `SchedulerPreempted` / `HostPaused` は
-/// engine-poll 経路（sink を持たない）でのみ生じ、A-1 監査付き facade では emission しない
-/// （`docs/determinism-and-audit.md` §14 の A-1 逸脱）。`HostPaused` は pause 経路から直接
+/// scheduler の handle の経路でのみ生じ、sink を持つ handle でもまだ積まない（解消先は
+/// audit-yield-emission-engine-poll）。`HostPaused` は pause 経路から直接
 /// [`audit_yield_reason_for_pause`] で作る（公開 `YieldReason` へは追加しない、§8）。
 pub(crate) fn audit_yield_reason_from(
     outcome: &SliceOutcome,
@@ -90,12 +90,11 @@ pub(crate) fn audit_yield_reason_from(
 
 /// host pause（`ExecutionHandle::pause`）に対応する [`AuditYieldReason`]（§8）。
 ///
-/// pause/resume は engine-poll 経路の操作で sink を持たないため、A-1 監査付き facade では
-/// emission されない（`docs/determinism-and-audit.md` §14 の A-1 逸脱）。写像の完全性と将来の
-/// 配線のために定義しておく。`HostPaused` を script 可視の公開 `YieldReason` へは追加しない。
+/// pause/resume は scheduler の handle の経路の操作で、sink を持つ handle でもまだ積まない（解消先は
+/// audit-yield-emission-engine-poll）。写像の完全性と将来の配線のために定義しておく。
+/// `HostPaused` を script 可視の公開 `YieldReason` へは追加しない。
 ///
-/// A-1 監査付き facade からは呼ばれない（pause 経路に sink が無い、§14）。将来の sink-bearing
-/// pause 配線で使うため定義し、意図的な未使用を明示する。
+/// どの経路からもまだ呼ばれない。上の配線で使うため定義し、意図的な未使用を明示する。
 #[allow(dead_code)]
 pub(crate) fn audit_yield_reason_for_pause() -> crate::audit::AuditYieldReason {
     crate::audit::AuditYieldReason::HostPaused
@@ -638,7 +637,7 @@ pub struct Evaluator {
     /// 細粒度の resource を粗い [`crate::error::ErrorKind`] へ畳むため、監査 Terminal が
     /// §7.2 どおりの resource を載せられるよう、畳む前の値をここへ退避する。
     /// `Cell` なのは tree 側の `control_stop_to_error(&self, ..)` が `&self` のため。
-    /// 監査経路（`Engine::run_audited`）だけが読み、`take_pending_budget_resource` で取り出す。
+    /// 監査付きの経路（facade・sink を持つ handle）だけが読み、`take_pending_budget_resource` で取り出す。
     last_budget_resource: std::cell::Cell<Option<crate::budget::BudgetResource>>,
     /// 登録 host function の registry（Phase 2 C8）。登録と grant は別で、実行可否は
     /// `capabilities` の `HostFunction` authority が決める。既定は空（host function なし）。
@@ -677,14 +676,14 @@ pub struct Evaluator {
     /// 監査 event の emission 待ちバッファ（§7.3 の `BudgetCharged` 蓄積と同じ deferred-drain 規律）。
     ///
     /// host-call 境界が triple を、`run_slice` が slice 境界で `Resumed`/`Yielded`（と直前に flush
-    /// した `BudgetCharged`）を、発生した **temporal 順のまま 1 本の列へ** push する。監査付き facade
-    /// （`run_audited_inner`）だけが [`Self::drain_audit_events`] で drain して journal へ流す。
+    /// した `BudgetCharged`）を、発生した **temporal 順のまま 1 本の列へ** push する。監査付きの経路
+    /// （`run_audited_inner` と、sink を持つ handle）だけが [`Self::drain_audit_events`] で drain して journal へ流す。
     /// host-call と yield/resume を別 buffer に分けて「host-call 群 → yield/resume 群」の固定順で
     /// drain すると、resume 後の slice で起きた host call が対の `Resumed` より前に配送され §8 規則8
     /// に反するため、1 本にまとめている（Phase 6 B-2 で修正）。sink 無し経路は drain しないため
     /// emission ゼロ・byte-for-byte 不変（§1.1 opt-in）。push は意味論・課金・外部効果へ影響しない。
     audit_events: Vec<crate::audit::AuditEvent>,
-    /// 監査付き facade が実行ごとに立てる。`false`（既定）の実行は監査の buffer へ event を積まず、
+    /// 監査付きの経路（facade・sink を持つ handle）が実行ごとに立てる。`false`（既定）の実行は監査の buffer へ event を積まず、
     /// accumulator も確定済みを持たない（CLI・sink 無しの経路。audit-host-boundary-scope）。計器
     /// （`audit_queue`）の有無とは別の値で、据え直しで `false` に戻る。
     audit_emission_enabled: bool,
@@ -709,8 +708,8 @@ pub struct Evaluator {
     host_call_units: Option<HostCallUnits>,
     /// audit drain queue の計器（Phase 6 B-2、§10.2）。
     ///
-    /// 監査付き facade だけが [`Self::set_audit_queue`] で `Some` にする。`None`（sink 無し経路・
-    /// engine-poll 経路・REPL）では計上も判定も行わず、従来挙動と byte-for-byte 一致する。
+    /// 監査付きの経路（facade・sink を持つ handle）だけが [`Self::set_audit_queue`] で `Some` にする。
+    /// `None`（sink の無い経路〔sink の無い handle を含む〕・REPL）では計上も判定も行わず、従来挙動と byte-for-byte 一致する。
     audit_queue: Option<crate::audit::AuditQueueMeter>,
     /// この slice で 1 文以上（または 1 反復以上）実行したか（B-2 の前進保証）。
     ///
@@ -1401,7 +1400,7 @@ impl Evaluator {
     /// host-call lifecycle triple を emission 待ちバッファへ積む（Phase 6、§8 規則3）。
     ///
     /// `BudgetCharged` の accumulator と同じく、push は常に走ってよい軽量操作で意味論・課金・
-    /// 外部効果を変えない。実際の emission は監査付き facade が [`Self::drain_audit_events`]
+    /// 外部効果を変えない。実際の emission は監査付きの経路が [`Self::drain_audit_events`]
     /// で drain するときだけ行う（sink 無し経路は drain しない）。
     pub(crate) fn push_host_call_events(
         &mut self,
@@ -1437,7 +1436,7 @@ impl Evaluator {
         (self.audit_events.len(), self.budget.audit_finalized_len())
     }
 
-    /// 監査付き facade が、この実行の event を drain して journal へ流すと宣言する。据え直しの後に呼ぶ。
+    /// 監査付きの経路が、この実行の event を drain して journal へ流すと宣言する。据え直しの後に呼ぶ。
     pub(crate) fn enable_audit_emission(&mut self) {
         self.audit_emission_enabled = true;
         self.budget.set_audit_emission(true);
@@ -1466,7 +1465,7 @@ impl Evaluator {
     ///
     /// `limit` は `AuditBudget.max_pending_bytes`、`envelope_overhead` はこの実行の envelope
     /// 固定部（`audit::queue_envelope_overhead_bytes(language_revision)`）。監査付き facade が
-    /// budget install（[`Self::reset_budget`]、計器を外す）の後に呼ぶ。
+    /// budget install（[`Self::reset_budget`]、計器を外す）の後に、sink を持つ handle が作成時に呼ぶ。
     pub(crate) fn set_audit_queue(&mut self, limit: u64, envelope_overhead: u64) {
         self.audit_queue = Some(crate::audit::AuditQueueMeter::new(limit, envelope_overhead));
         self.audit_queue_progress = false;
@@ -1558,14 +1557,14 @@ impl Evaluator {
     /// 蓄積済みの監査 event（host-call triple・`Yielded`/`Resumed`・slice 境界で flush した
     /// `BudgetCharged`）を temporal 順のまま drain して返す（Phase 6、§8 規則3/7/8/9）。
     ///
-    /// embedding facade の監査経路が Started と Terminal の間で呼ぶ。[`Self::drain_budget_charges`]
+    /// 監査付きの経路が Started と Terminal の間で呼ぶ。[`Self::drain_budget_charges`]
     /// と対称で、返した後はバッファを空にする。sink 無し経路はこれを呼ばないため emission ゼロ・
     /// byte-for-byte 不変（§1.1 opt-in）。
     pub(crate) fn drain_audit_events(&mut self) -> Vec<crate::audit::AuditEvent> {
         std::mem::take(&mut self.audit_events)
     }
 
-    /// facade の監査 poll driver が audit sink の `Pending` を観測したとき、
+    /// 監査付きの経路が audit sink の `Pending` を観測したとき、
     /// `Yielded(AuditBackpressure)` を audit_events buffer へ積む（Phase 6 B-1、§7.2/§8/§10.2）。
     ///
     /// backpressure は sink 応答由来で評価器の意味論を跨がない（設計 B-0 §5）。それでも
@@ -1585,7 +1584,7 @@ impl Evaluator {
         Ok(())
     }
 
-    /// facade の監査 poll driver が backpressure から resume（ack 取得）したとき、
+    /// 監査付きの経路が backpressure から resume（ack 取得）したとき、
     /// 対になる `Resumed(AuditBackpressure)` を audit_events buffer へ積む（Phase 6 B-1、§8 規則8）。
     ///
     /// 既存 `run_slice` 先頭の Resumed 生成と同一規律で、直前の `last_yield_reason` が
@@ -2236,7 +2235,7 @@ impl Evaluator {
             // audit drain queue 上限（Phase 6 B-2、§10.2）。slice fuel と同じトップレベル境界だけで
             // 判定する soft limit で、関数呼び出し・callback の本体（`can_yield = false` の再入と、
             // driver 上の Call frame の中）では判定しない（tree-expr-continuation-e1）。計器が無い
-            // 経路（sink 無し・engine-poll・REPL）では常に false。
+            // 経路（sink の無い経路・REPL）では常に false。
             if can_yield && self.audit_queue_exceeded() && !self.in_driver_call() {
                 self.yield_for_audit_queue = true;
                 return Ok(DriveOutcome::Yielded);
@@ -7585,7 +7584,7 @@ mod tests {
                 .collect()
         }
 
-        /// AHF-AT-05: 監査を通さない実行（CLI の shim・scheduler の handle の経路と同じく emission を立てない
+        /// AHF-AT-05: 監査を通さない実行（CLI の shim・sink の無い handle の経路と同じく emission を立てない
         /// 評価器）では、登録 host function（同期と cooperative の `Pending`）を呼んでも buffer に積まれない。
         #[test]
         fn ahf_at_05_unaudited_execution_buffers_nothing() {
@@ -7919,7 +7918,7 @@ mod tests {
 
         #[test]
         fn pause_maps_to_host_paused() {
-            // pause は engine-poll 経路（sink 無し）でのみ生じ、A-1 では emission しないが、
+            // pause は handle の経路でのみ生じ、sink を持つ handle でもまだ emission しないが、
             // 写像の完全性のため HostPaused を返す（§8、§14）。
             assert_eq!(audit_yield_reason_for_pause(), AuditYieldReason::HostPaused);
         }

@@ -18,7 +18,7 @@
 //! scheduler・admission queue・backpressure（Slice 5）、cancellation / pause / resume の
 //! 実効化（Slice 4。型は骨格のみ）、capability set・host injection（Phase 2）、`exit()` の
 //! 構造化 [`ExecutionOutcome::Exited`]（REV-023）。これらを表す `CapabilitySet` /
-//! `ExecutionId` / `LinkOptions` / admission slot などの型は、実装が伴うまで公開しない。
+//! `LinkOptions` / admission slot などの型は、実装が伴うまで公開しない。
 
 mod audit_drive;
 
@@ -1427,18 +1427,18 @@ impl Drop for ExecutionHandle<'_, '_, '_> {
             self.context.evaluator.end_handle_audit();
         }
         // 5. slot 解放は末尾 field `slot: AdmissionSlot` の drop で 1 個だけ行われる（step 5、§4.1）。
-        //    Terminal の handle は finish_terminal で解放済みで、この drop 経路には来ない。
+        //    Terminal の handle は settle_terminal で解放済みで、この drop 経路には来ない。
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/handle_audit_sink.rs"]
+mod handle_audit_sink;
 
 /// fix-handle-execution-rollback（HER-AT-01..04）: handle 経路の失敗の terminal と drop で
 /// language-state が execution 開始時点へ戻ることを、評価器の binding を直接読んで確かめる。
 /// cancel・drop のあとは context の token が cancel 済みのまま残るので、次の `execute` では
 /// 読めない。
-#[cfg(test)]
-#[path = "../tests/support/handle_audit_sink.rs"]
-mod handle_audit_sink;
-
 #[cfg(test)]
 mod tests {
     use super::*;

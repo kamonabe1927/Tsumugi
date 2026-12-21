@@ -4232,7 +4232,7 @@ impl Engine {
             // yield 変種は continue で回し切る（観測結果は slice 分割に依らず不変、§3 metamorphic
             // / §7）。host call の yield は ticket の完了を待って結果を注入する（issue #360）。
             match context.evaluator.run_slice(slice_fuel) {
-                // YieldedAuditQueue は audit drain queue 計器を張る監査付き driver でしか起きない
+                // YieldedAuditQueue は audit drain queue 計器を張る監査付きの経路でしか起きない
                 // （この同期経路は計器を張らない）。到達しても他の yield と同じく回し切る。
                 SliceOutcome::YieldedSliceFuel
                 | SliceOutcome::YieldedExplicit
