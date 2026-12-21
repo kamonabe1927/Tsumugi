@@ -6131,7 +6131,7 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
 
 ### budget-reservation-settle 実装スライス（`reserve` が reservation を返し、`commit` / `refund` で settle し、未 settle の drop を `InternalFailure(UnsettledReservation)` にする）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `budget-reservation-settle` を正とする。loop:drift #373 の D-70 で未実装範囲に載せた §7 の reservation の行を解消する。判断の候補 Q1〜Q4 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、別の案が選ばれたら書き直す。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `budget-reservation-settle` を正とする。loop:drift #373 の D-70 で未実装範囲に載せた §7 の reservation の行を解消する。判断の候補 Q1〜Q4 を設計 PR #822 に出した。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、別の案が選ばれたら書き直す。
 
 設計時点（main `010a51c`）の事実（探し方: `src/`・`tests/`・`benches/` を `reserve_all`・`.commit(`・`.refund(`・`reserve_one`・`InternalFailure::`・`control_stop_to_error` で grep し、当たった箇所を読んだ。別名の wrapper を通る呼び出しがあれば拾えないが、`BudgetLedger` の `reserved` は private で、書き換えるのは `src/budget.rs` の中だけである）:
 
@@ -6163,7 +6163,7 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
 - **範囲外**:
   - response の予約と、yield をまたいで予約を持つこと（§7 規則5 の後半）。guard は台帳を `&mut` で借りるので yield をまたげない。必要になったスライスが形を決める。
   - 課金の後に行う処理（描画・copy・adapter の呼び出し）を予約の中へ移すこと。今の「払ってから行う」順のままなので、`mark_started()`・`commit(actual)`・`refund()` を使う実行の経路はこのスライスでは増えない。
-  - CLI の `--vm`（`Vm::run`・`run_repl_chunk` を直接呼び、facade の写像を通らない。`src/main.rs:989`・`:1091`）の終了コードを 70 にすること。止まって rollback するのは同じだが、表示と終了コードは今の未捕捉 error のままになる。facade へ寄せる cli-vm-engine-route で揃う。
+  - CLI の `--vm`（`Vm::run`・`run_repl_chunk` を直接呼び、facade の写像を通らない。`src/main.rs:989`・`:1091`）の終了コードを 70 にすること。止まって rollback するのは同じだが、表示と終了コードは今の未捕捉 error のままになる。file・stdin は facade へ寄せる cli-vm-engine-route で揃い、REPL（`run_repl_vm`）は今の形のまま残る。
   - `std::mem::forget` で guard を捨てた場合の検出（`Drop` が走らず、予約が `reserved` に残る）。`src/` の中の呼び出しは 9 つだけで、どれも `commit_all` で終わる。
   - live heap（`charge_heap`・`release_heap`）と per-item の検査。予約を持たない別の会計で、§7 規則6 の `release` のままにする。
   - scheduler の `ExecutionOutcome` への `InternalFailure` の追加（逸脱一覧の §9.1 の行。facade との統合で扱う）と、`AllocationIdExhausted` が catch できる `Internal` へ写ること（既存テストが固定している）。
