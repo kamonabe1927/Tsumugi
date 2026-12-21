@@ -800,3 +800,21 @@ kamonabe さんへ: <何が、何回繰り返しても失敗しているか（�
 - `すり抜け` の印が付いた fix と §6.3 の表の「該当」の合計が、今ある fix のスライスの半数を超えた（どちらも `done` を除いて数える）
 
 要確認に kamonabe の回答を求めるときは、回答を書く場所（開いている PR・issue の番号、対象がマージ済みなら「新しい issue に」）を添える（§5）。§6.5 の試行のあいだは、選択肢のある要確認を回答箱 #492 にも書き、回答を書く場所に回答箱を添える。
+
+## 非公開の観測
+
+通常は無効。運用者が [.claude/skills/loop-review/observe.py](../.claude/skills/loop-review/observe.py) の承認済み版を本人専用の固定パスに置き、所有者・権限・配布元のハッシュを確認した場合だけ使う。対象 PR のコードは使わない。停止判定後の PM 内だけで以下を実行する。通常レビューを含め各役に渡す引数・プロンプト・環境、既存の返答・投稿形式と起動順は変えない。観測用の外部アクセスはしない。
+
+1. 呼出枠ごとに役 ROLE（design、impl、senior、gate、decision、verify、morning、other）、対象 PR 番号 PR、既存の PR 応答の完全な BASE と HEAD を保持。欠測は半角の -。再試行の PARENT は同役・同 PR の直前の終了済み実行と確認できる場合の ID だけ。初回は明示的に - を指定し、空文字は不可。親が不確かな再試行は観測しない。PM が呼出前に次を実行する。別の呼出では変数を共有しない。
+
+       O="$HOME/.local/lib/tsumugi-observe/observe.py"
+       RUN_ID=$(python3 -I "$O" id) || RUN_ID=
+       CYCLE=$(python3 -I "$O" begin "$RUN_ID" "$ROLE" "$PR" "$PARENT" "$BASE" "$HEAD") || CYCLE=
+
+2. ID は PM の手元だけに置く。CYCLE は役別通算番号で §13 の往復数とは別。記録の再提示では同じ ID を使い、実際に別の呼出を行う場合だけ新 ID を使う。矛盾済み ID は元の開始を再提示しても通番を返さない。空出力なら観測を省く。返答直後、呼出枠を一意に確認できた場合だけ、その枠に保持した役・対象・通番を照合して次を実行する。開始時に PR 不明なら終了時も - とし、事後推定しない。
+
+       python3 -I "$O" end "$RUN_ID" "$ROLE" "$PR" "$CYCLE" "$RESULT" "$COMMENT" "$AFTER_BASE" "$AFTER_HEAD" || :
+
+   RESULT は ok、findings、doubt、returned、error、unknown。COMMENT は同一 PR・役・巡への帰属を既存応答で確認できる Tsumugi の公開形式のコメント URL（https://github.com/kamonabe1927/Tsumugi/pull/番号#issuecomment-数値）のみ。PR 番号を照合し数値 ID だけを保存する。別種の ID、verify が参照した他役のコメント、帰属不明は -。AFTER_BASE と AFTER_HEAD は返答時点で確認済みの完全値のみ、欠測は -。Gemini は §6.8 で識別済みの URL についてのみ事後に `python3 -I "$O" gemini "$PR" "$COMMENT" || :`。観測不調による再起動や再投稿は禁止。
+3. 朝は `python3 -I "$O" summary || :`。本人専用 ~/.tsumugi-observe/events-v2.db の全期間の記録数 recorded と重複ありの理由別件数 reasons をローカルで確認する。未保存分を数えられないため coverage は常に unknown。空出力も観測不能。旧 DB は混ぜない。同じ DB を再利用すれば過去分も含む。全役で対象・前後版の欠測と版変化、矛盾を数える。外部は external_only。通常レビューと審査の規定返答には結果 URL が含まれない。既存情報で帰属が確かめられなければ COMMENT は - のままとし、追加照会も推定も行わない。no_comment は結果コメントを結合できなかった件数であり、投稿漏れの判定には使えない。内訳は矛盾 conflicting_binding、PR 不明 pr_unknown、結果不明 result_unavailable、URL 未取得または帰属未確認 url_absent_or_unverified の優先順で 1 件につき一つ。合計と内訳を足さない。通常レビューと外部レビューは安全な受渡しがないため差分のバイト数・SHA256・EOF は欠測（no_pipe）、最終入力も未証明（no_model_receipt）。事後の再生成で埋めない。
+4. 固定版の未配置・破損、保存不能、矛盾時は観測だけを止める。差分は常に元の git diff を直接実行する。集計・観測値は判定、審査、CI、凍結、マージ、公開報告に一切使わない。撤回は実行中の呼出終了後に固定版を配置対象から外し、台帳を非公開保持する。
