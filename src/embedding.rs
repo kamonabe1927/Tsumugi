@@ -1647,15 +1647,29 @@ impl Engine {
             }
 
             // resolver を呼び、source を 64 KiB chunk で Eof まで読んで連結する（§4.3 step 3）。
-            let read = self.resolve_and_read(
-                resolver,
-                request,
-                revision,
-                importer,
-                &normalized,
-                &module_id,
-                call_id,
-            );
+            // resolver・`ModuleSource` の panic はここで捕まえて `LinkError::InternalFailure` にし、
+            // 失敗を返したときと同じ経路（要約 → triple → `Terminal(InternalFailure)`）を通す
+            // （audit-link-panic-triple。§8 規則3）。囲む範囲は台帳・graph・監査の状態に触れず
+            // （外の可変の状態は `call_id` だけ）、panic の後この link は resolver を呼ばず必ず
+            // `Err` で終わるので `AssertUnwindSafe` は妥当。resolver の外の panic（`knows_mount`・
+            // parser など）は外側の `catch_host_unwind` が受ける。
+            let read = catch_host_unwind(AssertUnwindSafe(|| {
+                self.resolve_and_read(
+                    resolver,
+                    request,
+                    revision,
+                    importer,
+                    &normalized,
+                    &module_id,
+                    call_id,
+                )
+            }))
+            .unwrap_or_else(|fault_id| {
+                Err(LinkError::InternalFailure {
+                    fault_id,
+                    safe_message: internal_fault_message(fault_id),
+                })
+            });
             // resolve 1 回ごとに host-call triple を積み、ack を受けてから次へ進む（§8 規則3）。
             if let Some(audit) = audit.as_mut() {
                 let summary = summarize_import_resolve(&read);
@@ -14074,10 +14088,145 @@ mod lft_tests {
             );
             let seen = observe(&result, &sink, &audit);
             assert_eq!(seen.0, Err("InternalFailure".to_string()));
-            assert_eq!(seen.1, 2, "Started と Terminal");
+            assert_eq!(
+                seen.1, 5,
+                "Started・panic した resolve の triple 3 件・Terminal"
+            );
             assert!(seen.3);
             assert_eq!(seen.4, Some(TerminalOutcome::InternalFailure));
         }
+    }
+
+    /// LPT-AT-03（audit-link-panic-triple）: `resolve` が panic する link で、panic した `resolve` の
+    /// triple の監査が失敗したときの戻り値と stream の閉じ方。
+    #[test]
+    fn lpt_at_03_panic_with_audit_failure() {
+        let one = "import \"a.tsg\"\n";
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            // (a) 2 回目の submit（HostCallStarted）が Failed / Pending: AuditFailed(Sink)。
+            for reply in [Reply::Fail, Reply::Pending] {
+                let (result, sink, audit) = link(
+                    backend,
+                    vec![Reply::Ack, reply],
+                    one,
+                    Some(Resolver { panic: true }),
+                );
+                let seen = observe(&result, &sink, &audit);
+                assert_eq!(seen.0, sink_failed(), "{reply:?}");
+                assert_eq!(seen.1, 2, "{reply:?}");
+                assert!(seen.3);
+                assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure), "{reply:?}");
+            }
+            // (b) 同じ submit で sink が panic: その fault ID の InternalFailure。
+            let (result, sink, audit) = link(
+                backend,
+                vec![Reply::Ack, Reply::Panic],
+                one,
+                Some(Resolver { panic: true }),
+            );
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, Err("InternalFailure".to_string()));
+            assert_eq!(seen.1, 2);
+            assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure));
+            // (d) 監査が失敗しない panic: submit 5 回、journal の Terminal は InternalFailure。
+            let (result, sink, audit) =
+                link(backend, Vec::new(), one, Some(Resolver { panic: true }));
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(seen.0, Err("InternalFailure".to_string()));
+            assert_eq!(seen.1, 5);
+            assert_eq!(seen.4, Some(TerminalOutcome::InternalFailure));
+        }
+    }
+
+    /// LPT-AT-03 の (c): `max_events` が 2 なら panic した `resolve` の triple が入らず、
+    /// `AuditFailed(BudgetExceeded)`、sink に Started と `Terminal(AuditFailure)` の 2 件。
+    #[test]
+    fn lpt_at_03_panic_with_event_budget() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let sink = PlanSink::new(Vec::new());
+            let engine = Engine::builder()
+                .config(EngineConfig {
+                    backend,
+                    language_revision: LanguageRevision::CURRENT,
+                    audit_sink: None,
+                    audit_slice_fuel: None,
+                })
+                .allow_experimental_backend(true)
+                .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+                .audit_budget_for_test(crate::audit::AuditBudget {
+                    max_events: 2,
+                    ..crate::audit::AuditBudget::default()
+                })
+                .build()
+                .expect("build");
+            let script = engine
+                .compile(
+                    Source::new(SourceId::new("root").expect("id"), "import \"a.tsg\"\n"),
+                    &CompileOptions {
+                        retain_source: true,
+                        ..CompileOptions::default()
+                    },
+                )
+                .expect("compile");
+            let capabilities = CapabilitySet::builder()
+                .module_resolver(Arc::new(Resolver { panic: true }))
+                .expect("grant")
+                .build();
+            let request = LinkRequest::new(
+                ExecutionId::new(NonZeroU128::new(4244).expect("non-zero")),
+                capabilities,
+                BudgetConfig::standard(clock()).expect("budget"),
+            );
+            let (result, audit) = engine.link_with_audit(&script, request);
+            let audit = audit.expect("link の stream を開く");
+            let seen = observe(&result, &sink, &audit);
+            assert_eq!(
+                seen.0,
+                Err(format!(
+                    "{:?}",
+                    LinkError::AuditFailed {
+                        failure: AuditFailure::BudgetExceeded
+                    }
+                ))
+            );
+            assert_eq!(seen.2.len(), 2);
+            assert!(matches!(
+                seen.2[1].event,
+                AuditEvent::Terminal {
+                    outcome: TerminalOutcome::AuditFailure,
+                    ..
+                }
+            ));
+        }
+    }
+
+    /// LPT-AT-04 の sink を持たない Engine: 同じ捕捉を通り `InternalFailure` を返す（event は出ない）。
+    #[test]
+    fn lpt_at_04_engine_without_sink_returns_internal_failure() {
+        let engine = Engine::builder().build_for_link().expect("build");
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("root").expect("id"), "import \"a.tsg\"\n"),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile");
+        let capabilities = CapabilitySet::builder()
+            .module_resolver(Arc::new(Resolver { panic: true }))
+            .expect("grant")
+            .build();
+        let request = LinkRequest::new(
+            ExecutionId::new(NonZeroU128::new(4245).expect("non-zero")),
+            capabilities,
+            BudgetConfig::standard(clock()).expect("budget"),
+        );
+        let (result, audit) = engine.link_with_audit(&script, request);
+        assert!(
+            matches!(result, Err(LinkError::InternalFailure { fault_id, .. }) if fault_id != 0)
+        );
+        assert!(audit.is_none(), "sink が無ければ stream を持たない");
     }
 
     /// LFT-AT-01 の link（`max_events: 2`。Started は入るが triple の reserve が通らない）。

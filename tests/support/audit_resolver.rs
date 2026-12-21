@@ -29,6 +29,10 @@ pub enum Behavior {
     DeadlineInRead,
     /// `read_chunk` の中で panic する。
     PanicInRead,
+    /// `resolve` の中で panic する（payload に目印の文字列を載せる。LPT-AT-04）。
+    PanicInResolve,
+    /// 1 つ目の chunk を返した後の 2 回目の `read_chunk` で panic する（LPT-AT-01 の (c)）。
+    PanicAfterFirstChunk(Vec<u8>),
 }
 
 struct Source {
@@ -44,6 +48,13 @@ impl ModuleSource for Source {
     ) -> Result<ModuleChunk, AdapterError> {
         let bytes = match &self.behavior {
             Behavior::Ok(bytes) | Behavior::CancelInResolve(_, bytes) => bytes,
+            Behavior::PanicAfterFirstChunk(bytes) => {
+                assert!(
+                    self.offset == 0,
+                    "injected second read_chunk panic (test only)"
+                );
+                bytes
+            }
             Behavior::DeadlineInRead => {
                 let now = tsumugi::FakeClock::new();
                 let instant = tsumugi::MonotonicClock::now(&now);
@@ -55,7 +66,9 @@ impl ModuleSource for Source {
                 ));
             }
             Behavior::PanicInRead => panic!("injected module source panic (test only)"),
-            Behavior::ResolveHostError => unreachable!("resolve で失敗する"),
+            Behavior::ResolveHostError | Behavior::PanicInResolve => {
+                unreachable!("resolve で失敗する")
+            }
         };
         if self.offset >= bytes.len() {
             return Ok(ModuleChunk::Eof);
@@ -140,6 +153,9 @@ impl ModuleResolver for ScriptResolver {
             Behavior::ResolveHostError => return Err(AdapterError::Host("boom".to_string())),
             Behavior::CancelInResolve(token, _) => {
                 token.cancel();
+            }
+            Behavior::PanicInResolve => {
+                panic!("injected resolver panic SECRET-MARKER-7f3a (test only)")
             }
             _ => {}
         }
