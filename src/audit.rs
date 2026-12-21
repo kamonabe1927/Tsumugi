@@ -2125,7 +2125,7 @@ impl std::fmt::Debug for AuditWaker {
 
 /// pending batch の ticket（§10）。sink が `Pending` を返したとき facade driver か scheduler の handle が保持する。
 ///
-/// 雛形は [`crate::host_pending::HostCallTicket`]。facade driver は backpressure 進入時に
+/// 雛形は [`crate::host_pending::HostCallTicket`]。どちらも backpressure 進入時に
 /// [`Self::register_waker`] し、各 poll ステップで [`Self::try_take`] を駆動する。sink 側は
 /// 対になる [`AuditCompleter`] で ack/error を一度だけ格納する。
 #[derive(Clone)]
@@ -2340,7 +2340,7 @@ impl Drop for SinkCallbackGuard {
 /// この thread が `engine` の sink callback の中にいるなら、その要素に再入の印を立てて
 /// `true` を返す（§10）。入れ子の下の要素も対象で、列の先頭だけを見ない。
 ///
-/// facade の公開入口は、最初にこれを呼び、`true` なら何も実行せずに拒否する。
+/// facade の公開入口と、scheduler の `Engine`・`ExecutionHandle` の入口は、最初にこれを呼び、`true` なら何も実行せずに拒否する。
 pub(crate) fn reject_sink_callback_reentry(engine: EngineId) -> bool {
     SINK_CALLBACK_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();

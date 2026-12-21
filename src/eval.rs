@@ -727,7 +727,7 @@ pub struct Evaluator {
     language_revision: crate::embedding::LanguageRevision,
     /// host-call payload の redaction policy（Phase 6 R-1、§9.1）。既定は
     /// `RedactionPolicy::default()`（path=HMAC・body=omit・identifier=reveal、`policy_id =
-    /// "default-r1"`）。監査付き facade が実行単位で [`Self::set_redaction_policy`] で注入する。
+    /// "default-r1"`）。監査付きの経路（facade・sink を持つ handle）が実行単位で [`Self::set_redaction_policy`] で注入する。
     /// 非監査経路は triple を drain しないため無視され、観測挙動は不変（§1.1）。
     redaction_policy: crate::audit::RedactionPolicy,
     /// テスト専用の強制 yield フック（tree-expr-continuation-e1、execution-control §14
@@ -770,7 +770,7 @@ impl Evaluator {
     /// 明示 `BudgetConfig` で評価器を作る（埋め込み host 向け）。
     pub fn with_budget(config: BudgetConfig) -> Self {
         let mut budget = BudgetLedger::with_config(config);
-        // 監査を通さない既定（facade が `enable_audit_emission` で立てる）。
+        // 監査を通さない既定（監査付きの経路が `enable_audit_emission` で立てる）。
         budget.set_audit_emission(false);
         let mut env = Env::new();
         // cell 生成時の captured cell 課金のため、budget の heap 台帳を Env へ配る
@@ -815,13 +815,13 @@ impl Evaluator {
             yield_for_host_call: false,
             resumed_host_call: None,
             host_call_units: None,
-            // audit drain queue 計器（Phase 6 B-2）は監査付き facade が実行ごとに設定する。
+            // audit drain queue 計器（Phase 6 B-2）は監査付きの経路が実行ごとに設定する。
             audit_queue: None,
             audit_queue_progress: false,
             yield_for_audit_queue: false,
             // 既定は現行 revision（=0.21）。埋め込み host が set_language_revision で上書きする。
             language_revision: crate::embedding::LanguageRevision::CURRENT,
-            // host-call redaction policy（Phase 6 R-1）。既定は default-r1。監査付き facade が
+            // host-call redaction policy（Phase 6 R-1）。既定は default-r1。監査付きの経路が
             // 実行単位で set_redaction_policy で注入する（非監査経路は無視）。
             redaction_policy: crate::audit::RedactionPolicy::default(),
             force_yield_every_boundary: false,
@@ -1013,9 +1013,9 @@ impl Evaluator {
         self.language_revision
     }
 
-    /// この実行の host-call redaction policy を設定する（Phase 6 R-1、§9.1）。監査付き facade が
-    /// 実行単位で注入する。`set_audit_queue`/`set_language_revision` と対称。per-execution の
-    /// reset（`reset_budget`）では戻さず、facade が各監査付き run で明示的に注入する（非監査経路は
+    /// この実行の host-call redaction policy を設定する（Phase 6 R-1、§9.1）。監査付きの経路
+    /// （facade・sink を持つ handle）が実行単位で注入する。`set_audit_queue`/`set_language_revision` と対称。per-execution の
+    /// reset（`reset_budget`）では戻さず、その経路が監査付きの実行ごとに明示的に注入する（非監査経路は
     /// 既定のまま無視される）。
     pub(crate) fn set_redaction_policy(&mut self, policy: crate::audit::RedactionPolicy) {
         self.redaction_policy = policy;
@@ -1051,7 +1051,7 @@ impl Evaluator {
 
     /// 直近に写した `BudgetExceeded` の細粒度 resource を取り出す（Phase 6 A-1 監査、§7.2）。
     ///
-    /// 監査経路（`Engine::run_audited`）が `BudgetExceeded` terminal の Terminal event を組む際、
+    /// 監査付きの経路（facade・sink を持つ handle）が `BudgetExceeded` terminal の Terminal event を組む際、
     /// `ExecutionOutcome` に畳まれていない原本 resource を得るために使う。読み取ると消費する。
     pub(crate) fn take_pending_budget_resource(&self) -> Option<crate::budget::BudgetResource> {
         self.last_budget_resource.take()
@@ -1378,7 +1378,7 @@ impl Evaluator {
 
     /// 集約済み `BudgetCharged` 監査 event を drain して返す（Phase 6 REV-015、§7.3 / §8 規則 7）。
     ///
-    /// embedding facade の監査経路は `BudgetLedger` を直接持たず `Evaluator` 経由でアクセスする
+    /// 監査付きの経路（facade・sink を持つ handle）は `BudgetLedger` を直接持たず `Evaluator` 経由でアクセスする
     /// ため、[`crate::budget::BudgetLedger::drain_budget_charges`] への薄い委譲を提供する。
     /// [`Self::budget_usage`] と対称。意味論・charge 挙動は変えない。
     pub(crate) fn drain_budget_charges(&mut self) -> Vec<crate::audit::AuditEvent> {
