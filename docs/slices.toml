@@ -2441,8 +2441,11 @@ order      = 88
 [[slice]]
 id         = "budget-reservation-settle"
 title      = "reserve が reservation オブジェクトを返し、commit/refund で settle し、未 settle の drop を InternalFailure(UnsettledReservation) にする（execution-control §7、loop:drift #373 D-70）"
-status     = "todo"
+status     = "ready"
 parent     = "REV-015"
+spec       = { doc = "docs/execution-control.md", section = "budget-reservation-settle 実装スライス（`reserve` が reservation を返し、`commit` / `refund` で settle し、未 settle の drop を `InternalFailure(UnsettledReservation)` にする）" }
+acceptance = ["BRS-AT-01..05"]
+design_pr  = 822
 order      = 138
 
 # issue #356（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。write_file / append_file の Str でない
