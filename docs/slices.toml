@@ -1604,6 +1604,7 @@ status     = "ready"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/execution-control.md", section = "fix-f1-at-09-cli-timeout 実装スライス（F1-AT-09 の CLI のテストを、runner の速さで結果が変わらない形に作り直す）" }
 acceptance = ["FCT-AT-01..03"]
+design_pr  = 835
 issues     = [834]
 order      = 110
 
