@@ -158,6 +158,98 @@ class Observer(unittest.TestCase):
         self.assertEqual(self.summary()["recorded"], 1)
         self.assertEqual(self.reasons()["conflict"], 1)
 
+    def audit(self, count, runs, ok=True):
+        data = "".join(f"{role} {pr} {cycle} {key}\n" for key, role, pr, cycle in runs)
+        result = subprocess.run([sys.executable, "-IB", str(self.script), "audit", str(count)],
+                                input=data, text=True, capture_output=True, cwd=self.home,
+                                env={"HOME": str(self.home)})
+        self.assertEqual(result.returncode == 0, ok)
+        for row in runs:
+            self.assertNotIn(row[0], result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "hold")
+        self.assertEqual(report["coverage"], "unknown")
+        self.assertEqual(report["unverified"], ["target_round", "independent_count"])
+        return report
+
+    def test_morning_then_consistency_gap(self):
+        slots = [self.start("morning", str(i)) for i in range(1, 8)]
+        for row in slots:
+            self.end(row, "-", "returned")
+        audit = self.audit(8, slots)
+        self.assertEqual((audit["status"], audit["bound"], audit["reasons"]),
+                         ("hold", 7, {"missing_slot": 1}))
+        extra = self.start("other", "-", base="-", head="-")
+        self.end(extra, "-", "returned", "-", "-")
+        self.assertEqual(self.audit(8, slots + [extra])["declared"], "consistent")
+
+    def test_advance_gap_and_empty_declaration(self):
+        self.assertEqual(self.audit(4, [])["reasons"], {"missing_slot": 4})
+        self.assertEqual(self.audit(0, [])["declared"], "empty")
+        self.assertFalse(self.db.exists())
+        runs = [self.start(r) for r in ("decision", "design", "senior", "gate")]
+        for run in runs:
+            self.end(run, "-")
+        before = self.db.read_bytes()
+        self.assertEqual(self.audit(4, runs)["declared"], "consistent")
+        self.assertEqual(self.audit(4, runs[:-1] + runs[:1])["reasons"],
+                         {"duplicate": 1, "missing_slot": 1})
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_whole_slot_from_another_round(self):
+        def batch():
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                rows = list(pool.map(self.start, ("decision", "design", "senior", "gate")))
+            for row in rows:
+                self.end(row, "-")
+            return rows
+
+        first, second = batch(), batch()
+        # Even one complete old tuple looks valid. Neither result proves coverage.
+        for slots in (second, second[:3] + first[3:]):
+            report = self.audit(4, slots)
+            self.assertEqual((report["declared"], report["bound"]), ("consistent", 4))
+        wrong_id = (first[3][0], *second[3][1:])
+        report = self.audit(4, second[:3] + [wrong_id])
+        self.assertEqual(report["declared"], "inconsistent")
+        self.assertEqual(report["reasons"], {"conflict": 1})
+
+    def test_extra_slots_do_not_cap_bound(self):
+        rows = [self.start(role) for role in ("decision", "design", "senior")]
+        for row in rows:
+            self.end(row, "-")
+        report = self.audit(2, rows)
+        self.assertEqual((report["expected"], report["bound"]), (2, 3))
+        self.assertEqual(report["declared"], "inconsistent")
+        self.assertEqual(report["reasons"], {"extra_slot": 1})
+        repeated = self.audit(2, rows + rows[:1])
+        self.assertEqual(repeated["bound"], 3)
+        self.assertEqual(repeated["reasons"], {"extra_slot": 1, "duplicate": 1})
+
+    def test_underreported_count_and_false_zero(self):
+        rows = [self.start(role) for role in ("decision", "design", "senior", "gate")]
+        for row in rows:
+            self.end(row, "-")
+        self.assertEqual(self.audit(3, rows[:3])["declared"], "consistent")
+        self.assertEqual(self.audit(0, [])["declared"], "empty")
+        self.assertEqual(self.audit(4, rows[:3])["declared"], "inconsistent")
+        self.assertEqual(self.audit("", [], ok=False)["declared"], "unavailable")
+
+    def test_audit_invalid_and_unfinished(self):
+        a = self.start()
+        b = self.start("gate")
+        self.end(b, "-")
+        unknown = ("0"*32, "gate", "1", "1")
+        bad = (b[0], "other", "1", b[3])
+        self.assertEqual(self.audit(3, [a, bad, unknown])["reasons"],
+                         {"conflict": 1, "unfinished": 1, "missing_begin": 1})
+        self.assertEqual(self.audit(1, [(a[0], "senior", "1", "?")], ok=False)["status"], "hold")
+
+    def test_audit_no_storage(self):
+        self.root.touch()
+        result = self.audit(1, [("1"*32, "senior", "1", "1")], ok=False)
+        self.assertEqual(result["reason"], "audit_unavailable")
+
     def test_blocked_storage(self):
         self.root.touch()
         self.assertEqual(self.call("begin", "a"*32, "gate", "1", "-", A, B, ok=False), "")
