@@ -8038,8 +8038,8 @@ mod tests {
 
         #[test]
         fn pause_maps_to_host_paused() {
-            // pause は handle の経路でのみ生じ、sink を持つ handle でもまだ emission しないが、
-            // 写像の完全性のため HostPaused を返す（§8、§14）。
+            // pause は handle の経路でのみ生じ、sink を持つ handle が `record_host_pause` で
+            // HostPaused の Yielded を積む（§8、§14、audit-yield-emission-engine-poll）。
             assert_eq!(audit_yield_reason_for_pause(), AuditYieldReason::HostPaused);
         }
     }
