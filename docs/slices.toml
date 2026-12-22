@@ -3129,6 +3129,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b 実装スライス（Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる）" }
 acceptance = ["PGB-AT-01..04"]
+design_pr  = 831
 depends_on = ["phase-gates-a"]
 order      = 147
 
