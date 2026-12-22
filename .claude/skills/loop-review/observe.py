@@ -15,9 +15,10 @@ ROLES = "design impl senior gate decision verify morning gemini other".split()
 RESULTS = "ok findings doubt returned error unknown".split()
 
 
-def db_open():
+def db_open(read_only=False):
     os.umask(0o077)
-    ROOT.mkdir(mode=0o700, exist_ok=True)
+    if not read_only:
+        ROOT.mkdir(mode=0o700, exist_ok=True)
     path = ROOT / "events-v2.db"
     for p, mode in [(ROOT, stat.S_IFDIR | 0o700), (path, stat.S_IFREG | 0o600)]:
         try:
@@ -28,6 +29,10 @@ def db_open():
             raise
         if s.st_uid != os.getuid() or s.st_mode != mode or (p == path and s.st_nlink != 1):
             raise ValueError
+    if read_only:
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)
+        db.row_factory = sqlite3.Row
+        return db
     db = sqlite3.connect(path, timeout=0.3)
     db.execute("""CREATE TABLE IF NOT EXISTS runs(
         id TEXT PRIMARY KEY, role TEXT, pr INTEGER, cycle INTEGER, parent TEXT,
@@ -190,7 +195,68 @@ def summary(db):
     return dict(recorded=total, coverage="unknown", scope="all-v2", reasons=dict(counts))
 
 
+def audit_report(declared, **details):
+    # Neither a per-role sequence nor a caller-supplied count proves batch membership.
+    return dict(status="hold", declared=declared, coverage="unknown",
+                unverified=["target_round", "independent_count"], **details)
+
+
+def audit(expected, stream):
+    """Check only the declared slots and count against stored rows."""
+    count = 0 if expected == "0" else number(expected)
+    if count > 10000:
+        raise ValueError
+    seen = set()
+    issues = collections.Counter()
+    bound = 0
+    db = None
+    try:
+        for line in stream:
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) != 4:
+                issues["invalid_slot"] += 1
+                continue
+            role, pr, cycle, key = fields
+            if key in seen:
+                issues["duplicate"] += 1
+                continue
+            if role not in ROLES or role == "gemini" or not re.fullmatch("[a-f0-9]{32}", key):
+                issues["invalid_slot"] += 1
+                continue
+            seen.add(key)
+            if db is None:
+                db = db_open(read_only=True)
+                db.execute("BEGIN")
+            row = db.execute("SELECT * FROM runs WHERE id=?", (key,)).fetchone()
+            if not row:
+                issues["missing_begin"] += 1
+            elif row["conflict"] or (row["role"], row["pr"], row["cycle"]) != (
+                    role, optional(pr), number(cycle)):
+                issues["conflict"] += 1
+            elif row["result"] in (None, "unknown", "error"):
+                issues["unfinished"] += 1
+            else:
+                bound += 1
+    finally:
+        if db is not None:
+            db.close()
+    if len(seen) != count:
+        issues["missing_slot" if len(seen) < count else "extra_slot"] = abs(count - len(seen))
+    declared = "inconsistent" if issues else ("consistent" if count else "empty")
+    return audit_report(declared, expected=count, bound=bound, reasons=dict(issues))
+
+
 def main(cmd, *args):
+    if cmd == "audit":
+        try:
+            print(json.dumps(audit(*args, sys.stdin), sort_keys=True))
+        except (ValueError, TypeError, OSError, sqlite3.Error):
+            print(json.dumps(audit_report("unavailable", reason="audit_unavailable"),
+                             sort_keys=True))
+            return 1
+        return 0
     if cmd == "id":
         print(uuid.uuid4().hex)
         return
@@ -211,6 +277,6 @@ def main(cmd, *args):
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        sys.exit(main(*sys.argv[1:]))
     except Exception:
         sys.exit(1)  # Caller discards observation failure, never retries the role.

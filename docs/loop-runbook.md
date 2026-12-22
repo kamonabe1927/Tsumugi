@@ -808,13 +808,29 @@ kamonabe さんへ: <何が、何回繰り返しても失敗しているか（�
 1. 呼出枠ごとに役 ROLE（design、impl、senior、gate、decision、verify、morning、other）、対象 PR 番号 PR、既存の PR 応答の完全な BASE と HEAD を保持。欠測は半角の -。再試行の PARENT は同役・同 PR の直前の終了済み実行と確認できる場合の ID だけ。初回は明示的に - を指定し、空文字は不可。親が不確かな再試行は観測しない。PM が呼出前に次を実行する。別の呼出では変数を共有しない。
 
        O="$HOME/.local/lib/tsumugi-observe/observe.py"
-       RUN_ID=$(python3 -I "$O" id) || RUN_ID=
-       CYCLE=$(python3 -I "$O" begin "$RUN_ID" "$ROLE" "$PR" "$PARENT" "$BASE" "$HEAD") || CYCLE=
+       CYCLE=
+       if RUN_ID=$(python3 -I "$O" id) && [ -n "$RUN_ID" ]; then
+           CYCLE=$(python3 -I "$O" begin "$RUN_ID" "$ROLE" "$PR" "$PARENT" "$BASE" "$HEAD") || CYCLE=
+       fi
+       [ -n "$CYCLE" ] || printf '%s\n' '観測保留（開始）' >&2
 
 2. ID は PM の手元だけに置く。CYCLE は役別通算番号で §13 の往復数とは別。記録の再提示では同じ ID を使い、実際に別の呼出を行う場合だけ新 ID を使う。矛盾済み ID は元の開始を再提示しても通番を返さない。空出力なら観測を省く。返答直後、呼出枠を一意に確認できた場合だけ、その枠に保持した役・対象・通番を照合して次を実行する。開始時に PR 不明なら終了時も - とし、事後推定しない。
 
-       python3 -I "$O" end "$RUN_ID" "$ROLE" "$PR" "$CYCLE" "$RESULT" "$COMMENT" "$AFTER_BASE" "$AFTER_HEAD" || :
+       python3 -I "$O" end "$RUN_ID" "$ROLE" "$PR" "$CYCLE" "$RESULT" "$COMMENT" "$AFTER_BASE" "$AFTER_HEAD" || printf '%s\n' '観測保留（返答）' >&2
 
-   RESULT は ok、findings、doubt、returned、error、unknown。COMMENT は同一 PR・役・巡への帰属を既存応答で確認できる Tsumugi の公開形式のコメント URL（https://github.com/kamonabe1927/Tsumugi/pull/番号#issuecomment-数値）のみ。PR 番号を照合し数値 ID だけを保存する。別種の ID、verify が参照した他役のコメント、帰属不明は -。AFTER_BASE と AFTER_HEAD は返答時点で確認済みの完全値のみ、欠測は -。Gemini は §6.8 で識別済みの URL についてのみ事後に `python3 -I "$O" gemini "$PR" "$COMMENT" || :`。観測不調による再起動や再投稿は禁止。
-3. 朝は `python3 -I "$O" summary || :`。本人専用 ~/.tsumugi-observe/events-v2.db の全期間の記録数 recorded と重複ありの理由別件数 reasons をローカルで確認する。未保存分を数えられないため coverage は常に unknown。空出力も観測不能。旧 DB は混ぜない。同じ DB を再利用すれば過去分も含む。全役で対象・前後版の欠測と版変化、矛盾を数える。外部は external_only。通常レビューと審査の規定返答には結果 URL が含まれない。既存情報で帰属が確かめられなければ COMMENT は - のままとし、追加照会も推定も行わない。no_comment は結果コメントを結合できなかった件数であり、投稿漏れの判定には使えない。内訳は矛盾 conflicting_binding、PR 不明 pr_unknown、結果不明 result_unavailable、URL 未取得または帰属未確認 url_absent_or_unverified の優先順で 1 件につき一つ。合計と内訳を足さない。通常レビューと外部レビューは安全な受渡しがないため差分のバイト数・SHA256・EOF は欠測（no_pipe）、最終入力も未証明（no_model_receipt）。事後の再生成で埋めない。
+   RESULT は ok、findings、doubt、returned、error、unknown。COMMENT は同一 PR・役・巡への帰属を既存応答で確認できる Tsumugi の公開形式のコメント URL（https://github.com/kamonabe1927/Tsumugi/pull/番号#issuecomment-数値）のみ。PR 番号を照合し数値 ID だけを保存する。別種の ID、verify が参照した他役のコメント、帰属不明は -。AFTER_BASE と AFTER_HEAD は返答時点で確認済みの完全値のみ、欠測は -。Gemini は §6.8 で識別済みの URL についてのみ事後に `python3 -I "$O" gemini "$PR" "$COMMENT" || echo 観測保留 >&2`。観測不調による再起動や再投稿は禁止。
+3. 朝は `python3 -I "$O" summary || echo 観測保留 >&2`。本人専用 ~/.tsumugi-observe/events-v2.db の全期間の記録数 recorded と重複ありの理由別件数 reasons をローカルで確認する。未保存分を数えられないため coverage は常に unknown。空出力も観測不能。旧 DB は混ぜない。同じ DB を再利用すれば過去分も含む。全役で対象・前後版の欠測と版変化、矛盾を数える。外部は external_only。通常レビューと審査の規定返答には結果 URL が含まれない。既存情報で帰属が確かめられなければ COMMENT は - のままとし、追加照会も推定も行わない。no_comment は結果コメントを結合できなかった件数であり、投稿漏れの判定には使えない。内訳は矛盾 conflicting_binding、PR 不明 pr_unknown、結果不明 result_unavailable、URL 未取得または帰属未確認 url_absent_or_unverified の優先順で 1 件につき一つ。合計と内訳を足さない。通常レビューと外部レビューは安全な受渡しがないため差分のバイト数・SHA256・EOF は欠測（no_pipe）、最終入力も未証明（no_model_receipt）。事後の再生成で埋めない。
 4. 固定版の未配置・破損、保存不能、矛盾時は観測だけを止める。差分は常に元の git diff を直接実行する。集計・観測値は判定、審査、CI、凍結、マージ、公開報告に一切使わない。撤回は実行中の呼出終了後に固定版を配置対象から外し、台帳を非公開保持する。
+
+### 今回の呼出照合
+
+準備の停止条件を通過後、PM は各回の最初の呼出前に固定パスの所有者・権限・SHA256を読み取り、運用者が別途承認した配布元の値と照合する。対象 PR の値を信頼の根拠にしない。承認値が受け取れない場合も未確認。朝の summary や進行中の別作業の成否でこの確認を代用しない。有効な場合のみ以下の audit を実行する。
+
+- PM は既存の呼出履歴から、今回の Agent 呼出と役への追加依頼（SendMessage）の実数 N を数える。再送した観測コマンド、結果の再読、PM 自身の作業、外部 Gemini のコメントは含めない。役への追加依頼も新しい枠で同じ開始・終了手順を使う。観測が無効・不明な場合も対象なしとは扱わない。呼出の追加や入力の変更は禁止。
+- 固定版の承認・権限・ハッシュを確認できない場合は未確認、未配置は未配備、観測処理の非0や開始通番なしは記録失敗として、理由と件数だけを PM 内で確認する。失敗を無視して記録済みとしない。観測不能でも通常の作業・停止・審査・マージ条件を変えない。集計を公開報告に含めない。
+- 有効時は、呼出前に確保した各枠の「役 PR番号 通番 実行ID」を空白区切りで1行ずつ、同一回のものだけ、PM からローカルの標準入力で次に渡す。PR 未確定時は -。開始が抜けた枠は N に含め、入力行を作らない。照合用に ID を新規発行したり、時刻や最新行で補ったりしない。
+
+      python3 -I "$O" audit "$N" || echo 照合保留 >&2
+
+- 終了0でも全件確認済みとは扱わない。必ず標準出力の JSON を PM 内で読み、status=hold（全件照合は保留）と declared（申告内の判定）を別々に確認する。consistent は申告した件数と枠だけが整合、inconsistent は申告内の欠測・重複・未完・矛盾等、empty は申告が0件、unavailable は照合不能。empty から実際の対象なしとは判断できない。expected は申告した呼出件数。bound は入力全体で、実行 ID ごとの初出の枠のうち、役・PR・通番が台帳と一致し、矛盾がなく返答を確認できた枠数。申告数で打ち切らないため、expected が 2 でも有効な別々の 3 枠を渡せば bound は 3、extra_slot は 1、declared は inconsistent になる。bound は expected を超え得るため、両者から記録率や網羅率を算出しない。
+- 役別通番は対象巡を証明せず、N の独立計数も台帳から検証できない（unverified の target_round と independent_count）。別巡の1枠を通番・IDごと置換しても、実数より少ない枠と件数を申告しても整合し得る。従って coverage は常に unknown。旧版の matched・no_target、出力なし、非0、実数不明、照合未実施も保留する。役を再起動せず、過去行を補わない。朝の全期間 summary とは分け、役側の入力証明や進行判定に使わない。
