@@ -2040,7 +2040,7 @@ mod tests {
         let id = crate::capability::HostFunctionId::new(std::num::NonZeroU128::new(1).unwrap());
         let engine = Engine::new();
         let script = engine.compile("let brs_r = fetch()\n").unwrap();
-        let mut saw_pending = false;
+        let mut pending_then_internal = 0;
         for n in 1..=12u32 {
             let registry = HostFunctionRegistry::builder()
                 .register_cooperative(Arc::new(Fetch {
@@ -2069,6 +2069,7 @@ mod tests {
             let mut handle = engine
                 .create_execution(&script, &mut context, ExecutionRequest::new())
                 .unwrap();
+            let mut pending_this = false;
             let outcome = loop {
                 match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
                     PollResult::Terminal { outcome, .. } => break outcome,
@@ -2076,7 +2077,7 @@ mod tests {
                         reason: YieldReason::HostCallPending { .. },
                         ..
                     } => {
-                        saw_pending = true;
+                        pending_this = true;
                         handle.cancellation_token().cancel();
                     }
                     _ => {}
@@ -2086,12 +2087,22 @@ mod tests {
                 ExecutionOutcome::RuntimeError { error }
                 | ExecutionOutcome::LinkError { error } => {
                     assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    if pending_this {
+                        pending_then_internal += 1;
+                    }
                 }
-                ExecutionOutcome::Cancelled => break,
+                ExecutionOutcome::Cancelled => {
+                    // 注入が届かない回数。待ちを通った cancel は印が無ければ `Cancelled`。
+                    assert!(pending_this, "n={n}");
+                    break;
+                }
                 other => panic!("n={n}: {other:?}"),
             }
         }
-        assert!(saw_pending, "HostCallPending を通る位置が無い");
+        assert!(
+            pending_then_internal >= 1,
+            "HostCallPending を通って internal_control で終わる位置が無い"
+        );
     }
 
     /// `reset_budget` で据え直した評価器は、印が消えて通常どおり動く。
