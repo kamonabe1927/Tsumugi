@@ -3134,7 +3134,7 @@ depends_on = ["phase-gates-a"]
 order      = 147
 
 # phase-gates-b の設計 PR #831 で、元の phase-gates-b（Phase 2・3・4）から Phase 3・4 を分けた（判断役が選択（PR #831）、Q1=A。spec「phase-gates-b 実装スライス」の分け方の表）。未設計。
-# Phase 3・4 の gate は execution-control 第3〜8・10・15.1〜15.5・16節（受入 ID の無い節）と EMB-AT-21・22 で、受入 ID の無い節を [[unnumbered]] に
+# Phase 3・4 の gate は execution-control 第3〜12・15.1〜15.5・16節（受入 ID の無い節）と EMB-AT-21・22 で、受入 ID の無い節を [[unnumbered]] に
 #   どの粒度で開くか（§15 の箇条ごとか、節ごとか）と、表の Phase の列が 3・4 を含むが列が挙げない ID（CAP-AT-07・08・15・17、EMB-AT-12 の Phase 3 の部分など）を
 #   置くかは、このスライスを ready にする設計 PR で決める。
 # order は phase-gates-b の次の 148 に置き、148 以降の todo・ready を 1 つ後ろの todo・ready の値へ付け直した（最後は空いている 179。done の order は変えない）: phase-gates-c 148 → 149、placeholder-rev-007 149 → 152、placeholder-rev-010 152 → 154、placeholder-rev-011 154 → 155、placeholder-rev-014 155 → 156、placeholder-rev-016 156 → 157、placeholder-rev-019 157 → 158、placeholder-rev-024 158 → 159、placeholder-rev-025 159 → 160、placeholder-aud-021 160 → 161、placeholder-aud-022 161 → 162、placeholder-aud-045 162 → 163、placeholder-phase5-rest 163 → 164、placeholder-quality 164 → 165、robustness-seed-b 165 → 166、audit-queue-engine-limit 166 → 167、phase1-emb-gate-cli-exit-unreachable 167 → 168、cli-vm-engine-route 168 → 169、fix-remove-junction-contract3 169 → 170、audit-failed-terminal 170 → 171、record-replay-io-record 171 → 172、record-replay-io-replay 172 → 173、record-replay-fs 173 → 174、record-replay-host-fn-import 174 → 175、determinism-input-snapshot 175 → 176、placeholder-e10-scheduler-facade-unify 176 → 177、audit-handle-orphan-queue 177 → 178、audit-handle-link-resolver 178 → 179。

@@ -1488,7 +1488,7 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
 issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-a 小節の分け方の表）。目標は §19。phase-gates-a の小節は「b・c はスライスの大きさを a の結果（1 Phase あたりの行数）で見積もり直して設計する」とし、
 `slices.toml` の phase-gates-b の見積もりは「大きければ設計で Phase ごとに分ける」としている。a の結果は Phase 0・1 で `[[gate]]` 15 行・`[[unnumbered]]` 8 行で、実装 PR は 2 度 `blocked` になった
 （issue #560・#574。行ごとの要素の対応表の不足）。Phase 2 だけで `[[gate]]` が 32 行・`[[unnumbered]]` が 9 行になり（下の実装範囲 1。Phase 1 の 2 倍強）、Phase 3・4 は execution-control の受入 ID の無い節
-（第3〜8・10・15・16節）を `[[unnumbered]]` に開く読み方を別に決める必要があるので、Phase ごとに分ける（判断役が選択（PR #831）、Q1=A。下の決定記録）。
+（第3〜12・15・16節）を `[[unnumbered]]` に開く読み方を別に決める必要があるので、Phase ごとに分ける（判断役が選択（PR #831）、Q1=A。下の決定記録）。
 
 | スライス | 範囲 |
 |---|---|
