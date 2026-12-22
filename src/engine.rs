@@ -2007,6 +2007,93 @@ mod tests {
         }
     }
 
+    /// cooperative の host call を始める直前までの課金に注入し、`HostCallPending` の待ちの間に cancel した
+    /// handle は、`Cancelled` でなく `RuntimeError`（`internal_control`）になる。
+    #[test]
+    fn brs_at_04_scheduler_injection_then_cancel_while_host_call_pending() {
+        use crate::host_function::{
+            Arity, AuditValuePolicy, CooperativeHostFunction, HostCost, HostFunctionDescriptor,
+            HostFunctionRegistry,
+        };
+        use crate::host_pending::{HostCallPoll, new_ticket};
+        thread_local! {
+            static COMPLETERS: std::cell::RefCell<Vec<crate::host_pending::HostCallCompleter<Value>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Fetch {
+            descriptor: HostFunctionDescriptor,
+        }
+        impl CooperativeHostFunction for Fetch {
+            fn descriptor(&self) -> &HostFunctionDescriptor {
+                &self.descriptor
+            }
+            fn start(
+                &self,
+                _context: &mut crate::capability::CapabilityCallContext<'_>,
+                _arguments: &[Value],
+            ) -> HostCallPoll<Value> {
+                let (ticket, completer) = new_ticket::<Value>(1);
+                COMPLETERS.with(|c| c.borrow_mut().push(completer));
+                HostCallPoll::Pending(ticket)
+            }
+        }
+        let id = crate::capability::HostFunctionId::new(std::num::NonZeroU128::new(1).unwrap());
+        let engine = Engine::new();
+        let script = engine.compile("let brs_r = fetch()\n").unwrap();
+        let mut saw_pending = false;
+        for n in 1..=12u32 {
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(Fetch {
+                    descriptor: HostFunctionDescriptor {
+                        id,
+                        name: "fetch".to_string(),
+                        arity: Arity::Exact(0),
+                        cost: HostCost::default(),
+                        argument_audit: Vec::new(),
+                        result_audit: AuditValuePolicy::Omit,
+                        may_block: true,
+                    },
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut context = ExecutionContext::new();
+            context.set_host_registry(Arc::new(registry));
+            context.set_capabilities(
+                crate::capability::CapabilitySet::builder()
+                    .grant_host_function(id)
+                    .unwrap()
+                    .build(),
+            );
+            context.evaluator.inject_unsettled_for_test(n, false);
+            let mut handle = engine
+                .create_execution(&script, &mut context, ExecutionRequest::new())
+                .unwrap();
+            let outcome = loop {
+                match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
+                    PollResult::Terminal { outcome, .. } => break outcome,
+                    PollResult::Yielded {
+                        reason: YieldReason::HostCallPending { .. },
+                        ..
+                    } => {
+                        saw_pending = true;
+                        handle.cancellation_token().cancel();
+                    }
+                    _ => {}
+                }
+            };
+            match outcome {
+                ExecutionOutcome::RuntimeError { error }
+                | ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                }
+                ExecutionOutcome::Cancelled => break,
+                other => panic!("n={n}: {other:?}"),
+            }
+        }
+        assert!(saw_pending, "HostCallPending を通る位置が無い");
+    }
+
     /// `reset_budget` で据え直した評価器は、印が消えて通常どおり動く。
     #[test]
     fn brs_at_04_scheduler_reset_budget_clears_mark() {
