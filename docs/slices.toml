@@ -1593,7 +1593,7 @@ order      = 136
 # order の付け直し: 80 → 82（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。81 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # 設計した（main 8f95dc0、前提の audit-handle-path-sink の done の後。spec「audit-yield-emission-engine-poll 実装スライス」小節）: src/ 約 150〜300 行、
 # 触る仕組みは handle の経路の yield の emission 1 つ、受入基準 YEP-AT-01..05。判断の候補 Q1〜Q5（数え方・入れ子・HostPaused の記録点・配送の時点・
-# poll を挟まない pause/resume のまとめ）は設計 PR に出し、小節は推奨案 A の形で書いた。
+# poll を挟まない pause/resume のまとめ）は設計 PR に出し、判断役がすべて A を選んだ（判断役が選択（PR #829）。決定記録と設計で守ることは小節、§8・§15.3 の入れ子の読み方は目標の章）。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
