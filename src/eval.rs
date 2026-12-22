@@ -1179,6 +1179,26 @@ impl Evaluator {
             .map_err(|stop| crate::budget::control_stop_to_error(stop, 0, line))
     }
 
+    /// 故障注入（テストだけ）: 台帳の `n` 回目の予約を settle せずに落とす。
+    #[cfg(test)]
+    pub(crate) fn inject_unsettled_for_test(&mut self, n: u32, started: bool) {
+        self.budget.inject_unsettled_reservation(n, started);
+    }
+
+    /// 未 settle の予約が落ちた印があるか（§7 規則 7、budget-reservation-settle）。
+    pub(crate) fn is_unsettled(&self) -> bool {
+        self.budget.is_unsettled()
+    }
+
+    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle）。
+    /// 結果（成功・`exit`・ほかの error のどれでも）を確定して commit / rollback を決める前に確かめ、
+    /// あればその error に置き換えて rollback の側へ進む。
+    pub(crate) fn unsettled_error(&self) -> Option<TsumugiError> {
+        self.budget.check_unsettled().err().map(|stop| {
+            crate::budget::control_stop_to_error(stop, self.budget.usage().committed.fuel, 0)
+        })
+    }
+
     /// budget の [`ControlStop`] を既存の [`TsumugiError`] へ写像する。
     /// resource → error kind/message の対応は tree/VM 共有の
     /// [`crate::budget::control_stop_to_error`] に集約し、trace だけ tree 側で付ける。
@@ -1362,10 +1382,13 @@ impl Evaluator {
         let graph = crate::module::GraphModules::default();
         let (linked, expanded) =
             crate::module::expand_from_graph(program, &graph, &self.graph_expanded)
-                .map_err(|e| (RunPhase::Link, e))?;
+                .map_err(|e| (RunPhase::Link, self.unsettled_error().unwrap_or(e)))?;
         let target = linked.as_ref().unwrap_or(program);
         self.charge_link_graph(root_source_bytes, program, &expanded, target)
-            .map_err(|e| (RunPhase::Link, e))?;
+            .map_err(|e| (RunPhase::Link, self.unsettled_error().unwrap_or(e)))?;
+        if let Some(e) = self.unsettled_error() {
+            return Err((RunPhase::Link, e));
+        }
         Ok(linked)
     }
 
@@ -1649,7 +1672,7 @@ impl Evaluator {
                         // link はまだ language-state を変えていない。journal を破棄する。
                         self.env.commit_submission();
                     }
-                    return Err((RunPhase::Link, e));
+                    return Err((RunPhase::Link, self.unsettled_error().unwrap_or(e)));
                 }
             };
         for module in &expanded {
@@ -1664,9 +1687,18 @@ impl Evaluator {
                 self.env.rollback_submission();
             }
             self.forget_graph_modules(&newly_expanded);
+            return Err((RunPhase::Link, self.unsettled_error().unwrap_or(e)));
+        }
+        let depth_result = validate_program_depth(target);
+        // 結果を確定する前に未 settle の印を確かめる。成功の出口では session を作らずに Link の失敗にする。
+        if let Some(e) = self.unsettled_error() {
+            if transactional {
+                self.env.rollback_submission();
+            }
+            self.forget_graph_modules(&newly_expanded);
             return Err((RunPhase::Link, e));
         }
-        if let Err(e) = validate_program_depth(target) {
+        if let Err(e) = depth_result {
             if transactional {
                 self.env.rollback_submission();
             }
@@ -1771,7 +1803,9 @@ impl Evaluator {
                         Err(e) => {
                             // poll_index 枯渇は internal terminal。session を rollback して終了する。
                             self.finalize_session(false);
-                            return SliceOutcome::Terminal(Err(e));
+                            return SliceOutcome::Terminal(Err(self
+                                .unsettled_error()
+                                .unwrap_or(e)));
                         }
                     }
                 }
@@ -1784,6 +1818,11 @@ impl Evaluator {
                     EvalResult::Break(line) => Err(TsumugiError::break_outside_loop(line)),
                     EvalResult::Continue(line) => Err(TsumugiError::continue_outside_loop(line)),
                 };
+                // 結果を確定する前に未 settle の印を確かめ、あればその error にして rollback する。
+                let final_result = match self.unsettled_error() {
+                    Some(e) => Err(e),
+                    None => final_result,
+                };
                 self.finalize_session(final_result.is_ok());
                 SliceOutcome::Terminal(final_result)
             }
@@ -1792,9 +1831,11 @@ impl Evaluator {
                 // language-state を commit する（仕様第10節 規則5: Exited は Completed と同じく
                 // commit）。それ以外の未捕捉エラーは従来どおり rollback する。unwind は
                 // run_driver 内で stop_depth まで済んでいる。
-                let is_exit = matches!(e.kind(), Some(crate::error::ErrorKind::ProcessExit));
+                let unsettled = self.unsettled_error();
+                let is_exit = unsettled.is_none()
+                    && matches!(e.kind(), Some(crate::error::ErrorKind::ProcessExit));
                 self.finalize_session(is_exit);
-                SliceOutcome::Terminal(Err(e))
+                SliceOutcome::Terminal(Err(unsettled.unwrap_or(e)))
             }
         }
     }
@@ -2068,6 +2109,15 @@ impl Evaluator {
     }
 
     fn exec_program(&mut self, program: &Program) -> Result<(), TsumugiError> {
+        let result = self.exec_program_inner(program);
+        // 結果（成功・`exit`・ほかの error）を確定する前に未 settle の印を確かめる。
+        match self.unsettled_error() {
+            Some(e) => Err(e),
+            None => result,
+        }
+    }
+
+    fn exec_program_inner(&mut self, program: &Program) -> Result<(), TsumugiError> {
         validate_program_depth(program)?;
         // Program は Vec<Stmt> のまま。root 文列を Block（Rc<[Stmt]>）へ写して frame へ所有
         // させる（PR-d）。`Rc::from(&[Stmt])` は要素を 1 度だけ複製し、以降の子 frame は
@@ -2245,7 +2295,7 @@ impl Evaluator {
             // cancel と deadline を確認するが、fuel をほとんど消費しない反復では charge 境界に
             // 届かないことがある。文/反復境界でも確認し、要求されていれば catch 不能 terminal
             // として直ちに unwind する（cancel / deadline は handle_error が catch しない）。
-            // cancel を先に確認する（reserve_all の §7-1 の順序と揃える）。token 未 cancel /
+            // cancel を先に確認する（reserve の §7-1 の順序と揃える）。token 未 cancel /
             // clock 未注入の既定経路では no-op。
             if let Err(stop) = self
                 .budget

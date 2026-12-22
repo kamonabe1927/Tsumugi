@@ -1254,6 +1254,28 @@ impl Engine {
             options.budget,
             crate::budget::CancellationToken::new(),
         );
+        let result = self.compile_with_ledger(source, options, &mut ledger);
+        // 未 settle の予約が落ちた印があれば、parse の診断の早期 return を含むどの結果も、panic の場合と同じ
+        // 文言の `InternalFault` 1 件にする（§7 規則 7）。
+        if ledger.is_unsettled() {
+            return Err(CompileErrors {
+                diagnostics: vec![CompileDiagnostic {
+                    code: CompileDiagnosticCode::InternalFault,
+                    line: None,
+                    column: None,
+                    safe_message: internal_fault_message(next_fault_id()),
+                }],
+            });
+        }
+        result
+    }
+
+    fn compile_with_ledger(
+        &self,
+        source: Source<'_>,
+        options: &CompileOptions,
+        ledger: &mut crate::budget::BudgetLedger,
+    ) -> Result<CompiledScript, CompileErrors> {
         ledger
             .charge_source(
                 source.text.len() as u64,
@@ -1347,6 +1369,18 @@ impl Engine {
                 safe_message: internal_fault_message(fault_id),
             })
         });
+        // 未 settle の予約が落ちた印が link の台帳に残っていれば（課金の途中の停止でも、終わりに残った場合
+        // でも）、`LinkAudit::finish` より前に `InternalFailure` へ置き換える（§7 規則 7。panic による
+        // `InternalFailure` と `fault_id`・固定文言・監査の Terminal が同じ形）。監査の submit の失敗の
+        // `AuditFailed` は置き換えない（journal の Terminal は `AuditFailure` なので、結果と揃える。
+        // 実装範囲 6、issue #827 の Q1=A）。
+        let result = match result {
+            Err(error @ (LinkError::InternalFailure { .. } | LinkError::AuditFailed { .. })) => {
+                Err(error)
+            }
+            _ if ledger.is_unsettled() => Err(internal_fault_link_error()),
+            other => other,
+        };
         // Started を出した stream は Terminal で閉じる。`finish` の失敗はその場で返さずに保持し、
         // 下の閉じる処理を通してから返す。
         let mut audit_failure = None;
@@ -2505,6 +2539,9 @@ fn adapter_error_to_link_error(error: crate::capability::AdapterError) -> LinkEr
             ControlStop::Cancelled => LinkError::Cancelled,
             ControlStop::DeadlineExceeded { .. } => LinkError::DeadlineExceeded,
             ControlStop::BudgetExceeded(exceeded) => LinkError::BudgetExceeded(exceeded),
+            ControlStop::InternalFailure(crate::budget::InternalFailure::UnsettledReservation) => {
+                internal_fault_link_error()
+            }
             ControlStop::InternalFailure(_) => {
                 LinkError::Resolve(host_error("internal_resolver_fault"))
             }
@@ -2770,6 +2807,25 @@ impl ExecutionContext {
     #[cfg(test)]
     fn inject_run_panic_for_test(&mut self) {
         self.panic_in_run_for_test = true;
+    }
+
+    /// test 専用: 台帳の `n` 回目（1 始まり）の予約を settle せずに落とす（budget-reservation-settle の故障注入）。
+    /// tree の評価器と VM の両方へ置く。
+    #[cfg(test)]
+    pub(crate) fn inject_unsettled_for_test(&mut self, n: u32, started: bool) {
+        self.evaluator.inject_unsettled_for_test(n, started);
+        if let Some(state) = self.vm.as_deref_mut() {
+            state.vm.inject_unsettled_for_test(n, started);
+        }
+    }
+
+    /// test 専用: global binding があるか（tree は評価器の環境、VM は global の表）。
+    #[cfg(test)]
+    pub(crate) fn has_binding_for_test(&self, name: &str) -> bool {
+        match self.vm.as_deref() {
+            Some(state) => state.vm.has_global_for_test(name),
+            None => self.evaluator.env.get(name).is_some(),
+        }
     }
 
     /// test 専用: Terminal の `Emergency` への置き換えで `AuditError` の encode を失敗させる。
@@ -3925,7 +3981,7 @@ impl Engine {
             } else {
                 None
             };
-            terminal_outcome(error, usage, pending_exit)
+            terminal_outcome(error, usage, pending_exit, state.vm.is_unsettled())
         };
         let Some(state) = context.vm.as_deref_mut() else {
             return Ok(internal_failure("VM の状態を持たない実行コンテキストです"));
@@ -4321,6 +4377,15 @@ fn wait_for_host_call(
             ticket.cancel();
             context.evaluator.abort_session();
             let usage = context.evaluator.budget_usage();
+            if context.evaluator.is_unsettled() {
+                // 印のある台帳は cancel・deadline より先に InternalFailure にする（§7.2、規則 7）。
+                let fault_id = next_fault_id();
+                return Err(Box::new(ExecutionOutcome::InternalFailure {
+                    fault_id,
+                    safe_message: internal_fault_message(fault_id),
+                    usage,
+                }));
+            }
             return Err(Box::new(if deadline {
                 ExecutionOutcome::DeadlineExceeded { usage }
             } else {
@@ -4367,19 +4432,32 @@ fn terminal_from_run_error(
     } else {
         None
     };
-    terminal_outcome(error, usage, pending_exit)
+    terminal_outcome(error, usage, pending_exit, context.evaluator.is_unsettled())
 }
 
 /// terminal の error を outcome へ写す（tree と VM で共有する写像。vm-engine-run-route）。
 ///
 /// `usage` は commit / rollback 後の値、`pending_exit` は `ErrorKind::ProcessExit` のときに backend
 /// から取り出した `exit` のコード。
+///
+/// `unsettled` は実行に使った台帳に未 settle の予約の印があるか（§7 規則 7、budget-reservation-settle）。
+/// 印があれば error の種類によらず [`ExecutionOutcome::InternalFailure`] にする（context の poison と監査の
+/// `Terminal(InternalFailure)` は今の `InternalFailure` の経路をそのまま使う）。
 pub(crate) fn terminal_outcome(
     error: TsumugiError,
     usage: BudgetUsage,
     pending_exit: Option<u8>,
+    unsettled: bool,
 ) -> ExecutionOutcome {
     use crate::error::ErrorKind;
+    if unsettled {
+        let fault_id = next_fault_id();
+        return ExecutionOutcome::InternalFailure {
+            fault_id,
+            safe_message: internal_fault_message(fault_id),
+            usage,
+        };
+    }
     match error.kind() {
         // exit() の structured terminal（C7、REV-023）。commit 済み。
         Some(ErrorKind::ProcessExit) => {
@@ -4803,6 +4881,11 @@ fn internal_failure(safe_message: impl Into<String>) -> ExecutionOutcome {
 
 /// sink callback 中の再入を拒否する `link` の値（§10）。
 fn sink_reentry_link_error() -> LinkError {
+    internal_fault_link_error()
+}
+
+/// 発番した `fault_id` と固定文言を持つ `LinkError::InternalFailure`（panic・再入・未 settle の予約で共通）。
+fn internal_fault_link_error() -> LinkError {
     let fault_id = next_fault_id();
     LinkError::InternalFailure {
         fault_id,
@@ -6048,6 +6131,386 @@ mod tests {
             engine.run(&ok, &mut ctx, standard_request()),
             ExecutionOutcome::InternalFailure { .. }
         ));
+    }
+
+    // --- budget-reservation-settle（BRS-AT-04・BRS-AT-05。故障注入は台帳の `n` 回目の予約を settle せずに落とす） ---
+
+    fn brs_engine(backend: Backend, sink: Arc<dyn crate::audit::AuditSink>) -> Engine {
+        Engine::builder()
+            .config(EngineConfig {
+                backend,
+                language_revision: LanguageRevision::CURRENT,
+                audit_sink: None,
+                audit_slice_fuel: None,
+            })
+            .allow_experimental_backend(true)
+            .audit_sink(sink)
+            .build()
+            .unwrap()
+    }
+
+    fn brs_sync_engine(backend: Backend) -> Engine {
+        brs_engine(backend, Arc::new(crate::audit::SyncAuditSink::new()))
+    }
+
+    /// 注入した位置のどれでも、tree と VM の両方で `InternalFailure` になり、`catch` の本体（`exit(9)`）は
+    /// 実行されず、context は poison される。注入が届かない回数（課金の総数より後）では今と同じ結果になる。
+    #[test]
+    fn brs_at_04_run_injection_everywhere_is_internal_failure() {
+        let cases = [
+            // (a) `try` の中の課金。catch の本体は実行されない。
+            (
+                "try\n    let a = \"x\" + \"y\"\ncatch e\n    exit(9)\nend\n",
+                true,
+            ),
+            // (b) 最後の課金（その後に課金が無い）。
+            ("let s = \"a\" + \"b\"\n", false),
+            // (c) `exit` の直前の最後の課金。
+            ("let s = \"a\" + \"b\"\nexit(3)\n", true),
+        ];
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for (text, exit_cap) in cases {
+                let engine = brs_sync_engine(backend);
+                let linked = compile_link(&engine, "m", text);
+                let request = || {
+                    let request = standard_request();
+                    if exit_cap {
+                        request.with_capabilities(exit_granted())
+                    } else {
+                        request
+                    }
+                };
+                let mut n = 1;
+                loop {
+                    let mut ctx = ExecutionContext::new(&engine);
+                    ctx.inject_unsettled_for_test(n, false);
+                    match engine.run(&linked, &mut ctx, request()) {
+                        ExecutionOutcome::InternalFailure {
+                            fault_id,
+                            safe_message,
+                            ..
+                        } => {
+                            assert_ne!(fault_id, 0, "{backend:?} {text:?} n={n}");
+                            assert!(safe_message.contains("fault_id"), "{safe_message}");
+                            assert!(ctx.is_poisoned(), "{backend:?} {text:?} n={n}");
+                            // 次の run は据え直しに届く前に poison で拒まれる。
+                            assert!(matches!(
+                                engine.run(&linked, &mut ctx, request()),
+                                ExecutionOutcome::InternalFailure { .. }
+                            ));
+                        }
+                        ExecutionOutcome::Completed { .. }
+                        | ExecutionOutcome::Exited { code: 3, .. } => {
+                            break;
+                        }
+                        other => panic!("{backend:?} {text:?} n={n}: {other:?}"),
+                    }
+                    n += 1;
+                    assert!(n < 500);
+                }
+                assert!(
+                    n > 2,
+                    "{backend:?} {text:?}: 注入の位置が少なすぎる (n={n})"
+                );
+            }
+        }
+    }
+
+    /// BRS-AT-04: 注入した位置のどれでも、`catch` の本体は実行されず（本体が書く global が無い）、language-state は
+    /// 開始時点へ戻る（開始時点の binding は残る）。tree と VM の両方。
+    #[test]
+    fn brs_at_04_catch_body_not_run_and_language_state_restored() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = brs_sync_engine(backend);
+            let first = compile_link(&engine, "m", "let brs_start = 1\n");
+            let second = compile_link(
+                &engine,
+                "m",
+                "let brs_new = 1\ntry\n    let brs_t = \"x\" + \"y\"\ncatch e\n    let brs_caught = 1\nend\n",
+            );
+            let mut n = 1;
+            loop {
+                let mut ctx = ExecutionContext::new(&engine);
+                assert!(matches!(
+                    engine.run(&first, &mut ctx, standard_request()),
+                    ExecutionOutcome::Completed { .. }
+                ));
+                ctx.inject_unsettled_for_test(n, false);
+                match engine.run(&second, &mut ctx, standard_request()) {
+                    ExecutionOutcome::InternalFailure { .. } => {}
+                    ExecutionOutcome::Completed { .. } => break,
+                    other => panic!("{backend:?} n={n}: {other:?}"),
+                }
+                assert!(!ctx.has_binding_for_test("brs_caught"), "{backend:?} n={n}");
+                assert!(!ctx.has_binding_for_test("brs_new"), "{backend:?} n={n}");
+                assert!(!ctx.has_binding_for_test("brs_t"), "{backend:?} n={n}");
+                assert!(ctx.has_binding_for_test("brs_start"), "{backend:?} n={n}");
+                n += 1;
+                assert!(n < 500);
+            }
+            assert!(n > 2);
+        }
+    }
+
+    /// Link フェーズの最後の課金（`charge_ast_nodes`）を含む位置への注入は、その後の AST の token の課金が heap の
+    /// 上限を超える設定でも `InternalFailure` のままである（tree と VM。注入の届かない回数では heap の上限）。
+    #[test]
+    fn brs_at_04_run_injection_with_tiny_heap_limit_is_internal_failure() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = brs_sync_engine(backend);
+            let linked = compile_link(&engine, "m", "let brs_h = [1, 2, 3, 4, 5, 6, 7, 8]\n");
+            let tiny_request = || {
+                let clock: Arc<dyn crate::budget::MonotonicClock> =
+                    Arc::new(crate::budget::FakeClock::new());
+                let mut budget = crate::budget::BudgetConfig::standard(clock.as_ref()).unwrap();
+                budget.max_live_heap_bytes = 64;
+                ExecutionRequest::new(budget, clock)
+                    .unwrap()
+                    .with_execution_id(ExecutionId::new(std::num::NonZeroU128::MIN))
+            };
+            let mut ctx = ExecutionContext::new(&engine);
+            let baseline = engine.run(&linked, &mut ctx, tiny_request());
+            assert!(
+                matches!(baseline, ExecutionOutcome::BudgetExceeded { .. }),
+                "{backend:?}: {baseline:?}"
+            );
+            let mut injected = 0;
+            for n in 1..=4 {
+                let mut ctx = ExecutionContext::new(&engine);
+                ctx.inject_unsettled_for_test(n, false);
+                match engine.run(&linked, &mut ctx, tiny_request()) {
+                    ExecutionOutcome::InternalFailure { .. } => injected += 1,
+                    ExecutionOutcome::BudgetExceeded { .. } => {}
+                    other => panic!("{backend:?} n={n}: {other:?}"),
+                }
+            }
+            assert!(injected >= 2, "{backend:?}: injected={injected}");
+        }
+    }
+
+    /// cooperative の host call を始める直前までの課金に注入し、待ちの間に cancel した実行は `Cancelled` でなく
+    /// `InternalFailure` になる（`wait_for_host_call` の打ち切りの分岐。tree のみ。VM は host function を持てない）。
+    /// 待ちの分岐を通ったことは、`InternalFailure` が cancel の時刻（100 ms 後）まで待ってから返ることで確かめる。
+    #[test]
+    fn brs_at_04_run_injection_then_cancel_during_host_wait_is_internal_failure() {
+        use crate::capability::HostFunctionId;
+        use crate::host_function::{
+            Arity, AuditValuePolicy, CooperativeHostFunction, HostCost, HostFunctionDescriptor,
+            HostFunctionRegistry,
+        };
+        use crate::host_pending::{HostCallPoll, new_ticket};
+        thread_local! {
+            static COMPLETERS: std::cell::RefCell<Vec<crate::host_pending::HostCallCompleter<Value>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Fetch {
+            descriptor: HostFunctionDescriptor,
+        }
+        impl CooperativeHostFunction for Fetch {
+            fn descriptor(&self) -> &HostFunctionDescriptor {
+                &self.descriptor
+            }
+            fn start(
+                &self,
+                _context: &mut crate::capability::CapabilityCallContext<'_>,
+                _arguments: &[Value],
+            ) -> HostCallPoll<Value> {
+                let (ticket, completer) = new_ticket::<Value>(1);
+                COMPLETERS.with(|c| c.borrow_mut().push(completer));
+                HostCallPoll::Pending(ticket)
+            }
+        }
+        let id = HostFunctionId::new(std::num::NonZeroU128::new(1).unwrap());
+        let mut saw_wait = false;
+        for n in 1..=12u32 {
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(Fetch {
+                    descriptor: HostFunctionDescriptor {
+                        id,
+                        name: "fetch".to_string(),
+                        arity: Arity::Exact(0),
+                        cost: HostCost::default(),
+                        argument_audit: Vec::new(),
+                        result_audit: AuditValuePolicy::Omit,
+                        may_block: true,
+                    },
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let engine = Engine::builder()
+                .host_functions(registry)
+                .audit_sink(Arc::new(crate::audit::SyncAuditSink::new()))
+                .build()
+                .unwrap();
+            let linked = compile_link(&engine, "m", "let r = fetch()\n");
+            let mut ctx = ExecutionContext::new(&engine);
+            ctx.inject_unsettled_for_test(n, false);
+            let token = crate::budget::CancellationToken::new();
+            let canceller = {
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    token.cancel();
+                })
+            };
+            let caps = crate::capability::CapabilitySet::builder()
+                .grant_host_function(id)
+                .unwrap()
+                .build();
+            let started = std::time::Instant::now();
+            let outcome = engine.run(
+                &linked,
+                &mut ctx,
+                standard_request()
+                    .with_capabilities(caps)
+                    .cancellation(token),
+            );
+            let elapsed = started.elapsed();
+            canceller.join().unwrap();
+            match outcome {
+                ExecutionOutcome::InternalFailure { .. } => {
+                    if elapsed >= std::time::Duration::from_millis(80) {
+                        saw_wait = true;
+                    }
+                }
+                ExecutionOutcome::Cancelled { .. } => break,
+                other => panic!("n={n}: {other:?}"),
+            }
+        }
+        assert!(saw_wait, "待ちの分岐を通る位置が無い");
+    }
+
+    /// 監査付きの run でも、最後の event は `Terminal(InternalFailure)` 1 件で、context は poison される。
+    #[test]
+    fn brs_at_04_audited_run_ends_with_terminal_internal_failure() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for n in [1, 2] {
+                let sink = Arc::new(crate::audit::InMemoryAuditSink::new());
+                let engine = brs_engine(backend, sink.clone() as Arc<dyn crate::audit::AuditSink>);
+                let mut ctx = ExecutionContext::new(&engine);
+                ctx.inject_unsettled_for_test(n, false);
+                let linked = compile_link(&engine, "m", "let s = \"a\" + \"b\"\n");
+                let audited =
+                    engine.run_audited(&linked, &mut ctx, audited_request(900 + n as u128));
+                assert!(
+                    matches!(
+                        audited.outcome(),
+                        Some(ExecutionOutcome::InternalFailure { .. })
+                    ),
+                    "{backend:?} n={n}: {:?}",
+                    audited.outcome()
+                );
+                assert_eq!(
+                    terminal_outcome_of(&sink),
+                    crate::audit::TerminalOutcome::InternalFailure,
+                    "{backend:?} n={n}"
+                );
+                assert!(ctx.is_poisoned());
+            }
+        }
+    }
+
+    /// 印のある実行でも、監査の配送が失敗したら結果は `AuditFailed` のままで、context は poison されない。
+    #[test]
+    fn brs_at_04_audit_failure_stays_audit_failed_and_does_not_poison() {
+        use crate::audit::{ScriptedAuditSink, ScriptedResponse};
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let sink = Arc::new(ScriptedAuditSink::new([
+                ScriptedResponse::AckCorrect,
+                ScriptedResponse::Fail,
+            ]));
+            let engine = brs_engine(backend, sink.clone() as Arc<dyn crate::audit::AuditSink>);
+            let mut ctx = ExecutionContext::new(&engine);
+            ctx.inject_unsettled_for_test(1, false);
+            let linked = compile_link(&engine, "m", "let brs_e = 1\nlet s = \"a\" + \"b\"\n");
+            let audited = engine.run_audited(&linked, &mut ctx, audited_request(950));
+            assert!(
+                matches!(audited, AuditedOutcome::AuditFailed { .. }),
+                "{backend:?}: {audited:?}"
+            );
+            assert!(!ctx.is_poisoned(), "{backend:?}");
+            // language-state は開始時点のまま、次の `run` は据え直しで印が消えて通常どおり完了する。
+            assert!(!ctx.has_binding_for_test("brs_e"), "{backend:?}");
+            let next = compile_link(&engine, "m", "let brs_e = 2\n");
+            let again = engine.run_audited(&next, &mut ctx, audited_request(951));
+            assert!(
+                matches!(again.outcome(), Some(ExecutionOutcome::Completed { .. })),
+                "{backend:?}: {again:?}"
+            );
+            assert!(ctx.has_binding_for_test("brs_e"), "{backend:?}");
+        }
+    }
+
+    /// 注入しない同じ script は今と同じ結果になり、`reset` で据え直した評価器の次の run は通常どおり動く。
+    #[test]
+    fn brs_at_04_no_injection_is_unchanged_and_new_context_runs() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = brs_sync_engine(backend);
+            let linked = compile_link(&engine, "m", "let s = \"a\" + \"b\"\n");
+            let mut ctx = ExecutionContext::new(&engine);
+            ctx.inject_unsettled_for_test(1, false);
+            assert!(matches!(
+                engine.run(&linked, &mut ctx, standard_request()),
+                ExecutionOutcome::InternalFailure { .. }
+            ));
+            let mut fresh = ExecutionContext::new(&engine);
+            assert!(matches!(
+                engine.run(&linked, &mut fresh, standard_request()),
+                ExecutionOutcome::Completed { .. }
+            ));
+            assert!(matches!(
+                engine.run(&linked, &mut fresh, standard_request()),
+                ExecutionOutcome::Completed { .. }
+            ));
+        }
+    }
+
+    /// BRS-AT-05: facade の compile の台帳に注入すると、parse の診断ではなく `InternalFault` 1 件になる。
+    #[test]
+    fn brs_at_05_facade_compile_internal_fault() {
+        let engine = brs_sync_engine(Backend::TreeWalk);
+        for (n, text) in [(1, "let x = 1\n"), (2, "let x = 1\n"), (1, "let = \n")] {
+            crate::budget::arm_ledger_injection(1, n, false);
+            let errors = engine
+                .compile(src("m", text), &CompileOptions::default())
+                .expect_err("注入した compile は失敗する");
+            assert_eq!(errors.diagnostics.len(), 1, "{errors:?}");
+            assert_eq!(
+                errors.diagnostics[0].code,
+                CompileDiagnosticCode::InternalFault,
+                "n={n} {text:?}"
+            );
+            assert!(errors.diagnostics[0].safe_message.contains("fault_id"));
+        }
+    }
+
+    /// BRS-AT-05: link の台帳の途中と最後の課金に注入すると `LinkError::InternalFailure`（非ゼロの `fault_id`）。
+    #[test]
+    fn brs_at_05_link_internal_failure() {
+        let engine = brs_sync_engine(Backend::TreeWalk);
+        for n in [1, 2] {
+            let script = engine
+                .compile(
+                    retained("m", "let x = 1\n"),
+                    &CompileOptions {
+                        retain_source: true,
+                        ..CompileOptions::default()
+                    },
+                )
+                .unwrap();
+            crate::budget::arm_ledger_injection(1, n, false);
+            match engine.link(&script, link_request()) {
+                Err(LinkError::InternalFailure {
+                    fault_id,
+                    safe_message,
+                }) => {
+                    assert_ne!(fault_id, 0);
+                    assert!(safe_message.contains("fault_id"));
+                }
+                other => panic!("n={n}: {:?}", other.map(|_| ())),
+            }
+        }
     }
 
     // --- Phase 6 A-1: audited terminal coverage（各 terminal 種別が Terminal を 1 件出す） ---
@@ -14316,5 +14779,112 @@ mod lft_tests {
         assert_eq!(tree.0.4, Some(TerminalOutcome::AuditFailure));
         assert_eq!(tree.1.4, Some(TerminalOutcome::AuditFailure));
         assert_eq!(tree, vm, "tree と VM で一致");
+    }
+
+    /// BRS-AT-05: sink を持つ link の台帳に注入すると、`LinkError::InternalFailure` になり、journal の Terminal は
+    /// panic の場合と同じ `InternalFailure` 1 件（budget-reservation-settle）。
+    #[test]
+    fn brs_at_05_link_audit_terminal_is_internal_failure() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            // Started は最初の resolver の呼び出しの前に出る。root の 2 回の課金の後（module の課金）に注入する。
+            for n in [3, 4, 5] {
+                // この helper は compile（1 個目）の後に link の台帳（2 個目）を作る。
+                crate::budget::arm_ledger_injection(2, n, false);
+                let (result, sink, audit) = link(
+                    backend,
+                    Vec::new(),
+                    "import \"a.tsg\"\n",
+                    Some(Resolver { panic: false }),
+                );
+                let seen = observe(&result, &sink, &audit);
+                assert_eq!(
+                    seen.0,
+                    Err("InternalFailure".to_string()),
+                    "{backend:?} n={n}"
+                );
+                assert!(seen.3, "journal に Terminal がある");
+                assert_eq!(seen.4, Some(TerminalOutcome::InternalFailure));
+                let last = seen.2.last().expect("event");
+                assert!(matches!(
+                    last.event,
+                    AuditEvent::Terminal {
+                        outcome: TerminalOutcome::InternalFailure,
+                        error: None,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    /// BRS-AT-04（link の監査の失敗、issue #827 の Q1=A）: sink を持つ link で印を付け、その後の次の課金より
+    /// 前に `link_inner` の中の監査の submit を失敗させると、戻り値は `LinkError::AuditFailed` のままで、journal の
+    /// Terminal は `AuditFailure` 1 件（`InternalFailure` に置き換えない）。同じ注入で監査が成功する link は
+    /// `InternalFailure`（BRS-AT-05 のまま）で、注入が効いていることを確かめる。tree と VM で一致する。
+    #[test]
+    fn brs_at_04_link_audit_failure_stays_audit_failed() {
+        // link の台帳の課金の順（TWO_IMPORTS）: root の charge_source（1）・charge_ast_nodes（2）→ Started の
+        // submit（1 回目）→ a の triple（2〜4 回目）→ a の charge_source（3）・charge_import（4）・
+        // charge_ast_nodes（5）→ b の triple（5〜7 回目）。
+        let mut b_triple_fails = vec![Reply::Ack; 4];
+        b_triple_fails.push(Reply::Fail);
+        // submit の回数は監査の失敗だけの link（LFT-AT-03 の (b)・LFT-AT-02）と同じ: Started の失敗は emergency
+        // slot の Terminal の submit を足して 2 回、triple の失敗はそこで止まって 5 回。
+        let cases: [(&str, u32, Vec<Reply>, usize); 2] = [
+            // root の最後の課金に注入し、`ensure_started` の `ExecutionStarted` の submit を失敗させる。
+            ("started", 2, vec![Reply::Fail], 2),
+            // 1 つ目の module の最後の課金に注入し、2 つ目の import の triple の submit を失敗させる。
+            ("triple", 5, b_triple_fails, 5),
+        ];
+        let mut observed = Vec::new();
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let mut per_backend = Vec::new();
+            for (name, n, plan, submits) in &cases {
+                // この helper は compile（1 個目）の後に link の台帳（2 個目）を作る。
+                crate::budget::arm_ledger_injection(2, *n, false);
+                let (result, sink, audit) = link(
+                    backend,
+                    plan.clone(),
+                    TWO_IMPORTS,
+                    Some(Resolver { panic: false }),
+                );
+                let seen = observe(&result, &sink, &audit);
+                assert_eq!(
+                    seen.0,
+                    sink_failed(),
+                    "{backend:?} {name}: AuditFailed のまま"
+                );
+                assert_eq!(seen.1, *submits, "{backend:?} {name}");
+                assert!(seen.3, "{backend:?} {name}: journal に Terminal がある");
+                assert_eq!(
+                    seen.4,
+                    Some(TerminalOutcome::AuditFailure),
+                    "{backend:?} {name}: journal の Terminal は AuditFailure"
+                );
+
+                // 対照: 同じ注入で監査が成功する link は InternalFailure になる（注入が効いている）。
+                crate::budget::arm_ledger_injection(2, *n, false);
+                let (control, sink, audit) = link(
+                    backend,
+                    Vec::new(),
+                    TWO_IMPORTS,
+                    Some(Resolver { panic: false }),
+                );
+                let control = observe(&control, &sink, &audit);
+                assert_eq!(
+                    control.0,
+                    Err("InternalFailure".to_string()),
+                    "{backend:?} {name}"
+                );
+                assert_eq!(
+                    control.4,
+                    Some(TerminalOutcome::InternalFailure),
+                    "{backend:?} {name}"
+                );
+                per_backend.push(seen);
+            }
+            observed.push(per_backend);
+        }
+        assert_eq!(observed[0], observed[1], "tree と VM で一致");
     }
 }

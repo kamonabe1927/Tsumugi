@@ -117,6 +117,23 @@ impl Engine {
             crate::embedding::CompileOptions::default().budget,
             crate::budget::CancellationToken::new(),
         );
+        let result = Self::compile_with_ledger(source, &mut ledger);
+        // 未 settle の予約が落ちた印があれば、parse の失敗を含むどの結果も `internal_control` の error 1 件に
+        // する（§7 規則 7）。
+        if let Some(error) = ledger
+            .check_unsettled()
+            .err()
+            .map(|stop| crate::budget::control_stop_to_error(stop, 0, 0))
+        {
+            return Err(vec![error]);
+        }
+        result
+    }
+
+    fn compile_with_ledger(
+        source: &str,
+        ledger: &mut crate::budget::BudgetLedger,
+    ) -> Result<CompiledScript, Vec<TsumugiError>> {
         let stop_to_errors = |stop| vec![crate::budget::control_stop_to_error(stop, 0, 0)];
         ledger
             .charge_source(source.len() as u64, crate::budget::ExecutionPhase::Compile)
@@ -997,6 +1014,20 @@ impl ExecutionHandle<'_, '_, '_> {
     /// 読むために handle を保持しても後続の admission は塞がれない。drop 時の解放は
     /// `SlotState` の Released 判定で no-op になり二重解放しない。
     fn finish_terminal(&mut self, outcome: ExecutionOutcome) -> PollResult {
+        // 未 settle の予約が落ちた印のある台帳は、どの outcome（待ちの cancel・deadline を含む）も
+        // `internal_control` の error に置き換える（§7 規則 7、budget-reservation-settle）。監査の失敗は
+        // 置き換えない。variant は Link フェーズを終える前なら `LinkError`（REPL の入力は `RuntimeError`）、
+        // 後なら `RuntimeError`。2 度目の `finish_terminal` も印が残っているので同じ置き換えになる。
+        let outcome = match self.context.evaluator.unsettled_error() {
+            Some(error) if !matches!(outcome, ExecutionOutcome::AuditFailure { .. }) => {
+                if !self.started && !self.repl_submission {
+                    ExecutionOutcome::LinkError { error }
+                } else {
+                    ExecutionOutcome::RuntimeError { error }
+                }
+            }
+            _ => outcome,
+        };
         let usage = self.context.budget_usage();
         // 監査付きでは Terminal の配送が済んでから確定する（determinism-and-audit §10）。
         if self.audit.is_none() {
@@ -1220,7 +1251,18 @@ fn link_graph(
     };
     let compiled = engine
         .compile(Source::new(source_id, &script.source), &options)
-        .map_err(|_| internal("import の link 用の compile に失敗しました"))?;
+        .map_err(|errors| {
+            // 台帳の不整合（未 settle の予約）は panic と区別が付かない。固定文言の `internal_control` にする。
+            if errors
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::embedding::CompileDiagnosticCode::InternalFault)
+            {
+                fail(internal_control_link_error())
+            } else {
+                internal("import の link 用の compile に失敗しました")
+            }
+        })?;
     let operation_id = ExecutionId::new(std::num::NonZeroU128::MIN);
     let request = LinkRequest::new(
         operation_id,
@@ -1308,9 +1350,16 @@ fn link_failure_outcome(
             committed_fuel,
             0,
         ),
+        // 台帳の不整合（未 settle の予約）と panic。Debug 表記は出さず、固定文言の `internal_control` にする。
+        LinkError::InternalFailure { .. } => internal_control_link_error(),
         other => TsumugiError::internal(0, format!("import の link に失敗しました: {other:?}")),
     };
     fail(error)
+}
+
+/// handle の import の link の内部障害の error（`internal_control`、固定文言）。
+fn internal_control_link_error() -> TsumugiError {
+    TsumugiError::internal_control(0, "import の link で内部障害が発生しました")
 }
 
 /// [`ExecutionHandle::drive_one_slice`] の結果（REV-015 Slice 3 PR-d-2 / Slice 5 §4.3/§4.7）。
@@ -1806,6 +1855,359 @@ mod tests {
     /// 同期 `execute` は active slot を使い終えて返すので、別 engine で下準備する。
     fn prepared_unlimited(_engine: &Engine) -> ExecutionContext {
         prepared(&Engine::new(), ExecutionContext::new())
+    }
+
+    // =========================================================================
+    // budget-reservation-settle（BRS-AT-04: scheduler の handle。故障注入は台帳の `n` 回目の予約を
+    // settle せずに落とす）
+    // =========================================================================
+
+    fn brs_is_internal_control(error: &TsumugiError) -> bool {
+        error.kind() == Some(crate::error::ErrorKind::InternalControl)
+    }
+
+    /// 注入した位置ごとに、handle は `internal_control` の error で終わり rollback する。Link フェーズの
+    /// 課金なら `LinkError`、実行フェーズなら `RuntimeError`。同じ context の次の execution は script の
+    /// 文を 1 つも実行せずに `LinkError`（`internal_control`）で終わる。
+    #[test]
+    fn brs_at_04_scheduler_handle_internal_control_and_next_execution() {
+        let engine = Engine::new();
+        let source = "let brs_a = \"x\" + \"y\"\nlet brs_b = brs_a + \"z\"\n";
+        let (mut saw_link, mut saw_run) = (false, false);
+        let mut n = 1;
+        loop {
+            let mut context = ExecutionContext::new();
+            context.evaluator.inject_unsettled_for_test(n, false);
+            match emb_poll(&engine, &mut context, source) {
+                ExecutionOutcome::Completed => break,
+                ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    saw_link = true;
+                }
+                ExecutionOutcome::RuntimeError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    saw_run = true;
+                }
+                other => panic!("n={n}: {other:?}"),
+            }
+            // rollback 済み。
+            assert!(binding(&context, "brs_a").is_none(), "n={n}");
+            // 同じ context の次の execution は 1 文も実行せず `LinkError`（`internal_control`）。
+            match emb_poll(&engine, &mut context, "let brs_next = 1\n") {
+                ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                }
+                other => panic!("n={n}: {other:?}"),
+            }
+            assert!(binding(&context, "brs_next").is_none(), "n={n}");
+            n += 1;
+            assert!(n < 500);
+        }
+        assert!(n > 2 && saw_link && saw_run);
+    }
+
+    /// 印のある context は、cancel 済みの execution でも同じ error で終わり、文を実行しない。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_cancelled_execution() {
+        let engine = Engine::new();
+        let mut context = ExecutionContext::new();
+        context.evaluator.inject_unsettled_for_test(1, false);
+        assert!(matches!(
+            emb_poll(&engine, &mut context, "let brs_a = 1\n"),
+            ExecutionOutcome::LinkError { .. }
+        ));
+        // cancel 済みでも、印が先に出る（handle の token を poll の前に立てる）。
+        let script = engine.compile("let brs_c = 1\n").unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, ExecutionRequest::new())
+            .unwrap();
+        handle.cancellation_token().cancel();
+        match poll_to_terminal(&mut handle) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(handle);
+        assert!(binding(&context, "brs_c").is_none());
+    }
+
+    /// 印のある context の次の source が 1 本の上限（`max_single_source_bytes`）を超える場合でも、予約を通らない
+    /// 課金の error（`BudgetExceeded`）より先に、印の `internal_control` の error になる。印の無い context は
+    /// 上限の error になる（対照）。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_oversized_source_reports_mark() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        config.max_single_source_bytes = 16;
+        let text = "let brs_big = 1 + 1 + 1\n";
+        assert!(text.len() > 16);
+        let script = engine.compile(text).unwrap();
+        // 対照: 印の無い context は上限で止まる。
+        let mut plain = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        match emb_poll(&engine, &mut plain, text) {
+            ExecutionOutcome::LinkError { error } | ExecutionOutcome::RuntimeError { error } => {
+                assert!(!brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut marked = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        marked.evaluator.inject_unsettled_for_test(1, false);
+        // 1 回目の execution で印が付く（注入の予約は上限の検査より前の課金で起きる）。
+        let _ = emb_poll(&engine, &mut marked, "let a = 1\n");
+        assert!(marked.evaluator.is_unsettled());
+        let mut handle = engine
+            .create_execution(&script, &mut marked, ExecutionRequest::new())
+            .unwrap();
+        match poll_to_terminal(&mut handle) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `AdmissionQueued` の待ちで cancel した場合も、印のある context は同じ error で終わる。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_cancel_while_admission_queued() {
+        use crate::scheduler::EngineLimits;
+        let engine = Engine::with_limits(EngineLimits {
+            max_active_executions: std::num::NonZeroUsize::new(1).unwrap(),
+            max_queued_executions: 1,
+            default_slice_fuel: std::num::NonZeroU64::new(10_000).unwrap(),
+        });
+        let script = engine.compile("let brs_q = 1\n").unwrap();
+        let mut ctx_a = ExecutionContext::new();
+        let mut ctx_b = ExecutionContext::new();
+        ctx_b.evaluator.inject_unsettled_for_test(1, false);
+        // 注入で印を付ける（別の execution で先に消費しておく）。
+        let _ = emb_poll(&Engine::new(), &mut ctx_b, "let brs_x = 1\n");
+        assert!(ctx_b.evaluator.is_unsettled());
+        let _active = engine
+            .create_execution(&script, &mut ctx_a, ExecutionRequest::new())
+            .unwrap();
+        let mut queued = engine
+            .create_execution(&script, &mut ctx_b, ExecutionRequest::new())
+            .unwrap();
+        assert!(matches!(
+            queued.state(),
+            ExecutionState::Yielded(YieldReason::AdmissionQueued { .. })
+        ));
+        queued.cancellation_token().cancel();
+        match poll_to_terminal(&mut queued) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// cooperative の host call を始める直前までの課金に注入し、`HostCallPending` の待ちの間に cancel した
+    /// handle は、`Cancelled` でなく `RuntimeError`（`internal_control`）になる。
+    #[test]
+    fn brs_at_04_scheduler_injection_then_cancel_while_host_call_pending() {
+        use crate::host_function::{
+            Arity, AuditValuePolicy, CooperativeHostFunction, HostCost, HostFunctionDescriptor,
+            HostFunctionRegistry,
+        };
+        use crate::host_pending::{HostCallPoll, new_ticket};
+        thread_local! {
+            static COMPLETERS: std::cell::RefCell<Vec<crate::host_pending::HostCallCompleter<Value>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Fetch {
+            descriptor: HostFunctionDescriptor,
+        }
+        impl CooperativeHostFunction for Fetch {
+            fn descriptor(&self) -> &HostFunctionDescriptor {
+                &self.descriptor
+            }
+            fn start(
+                &self,
+                _context: &mut crate::capability::CapabilityCallContext<'_>,
+                _arguments: &[Value],
+            ) -> HostCallPoll<Value> {
+                let (ticket, completer) = new_ticket::<Value>(1);
+                COMPLETERS.with(|c| c.borrow_mut().push(completer));
+                HostCallPoll::Pending(ticket)
+            }
+        }
+        let id = crate::capability::HostFunctionId::new(std::num::NonZeroU128::new(1).unwrap());
+        let engine = Engine::new();
+        let script = engine.compile("let brs_r = fetch()\n").unwrap();
+        let mut pending_then_internal = 0;
+        for n in 1..=12u32 {
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(Fetch {
+                    descriptor: HostFunctionDescriptor {
+                        id,
+                        name: "fetch".to_string(),
+                        arity: Arity::Exact(0),
+                        cost: HostCost::default(),
+                        argument_audit: Vec::new(),
+                        result_audit: AuditValuePolicy::Omit,
+                        may_block: true,
+                    },
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut context = ExecutionContext::new();
+            context.set_host_registry(Arc::new(registry));
+            context.set_capabilities(
+                crate::capability::CapabilitySet::builder()
+                    .grant_host_function(id)
+                    .unwrap()
+                    .build(),
+            );
+            context.evaluator.inject_unsettled_for_test(n, false);
+            let mut handle = engine
+                .create_execution(&script, &mut context, ExecutionRequest::new())
+                .unwrap();
+            let mut pending_this = false;
+            let outcome = loop {
+                match handle.poll(PollSlice { max_fuel: 16 }).unwrap() {
+                    PollResult::Terminal { outcome, .. } => break outcome,
+                    PollResult::Yielded {
+                        reason: YieldReason::HostCallPending { .. },
+                        ..
+                    } => {
+                        pending_this = true;
+                        handle.cancellation_token().cancel();
+                    }
+                    _ => {}
+                }
+            };
+            match outcome {
+                ExecutionOutcome::RuntimeError { error }
+                | ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    if pending_this {
+                        pending_then_internal += 1;
+                    }
+                }
+                ExecutionOutcome::Cancelled => {
+                    // 注入が届かない回数。待ちを通った cancel は印が無ければ `Cancelled`。
+                    assert!(pending_this, "n={n}");
+                    break;
+                }
+                other => panic!("n={n}: {other:?}"),
+            }
+        }
+        assert!(
+            pending_then_internal >= 1,
+            "HostCallPending を通って internal_control で終わる位置が無い"
+        );
+    }
+
+    /// `reset_budget` で据え直した評価器は、印が消えて通常どおり動く。
+    #[test]
+    fn brs_at_04_scheduler_reset_budget_clears_mark() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut context = ExecutionContext::new();
+        context.evaluator.inject_unsettled_for_test(1, false);
+        assert!(matches!(
+            emb_poll(&engine, &mut context, "let brs_a = 1\n"),
+            ExecutionOutcome::LinkError { .. }
+        ));
+        let config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        context
+            .evaluator
+            .reset_budget(config, clock, crate::budget::CancellationToken::new());
+        assert!(!context.evaluator.is_unsettled());
+        assert_eq!(
+            emb_poll(&engine, &mut context, "let brs_b = 1\n"),
+            ExecutionOutcome::Completed
+        );
+        assert!(binding(&context, "brs_b").is_some());
+    }
+
+    /// Link フェーズの最後の課金（`charge_ast_nodes`）への注入は、その後の AST の token の課金が heap の上限を
+    /// 超える設定でも `LinkError`（`internal_control`）のままである。
+    #[test]
+    fn brs_at_04_scheduler_link_charge_injection_with_tiny_heap_limit() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        config.max_live_heap_bytes = 64;
+        let text = "let brs_h = [1, 2, 3, 4, 5, 6, 7, 8]\n";
+        // 対照: 注入しないと heap の上限で止まる。
+        let mut plain = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        let baseline = emb_poll(&engine, &mut plain, text);
+        let mut injected = 0;
+        for n in 1..=4 {
+            let mut context = ExecutionContext {
+                evaluator: Evaluator::with_budget(config),
+            };
+            context.evaluator.inject_unsettled_for_test(n, false);
+            match emb_poll(&engine, &mut context, text) {
+                ExecutionOutcome::LinkError { error } if brs_is_internal_control(&error) => {
+                    injected += 1;
+                }
+                ExecutionOutcome::LinkError { error } => {
+                    // 注入が届かない回数では、heap の上限の error のまま（印が付いていない）。
+                    assert_eq!(
+                        error.kind(),
+                        Some(crate::error::ErrorKind::HeapLimit),
+                        "{error:?}"
+                    );
+                }
+                ExecutionOutcome::RuntimeError { error } => {
+                    assert!(!brs_is_internal_control(&error), "n={n}: {error:?}");
+                }
+                other => assert_eq!(other, baseline, "n={n}"),
+            }
+        }
+        assert!(injected >= 2, "injected={injected} baseline={baseline:?}");
+    }
+
+    /// handle の import の link の台帳に注入すると、`LinkError` の error は固定文言の `internal_control`
+    /// で、message に Debug 表記が出ない（BRS-AT-05 の scheduler の handle の分）。
+    #[test]
+    fn brs_at_05_scheduler_handle_import_link_internal_control() {
+        let engine = Engine::new();
+        // link の中で作る台帳は、facade の compile（1 個目）と link（2 個目）の順。
+        for (index, n) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let mut context = ExecutionContext::new();
+            grant_modules(&mut context);
+            let script = engine.compile("let mark = 0\nimport \"a.tsg\"\n").unwrap();
+            crate::budget::arm_ledger_injection(index, n, false);
+            let mut handle = engine
+                .create_execution(&script, &mut context, ExecutionRequest::new())
+                .unwrap();
+            match poll_to_terminal(&mut handle) {
+                ExecutionOutcome::LinkError { error }
+                | ExecutionOutcome::RuntimeError { error } => {
+                    assert!(brs_is_internal_control(&error), "{index}/{n}: {error:?}");
+                    assert!(!error.message().contains("InternalFailure {"), "{error:?}");
+                }
+                other => panic!("{index}/{n}: {other:?}"),
+            }
+        }
+    }
+
+    /// scheduler の compile の台帳に注入すると、parse の失敗を含めて `internal_control` の error 1 件。
+    #[test]
+    fn brs_at_05_scheduler_compile_internal_control() {
+        let engine = Engine::new();
+        for (n, text) in [(1, "let x = 1\n"), (2, "let x = 1\n"), (1, "let = \n")] {
+            crate::budget::arm_ledger_injection(1, n, false);
+            match engine.compile(text) {
+                Err(errors) => {
+                    assert_eq!(errors.len(), 1, "{errors:?}");
+                    assert!(brs_is_internal_control(&errors[0]), "{errors:?}");
+                }
+                Ok(_) => panic!("n={n}: compile は失敗するはず"),
+            }
+        }
     }
 
     // =========================================================================

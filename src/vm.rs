@@ -848,8 +848,41 @@ impl Vm {
         }
     }
 
+    /// 故障注入（テストだけ）: 台帳の `n` 回目の予約を settle せずに落とす。
+    #[cfg(test)]
+    pub(crate) fn inject_unsettled_for_test(&mut self, n: u32, started: bool) {
+        self.budget.inject_unsettled_reservation(n, started);
+    }
+
+    /// 故障注入のテスト用: global binding が無いか確かめる。
+    #[cfg(test)]
+    pub(crate) fn has_global_for_test(&self, name: &str) -> bool {
+        self.globals.contains_key(name)
+    }
+
+    /// 未 settle の予約が落ちた印があるか（§7 規則 7、budget-reservation-settle）。
+    pub(crate) fn is_unsettled(&self) -> bool {
+        self.budget.is_unsettled()
+    }
+
+    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle。
+    /// tree の `Evaluator::unsettled_error` と同じ）。結果を確定する前に確かめ、あればその error に置き換える。
+    pub(crate) fn unsettled_error(&self) -> Option<TsumugiError> {
+        self.budget.check_unsettled().err().map(|stop| {
+            crate::budget::control_stop_to_error(stop, self.budget.usage().committed.fuel, 0)
+        })
+    }
+
     /// チャンクを実行する
     pub fn run(&mut self) -> Result<(), TsumugiError> {
+        let result = self.run_inner();
+        match self.unsettled_error() {
+            Some(e) => Err(e),
+            None => result,
+        }
+    }
+
+    fn run_inner(&mut self) -> Result<(), TsumugiError> {
         // adopt 済み root chunk 木を live heap へ課金する（REV-015 PR-d）。root frame は
         // `Vm::new` で設定済みなので、その chunk を辿る。token は execution の寿命で保持し
         // VM drop で release する。
@@ -1298,10 +1331,18 @@ impl Vm {
                 self.frames = checkpoint.frames;
                 self.globals = checkpoint.globals;
                 self.try_handlers = checkpoint.try_handlers;
-                return VmRunStep::Done(Err(error));
+                return VmRunStep::Done(Err(self.unsettled_error().unwrap_or(error)));
             }
         };
         self.chunk_tokens = chunk_tokens;
+        // 課金の終わりに印が残っていたら、1 命令も実行せずに畳む（成功の出口も同じ）。
+        if let Some(error) = self.unsettled_error() {
+            self.repl_stack_checkpoint = None;
+            self.frames = checkpoint.frames;
+            self.globals = checkpoint.globals;
+            self.try_handlers = checkpoint.try_handlers;
+            return VmRunStep::Done(Err(error));
+        }
         self.audit_queue_progress = false;
         self.arm_slice();
         self.slice_resume_point = None;
@@ -1432,6 +1473,12 @@ impl Vm {
             self.suspended_repl = Some(checkpoint);
             return VmRunStep::Yielded(crate::audit::AuditYieldReason::AuditBackpressure);
         }
+        // 結果（成功・`exit`・ほかの error のどれでも）を確定して commit / rollback を決める前に、未 settle の
+        // 印を確かめる。あればその error に置き換えて rollback の側へ進む（§7 規則 7）。
+        let result = match self.unsettled_error() {
+            Some(error) => Err(error),
+            None => result,
+        };
         VmRunStep::Done(match result {
             Ok(_) => {
                 self.commit_repl_stack_checkpoint();

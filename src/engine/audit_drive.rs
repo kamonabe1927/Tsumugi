@@ -259,6 +259,8 @@ impl HandleAudit {
                     error.clone(),
                     evaluator.budget_usage(),
                     evaluator.pending_exit(),
+                    // scheduler の handle は置き換え済みの error を載せる（`finish_terminal`）。
+                    false,
                 );
                 let resource = evaluator.take_pending_budget_resource();
                 let audit = match crate::audit::terminal_outcome_from(&mapped, resource) {
