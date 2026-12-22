@@ -2441,6 +2441,7 @@ order      = 88
 # 実装 PR #826 は審査の疑い（原則 7。link の置き換えが LinkError::AuditFailed まで InternalFailure にし、API の結果と journal の Terminal(AuditFailure) が食い違う）で閉じ、
 # needs-design issue #827（判断 Q1=A: 実装範囲 6 のとおり AuditFailed を置き換えから外し、BRS-AT-04 に link の組み合わせを読み足す）を反映した設計し直しの PR #828 で
 # ready のままにした（実装範囲・範囲外・受入基準の ID は変えず BRS-AT-04 に読み足し）。design_pr をその PR にした。初版の設計 PR は #822。
+# 実装 PR #830 で done にした（#826 の 5 commit を main に積み直し、link の置き換えから AuditFailed を外した。閉じた実装 PR は #826）。
 [[slice]]
 id         = "budget-reservation-settle"
 title      = "reserve が reservation オブジェクトを返し、commit/refund で settle し、未 settle の drop を InternalFailure(UnsettledReservation) にする（execution-control §7、loop:drift #373 D-70）"
@@ -2450,7 +2451,8 @@ spec       = { doc = "docs/execution-control.md", section = "budget-reservation-
 acceptance = ["BRS-AT-01..05"]
 design_pr  = 828
 order      = 138
-impl_pr    = 826
+impl_pr    = 830
+issues     = [827]
 
 # issue #356（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。write_file / append_file の Str でない
 # 第 2 引数を、予算を見ない Display でなく render_display で描画する（execution-control §6.1・§7）。parent は print・to_str の
