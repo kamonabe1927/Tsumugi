@@ -3119,8 +3119,8 @@ issues     = [560, 574]
 # order の付け直し: 146 → 147（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # 設計 PR（main bf4846e）で ready にした。a の結果（Phase 0・1 で [[gate]] 15 行・[[unnumbered]] 8 行、実装 PR は 2 度 blocked）と、Phase 2 だけで
 #   [[gate]] 32 行・[[unnumbered]] 9 行になることから、上の見積もりの「大きければ設計で Phase ごとに分ける」に従い、本スライスを Phase 2 だけにし、
-#   Phase 3・4 を phase-gates-b2 に分けた（判断の候補 Q1）。開き方（E7 を EMB-AT-05・09・13 の Phase 2 の部分に開く Q2、C9 の AUD-018 を EMB-AT-15 に開く Q3、
-#   threat-model §11 の Phase 2 の TM-AT を置かない Q4）は推奨案の形で小節に書いた。
+#   Phase 3・4 を phase-gates-b2 に分けた（Q1）。開き方（E7 を EMB-AT-05・09・13 の Phase 2 の部分に開く Q2、C9 の AUD-018 を EMB-AT-15 に開く Q3、
+#   threat-model §11 の Phase 2 の TM-AT を置かない Q4）は判断の候補の推奨案の形で小節に書き、判断役が Q1〜Q4 = A を選んだ（判断役が選択（PR #831））。spec の小節の決定記録に書いた。
 # 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +250〜350 行（41 行のエントリ）、ロードマップ 1 行、逸脱一覧 1 行。受入基準 4（PGB-AT-01..04）。
 [[slice]]
 id         = "phase-gates-b"
@@ -3133,7 +3133,7 @@ design_pr  = 831
 depends_on = ["phase-gates-a"]
 order      = 147
 
-# phase-gates-b の設計 PR で、元の phase-gates-b（Phase 2・3・4）から Phase 3・4 を分けた（spec「phase-gates-b 実装スライス」の分け方の表）。未設計。
+# phase-gates-b の設計 PR #831 で、元の phase-gates-b（Phase 2・3・4）から Phase 3・4 を分けた（判断役が選択（PR #831）、Q1=A。spec「phase-gates-b 実装スライス」の分け方の表）。未設計。
 # Phase 3・4 の gate は execution-control 第3〜8・10・15.1〜15.5・16節（受入 ID の無い節）と EMB-AT-21・22 で、受入 ID の無い節を [[unnumbered]] に
 #   どの粒度で開くか（§15 の箇条ごとか、節ごとか）と、表の Phase の列が 3・4 を含むが列が挙げない ID（CAP-AT-07・08・15・17、EMB-AT-12 の Phase 3 の部分など）を
 #   置くかは、このスライスを ready にする設計 PR で決める。
