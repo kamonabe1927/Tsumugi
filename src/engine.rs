@@ -1932,6 +1932,145 @@ mod tests {
         assert!(binding(&context, "brs_c").is_none());
     }
 
+    /// 印のある context の次の source が 1 本の上限（`max_single_source_bytes`）を超える場合でも、予約を通らない
+    /// 課金の error（`BudgetExceeded`）より先に、印の `internal_control` の error になる。印の無い context は
+    /// 上限の error になる（対照）。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_oversized_source_reports_mark() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        config.max_single_source_bytes = 16;
+        let text = "let brs_big = 1 + 1 + 1\n";
+        assert!(text.len() > 16);
+        let script = engine.compile(text).unwrap();
+        // 対照: 印の無い context は上限で止まる。
+        let mut plain = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        match emb_poll(&engine, &mut plain, text) {
+            ExecutionOutcome::LinkError { error } | ExecutionOutcome::RuntimeError { error } => {
+                assert!(!brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut marked = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        marked.evaluator.inject_unsettled_for_test(1, false);
+        // 1 回目の execution で印が付く（注入の予約は上限の検査より前の課金で起きる）。
+        let _ = emb_poll(&engine, &mut marked, "let a = 1\n");
+        assert!(marked.evaluator.is_unsettled());
+        let mut handle = engine
+            .create_execution(&script, &mut marked, ExecutionRequest::new())
+            .unwrap();
+        match poll_to_terminal(&mut handle) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `AdmissionQueued` の待ちで cancel した場合も、印のある context は同じ error で終わる。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_cancel_while_admission_queued() {
+        use crate::scheduler::EngineLimits;
+        let engine = Engine::with_limits(EngineLimits {
+            max_active_executions: std::num::NonZeroUsize::new(1).unwrap(),
+            max_queued_executions: 1,
+            default_slice_fuel: std::num::NonZeroU64::new(10_000).unwrap(),
+        });
+        let script = engine.compile("let brs_q = 1\n").unwrap();
+        let mut ctx_a = ExecutionContext::new();
+        let mut ctx_b = ExecutionContext::new();
+        ctx_b.evaluator.inject_unsettled_for_test(1, false);
+        // 注入で印を付ける（別の execution で先に消費しておく）。
+        let _ = emb_poll(&Engine::new(), &mut ctx_b, "let brs_x = 1\n");
+        assert!(ctx_b.evaluator.is_unsettled());
+        let _active = engine
+            .create_execution(&script, &mut ctx_a, ExecutionRequest::new())
+            .unwrap();
+        let mut queued = engine
+            .create_execution(&script, &mut ctx_b, ExecutionRequest::new())
+            .unwrap();
+        assert!(matches!(
+            queued.state(),
+            ExecutionState::Yielded(YieldReason::AdmissionQueued { .. })
+        ));
+        queued.cancellation_token().cancel();
+        match poll_to_terminal(&mut queued) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `reset_budget` で据え直した評価器は、印が消えて通常どおり動く。
+    #[test]
+    fn brs_at_04_scheduler_reset_budget_clears_mark() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut context = ExecutionContext::new();
+        context.evaluator.inject_unsettled_for_test(1, false);
+        assert!(matches!(
+            emb_poll(&engine, &mut context, "let brs_a = 1\n"),
+            ExecutionOutcome::LinkError { .. }
+        ));
+        let config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        context
+            .evaluator
+            .reset_budget(config, clock, crate::budget::CancellationToken::new());
+        assert!(!context.evaluator.is_unsettled());
+        assert_eq!(
+            emb_poll(&engine, &mut context, "let brs_b = 1\n"),
+            ExecutionOutcome::Completed
+        );
+        assert!(binding(&context, "brs_b").is_some());
+    }
+
+    /// Link フェーズの最後の課金（`charge_ast_nodes`）への注入は、その後の AST の token の課金が heap の上限を
+    /// 超える設定でも `LinkError`（`internal_control`）のままである。
+    #[test]
+    fn brs_at_04_scheduler_link_charge_injection_with_tiny_heap_limit() {
+        let engine = Engine::new();
+        let clock = Arc::new(FakeClock::new());
+        let mut config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        config.max_live_heap_bytes = 64;
+        let text = "let brs_h = [1, 2, 3, 4, 5, 6, 7, 8]\n";
+        // 対照: 注入しないと heap の上限で止まる。
+        let mut plain = ExecutionContext {
+            evaluator: Evaluator::with_budget(config),
+        };
+        let baseline = emb_poll(&engine, &mut plain, text);
+        let mut injected = 0;
+        for n in 1..=4 {
+            let mut context = ExecutionContext {
+                evaluator: Evaluator::with_budget(config),
+            };
+            context.evaluator.inject_unsettled_for_test(n, false);
+            match emb_poll(&engine, &mut context, text) {
+                ExecutionOutcome::LinkError { error } if brs_is_internal_control(&error) => {
+                    injected += 1;
+                }
+                ExecutionOutcome::LinkError { error } => {
+                    // 注入が届かない回数では、heap の上限の error のまま（印が付いていない）。
+                    assert_eq!(
+                        error.kind(),
+                        Some(crate::error::ErrorKind::HeapLimit),
+                        "{error:?}"
+                    );
+                }
+                ExecutionOutcome::RuntimeError { error } => {
+                    assert!(!brs_is_internal_control(&error), "n={n}: {error:?}");
+                }
+                other => assert_eq!(other, baseline, "n={n}"),
+            }
+        }
+        assert!(injected >= 2, "injected={injected} baseline={baseline:?}");
+    }
+
     /// handle の import の link の台帳に注入すると、`LinkError` の error は固定文言の `internal_control`
     /// で、message に Debug 表記が出ない（BRS-AT-05 の scheduler の handle の分）。
     #[test]

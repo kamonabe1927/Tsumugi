@@ -1179,20 +1179,20 @@ impl Evaluator {
             .map_err(|stop| crate::budget::control_stop_to_error(stop, 0, line))
     }
 
-    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle）。
-    /// 結果（成功・`exit`・ほかの error のどれでも）を確定して commit / rollback を決める前に確かめ、
-    /// あればその error に置き換えて rollback の側へ進む。
     /// 故障注入（テストだけ）: 台帳の `n` 回目の予約を settle せずに落とす。
     #[cfg(test)]
     pub(crate) fn inject_unsettled_for_test(&mut self, n: u32, started: bool) {
         self.budget.inject_unsettled_reservation(n, started);
     }
 
+    /// 未 settle の予約が落ちた印があるか（§7 規則 7、budget-reservation-settle）。
     pub(crate) fn is_unsettled(&self) -> bool {
         self.budget.is_unsettled()
     }
 
-    /// [`Self::is_unsettled`] の error 版。
+    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle）。
+    /// 結果（成功・`exit`・ほかの error のどれでも）を確定して commit / rollback を決める前に確かめ、
+    /// あればその error に置き換えて rollback の側へ進む。
     pub(crate) fn unsettled_error(&self) -> Option<TsumugiError> {
         self.budget.check_unsettled().err().map(|stop| {
             crate::budget::control_stop_to_error(stop, self.budget.usage().committed.fuel, 0)
