@@ -137,7 +137,57 @@ pub fn assert_stream(envelopes: &[AuditEnvelope]) -> AuditEvent {
     assert!(started(&&events[0]), "{events:#?}");
     let last = *events.last().unwrap();
     assert!(terminal(&&last), "{events:#?}");
+    assert_yield_nesting(&events);
     last.clone()
+}
+
+/// 同時に開いてよい yield の組の深さ（slice の yield・admission か preempt・pause・backpressure）。
+pub const MAX_OPEN_PAIRS: usize = 4;
+
+/// `Yielded`/`Resumed` の入れ子（§8・§15.3、audit-yield-emission-engine-poll YEP-AT-04）:
+/// `Resumed` は一番内側の開いた `Yielded` と事由・`poll_index` が一致し、`poll_index` は組ごとに
+/// 異なり、開いた組の深さは [`MAX_OPEN_PAIRS`] を超えない。Terminal で開いたままの組は許す。
+pub fn assert_yield_nesting(events: &[&AuditEvent]) {
+    let mut open: Vec<(AuditYieldReason, u64)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for event in events {
+        match event {
+            AuditEvent::Yielded {
+                reason, poll_index, ..
+            } => {
+                assert!(seen.insert(*poll_index), "poll_index の重複: {events:#?}");
+                open.push((reason.clone(), *poll_index));
+                assert!(open.len() <= MAX_OPEN_PAIRS, "深さの超過: {events:#?}");
+            }
+            AuditEvent::Resumed {
+                previous_reason,
+                poll_index,
+                ..
+            } => {
+                let top = open.pop();
+                assert_eq!(
+                    top,
+                    Some((previous_reason.clone(), *poll_index)),
+                    "Resumed が一番内側の組を閉じない: {events:#?}"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `Yielded`・`Resumed` の event を (yield か, 事由) の列にする（stream の順）。
+pub fn yield_events(envelopes: &[AuditEnvelope]) -> Vec<(bool, AuditYieldReason)> {
+    envelopes
+        .iter()
+        .filter_map(|e| match &e.event {
+            AuditEvent::Yielded { reason, .. } => Some((true, reason.clone())),
+            AuditEvent::Resumed {
+                previous_reason, ..
+            } => Some((false, previous_reason.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 1 つの execution の stream の形を確かめ、Terminal の outcome を返す。
