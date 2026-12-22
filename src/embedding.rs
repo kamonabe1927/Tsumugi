@@ -2815,6 +2815,15 @@ impl ExecutionContext {
         }
     }
 
+    /// test 専用: global binding があるか（tree は評価器の環境、VM は global の表）。
+    #[cfg(test)]
+    pub(crate) fn has_binding_for_test(&self, name: &str) -> bool {
+        match self.vm.as_deref() {
+            Some(state) => state.vm.has_global_for_test(name),
+            None => self.evaluator.env.get(name).is_some(),
+        }
+    }
+
     /// test 専用: Terminal の `Emergency` への置き換えで `AuditError` の encode を失敗させる。
     #[cfg(test)]
     fn inject_emergency_encode_failure_for_test(&mut self) {
@@ -6203,6 +6212,171 @@ mod tests {
         }
     }
 
+    /// BRS-AT-04: 注入した位置のどれでも、`catch` の本体は実行されず（本体が書く global が無い）、language-state は
+    /// 開始時点へ戻る（開始時点の binding は残る）。tree と VM の両方。
+    #[test]
+    fn brs_at_04_catch_body_not_run_and_language_state_restored() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = brs_sync_engine(backend);
+            let first = compile_link(&engine, "m", "let brs_start = 1\n");
+            let second = compile_link(
+                &engine,
+                "m",
+                "let brs_new = 1\ntry\n    let brs_t = \"x\" + \"y\"\ncatch e\n    let brs_caught = 1\nend\n",
+            );
+            let mut n = 1;
+            loop {
+                let mut ctx = ExecutionContext::new(&engine);
+                assert!(matches!(
+                    engine.run(&first, &mut ctx, standard_request()),
+                    ExecutionOutcome::Completed { .. }
+                ));
+                ctx.inject_unsettled_for_test(n, false);
+                match engine.run(&second, &mut ctx, standard_request()) {
+                    ExecutionOutcome::InternalFailure { .. } => {}
+                    ExecutionOutcome::Completed { .. } => break,
+                    other => panic!("{backend:?} n={n}: {other:?}"),
+                }
+                assert!(!ctx.has_binding_for_test("brs_caught"), "{backend:?} n={n}");
+                assert!(!ctx.has_binding_for_test("brs_new"), "{backend:?} n={n}");
+                assert!(!ctx.has_binding_for_test("brs_t"), "{backend:?} n={n}");
+                assert!(ctx.has_binding_for_test("brs_start"), "{backend:?} n={n}");
+                n += 1;
+                assert!(n < 500);
+            }
+            assert!(n > 2);
+        }
+    }
+
+    /// Link フェーズの最後の課金（`charge_ast_nodes`）を含む位置への注入は、その後の AST の token の課金が heap の
+    /// 上限を超える設定でも `InternalFailure` のままである（tree と VM。注入の届かない回数では heap の上限）。
+    #[test]
+    fn brs_at_04_run_injection_with_tiny_heap_limit_is_internal_failure() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let engine = brs_sync_engine(backend);
+            let linked = compile_link(&engine, "m", "let brs_h = [1, 2, 3, 4, 5, 6, 7, 8]\n");
+            let tiny_request = || {
+                let clock: Arc<dyn crate::budget::MonotonicClock> =
+                    Arc::new(crate::budget::FakeClock::new());
+                let mut budget = crate::budget::BudgetConfig::standard(clock.as_ref()).unwrap();
+                budget.max_live_heap_bytes = 64;
+                ExecutionRequest::new(budget, clock)
+                    .unwrap()
+                    .with_execution_id(ExecutionId::new(std::num::NonZeroU128::MIN))
+            };
+            let mut ctx = ExecutionContext::new(&engine);
+            let baseline = engine.run(&linked, &mut ctx, tiny_request());
+            assert!(
+                matches!(baseline, ExecutionOutcome::BudgetExceeded { .. }),
+                "{backend:?}: {baseline:?}"
+            );
+            let mut injected = 0;
+            for n in 1..=4 {
+                let mut ctx = ExecutionContext::new(&engine);
+                ctx.inject_unsettled_for_test(n, false);
+                match engine.run(&linked, &mut ctx, tiny_request()) {
+                    ExecutionOutcome::InternalFailure { .. } => injected += 1,
+                    ExecutionOutcome::BudgetExceeded { .. } => {}
+                    other => panic!("{backend:?} n={n}: {other:?}"),
+                }
+            }
+            assert!(injected >= 2, "{backend:?}: injected={injected}");
+        }
+    }
+
+    /// cooperative の host call を始める直前までの課金に注入し、待ちの間に cancel した実行は `Cancelled` でなく
+    /// `InternalFailure` になる（`wait_for_host_call` の打ち切りの分岐。tree のみ。VM は host function を持てない）。
+    /// 待ちの分岐を通ったことは、`InternalFailure` が cancel の時刻（100 ms 後）まで待ってから返ることで確かめる。
+    #[test]
+    fn brs_at_04_run_injection_then_cancel_during_host_wait_is_internal_failure() {
+        use crate::capability::HostFunctionId;
+        use crate::host_function::{
+            Arity, AuditValuePolicy, CooperativeHostFunction, HostCost, HostFunctionDescriptor,
+            HostFunctionRegistry,
+        };
+        use crate::host_pending::{HostCallPoll, new_ticket};
+        thread_local! {
+            static COMPLETERS: std::cell::RefCell<Vec<crate::host_pending::HostCallCompleter<Value>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct Fetch {
+            descriptor: HostFunctionDescriptor,
+        }
+        impl CooperativeHostFunction for Fetch {
+            fn descriptor(&self) -> &HostFunctionDescriptor {
+                &self.descriptor
+            }
+            fn start(
+                &self,
+                _context: &mut crate::capability::CapabilityCallContext<'_>,
+                _arguments: &[Value],
+            ) -> HostCallPoll<Value> {
+                let (ticket, completer) = new_ticket::<Value>(1);
+                COMPLETERS.with(|c| c.borrow_mut().push(completer));
+                HostCallPoll::Pending(ticket)
+            }
+        }
+        let id = HostFunctionId::new(std::num::NonZeroU128::new(1).unwrap());
+        let mut saw_wait = false;
+        for n in 1..=12u32 {
+            let registry = HostFunctionRegistry::builder()
+                .register_cooperative(Arc::new(Fetch {
+                    descriptor: HostFunctionDescriptor {
+                        id,
+                        name: "fetch".to_string(),
+                        arity: Arity::Exact(0),
+                        cost: HostCost::default(),
+                        argument_audit: Vec::new(),
+                        result_audit: AuditValuePolicy::Omit,
+                        may_block: true,
+                    },
+                }))
+                .unwrap()
+                .build()
+                .unwrap();
+            let engine = Engine::builder()
+                .host_functions(registry)
+                .audit_sink(Arc::new(crate::audit::SyncAuditSink::new()))
+                .build()
+                .unwrap();
+            let linked = compile_link(&engine, "m", "let r = fetch()\n");
+            let mut ctx = ExecutionContext::new(&engine);
+            ctx.inject_unsettled_for_test(n, false);
+            let token = crate::budget::CancellationToken::new();
+            let canceller = {
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    token.cancel();
+                })
+            };
+            let caps = crate::capability::CapabilitySet::builder()
+                .grant_host_function(id)
+                .unwrap()
+                .build();
+            let started = std::time::Instant::now();
+            let outcome = engine.run(
+                &linked,
+                &mut ctx,
+                standard_request()
+                    .with_capabilities(caps)
+                    .cancellation(token),
+            );
+            let elapsed = started.elapsed();
+            canceller.join().unwrap();
+            match outcome {
+                ExecutionOutcome::InternalFailure { .. } => {
+                    if elapsed >= std::time::Duration::from_millis(80) {
+                        saw_wait = true;
+                    }
+                }
+                ExecutionOutcome::Cancelled { .. } => break,
+                other => panic!("n={n}: {other:?}"),
+            }
+        }
+        assert!(saw_wait, "待ちの分岐を通る位置が無い");
+    }
+
     /// 監査付きの run でも、最後の event は `Terminal(InternalFailure)` 1 件で、context は poison される。
     #[test]
     fn brs_at_04_audited_run_ends_with_terminal_internal_failure() {
@@ -6245,13 +6419,22 @@ mod tests {
             let engine = brs_engine(backend, sink.clone() as Arc<dyn crate::audit::AuditSink>);
             let mut ctx = ExecutionContext::new(&engine);
             ctx.inject_unsettled_for_test(1, false);
-            let linked = compile_link(&engine, "m", "let s = \"a\" + \"b\"\n");
+            let linked = compile_link(&engine, "m", "let brs_e = 1\nlet s = \"a\" + \"b\"\n");
             let audited = engine.run_audited(&linked, &mut ctx, audited_request(950));
             assert!(
                 matches!(audited, AuditedOutcome::AuditFailed { .. }),
                 "{backend:?}: {audited:?}"
             );
             assert!(!ctx.is_poisoned(), "{backend:?}");
+            // language-state は開始時点のまま、次の `run` は据え直しで印が消えて通常どおり完了する。
+            assert!(!ctx.has_binding_for_test("brs_e"), "{backend:?}");
+            let next = compile_link(&engine, "m", "let brs_e = 2\n");
+            let again = engine.run_audited(&next, &mut ctx, audited_request(951));
+            assert!(
+                matches!(again.outcome(), Some(ExecutionOutcome::Completed { .. })),
+                "{backend:?}: {again:?}"
+            );
+            assert!(ctx.has_binding_for_test("brs_e"), "{backend:?}");
         }
     }
 

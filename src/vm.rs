@@ -848,19 +848,25 @@ impl Vm {
         }
     }
 
-    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle。
-    /// tree の `Evaluator::unsettled_error` と同じ）。結果を確定する前に確かめ、あればその error に置き換える。
     /// 故障注入（テストだけ）: 台帳の `n` 回目の予約を settle せずに落とす。
     #[cfg(test)]
     pub(crate) fn inject_unsettled_for_test(&mut self, n: u32, started: bool) {
         self.budget.inject_unsettled_reservation(n, started);
     }
 
+    /// 故障注入のテスト用: global binding が無いか確かめる。
+    #[cfg(test)]
+    pub(crate) fn has_global_for_test(&self, name: &str) -> bool {
+        self.globals.contains_key(name)
+    }
+
+    /// 未 settle の予約が落ちた印があるか（§7 規則 7、budget-reservation-settle）。
     pub(crate) fn is_unsettled(&self) -> bool {
         self.budget.is_unsettled()
     }
 
-    /// [`Self::is_unsettled`] の error 版。
+    /// 未 settle の予約が落ちた印があれば、その error を返す（§7 規則 7、budget-reservation-settle。
+    /// tree の `Evaluator::unsettled_error` と同じ）。結果を確定する前に確かめ、あればその error に置き換える。
     pub(crate) fn unsettled_error(&self) -> Option<TsumugiError> {
         self.budget.check_unsettled().err().map(|stop| {
             crate::budget::control_stop_to_error(stop, self.budget.usage().committed.fuel, 0)

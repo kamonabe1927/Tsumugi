@@ -4672,6 +4672,26 @@ mod tests {
         l.begin_repl_submission(config, None, CancellationToken::new());
         assert!(!l.is_unsettled());
         assert!(l.reserve(&requests, ExecutionPhase::Run).is_ok());
+        // deadline が過ぎた台帳でも、印が先に出る。
+        let clock = Arc::new(FakeClock::new());
+        let mut config = BudgetConfig::standard(clock.as_ref()).unwrap();
+        config.max_output_bytes = 10;
+        let mut l = BudgetLedger::new(config, CancellationToken::new());
+        l.set_clock(clock.clone());
+        drop(l.reserve(&requests, ExecutionPhase::Run).unwrap());
+        clock.set(u64::MAX);
+        assert!(matches!(
+            l.checkpoint_deadline(),
+            Err(ControlStop::DeadlineExceeded { .. })
+        ));
+        assert_eq!(
+            l.reserve(&requests, ExecutionPhase::Run).err().unwrap(),
+            unsettled
+        );
+        assert_eq!(
+            l.charge_heap(1, ExecutionPhase::Run).unwrap_err(),
+            unsettled
+        );
     }
 
     /// BRS-AT-03: panic の unwind の途中の drop は二重の panic を起こさない。
