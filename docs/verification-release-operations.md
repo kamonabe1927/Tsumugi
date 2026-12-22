@@ -1506,7 +1506,8 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
     （capability/import graph/Denied/Exited/HostError/host function接続）に当たり、原文が「Phase 2で」と書き分けている EMB-AT-05・09・13 の Phase 2 の部分を行にする（判断役が選択（PR #831）、Q2=A）。
   - **E8b**（完了条件「EMB-AT-10/11/16、CAP-AT-23〜26」）: EMB-AT-10・11・16 の行を置く（`source` は `"15. 受入基準"`）。CAP-AT-23〜26 は Capability の行で、CAP-AT-25（Phase の列は `N`）も E8b の完了条件が名指しするので Phase 2 の行に入れる。
   - 置かないもの: [脅威モデル](threat-model.md) §11 の Phase 2 の TM-AT（ロードマップの Phase 2 の列が threat-model を挙げない。phase0-tm-at-12-gate が Phase 1 の gate に TM-AT-12 の engine 部分を足さなかったのと同じ扱い。判断役が選択（PR #831）、Q4=A）、
-    EMB-AT-14（表の Phase の列が `1/2` だけで、原文は Phase ごとに分けていない。Phase 1 の行が持つ）。
+    EMB-AT-14（ロードマップの Phase 2 の列・E7 と E8b の完了条件・embedding §16 の Phase 2 の段落が名指しせず、E7 の内容の列も secret の非表示を挙げない。原文は表の Phase の列が `1/2` だけで
+    「Phase 2で」の書き分けが無い。Phase 1 の gate〔ロードマップの Phase 1 の列・embedding §16 の Phase 1〕も EMB-AT-14 を挙げない。判断役が選択（PR #831）、レビュー指摘 1 の Q1=A）。
 - **実装範囲**:
   1. `docs/phase-gates.toml` に `# ── Phase 2（…）──` の見出しのコメントと、上の開き方の行（`[[gate]]` 32 行〔CAP-AT 25・EMB-AT-05・09・10・11・13・15・16〕、`[[unnumbered]]` 9 行）を足す。冒頭のフィールド定義と Phase 0・1 の行は変えない。
   2. 各行の `tests` と `open` は phase-gates-a 小節の実装範囲 2 と同じ基準で置く（`tests` には受入 ID の Phase 2 の範囲を全体として確かめるテストだけを置き、受入 ID の原文を要素ごとに分けて、テストの無い要素が 1 つでも残る ID は
@@ -1523,6 +1524,7 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
   足りない要素を確かめるテストを書くこと（行は `tests = []` か `open` にして残りに数える。phase-gates-a の #574 の進め方 A と同じ）。受入 ID の無い条件に新しく ID を振ること。
   Capability・Embedding の逸脱一覧の行を足す・消すこと（行が残る ID を `open`・`note` で指すだけ）。
   探し方の限界: 開き方は、ロードマップの Phase 2 の列・Capability §18〜20・Embedding §14〜16 の文言を読んで決めた（Phase の列を目で数えた）。他の spec の受入 ID で Phase 2 を名乗るもの（threat-model §11 の Phase 2 ほか）は、列が挙げないので数えていない。
+  EMB-AT-14（「fake secretがpublic error/Debugへ現れない」、Phase の列 `1/2`）は、ロードマップの Phase 1・2 の列、embedding §16 の Phase 1・Phase 2 の段落、E7・E8b の完了条件のどれも名指ししないので、Phase 1・2 のどちらの gate にも挙がらず、一覧に現れない（設計時点の main bf4846e の `docs/phase-gates.toml` の Phase 1 の `[[gate]]` は EMB-AT-01〜09・13・15〜17 で、EMB-AT-14 の行は無い）。EMB-AT-14 をどの Phase の gate に入れるか（ロードマップの列を変えるか）は本スライスでは決めない。
 - **受入基準（phase-gates-b）**:
   - **PGB-AT-01**（行の過不足）: `docs/phase-gates.toml` の Phase 2 の `[[gate]]` の `id` の集合が、上の開き方（CAP-AT 25 件・EMB-AT-05・09・10・11・13・15・16）と一致し、同じ `phase` と `id` の組が 1 行だけで、
     `[[unnumbered]]` が C1〜C8・C10 の完了条件の 9 行である。Phase 2 の EMB-AT-15 の行の `tests`・`open` が実装範囲 2 のとおり Phase 1 の行と食い違わない（Q3=A の設計で守ること）。各行の `source` の見出しが完全一致で存在し、`[[gate]]` の `id` がその節の本文に現れる。
@@ -1573,6 +1575,15 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
     Phase 2 の列（`docs/roadmap.md:24`）は threat-model を挙げない。Phase 1 の行も、列が embedding-api だけを挙げるので threat-model §11 Phase 1 の TM-AT を持たない（phase0-tm-at-12-gate 小節は「Phase 1 の gate に TM-AT-12 の行を足すかどうか」を範囲外としたまま）。
     Q2 と違い、列が名指しする slice の受入 ID ではない。数えていないことは範囲外の「探し方の限界」に残るので、未解決事項の記録（原則 9）は保たれる。採らなかった B（置く）は、列に無い ID を一覧だけが足し、
     完了 gate の正本（ロードマップの列）と一覧が食い違う。足すならロードマップの列を変える設計が先に要り、Phase 1 の扱いとも揃わなくなる。
+
+- **決定記録（判断役が選択（PR #831）、レビュー指摘 1 の Q1=A。レビュー 647f0df の指摘 1 の問いで、上の決定記録の Q1 とは別）:** EMB-AT-14 は Phase 2 の `[[gate]]` に置かないまま、「置かないもの」の理由を事実に合わせて直し、
+  「探し方の限界」に一覧に現れないことを書く。理由: 設計時点（main bf4846e）の `docs/phase-gates.toml` の Phase 1 の `[[gate]]` は EMB-AT-01〜09・13・15〜17 で EMB-AT-14 の行は無く、ロードマップの Phase 1 の列（`docs/roadmap.md:23`）と
+  embedding §16 の Phase 1 も 14 を挙げない。Phase 2 の列（24 行）・§16 の Phase 2（EMB-AT-10/11/16、CAP-AT-23〜26）・E8b の完了条件も挙げず、E7 の内容の列に secret の非表示は無い。EMB-AT-14 の原文（§15）は Phase の列が `1/2` だけで「Phase 2で」の書き分けが無い。
+  初めの「置かないもの」の理由は事実と違っていた。事実と違う理由を消し、一覧に現れないことを記録として残せば未解決を隠さない（[マニフェスト](manifesto.md)原則 9）。列が名指ししない ID を一覧だけが足さない Q4=A と、原文が「Phase N で」と分けるときだけ部分を行にする Q2=A
+  （phase-gates-a の決定記録（判断役が選択（PR #580）、Q1=A））と揃う。変えるのは小節の文だけで、`[[gate]]` 32 行・`[[unnumbered]]` 9 行・PGB-AT-01〜04 は変えない（原則 8）。
+  採らなかった B（Phase 2 の `[[gate]]` に EMB-AT-14 を置く）は、根拠が表の Phase の列の `2` だけになり、Q4=A・Q2=A の線引きと食い違う。原文が Phase ごとに分けていないので Phase 2 の行が何を満たせば「満たした」かを原文から決められず、
+  同じ列の `1` を根拠に Phase 1 にも行が要ることになるが、Phase 0・1 の行は本スライスで変えないので片側だけの扱いになる。完了 gate の正本（ロードマップの列）と一覧も食い違う。
+  Phase 1 の `[[unnumbered]]` の E1 の行（`docs/phase-gates.toml:52-55`、「secret-free Debug」）は受入 ID の無い slice の完了条件で、EMB-AT-14 の行ではない。
 
 ## 17. 最終受入基準
 
