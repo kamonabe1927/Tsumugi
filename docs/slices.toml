@@ -1591,12 +1591,17 @@ order      = 136
 # 見積もり（前提の後）: src/ 約 80〜200 行（src/engine.rs の poll の step 3・5 と pause・resume）、触る仕組みは yield の emission 1 つ、受入基準 5 以内。
 # order の付け直し: 67 → 80（needs-design issue #694 の設計し直しで fix-context-host-call-charge を 66 に差し込んだため。68〜79 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 80 → 82（audit-host-boundary-scope の設計 PR #695 の審査の引き継ぎ fix-env-key-audit-bytes を 80 に差し込んだため。81 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計した（main 8f95dc0、前提の audit-handle-path-sink の done の後。spec「audit-yield-emission-engine-poll 実装スライス」小節）: src/ 約 150〜300 行、
+# 触る仕組みは handle の経路の yield の emission 1 つ、受入基準 YEP-AT-01..05。判断の候補 Q1〜Q5（数え方・入れ子・HostPaused の記録点・配送の時点・
+# poll を挟まない pause/resume のまとめ）は設計 PR に出し、小節は推奨案 A の形で書いた。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-emission-engine-poll 実装スライス（scheduler の handle の経路で `AdmissionQueued`・`SchedulerPreempted`・`HostPaused` の `Yielded`/`Resumed` を出す）" }
+acceptance = ["YEP-AT-01..05"]
 depends_on = ["B-1", "audit-handle-path-sink"]
 order      = 110
 
