@@ -6211,6 +6211,51 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
   - 判断役の「設計で守ること」: 足すテストは sink を持つ link で印を付け、かつ監査の submit を失敗させた組み合わせで、戻り値が `LinkError::AuditFailed`、journal の Terminal が `AuditFailure` であることを確かめる。印だけ（監査は成功）の link が `InternalFailure` と `Terminal(InternalFailure)` になる今の受入基準（BRS-AT-05）は変えない。
 - 実装の進め方: `refs/pull/826/head`（`bfd79f9`）の上に直しを積んで出し直してよい。`src/` の増分は置き換えの除外の 1 行程度、テストは約 40〜80 行で、上の「想定の変更規模」に収まる。受入基準の数は 5 のまま（[開発ループ手順書](loop-runbook.md) §14.1）。
 
+### fix-f1-at-09-cli-timeout 実装スライス（F1-AT-09 の CLI のテストを、runner の速さで結果が変わらない形に作り直す）
+
+> 状態: **未実装**（設計のみ）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。needs-design issue #834 の判断（Q1=A・Q2=A）で足した修正スライス。F-1 の F1-AT-09（fuel・watchdog のどちらの上限到達も try/catch で捕捉できない、両 engine）のうち fuel の側を確かめる `tests/integration.rs` の `f1_fuel_limit_is_not_catchable_in_both_engines` が、計装ビルド（`Coverage`）の `--vm` で CLI の 30 秒の上限に届いて落ちることがある。F1-AT-09 が本来確かめること（下）を、壁時計に依らない観測に作り直す。言語の挙動・課金・公開 API・出荷するバイナリの口と振る舞いは変えない。判断の候補 Q1 は推奨案 A で書いた（PR 本文と下の「判断の候補」）。
+
+設計時点（main `bf4846e`）の事実:
+
+- 失敗: PR #831（docs だけ）の b64ed0b の CI（run 51148905329）と main の ae72743 の CI（run 51095577608）で、どちらも `Coverage` だけが `uncatchable [vm=true]: 30秒以内に完了しませんでした` で落ちた。直後の main bf4846e（run 51095691436）は成功している（issue #834 の本文と判断のコメント）。
+- テスト（`tests/integration.rs:4322-4346`）は `try / while true / end / catch e / print("caught") / end / print("after")` を `run_script_process`（`tests/integration.rs:258`）で CLI のバイナリの tree と `--vm` に legacy の上書き無しで流し、`tests/support/cli_fixture.rs:8` の `DEFAULT_TIMEOUT`（30 秒）で待つ。assert は 3 つ: 終了が非 0、stdout が空、VM の experimental の警告を除いた stderr が `2行目: ステップ上限に達しました (上限: 20000000)` の 1 行に一致。
+- 既定の上限は CLI の 2 つの経路で別の作り方をする: tree は `LegacyBudgetEnv::budget`（`src/main.rs:206-211`、`BudgetConfig::standard`。`src/budget.rs:421` で `total_fuel: DEFAULT_TOTAL_FUEL`）、`--vm` の script の実行は `LegacyBudgetEnv::vm_budget`（`src/main.rs:213-218`、`BudgetConfig::for_legacy(DEFAULT_TOTAL_FUEL, 1_000_000)`。使う箇所は `src/main.rs:1073`）。`DEFAULT_TOTAL_FUEL` は `src/budget.rs:61` で 20,000,000。CLI の tree の `BudgetConfig::standard` は 30 秒の実時間の deadline を持つ（`src/main.rs:204` の doc）。
+- 出荷の経路と同じ関数を bin の `#[cfg(test)]` から呼ぶ継ぎ目がすでにある: `execute_tree_source`（`src/main.rs:377`）と `execute_vm_with_path`（`src/main.rs:1027`）はどちらも engine・`LegacyBudgetEnv`・clock を引数に取り、`run_source`・`run_source_vm` がそれを `cli_engine()` と `SystemMonotonicClock` で呼ぶ（fix-asr-at-03-cli-timeout で入れたもの）。print を集める `capturing_frozen`・`take_stdout`（`src/main.rs:1226`・`:1233`）と、`FakeClock` で呼ぶ前例 `asr_at_03_cli_paths_emit_no_audit_events_while_public_entry_reaches_max_events` がある。bin の `#[cfg(test)]` の test には子プロセスの 30 秒の上限が掛からない。
+- 設計役の手元（4 コア、debug、`bf4846e`）で同じ script を CLI のバイナリで流した時間: 既定の上限で tree 4.16 秒・`--vm` 6.00 秒。`TSUMUGI_MAX_STEPS=100000` では tree・`--vm` とも 0.03 秒で、stderr は deprecation warning 1 行と `2行目: ステップ上限に達しました (上限: 100000)`、終了コード 1、stdout 空（`--vm` は experimental の警告がその前に 1 行）。100・1000 でも同じ形（`上限:` の値だけが変わる）。issue #615 の計測では計装ビルドの `--vm` は 1 本 13〜19 秒、4 本同時で 20 秒前後で、30 秒との余裕が runner の速さと並列の負荷で消える。
+- このテストは `tests/threat_model_traceability.rs:229`（TM-AT-16）・`:257`（TM-AT-05）がテスト名で指している。issue #615 の kamonabe の書き込み（「テストを緩めない（30 秒の上限を延ばさない、ignore にしない、スクリプトを軽くしない）」）はこのテストと `cli_default_budget_is_finite_in_both_engines` を名指ししていた（fix-vm-heap-scope-charge-cost の HSC-AT-03 は、そのスライスの PR の差分でこの 2 つのテストを変えないことを基準にした）。この読みは下の判断の候補 Q1 にした。
+- 既定の上限 20,000,000 で CLI のバイナリが止まることは、`cli_default_budget_is_finite_in_both_engines`（`tests/integration.rs:684-712`。`while i < 100000000` を tree と `--vm` で流し、stderr の末尾が `ステップ上限に達しました (上限: 20000000)`）も確かめている。このテストもこのスライスでは変えない。
+
+- **F1-AT-09（fuel の側）が確かめること**（issue #834 の判断 Q1=A の「設計で守ること」から。壁時計の時間は測る対象ではない）:
+  1. fuel の上限到達は `try` の中で起きても `catch` の本体に入らない（`caught` が出ない）。
+  2. 上限到達で実行が終わり、後続の文が実行されない（`after` が出ない）。
+  3. 診断が上限の値を示す（`2行目: ステップ上限に達しました (上限: N)`）。CLI のバイナリでは終了コードが非 0 になる。
+  4. 1〜3 が tree と `--vm` の両方で成り立ち、CLI の既定の上限（20,000,000）でも成り立つ。
+- **実装範囲**（推奨案 A。3 つの観測は同じ script を使う）:
+  - **(a) CLI のバイナリ**（`tests/integration.rs` の `f1_fuel_limit_is_not_catchable_in_both_engines`。テスト名は変えない）: 同じ script を `TSUMUGI_MAX_STEPS=100000` の legacy の上書きで CLI のバイナリの tree と `--vm` に流し、終了が非 0、stdout が空、VM の experimental の警告を除いた stderr が deprecation warning 1 行と `2行目: ステップ上限に達しました (上限: 100000)` の 2 行に一致することを確かめる。`run_script_process` と `DEFAULT_TIMEOUT` はそのまま使う。
+  - **(b) 既定の上限での出荷の経路**（bin の `#[cfg(test)]` に 1 本足す）: 同じ script を、legacy の上書きの無い `LegacyBudgetEnv`（`values` が空）・`cli_engine()`・`FakeClock`・`capturing_frozen` で、`execute_tree_source` と `execute_vm_with_path` に流す。tree は fuel の上限到達の terminal（`Completed` ではない）で、`--vm` は `Err` で、どちらも stdout が空、CLI が表示する診断の文言が `2行目: ステップ上限に達しました (上限: 20000000)` になることを確かめる（文言は `run_source`・`run_source_vm` が表示に使うのと同じ error の値から作る）。`FakeClock` なので `BudgetConfig::standard` の 30 秒の deadline は踏まず、子プロセスの時間の上限も掛からない。
+  - (b) は既定の 20,000,000 fuel を tree と `--vm` で使い切るので、実行時間は今の CLI のテストと同じ程度かかる（debug の手元で約 10 秒、計装ビルドではその数倍）が、結果は時間に依らない。
+  - テストの doc コメントを、ここに書いた「確かめること」と (a)(b) の分担に合わせて直す。
+  - 作り直したテストで落ちるなら、テストを緩めず、実装を直す。直す範囲が spec に書かれていない判断（実装範囲・公開 API・データ構造・言語挙動）に当たれば、推測で埋めずに止まり、判断の候補を出す。
+- **範囲外**（変えないもの）:
+  - `src/` の `#[cfg(test)]` を除くコード（継ぎ目はすでにある）。出荷する CLI の振る舞い（stdout・stderr・終了コード）と口（flag・環境変数）、課金の点と量、`DEFAULT_TOTAL_FUEL` と `BudgetConfig::standard` の値。
+  - `tests/support/cli_fixture.rs` の `DEFAULT_TIMEOUT`（30 秒）。延ばさない。`#[ignore]`・`cfg_attr(..., ignore)` を付けず、CI の一部（`Coverage` など）でだけ外す形にもしない（issue #834 の判断 Q1 の「採らない形」）。
+  - `cli_default_budget_is_finite_in_both_engines`・`f1_default_fuel_limit_matches_in_both_engines` ほか、既定の上限で CLI のバイナリを流すほかのテスト。同じ時間切れが出れば、手順書 §6.1 の 6 のとおり別の issue で扱う（ここで先回りして変えない）。
+  - F1-AT-09 の watchdog の側（`tests/defensive_vm.rs:223`）。CLI の子プロセスを使わないので対象にしない。
+  - `tests/threat_model_traceability.rs` の TM-AT-05・TM-AT-16 の行（テスト名を変えないので変わらない）。
+- **受入基準**:
+  - **FCT-AT-01（CLI のバイナリで捕捉されない）**: F1-AT-09 の script を `TSUMUGI_MAX_STEPS=100000` で CLI のバイナリの tree と `--vm` に流すと、両方で終了が非 0、stdout が空、VM の警告を除いた stderr が deprecation warning 1 行と `2行目: ステップ上限に達しました (上限: 100000)` の 2 行になる。確かめ方: `tests/integration.rs` の `f1_fuel_limit_is_not_catchable_in_both_engines`。
+  - **FCT-AT-02（既定の上限の出荷の経路で捕捉されない）**: 同じ script を legacy の上書き無し・`FakeClock` で `execute_tree_source`・`execute_vm_with_path` に流すと、tree は上限到達の terminal、`--vm` は `Err` で、両方で stdout が空、診断の文言が `2行目: ステップ上限に達しました (上限: 20000000)` になる。確かめ方: `src/main.rs` の `#[cfg(test)]` に足すテスト（名前は実装役が決め、実装 PR の本文に書く。`tests/threat_model_traceability.rs` は変えない（FCT-AT-03））。
+  - **FCT-AT-03（変えないもの）**: PR の差分で、`src/` の `#[cfg(test)]` を除くコード、`tests/support/cli_fixture.rs`、`cli_default_budget_is_finite_in_both_engines` の本体と属性、テストの `#[ignore]`・`cfg_attr(..., ignore)` の有無、`f1_fuel_limit_is_not_catchable_in_both_engines` のテスト名、`tests/threat_model_traceability.rs` が変わっていない。確かめ方: レビュー役が diff で確かめる。(a)(b) の debug の実行時間（変更の前後）は PR 本文に参考として書く（基準にはしない）。
+  - 受入基準どうしと既存テストの両立: FCT-AT-01 は同じテストの期待値を上書きの値に合わせて書き換えるもので、ほかの既存テストの期待値は変えない。FCT-AT-02 は新しいテストで、既存の bin のテスト（`FakeClock` と空の `LegacyBudgetEnv` を使う `eca_at_02_*` など）とは engine・stdout を共有しない。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 の境界は動かさない（テストだけの変更）。関わる脅威は TM-005（CPU の枯渇。fuel の上限で止まる）と TM-016（予算超過を script が `try` / `catch` で捕まえて続ける）で、§11 の TM-AT-05・TM-AT-16 が指すこのテストの観測を、FCT-AT-01（CLI のバイナリ）と FCT-AT-02（既定の上限）に分けて保つ。
+- **想定の変更規模**: `src/` の `#[cfg(test)]` を除く差分は 0 行。test は `tests/integration.rs` で差し引き 0〜10 行、`src/main.rs` の `#[cfg(test)]` に約 40〜70 行。触る仕組みは F1-AT-09 のテストの形 1 つ。受入基準 3。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+- **done PR で行う逸脱一覧の更新**: この spec の逸脱一覧は変えない（言語・課金の挙動を変えない）。
+- **ほかのスライスとの関係**: PR #831 は、このテストの赤で CI が通らず、一時停止中（`loop:paused`、再開の条件はこのスライスが `done`。issue #834 の判断 Q2=A、手順書 §6.6）。そのため `order` を今ある `ready` より前に置いた。この設計 PR 自身の CI が同じテストで赤になったときは、手順書 §6.1 の 6 の「fix スライスの設計 PR 自身の CI が、直す対象のテストで赤になるとき」の形（設計と実装を 1 本の実装 PR にする）で進める。
+
+判断の候補（PR 本文にも同じものを書く）:
+
+- **Q1**: F1-AT-09 の CLI のテストをどの形に作り直すか（issue #615 の kamonabe の「スクリプトを軽くしない」がこのテストを名指ししていたことの扱いを含む）。A（推奨）: 上の (a)(b) の 2 つに分ける。CLI のバイナリは上限を下げて捕捉されないこと・診断・終了コードを、既定の上限は出荷の経路と同じ関数を `FakeClock` で呼んで確かめる。既定の 20,000,000 fuel を tree と `--vm` で使い切る実行は (b) に残るので、script も実行する量も軽くならない。B: (a) だけにし、既定の上限の値は `LegacyBudgetEnv` の空の `budget`・`vm_budget` の `total_fuel` が 20,000,000 であることの単体の確かめと、変えない `cli_default_budget_is_finite_in_both_engines` に任せる。C: (b) だけにし、CLI のバイナリでの確かめをやめる。根拠: A は issue #834 の判断の「捕捉されない・後続が実行されない・診断が上限を示す、を両 engine で測る中身を減らさない」「既定の上限の値の確かめを落とさない」を満たし、壁時計に依らない（原則 9）。#615 の「スクリプトを軽くしない」は、字義どおりには #615 のスライス（fix-vm-heap-scope-charge-cost、done）の望むことで、守っていたのは VM の 1 反復の固定費の退行を CI で見逃さないことだった。その固定費は HSC-AT-04・05 の手順で測るもので、30 秒の上限の壁時計で測るものではない。A は既定の上限で使い切る実行を残すので、#615 の字義にも反しない。B は F1-AT-09 の script を既定の上限で流す観測が無くなり（既定の上限で止まることは別の script の `cli_default_budget_is_finite_in_both_engines` が見る）、#615 の「スクリプトを軽くしない」と同じ向きに見えうる。C は出荷するバイナリの終了コードと診断の表示を F1-AT-09 で測らなくなり、CI で測る範囲が狭まる。マニフェストに反しうる選択肢: C（原則 9。CI で測る範囲を狭める）。時間の上限の延長・`#[ignore]`・`Coverage` でだけ外す・assert を弱める形は、issue #834 の判断と手順書 §6.1 の 6 のとおり原則 9 に反しうるので選択肢に挙げない。
+
 ## 15. 境界受入テスト
 
 実装完了には、通常unit testに加えて次をすべて自動化する。
