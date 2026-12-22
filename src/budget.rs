@@ -771,6 +771,10 @@ pub enum InternalFailure {
     /// `Ready` を返す契約で、違反時は busy-loop せず catch 不能 terminal にする。
     /// [`control_stop_to_error`] が [`crate::error::ErrorKind::InternalControl`] へ写す。
     CooperativeAdapterYieldInSyncContext,
+    /// 予約が settle されないまま落ちた、または予約を超える `commit` が呼ばれた（§7 規則 7、
+    /// budget-reservation-settle）。台帳に印が付き、数え直す操作までの課金・commit を止める。
+    /// [`control_stop_to_error`] が [`crate::error::ErrorKind::InternalControl`] へ写す。
+    UnsettledReservation,
 }
 
 // =============================================================================
@@ -1182,6 +1186,109 @@ pub type HeapLedgerWeak = Weak<RefCell<AllocationLedger>>;
 // 課金台帳（BudgetLedger）
 // =============================================================================
 
+#[cfg(test)]
+thread_local! {
+    /// 故障注入の予約（テストだけ）: `(何個目に作る台帳か, 何回目の予約か, started か)`。
+    static ARMED_INJECTION: std::cell::Cell<Option<(u32, u32, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 故障注入（テストだけ）: このスレッドで次から数えて `ledger_index` 個目（1 始まり）に作る台帳に、
+/// `n` 回目の予約を settle せずに落とす注入を置く。link・compile が内部で作る台帳へ届かせるために使う。
+#[cfg(test)]
+pub(crate) fn arm_ledger_injection(ledger_index: u32, n: u32, started: bool) {
+    ARMED_INJECTION.with(|armed| armed.set(Some((ledger_index, n, started))));
+}
+
+/// [`BudgetLedger::reserve`] が返す予約（§7 の reservation）。台帳を `&mut` で借りる guard で、
+/// heap の確保をしない。`commit_all`・`commit`・`refund` のどれかで settle する。
+///
+/// settle されずに落ちると（§7 規則 7）、[`Self::mark_started`] の前なら全額 refund、後なら全額
+/// commit し、台帳に [`InternalFailure::UnsettledReservation`] の印を付ける。build の種類で挙動は
+/// 変わらず、`Drop` は panic しない。
+#[must_use = "予約は commit_all / commit / refund で settle する"]
+pub struct Reservation<'l, 'r> {
+    ledger: &'l mut BudgetLedger,
+    requests: &'r [CumulativeRequest],
+    started: bool,
+    settled: bool,
+    #[cfg(test)]
+    leak: bool,
+}
+
+impl Reservation<'_, '_> {
+    /// 予約した要求の列（§7 の `reservation.limits()`）。
+    pub fn limits(&self) -> &[CumulativeRequest] {
+        self.requests
+    }
+
+    /// 外部効果を始めたことを記録する（§7 規則 7 の「開始前 / 開始後」）。未 settle で落ちたとき、
+    /// 開始後なら全額 commit する。開始後に予約を超えた [`Self::commit`] は予約の全額だけを記録し、
+    /// 実量は記録に入らない。このときの terminal の usage は実際の消費の下限である。
+    pub fn mark_started(&mut self) {
+        self.started = true;
+    }
+
+    /// 予約の全額を要求の順に commit する。失敗しない。
+    #[inline]
+    pub fn commit_all(mut self) {
+        #[cfg(test)]
+        if self.leak {
+            return;
+        }
+        self.settled = true;
+        for req in self.requests {
+            self.ledger
+                .commit_resource(req.resource, req.amount, req.amount);
+        }
+    }
+
+    /// 要求と同じ並びの実量を commit し、差分を戻す。`actual` のどれかが予約を超えるか、長さが
+    /// 要求と違えば、何も commit せずに [`InternalFailure::UnsettledReservation`] を返す（予約は
+    /// 未 settle のまま落ちるので、開始前なら全額 refund、開始後なら全額だけを記録し、実量は記録に
+    /// 入らない。後者の usage は実際の消費の下限である）。
+    pub fn commit(mut self, actual: &[u64]) -> Result<(), ControlStop> {
+        if actual.len() != self.requests.len()
+            || actual.iter().zip(self.requests).any(|(a, r)| *a > r.amount)
+        {
+            return Err(ControlStop::InternalFailure(
+                InternalFailure::UnsettledReservation,
+            ));
+        }
+        self.settled = true;
+        for (req, a) in self.requests.iter().zip(actual) {
+            self.ledger.commit_resource(req.resource, req.amount, *a);
+        }
+        Ok(())
+    }
+
+    /// 全額を戻す。
+    pub fn refund(mut self) {
+        self.settled = true;
+        for req in self.requests {
+            self.ledger.move_to_committed(req.resource, req.amount, 0);
+        }
+    }
+}
+
+impl Drop for Reservation<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        for req in self.requests {
+            if self.started {
+                self.ledger
+                    .commit_resource(req.resource, req.amount, req.amount);
+            } else {
+                self.ledger.move_to_committed(req.resource, req.amount, 0);
+            }
+        }
+        self.ledger.unsettled = true;
+    }
+}
+
 /// execution ごとの課金台帳。
 ///
 /// 既存の step 課金（fuel）と collection 要素数検査（per-item）を一本化する入口。
@@ -1221,6 +1328,14 @@ pub struct BudgetLedger {
     /// 監査経路だけが [`Self::drain_budget_charges`]（＝ accumulator.flush）で drain して行う
     /// （§7.3 / §8 規則 7）。
     accumulator: crate::audit::SharedBudgetChargeAccumulator,
+    /// 未 settle の予約が落ちた印（§7 規則 7）。[`Self::new`]・[`Self::begin_repl_submission`] だけが消す。
+    unsettled: bool,
+    /// 故障注入（テストだけ）: 次に `reserve` が成功した回から数えて、この回目の予約を settle せずに落とす。
+    #[cfg(test)]
+    inject_unsettled_at: Option<u32>,
+    /// 故障注入で、注入した予約が `mark_started` を呼んだ扱いにするか（テストだけ）。
+    #[cfg(test)]
+    inject_unsettled_started: bool,
 }
 
 /// cumulative `BudgetResource` を §7.2 の [`crate::audit::BudgetChargeReason`] へ写す（§7.3）。
@@ -1271,7 +1386,8 @@ impl BudgetLedger {
     /// config と cancellation token から台帳を作る。
     pub fn new(config: BudgetConfig, cancellation: CancellationToken) -> Self {
         let accumulator = Rc::new(RefCell::new(crate::audit::BudgetChargeAccumulator::new()));
-        Self {
+        #[allow(unused_mut)]
+        let mut ledger = Self {
             heap: Rc::new(RefCell::new(AllocationLedger::with_notifier(
                 config.max_live_heap_bytes,
                 Rc::clone(&accumulator),
@@ -1283,7 +1399,23 @@ impl BudgetLedger {
             cancellation,
             clock: None,
             accumulator,
-        }
+            unsettled: false,
+            #[cfg(test)]
+            inject_unsettled_at: None,
+            #[cfg(test)]
+            inject_unsettled_started: false,
+        };
+        #[cfg(test)]
+        ARMED_INJECTION.with(|armed| {
+            if let Some((index, n, started)) = armed.take() {
+                if index <= 1 {
+                    ledger.inject_unsettled_reservation(n, started);
+                } else {
+                    armed.set(Some((index - 1, n, started)));
+                }
+            }
+        });
+        ledger
     }
 
     /// cancellation token を共有せず、単体で使う台帳を作る（テスト補助）。
@@ -1316,7 +1448,7 @@ impl BudgetLedger {
 
     /// deadline 確認用の clock を注入する（REV-015 Slice 4）。
     ///
-    /// 注入後は charge 前（[`Self::reserve_all`]）と文/反復境界（driver ループ）の
+    /// 注入後は charge 前（[`Self::reserve`]）と文/反復境界（driver ループ）の
     /// [`Self::check_deadline`] が `clock.now()` と `config.deadline` を比較する。clock は
     /// `config.deadline` と同じ domain（`clock_id` 一致）を前提とする（[`BudgetConfig::validate`]
     /// が execution 作成前に検査する）。
@@ -1594,7 +1726,7 @@ impl BudgetLedger {
     ///
     /// `used + reserved + requested` を checked add で計算し、上限を超えるか overflow
     /// する場合は該当 resource の [`BudgetExceeded`] を返す。単一要求のため、複数超過の
-    /// 優先順位は複合要求 [`Self::reserve_all`] で扱う。
+    /// 優先順位は複合要求 [`Self::reserve`] で扱う。
     fn reserve_one(
         &self,
         req: CumulativeRequest,
@@ -1633,12 +1765,16 @@ impl BudgetLedger {
     /// 複数 cumulative resource を 1 個の atomic reservation として reserve する（§7）。
     ///
     /// どれか 1 つでも超える場合は何も reserve せず、§7.2 の固定優先順位で先頭の
-    /// [`BudgetExceeded`] を返す（部分成功しない）。cancel / deadline を先に確認する。
-    pub fn reserve_all(
-        &mut self,
-        requests: &[CumulativeRequest],
+    /// [`BudgetExceeded`] を返す（部分成功しない）。未 settle の印（§7 規則 7）を最初に確認し、
+    /// 次に cancel・deadline を確認する。成功すると台帳を借りる [`Reservation`] を返す。
+    /// guard は `commit_all`・`commit`・`refund` のどれかで settle する。
+    #[inline]
+    pub fn reserve<'l, 'r>(
+        &'l mut self,
+        requests: &'r [CumulativeRequest],
         phase: ExecutionPhase,
-    ) -> Result<(), ControlStop> {
+    ) -> Result<Reservation<'l, 'r>, ControlStop> {
+        self.check_unsettled()?;
         self.check_cancel()?;
         self.check_deadline()?;
 
@@ -1663,32 +1799,78 @@ impl BudgetLedger {
         for req in requests {
             self.add_reserved(req.resource, req.amount);
         }
+        #[cfg(test)]
+        let (leak, started) = match self.inject_unsettled_at {
+            Some(1) => {
+                self.inject_unsettled_at = None;
+                (true, self.inject_unsettled_started)
+            }
+            Some(n) => {
+                self.inject_unsettled_at = Some(n - 1);
+                (false, false)
+            }
+            None => (false, false),
+        };
+        Ok(Reservation {
+            ledger: self,
+            requests,
+            started: {
+                #[cfg(test)]
+                {
+                    started
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            },
+            settled: false,
+            #[cfg(test)]
+            leak,
+        })
+    }
+
+    /// 未 settle の予約が落ちた印があれば [`InternalFailure::UnsettledReservation`] を返す（§7 規則 7）。
+    /// `checkpoint_cancel`・`checkpoint_deadline` は確認しない（呼び出し元が `Err` の中身を見ずに
+    /// `Cancelled`・`DeadlineExceeded` と決めるため）。
+    #[inline]
+    pub fn check_unsettled(&self) -> Result<(), ControlStop> {
+        if self.unsettled {
+            return Err(ControlStop::InternalFailure(
+                InternalFailure::UnsettledReservation,
+            ));
+        }
         Ok(())
     }
 
-    /// reserve 済み量を commit する（§7-3）。`actual <= reserved_amount` を要求する。
-    ///
-    /// cumulative charge の単一 funnel。commit 確定後に `BudgetCharged` アキュムレータへ 1 件
-    /// 通知する（§7.3）。`actual == 0`（全額 refund 相当）は論理 charge ではないため通知しない。
-    pub fn commit(&mut self, resource: BudgetResource, reserved_amount: u64, actual: u64) {
-        debug_assert!(actual <= reserved_amount, "commit actual は reserved 以下");
-        let committed = actual.min(reserved_amount);
-        self.move_to_committed(resource, reserved_amount, committed);
-        if committed > 0 {
+    /// 未 settle の予約が落ちた印があるか（評価器・VM が結果を確定する前に確かめる）。
+    pub fn is_unsettled(&self) -> bool {
+        self.unsettled
+    }
+
+    /// 故障注入（テストだけ）: 次から数えて `n` 回目（1 始まり）に成功する `reserve` の guard を、
+    /// settle せずに落とす。`started` が真なら `mark_started` 済みの扱いにする。
+    #[cfg(test)]
+    pub(crate) fn inject_unsettled_reservation(&mut self, n: u32, started: bool) {
+        self.inject_unsettled_at = Some(n);
+        self.inject_unsettled_started = started;
+    }
+
+    /// reserve 済み量を `actual` だけ commit し、差分を戻す。`BudgetCharged` の通知の funnel。
+    #[inline]
+    fn commit_resource(&mut self, resource: BudgetResource, reserved_amount: u64, actual: u64) {
+        debug_assert!(actual <= reserved_amount);
+        self.move_to_committed(resource, reserved_amount, actual);
+        if actual > 0 {
             // commit 後の累積値を usage_after として渡す（§7.3）。
             let usage_after = self.committed_of(resource);
             self.accumulator.borrow_mut().note_charge(
                 resource,
                 charge_reason_for(resource),
-                committed,
+                actual,
                 usage_after,
             );
         }
-    }
-
-    /// reserve 済み量を全額 refund する（§7-4）。operation 未開始時に使う。
-    pub fn refund(&mut self, resource: BudgetResource, reserved_amount: u64) {
-        self.move_to_committed(resource, reserved_amount, 0);
     }
 
     // -------------------------------------------------------------------------
@@ -1705,8 +1887,7 @@ impl BudgetLedger {
             resource: BudgetResource::Fuel,
             amount,
         };
-        self.reserve_all(&[req], phase)?;
-        self.commit(BudgetResource::Fuel, amount, amount);
+        self.reserve(&[req], phase)?.commit_all();
         Ok(())
     }
 
@@ -1815,12 +1996,12 @@ impl BudgetLedger {
     ///    なら `used = reserved = 0`、`requested = byte_len` の [`BudgetExceeded`] を返す。
     /// 2. cumulative `Fuel`（+`ceil(byte_len / 64)`、UTF-8 payload の copy。版 `4` から、
     ///    fuel-bulk-charge-b）と `StringAllocations`（+1）と `StringBytes`（+`byte_len`）を
-    ///    [`Self::reserve_all`] で予約し、成功時に確定 commit する（§5.3）。
+    ///    [`Self::reserve`] で予約し、成功時に確定 commit する（§5.3）。
     ///
     /// per-item と cumulative の複数超過は §7.2 の固定優先順位（`Fuel` < `SingleStringBytes` <
     /// `StringAllocations` < `StringBytes`）で先頭 1 件を primary にする（per-item と fuel の両方を
     /// 超える場合は `Fuel`）。cancel /
-    /// deadline は [`Self::reserve_all`] が charge 前に確認する。成功時は
+    /// deadline は [`Self::reserve`] が charge 前に確認する。成功時は
     /// `peaks.single_string_bytes` を `max` 更新する。substring が既存 body を共有する
     /// 実装なら新規 allocation として数えないが、現行の連結・substring は依然 body を
     /// copy するので生成のたびに課金する（§5.3）。この cumulative 会計は解放しても
@@ -1867,11 +2048,7 @@ impl BudgetLedger {
                 amount: byte_len,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        // amount 確定のため reserved と同額を commit する。
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::StringAllocations, 1, 1);
-        self.commit(BudgetResource::StringBytes, byte_len, byte_len);
+        self.reserve(&requests, phase)?.commit_all();
         // per-item peak を更新する（§5.1 per-item）。
         if byte_len > self.peaks.single_string_bytes {
             self.peaks.single_string_bytes = byte_len;
@@ -1898,11 +2075,11 @@ impl BudgetLedger {
     ///    なら `used = reserved = 0`、`requested = byte_len` の [`BudgetExceeded`] を返す。
     /// 2. cumulative `Fuel`（+`ceil(byte_len / 64)`、source の UTF-8 payload。版 `5` から、
     ///    fuel-bulk-charge-c）と `SourceCount`（+1）と `SourceBytes`（+`byte_len`）を
-    ///    [`Self::reserve_all`] で予約し、成功時に確定 commit する（§5.3）。
+    ///    [`Self::reserve`] で予約し、成功時に確定 commit する（§5.3）。
     ///
     /// per-item と cumulative の複数超過は §7.2 の固定優先順位（`Fuel` < `SingleSourceBytes` <
     /// `SourceCount` < `SourceBytes`）で先頭 1 件を primary にする。cancel / deadline は
-    /// [`Self::reserve_all`] が charge 前に確認する。成功時は `peaks.single_source_bytes`
+    /// [`Self::reserve`] が charge 前に確認する。成功時は `peaks.single_source_bytes`
     /// を `max` 更新する。同一 normalized module ID の cache hit は呼び出し側が除外し、
     /// ここでは受理した 1 本だけを数える（§5.3）。
     pub fn charge_source(
@@ -1947,10 +2124,7 @@ impl BudgetLedger {
                 amount: byte_len,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::SourceCount, 1, 1);
-        self.commit(BudgetResource::SourceBytes, byte_len, byte_len);
+        self.reserve(&requests, phase)?.commit_all();
         if byte_len > self.peaks.single_source_bytes {
             self.peaks.single_source_bytes = byte_len;
         }
@@ -1995,9 +2169,7 @@ impl BudgetLedger {
                 amount: byte_len,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::ImportCount, 1, 1);
-        self.commit(BudgetResource::ImportBytes, byte_len, byte_len);
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2024,9 +2196,7 @@ impl BudgetLedger {
                 amount: 1,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::InputCalls, 1, 1);
-        self.commit(BudgetResource::HostCalls, 1, 1);
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2040,7 +2210,7 @@ impl BudgetLedger {
     ///
     /// 次を 1 個の atomic reservation として扱う（§7）。どれか 1 つでも上限を超える場合は
     /// 何も reserve せず、§7.2 の固定優先順位で先頭 1 件を primary な [`BudgetExceeded`]
-    /// として返す。cancel / deadline は [`Self::reserve_all`] が charge 前に確認する。
+    /// として返す。cancel / deadline は [`Self::reserve`] が charge 前に確認する。
     ///
     /// - `Fuel` += `ceil(payload_bytes / 64)`（UTF-8 payload、版 `4` から。fuel-bulk-charge-b）
     /// - `InputBytes` += `payload_bytes`
@@ -2070,15 +2240,7 @@ impl BudgetLedger {
                 amount: payload_bytes,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::InputBytes, payload_bytes, payload_bytes);
-        self.commit(
-            BudgetResource::HostResponseBytes,
-            payload_bytes,
-            payload_bytes,
-        );
-        self.commit(BudgetResource::HostCallBytes, payload_bytes, payload_bytes);
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2134,17 +2296,7 @@ impl BudgetLedger {
                 amount: payload_bytes,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::OutputCalls, 1, 1);
-        self.commit(BudgetResource::OutputBytes, payload_bytes, payload_bytes);
-        self.commit(BudgetResource::HostCalls, 1, 1);
-        self.commit(
-            BudgetResource::HostRequestBytes,
-            payload_bytes,
-            payload_bytes,
-        );
-        self.commit(BudgetResource::HostCallBytes, payload_bytes, payload_bytes);
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2202,15 +2354,7 @@ impl BudgetLedger {
                 amount: request_bytes,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(BudgetResource::HostCalls, 1, 1);
-        self.commit(
-            BudgetResource::HostRequestBytes,
-            request_bytes,
-            request_bytes,
-        );
-        self.commit(BudgetResource::HostCallBytes, request_bytes, request_bytes);
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2245,18 +2389,7 @@ impl BudgetLedger {
                 amount: response_bytes,
             },
         ];
-        self.reserve_all(&requests, phase)?;
-        self.commit(BudgetResource::Fuel, fuel, fuel);
-        self.commit(
-            BudgetResource::HostResponseBytes,
-            response_bytes,
-            response_bytes,
-        );
-        self.commit(
-            BudgetResource::HostCallBytes,
-            response_bytes,
-            response_bytes,
-        );
+        self.reserve(&requests, phase)?.commit_all();
         Ok(())
     }
 
@@ -2670,6 +2803,7 @@ impl BudgetLedger {
         self.committed = BudgetCounters::default();
         self.reserved = BudgetCounters::default();
         self.peaks = BudgetPeaks::default();
+        self.unsettled = false;
         // heap 台帳と共有しているので、ハンドルは差し替えずに中身を空にする。
         *self.accumulator.borrow_mut() = crate::audit::BudgetChargeAccumulator::new();
     }
@@ -2726,6 +2860,7 @@ impl BudgetLedger {
     /// [`heap_size`] の各関数で算出した論理サイズを渡す。上限超過 / overflow は
     /// `BudgetExceeded(HeapBytes)`。cancel を charge 前に確認する（§7-1）。
     pub fn charge_heap(&mut self, bytes: u64, phase: ExecutionPhase) -> Result<(), ControlStop> {
+        self.check_unsettled()?;
         self.check_cancel()?;
         self.check_deadline()?;
         self.heap.borrow_mut().charge(bytes, phase)
@@ -2838,6 +2973,7 @@ impl BudgetLedger {
     where
         I: IntoIterator<Item = crate::value::Value>,
     {
+        self.check_unsettled()?;
         self.check_cancel()?;
         self.check_deadline()?;
 
@@ -2947,7 +3083,7 @@ impl BudgetLedger {
 
     /// 文/反復境界の checkpoint 用に deadline を確認する（REV-015 Slice 4、§8）。
     ///
-    /// charge 経路（[`Self::reserve_all`]）は charge 前に deadline を確認するが、fuel を
+    /// charge 経路（[`Self::reserve`]）は charge 前に deadline を確認するが、fuel を
     /// 消費しない長い反復では charge 境界に到達しないことがある。driver ループの文/反復
     /// 境界からこれを呼ぶことで、そうした処理でも deadline で協調停止できる。clock 未注入
     /// なら no-op。
@@ -2957,7 +3093,7 @@ impl BudgetLedger {
 
     /// 文/反復境界の checkpoint 用に cancel を確認する（REV-015 Slice 4、§8）。
     ///
-    /// charge 経路（[`Self::reserve_all`] ほか）は charge 前に cancel を確認するが、fuel を
+    /// charge 経路（[`Self::reserve`] ほか）は charge 前に cancel を確認するが、fuel を
     /// ほとんど消費しない反復では charge 境界に届かないことがある。driver ループの文/反復
     /// 境界からこれを呼ぶことで、そうした処理でも cancel で協調停止できる。token が未 cancel
     /// なら no-op。
@@ -3030,6 +3166,9 @@ pub fn control_stop_to_error(
         ControlStop::Cancelled => TsumugiError::cancelled(line),
         ControlStop::InternalFailure(InternalFailure::AllocationIdExhausted) => {
             TsumugiError::internal(line, "AllocationId を割り当てできません")
+        }
+        ControlStop::InternalFailure(InternalFailure::UnsettledReservation) => {
+            TsumugiError::internal_control(line, "内部の課金の不整合を検出しました")
         }
         ControlStop::InternalFailure(InternalFailure::CooperativeAdapterYieldInSyncContext) => {
             TsumugiError::internal_control(
@@ -3286,7 +3425,7 @@ mod tests {
         let mut l = ledger(config);
         l.set_clock(clock.clone());
         clock.set(config.deadline.as_nanos());
-        // charge 前確認（reserve_all 経由）で DeadlineExceeded。
+        // charge 前確認（reserve 経由）で DeadlineExceeded。
         match l.charge_fuel(1, ExecutionPhase::Run) {
             Err(ControlStop::DeadlineExceeded { deadline, observed }) => {
                 assert_eq!(deadline.as_nanos(), config.deadline.as_nanos());
@@ -4358,7 +4497,7 @@ mod tests {
             req(BudgetResource::OutputBytes, 1),
             req(BudgetResource::Fuel, 1),
         ];
-        let err = l.reserve_all(&requests, ExecutionPhase::Run).unwrap_err();
+        let err = l.reserve(&requests, ExecutionPhase::Run).err().unwrap();
         match err {
             ControlStop::BudgetExceeded(e) => assert_eq!(e.resource, BudgetResource::Fuel),
             other => panic!("unexpected stop: {other:?}"),
@@ -4378,12 +4517,12 @@ mod tests {
             req(BudgetResource::Fuel, 1),
             req(BudgetResource::OutputCalls, 1),
         ];
-        assert!(l.reserve_all(&requests, ExecutionPhase::Run).is_err());
+        assert!(l.reserve(&requests, ExecutionPhase::Run).is_err());
         assert_eq!(l.usage().reserved.fuel, 0);
     }
 
     #[test]
-    fn reserve_all_reserves_every_resource_when_all_fit() {
+    fn reserve_reserves_every_resource_when_all_fit() {
         let mut config = BudgetConfig::for_legacy(10, 0);
         config.max_output_calls = 10;
         let mut l = ledger(config);
@@ -4391,9 +4530,12 @@ mod tests {
             req(BudgetResource::Fuel, 2),
             req(BudgetResource::OutputCalls, 3),
         ];
-        assert!(l.reserve_all(&requests, ExecutionPhase::Run).is_ok());
-        assert_eq!(l.usage().reserved.fuel, 2);
-        assert_eq!(l.usage().reserved.output_calls, 3);
+        let r = l.reserve(&requests, ExecutionPhase::Run).unwrap();
+        assert_eq!(r.ledger.usage().reserved.fuel, 2);
+        assert_eq!(r.ledger.usage().reserved.output_calls, 3);
+        r.commit_all();
+        assert_eq!(l.usage().reserved.fuel, 0);
+        assert_eq!(l.usage().committed.output_calls, 3);
     }
 
     // -------------------------------------------------------------------------
@@ -4405,11 +4547,11 @@ mod tests {
         let mut config = BudgetConfig::for_legacy(10, 0);
         config.max_output_bytes = 10;
         let mut l = ledger(config);
-        l.reserve_all(&[req(BudgetResource::OutputBytes, 4)], ExecutionPhase::Run)
-            .unwrap();
-        assert_eq!(l.usage().reserved.output_bytes, 4);
+        let requests = [req(BudgetResource::OutputBytes, 4)];
+        let r = l.reserve(&requests, ExecutionPhase::Run).unwrap();
+        assert_eq!(r.ledger.usage().reserved.output_bytes, 4);
         // operation 未開始なら全額 refund。
-        l.refund(BudgetResource::OutputBytes, 4);
+        r.refund();
         assert_eq!(l.usage().reserved.output_bytes, 0);
         assert_eq!(l.usage().committed.output_bytes, 0);
     }
@@ -4419,11 +4561,132 @@ mod tests {
         let mut config = BudgetConfig::for_legacy(10, 0);
         config.max_output_bytes = 10;
         let mut l = ledger(config);
-        l.reserve_all(&[req(BudgetResource::OutputBytes, 8)], ExecutionPhase::Run)
-            .unwrap();
+        let requests = [req(BudgetResource::OutputBytes, 8)];
         // actual=5 を commit すると committed=5、reserved は 0（差分 refund）。
-        l.commit(BudgetResource::OutputBytes, 8, 5);
+        l.reserve(&requests, ExecutionPhase::Run)
+            .unwrap()
+            .commit(&[5])
+            .unwrap();
         assert_eq!(l.usage().committed.output_bytes, 5);
+        assert_eq!(l.usage().reserved.output_bytes, 0);
+    }
+
+    /// BRS-AT-01: `commit_all`・`refund` はどの後も `reserved` を 0 にする。
+    #[test]
+    fn reservation_commit_all_and_refund_settle_everything() {
+        let mut config = BudgetConfig::for_legacy(10, 0);
+        config.max_output_calls = 10;
+        let mut l = ledger(config);
+        let requests = [
+            req(BudgetResource::Fuel, 2),
+            req(BudgetResource::OutputCalls, 3),
+        ];
+        l.reserve(&requests, ExecutionPhase::Run)
+            .unwrap()
+            .commit_all();
+        assert_eq!(l.usage().committed.fuel, 2);
+        assert_eq!(l.usage().committed.output_calls, 3);
+        assert_eq!(l.usage().reserved.fuel, 0);
+        l.reserve(&requests, ExecutionPhase::Run).unwrap().refund();
+        assert_eq!(l.usage().committed.fuel, 2);
+        assert_eq!(l.usage().reserved.fuel, 0);
+        assert_eq!(l.usage().reserved.output_calls, 0);
+        assert!(!l.is_unsettled());
+    }
+
+    /// BRS-AT-02: 予約を超える `commit`・長さの違う `commit` は `InternalFailure(UnsettledReservation)`。
+    /// `cargo test --release` でも通る。
+    #[test]
+    fn commit_over_reservation_or_wrong_length_is_internal_failure() {
+        let unsettled = ControlStop::InternalFailure(InternalFailure::UnsettledReservation);
+        let mut config = BudgetConfig::for_legacy(10, 0);
+        config.max_output_bytes = 10;
+        let requests = [req(BudgetResource::OutputBytes, 4)];
+        // 開始前: 何も committed に入らず、予約は全額戻る。
+        let mut l = ledger(config);
+        let err = l
+            .reserve(&requests, ExecutionPhase::Run)
+            .unwrap()
+            .commit(&[5])
+            .unwrap_err();
+        assert_eq!(err, unsettled);
+        assert_eq!(l.usage().committed.output_bytes, 0);
+        assert_eq!(l.usage().reserved.output_bytes, 0);
+        assert!(l.is_unsettled());
+        // 長さが違う。
+        let mut l = ledger(config);
+        let err = l
+            .reserve(&requests, ExecutionPhase::Run)
+            .unwrap()
+            .commit(&[1, 1])
+            .unwrap_err();
+        assert_eq!(err, unsettled);
+        assert_eq!(l.usage().committed.output_bytes, 0);
+        // 開始後: 予約の全額だけが記録される（実量は入らない）。
+        let mut l = ledger(config);
+        let mut r = l.reserve(&requests, ExecutionPhase::Run).unwrap();
+        r.mark_started();
+        assert_eq!(r.commit(&[5]).unwrap_err(), unsettled);
+        assert_eq!(l.usage().committed.output_bytes, 4);
+        assert_eq!(l.usage().reserved.output_bytes, 0);
+    }
+
+    /// BRS-AT-03: 未 settle の drop（開始前は refund、開始後は commit）。印は cancel・deadline より先に返る。
+    /// `cargo test --release` でも通る。
+    #[test]
+    fn dropped_reservation_marks_ledger_and_stops_charges() {
+        let unsettled = ControlStop::InternalFailure(InternalFailure::UnsettledReservation);
+        let mut config = BudgetConfig::for_legacy(10, 0);
+        config.max_output_bytes = 10;
+        let requests = [req(BudgetResource::OutputBytes, 4)];
+        // 開始前の drop は全額 refund。
+        let mut l = ledger(config);
+        drop(l.reserve(&requests, ExecutionPhase::Run).unwrap());
+        assert_eq!(l.usage().committed.output_bytes, 0);
+        assert_eq!(l.usage().reserved.output_bytes, 0);
+        assert!(l.is_unsettled());
+        // 開始後の drop は全額 commit し、BudgetCharged に出る。
+        let mut l = ledger(config);
+        let mut r = l.reserve(&requests, ExecutionPhase::Run).unwrap();
+        r.mark_started();
+        drop(r);
+        assert_eq!(l.usage().committed.output_bytes, 4);
+        assert_eq!(l.usage().reserved.output_bytes, 0);
+        assert_eq!(l.drain_budget_charges().len(), 1);
+        // cancel 済みでも印が先に出る。reserve と charge_heap の両方。
+        let token = CancellationToken::new();
+        let mut l = BudgetLedger::new(config, token.clone());
+        drop(l.reserve(&requests, ExecutionPhase::Run).unwrap());
+        token.cancel();
+        assert_eq!(
+            l.reserve(&requests, ExecutionPhase::Run).err().unwrap(),
+            unsettled
+        );
+        assert_eq!(
+            l.charge_heap(1, ExecutionPhase::Run).unwrap_err(),
+            unsettled
+        );
+        // checkpoint は意味を変えない。
+        assert_eq!(l.checkpoint_cancel().unwrap_err(), ControlStop::Cancelled);
+        // 数え直す操作で印が消える。
+        l.begin_repl_submission(config, None, CancellationToken::new());
+        assert!(!l.is_unsettled());
+        assert!(l.reserve(&requests, ExecutionPhase::Run).is_ok());
+    }
+
+    /// BRS-AT-03: panic の unwind の途中の drop は二重の panic を起こさない。
+    #[test]
+    fn dropped_reservation_during_unwind_does_not_double_panic() {
+        let mut config = BudgetConfig::for_legacy(10, 0);
+        config.max_output_bytes = 10;
+        let mut l = ledger(config);
+        let requests = [req(BudgetResource::OutputBytes, 4)];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _r = l.reserve(&requests, ExecutionPhase::Run).unwrap();
+            panic!("unwind");
+        }));
+        assert!(result.is_err());
+        assert!(l.is_unsettled());
         assert_eq!(l.usage().reserved.output_bytes, 0);
     }
 
