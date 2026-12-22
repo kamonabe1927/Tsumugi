@@ -1602,6 +1602,7 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-emission-engine-poll 実装スライス（scheduler の handle の経路で `AdmissionQueued`・`SchedulerPreempted`・`HostPaused` の `Yielded`/`Resumed` を出す）" }
 acceptance = ["YEP-AT-01..05"]
+design_pr  = 829
 depends_on = ["B-1", "audit-handle-path-sink"]
 order      = 110
 
