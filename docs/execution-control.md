@@ -6131,7 +6131,7 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
 
 ### budget-reservation-settle 実装スライス（`reserve` が reservation を返し、`commit` / `refund` で settle し、未 settle の drop を `InternalFailure(UnsettledReservation)` にする）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `budget-reservation-settle` を正とする。loop:drift #373 の D-70 で未実装範囲に載せた §7 の reservation の行を解消する。判断の候補 Q1〜Q4 を設計 PR #822 に出し、判断役が Q1〜Q4 = A を選択した（PR #822）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。実装 PR #826 は審査の疑い（原則 7。link の置き換えが `LinkError::AuditFailed` まで `InternalFailure` にした）で閉じ、needs-design issue #827 で判断役が Q1=A を選択した。設計し直しの PR で、BRS-AT-04 に link の監査の失敗の組み合わせを読み足し、経緯と事実を下の「審査の疑いによる設計し直し（issue #827、判断 Q1=A）」に書いた。実装範囲・範囲外・受入基準の ID は変えていない。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `budget-reservation-settle` を正とする。loop:drift #373 の D-70 で未実装範囲に載せた §7 の reservation の行を解消する。判断の候補 Q1〜Q4 を設計 PR #822 に出し、判断役が Q1〜Q4 = A を選択した（PR #822）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。実装 PR #826 は審査の疑い（原則 7。link の置き換えが `LinkError::AuditFailed` まで `InternalFailure` にした）で閉じ、needs-design issue #827 で判断役が Q1=A を選択した。設計し直しの PR #828 で、BRS-AT-04 に link の監査の失敗の組み合わせを読み足し、経緯と事実を下の「審査の疑いによる設計し直し（issue #827、判断 Q1=A）」に書いた。実装範囲・範囲外・受入基準の ID は変えていない。
 
 設計時点（main `010a51c`）の事実（探し方: `src/`・`tests/`・`benches/` を `reserve_all`・`.commit(`・`.refund(`・`reserve_one`・`InternalFailure::`・`control_stop_to_error` で grep し、当たった箇所を読んだ。別名の wrapper を通る呼び出しがあれば拾えないが、`BudgetLedger` の `reserved` は private で、書き換えるのは `src/budget.rs` の中だけである）:
 

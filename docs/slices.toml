@@ -2438,6 +2438,9 @@ order      = 88
 # order の付け直し: 128 → 129（audit-host-function-scope の設計し直しの PR（needs-design issue #773 の Q12=A）で、PR #764 の Q1=A のとおり fix-host-function-call-charge を audit-host-function-scope より前の 116 へ移したため。117〜130 のうち 118〜120・122・124・125 は done で動かさず、ready の audit-import-resolver-scope〔117〕も動かさない。todo どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 131 → 134（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 137 → 138（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
+# 実装 PR #826 は審査の疑い（原則 7。link の置き換えが LinkError::AuditFailed まで InternalFailure にし、API の結果と journal の Terminal(AuditFailure) が食い違う）で閉じ、
+# needs-design issue #827（判断 Q1=A: 実装範囲 6 のとおり AuditFailed を置き換えから外し、BRS-AT-04 に link の組み合わせを読み足す）を反映した設計し直しの PR #828 で
+# ready のままにした（実装範囲・範囲外・受入基準の ID は変えず BRS-AT-04 に読み足し）。design_pr をその PR にした。初版の設計 PR は #822。
 [[slice]]
 id         = "budget-reservation-settle"
 title      = "reserve が reservation オブジェクトを返し、commit/refund で settle し、未 settle の drop を InternalFailure(UnsettledReservation) にする（execution-control §7、loop:drift #373 D-70）"
@@ -2445,7 +2448,7 @@ status     = "ready"
 parent     = "REV-015"
 spec       = { doc = "docs/execution-control.md", section = "budget-reservation-settle 実装スライス（`reserve` が reservation を返し、`commit` / `refund` で settle し、未 settle の drop を `InternalFailure(UnsettledReservation)` にする）" }
 acceptance = ["BRS-AT-01..05"]
-design_pr  = 822
+design_pr  = 828
 order      = 138
 
 # issue #356（kamonabe、不具合の報告。§8 の仕分けで「受け入れ」）から作った fix。write_file / append_file の Str でない
