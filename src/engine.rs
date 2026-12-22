@@ -117,6 +117,23 @@ impl Engine {
             crate::embedding::CompileOptions::default().budget,
             crate::budget::CancellationToken::new(),
         );
+        let result = Self::compile_with_ledger(source, &mut ledger);
+        // 未 settle の予約が落ちた印があれば、parse の失敗を含むどの結果も `internal_control` の error 1 件に
+        // する（§7 規則 7）。
+        if let Some(error) = ledger
+            .check_unsettled()
+            .err()
+            .map(|stop| crate::budget::control_stop_to_error(stop, 0, 0))
+        {
+            return Err(vec![error]);
+        }
+        result
+    }
+
+    fn compile_with_ledger(
+        source: &str,
+        ledger: &mut crate::budget::BudgetLedger,
+    ) -> Result<CompiledScript, Vec<TsumugiError>> {
         let stop_to_errors = |stop| vec![crate::budget::control_stop_to_error(stop, 0, 0)];
         ledger
             .charge_source(source.len() as u64, crate::budget::ExecutionPhase::Compile)
@@ -997,6 +1014,20 @@ impl ExecutionHandle<'_, '_, '_> {
     /// 読むために handle を保持しても後続の admission は塞がれない。drop 時の解放は
     /// `SlotState` の Released 判定で no-op になり二重解放しない。
     fn finish_terminal(&mut self, outcome: ExecutionOutcome) -> PollResult {
+        // 未 settle の予約が落ちた印のある台帳は、どの outcome（待ちの cancel・deadline を含む）も
+        // `internal_control` の error に置き換える（§7 規則 7、budget-reservation-settle）。監査の失敗は
+        // 置き換えない。variant は Link フェーズを終える前なら `LinkError`（REPL の入力は `RuntimeError`）、
+        // 後なら `RuntimeError`。2 度目の `finish_terminal` も印が残っているので同じ置き換えになる。
+        let outcome = match self.context.evaluator.unsettled_error() {
+            Some(error) if !matches!(outcome, ExecutionOutcome::AuditFailure { .. }) => {
+                if !self.started && !self.repl_submission {
+                    ExecutionOutcome::LinkError { error }
+                } else {
+                    ExecutionOutcome::RuntimeError { error }
+                }
+            }
+            _ => outcome,
+        };
         let usage = self.context.budget_usage();
         // 監査付きでは Terminal の配送が済んでから確定する（determinism-and-audit §10）。
         if self.audit.is_none() {
@@ -1220,7 +1251,18 @@ fn link_graph(
     };
     let compiled = engine
         .compile(Source::new(source_id, &script.source), &options)
-        .map_err(|_| internal("import の link 用の compile に失敗しました"))?;
+        .map_err(|errors| {
+            // 台帳の不整合（未 settle の予約）は panic と区別が付かない。固定文言の `internal_control` にする。
+            if errors
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::embedding::CompileDiagnosticCode::InternalFault)
+            {
+                fail(internal_control_link_error())
+            } else {
+                internal("import の link 用の compile に失敗しました")
+            }
+        })?;
     let operation_id = ExecutionId::new(std::num::NonZeroU128::MIN);
     let request = LinkRequest::new(
         operation_id,
@@ -1308,9 +1350,16 @@ fn link_failure_outcome(
             committed_fuel,
             0,
         ),
+        // 台帳の不整合（未 settle の予約）と panic。Debug 表記は出さず、固定文言の `internal_control` にする。
+        LinkError::InternalFailure { .. } => internal_control_link_error(),
         other => TsumugiError::internal(0, format!("import の link に失敗しました: {other:?}")),
     };
     fail(error)
+}
+
+/// handle の import の link の内部障害の error（`internal_control`、固定文言）。
+fn internal_control_link_error() -> TsumugiError {
+    TsumugiError::internal_control(0, "import の link で内部障害が発生しました")
 }
 
 /// [`ExecutionHandle::drive_one_slice`] の結果（REV-015 Slice 3 PR-d-2 / Slice 5 §4.3/§4.7）。
@@ -1806,6 +1855,122 @@ mod tests {
     /// 同期 `execute` は active slot を使い終えて返すので、別 engine で下準備する。
     fn prepared_unlimited(_engine: &Engine) -> ExecutionContext {
         prepared(&Engine::new(), ExecutionContext::new())
+    }
+
+    // =========================================================================
+    // budget-reservation-settle（BRS-AT-04: scheduler の handle。故障注入は台帳の `n` 回目の予約を
+    // settle せずに落とす）
+    // =========================================================================
+
+    fn brs_is_internal_control(error: &TsumugiError) -> bool {
+        error.kind() == Some(crate::error::ErrorKind::InternalControl)
+    }
+
+    /// 注入した位置ごとに、handle は `internal_control` の error で終わり rollback する。Link フェーズの
+    /// 課金なら `LinkError`、実行フェーズなら `RuntimeError`。同じ context の次の execution は script の
+    /// 文を 1 つも実行せずに `LinkError`（`internal_control`）で終わる。
+    #[test]
+    fn brs_at_04_scheduler_handle_internal_control_and_next_execution() {
+        let engine = Engine::new();
+        let source = "let brs_a = \"x\" + \"y\"\nlet brs_b = brs_a + \"z\"\n";
+        let (mut saw_link, mut saw_run) = (false, false);
+        let mut n = 1;
+        loop {
+            let mut context = ExecutionContext::new();
+            context.evaluator.inject_unsettled_for_test(n, false);
+            match emb_poll(&engine, &mut context, source) {
+                ExecutionOutcome::Completed => break,
+                ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    saw_link = true;
+                }
+                ExecutionOutcome::RuntimeError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                    saw_run = true;
+                }
+                other => panic!("n={n}: {other:?}"),
+            }
+            // rollback 済み。
+            assert!(binding(&context, "brs_a").is_none(), "n={n}");
+            // 同じ context の次の execution は 1 文も実行せず `LinkError`（`internal_control`）。
+            match emb_poll(&engine, &mut context, "let brs_next = 1\n") {
+                ExecutionOutcome::LinkError { error } => {
+                    assert!(brs_is_internal_control(&error), "n={n}: {error:?}");
+                }
+                other => panic!("n={n}: {other:?}"),
+            }
+            assert!(binding(&context, "brs_next").is_none(), "n={n}");
+            n += 1;
+            assert!(n < 500);
+        }
+        assert!(n > 2 && saw_link && saw_run);
+    }
+
+    /// 印のある context は、cancel 済みの execution でも同じ error で終わり、文を実行しない。
+    #[test]
+    fn brs_at_04_scheduler_marked_context_cancelled_execution() {
+        let engine = Engine::new();
+        let mut context = ExecutionContext::new();
+        context.evaluator.inject_unsettled_for_test(1, false);
+        assert!(matches!(
+            emb_poll(&engine, &mut context, "let brs_a = 1\n"),
+            ExecutionOutcome::LinkError { .. }
+        ));
+        // cancel 済みでも、印が先に出る（handle の token を poll の前に立てる）。
+        let script = engine.compile("let brs_c = 1\n").unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, ExecutionRequest::new())
+            .unwrap();
+        handle.cancellation_token().cancel();
+        match poll_to_terminal(&mut handle) {
+            ExecutionOutcome::LinkError { error } => {
+                assert!(brs_is_internal_control(&error), "{error:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(handle);
+        assert!(binding(&context, "brs_c").is_none());
+    }
+
+    /// handle の import の link の台帳に注入すると、`LinkError` の error は固定文言の `internal_control`
+    /// で、message に Debug 表記が出ない（BRS-AT-05 の scheduler の handle の分）。
+    #[test]
+    fn brs_at_05_scheduler_handle_import_link_internal_control() {
+        let engine = Engine::new();
+        // link の中で作る台帳は、facade の compile（1 個目）と link（2 個目）の順。
+        for (index, n) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let mut context = ExecutionContext::new();
+            grant_modules(&mut context);
+            let script = engine.compile("let mark = 0\nimport \"a.tsg\"\n").unwrap();
+            crate::budget::arm_ledger_injection(index, n, false);
+            let mut handle = engine
+                .create_execution(&script, &mut context, ExecutionRequest::new())
+                .unwrap();
+            match poll_to_terminal(&mut handle) {
+                ExecutionOutcome::LinkError { error }
+                | ExecutionOutcome::RuntimeError { error } => {
+                    assert!(brs_is_internal_control(&error), "{index}/{n}: {error:?}");
+                    assert!(!error.message().contains("InternalFailure {"), "{error:?}");
+                }
+                other => panic!("{index}/{n}: {other:?}"),
+            }
+        }
+    }
+
+    /// scheduler の compile の台帳に注入すると、parse の失敗を含めて `internal_control` の error 1 件。
+    #[test]
+    fn brs_at_05_scheduler_compile_internal_control() {
+        let engine = Engine::new();
+        for (n, text) in [(1, "let x = 1\n"), (2, "let x = 1\n"), (1, "let = \n")] {
+            crate::budget::arm_ledger_injection(1, n, false);
+            match engine.compile(text) {
+                Err(errors) => {
+                    assert_eq!(errors.len(), 1, "{errors:?}");
+                    assert!(brs_is_internal_control(&errors[0]), "{errors:?}");
+                }
+                Ok(_) => panic!("n={n}: compile は失敗するはず"),
+            }
+        }
     }
 
     // =========================================================================
