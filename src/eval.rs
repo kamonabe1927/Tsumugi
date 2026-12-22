@@ -68,9 +68,9 @@ pub enum SliceOutcome {
 /// 評価器状態・課金・外部効果に触れない（意味論不変）。
 ///
 /// 設計 §7.2 の `AuditYieldReason` のうち、ここで写すのは tree evaluator の `run_slice` が
-/// 返しうる 3 変種だけである。`AdmissionQueued` / `SchedulerPreempted` / `HostPaused` は
-/// scheduler の handle の経路でのみ生じ、sink を持つ handle でもまだ積まない（解消先は
-/// audit-yield-emission-engine-poll）。`HostPaused` は pause 経路から直接
+/// 返しうる変種だけである。`AdmissionQueued` / `SchedulerPreempted` / `HostPaused` は scheduler の
+/// handle の経路（`ExecutionHandle::poll` の step 3・5 と `pause`・`resume`）で、sink を持つ handle
+/// だけが積む（audit-yield-emission-engine-poll）。`HostPaused` は pause 経路から
 /// [`audit_yield_reason_for_pause`] で作る（公開 `YieldReason` へは追加しない、§8）。
 pub(crate) fn audit_yield_reason_from(
     outcome: &SliceOutcome,
@@ -90,12 +90,9 @@ pub(crate) fn audit_yield_reason_from(
 
 /// host pause（`ExecutionHandle::pause`）に対応する [`AuditYieldReason`]（§8）。
 ///
-/// pause/resume は scheduler の handle の経路の操作で、sink を持つ handle でもまだ積まない（解消先は
-/// audit-yield-emission-engine-poll）。写像の完全性と将来の配線のために定義しておく。
-/// `HostPaused` を script 可視の公開 `YieldReason` へは追加しない。
-///
-/// どの経路からもまだ呼ばれない。上の配線で使うため定義し、意図的な未使用を明示する。
-#[allow(dead_code)]
+/// pause/resume は scheduler の handle の経路の操作で、sink を持つ handle が
+/// [`Evaluator::record_host_pause`]・[`Evaluator::record_host_resume`] で積む
+/// （audit-yield-emission-engine-poll）。`HostPaused` を script 可視の公開 `YieldReason` へは追加しない。
 pub(crate) fn audit_yield_reason_for_pause() -> crate::audit::AuditYieldReason {
     crate::audit::AuditYieldReason::HostPaused
 }
@@ -1621,6 +1618,79 @@ impl Evaluator {
         {
             self.push_audit_event(event);
         }
+    }
+
+    /// scheduler の handle の経路の待ち（`AdmissionQueued`・`SchedulerPreempted`）の `Yielded` を
+    /// buffer へ積む（audit-yield-emission-engine-poll Q1=A）。sink を呼ばない（Q4=A）。
+    /// 深さの上限・poll_index の枯渇は `Err`（呼び出し元が `AuditFailure` の terminal にする）。
+    pub(crate) fn record_wait_yield(
+        &mut self,
+        reason: crate::audit::AuditYieldReason,
+    ) -> Result<(), TsumugiError> {
+        let event = self.yield_pairs.record_yield(reason, self.budget.usage())?;
+        self.push_audit_event(event);
+        Ok(())
+    }
+
+    /// 待ちが終わったとき、一番内側の開いた組が `matches` を満たせば対の `Resumed` を積む
+    /// （audit-yield-emission-engine-poll Q1=A・Q2=A）。
+    pub(crate) fn record_wait_resume(
+        &mut self,
+        matches: impl Fn(&crate::audit::AuditYieldReason) -> bool,
+    ) {
+        if let Some(event) = self
+            .yield_pairs
+            .take_resume_if(matches, self.budget.usage())
+        {
+            self.push_audit_event(event);
+        }
+    }
+
+    /// host の `pause` の `Yielded(HostPaused)` を積む（audit-yield-emission-engine-poll Q3=A・Q5=A）。
+    ///
+    /// 先に accumulator を flush する（§7.3 の「pause 前」）。buffer の末尾が直前の
+    /// `Resumed(HostPaused)` なら、それを取り消して前の組を開き直す（取り消した event の
+    /// audit drain queue の計上は戻す）。失敗は `Err`（状態は変えない）。
+    pub(crate) fn record_host_pause(&mut self) -> Result<(), TsumugiError> {
+        self.flush_charges_into_audit_events();
+        if let Some(crate::audit::AuditEvent::Resumed {
+            previous_reason: crate::audit::AuditYieldReason::HostPaused,
+            poll_index,
+            ..
+        }) = self.audit_events.last()
+        {
+            let poll_index = *poll_index;
+            self.yield_pairs
+                .reopen(audit_yield_reason_for_pause(), poll_index)?;
+            if let Some(event) = self.audit_events.pop() {
+                self.audit_queue_release(&event);
+            }
+            return Ok(());
+        }
+        let event = self
+            .yield_pairs
+            .record_yield(audit_yield_reason_for_pause(), self.budget.usage())?;
+        self.push_audit_event(event);
+        Ok(())
+    }
+
+    /// host の `resume` の `Resumed(HostPaused)` を積む（一番内側の組が `HostPaused` のときだけ）。
+    pub(crate) fn record_host_resume(&mut self) {
+        self.record_wait_resume(|reason| {
+            matches!(reason, crate::audit::AuditYieldReason::HostPaused)
+        });
+    }
+
+    /// 監査の buffer の event（テスト用）。
+    #[cfg(test)]
+    pub(crate) fn audit_buffered_events(&self) -> &[crate::audit::AuditEvent] {
+        &self.audit_events
+    }
+
+    /// poll_index を使い切った状態にする（テスト用。`pause` の記録の失敗を起こす）。
+    #[cfg(test)]
+    pub(crate) fn exhaust_yield_poll_index_for_test(&mut self) {
+        self.yield_pairs.exhaust_poll_index_for_test();
     }
 
     /// import を含まない実行セッションを開始する（REV-015 Slice 3 PR-d-2、poll 経路の初回）。
