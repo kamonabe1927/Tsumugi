@@ -1371,9 +1371,13 @@ impl Engine {
         });
         // 未 settle の予約が落ちた印が link の台帳に残っていれば（課金の途中の停止でも、終わりに残った場合
         // でも）、`LinkAudit::finish` より前に `InternalFailure` へ置き換える（§7 規則 7。panic による
-        // `InternalFailure` と `fault_id`・固定文言・監査の Terminal が同じ形）。
+        // `InternalFailure` と `fault_id`・固定文言・監査の Terminal が同じ形）。監査の submit の失敗の
+        // `AuditFailed` は置き換えない（journal の Terminal は `AuditFailure` なので、結果と揃える。
+        // 実装範囲 6、issue #827 の Q1=A）。
         let result = match result {
-            Err(error @ LinkError::InternalFailure { .. }) => Err(error),
+            Err(error @ (LinkError::InternalFailure { .. } | LinkError::AuditFailed { .. })) => {
+                Err(error)
+            }
             _ if ledger.is_unsettled() => Err(internal_fault_link_error()),
             other => other,
         };
@@ -14811,5 +14815,76 @@ mod lft_tests {
                 ));
             }
         }
+    }
+
+    /// BRS-AT-04（link の監査の失敗、issue #827 の Q1=A）: sink を持つ link で印を付け、その後の次の課金より
+    /// 前に `link_inner` の中の監査の submit を失敗させると、戻り値は `LinkError::AuditFailed` のままで、journal の
+    /// Terminal は `AuditFailure` 1 件（`InternalFailure` に置き換えない）。同じ注入で監査が成功する link は
+    /// `InternalFailure`（BRS-AT-05 のまま）で、注入が効いていることを確かめる。tree と VM で一致する。
+    #[test]
+    fn brs_at_04_link_audit_failure_stays_audit_failed() {
+        // link の台帳の課金の順（TWO_IMPORTS）: root の charge_source（1）・charge_ast_nodes（2）→ Started の
+        // submit（1 回目）→ a の triple（2〜4 回目）→ a の charge_source（3）・charge_import（4）・
+        // charge_ast_nodes（5）→ b の triple（5〜7 回目）。
+        let mut b_triple_fails = vec![Reply::Ack; 4];
+        b_triple_fails.push(Reply::Fail);
+        // submit の回数は監査の失敗だけの link（LFT-AT-03 の (b)・LFT-AT-02）と同じ: Started の失敗は emergency
+        // slot の Terminal の submit を足して 2 回、triple の失敗はそこで止まって 5 回。
+        let cases: [(&str, u32, Vec<Reply>, usize); 2] = [
+            // root の最後の課金に注入し、`ensure_started` の `ExecutionStarted` の submit を失敗させる。
+            ("started", 2, vec![Reply::Fail], 2),
+            // 1 つ目の module の最後の課金に注入し、2 つ目の import の triple の submit を失敗させる。
+            ("triple", 5, b_triple_fails, 5),
+        ];
+        let mut observed = Vec::new();
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            let mut per_backend = Vec::new();
+            for (name, n, plan, submits) in &cases {
+                // この helper は compile（1 個目）の後に link の台帳（2 個目）を作る。
+                crate::budget::arm_ledger_injection(2, *n, false);
+                let (result, sink, audit) = link(
+                    backend,
+                    plan.clone(),
+                    TWO_IMPORTS,
+                    Some(Resolver { panic: false }),
+                );
+                let seen = observe(&result, &sink, &audit);
+                assert_eq!(
+                    seen.0,
+                    sink_failed(),
+                    "{backend:?} {name}: AuditFailed のまま"
+                );
+                assert_eq!(seen.1, *submits, "{backend:?} {name}");
+                assert!(seen.3, "{backend:?} {name}: journal に Terminal がある");
+                assert_eq!(
+                    seen.4,
+                    Some(TerminalOutcome::AuditFailure),
+                    "{backend:?} {name}: journal の Terminal は AuditFailure"
+                );
+
+                // 対照: 同じ注入で監査が成功する link は InternalFailure になる（注入が効いている）。
+                crate::budget::arm_ledger_injection(2, *n, false);
+                let (control, sink, audit) = link(
+                    backend,
+                    Vec::new(),
+                    TWO_IMPORTS,
+                    Some(Resolver { panic: false }),
+                );
+                let control = observe(&control, &sink, &audit);
+                assert_eq!(
+                    control.0,
+                    Err("InternalFailure".to_string()),
+                    "{backend:?} {name}"
+                );
+                assert_eq!(
+                    control.4,
+                    Some(TerminalOutcome::InternalFailure),
+                    "{backend:?} {name}"
+                );
+                per_backend.push(seen);
+            }
+            observed.push(per_backend);
+        }
+        assert_eq!(observed[0], observed[1], "tree と VM で一致");
     }
 }
