@@ -178,3 +178,288 @@ source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
 tests  = []
 open   = ["fix-cli-repl-compile-diagnostics", "phase1-emb-gate-cli-engine-api-only"]
 note   = "tree の CLI が Engine API だけを通ることを固定するテストが無い（足すのは phase1-emb-gate-cli-engine-api-only。週次計画 #753 P-3）。CLI の REPL が Lexer・Parser を直接呼ぶ行（embedding-api の逸脱一覧、loop:drift #429 D-134）は open のスライスで直す。VM 側は VM backend adapter の行（E9）"
+
+# ── Phase 2（Capability 第18〜19節 C1〜C10・Phase 2 の CAP-AT、組み込みAPI E7・E8b。ロードマップの Phase 2 の「完了 gate」列）──
+# C1〜C10 の完了条件（capability-model §18 の表）は受入 ID が無い文章なので [[unnumbered]] に 1 slice 1 行で置く（C9 を除く）。
+# C9 の完了条件 AUD-018 は Phase 1 の E8a と同じく EMB-AT-15 に開いた（下の EMB-AT-15 の行）。C9 の migration warning は §14.4 で descope 済みで行を置かない。
+# E7 の完了条件（capability Phase 2 基準）は下の Phase 2 の CAP-AT そのもので、別の行を置かない。E7 の内容の列に当たる EMB-AT-05・09・13 は、原文が「Phase 2で」と分ける部分だけを行にした。
+# E8b の完了条件（EMB-AT-10/11/16、CAP-AT-23〜26）のうち CAP-AT-25（Phase の列は N）も Phase 2 の行に入れた。
+# EMB-AT-14 と threat-model §11 の Phase 2 の TM-AT は、ロードマップの列・E7・E8b の完了条件が名指ししないので置かない（verification-release-operations の phase-gates-b 小節の「置かないもの」）。
+# 各行の tests は、受入 ID の Phase 2 の範囲の原文を要素ごとに分け、すべての要素を確かめるテストがあるときだけ置く（phase-gates-a 小節の実装範囲 2）。
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C1 の完了条件: adapter call 前 deny（CapabilitySet/Denial/dispatcher/empty default。受入 ID が未採番。CAP-AT-01〜03 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C2 の完了条件: 単一 catalog。AUD-049 を capability-model §20 が「単一 catalog と CAP-AT-20 を完了条件とする」と開くので、CAP-AT-20 は CAP-AT-20 の行に任せ、ここは単一 catalog の条件だけを置く（CallableCatalog 統合。受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C3 の完了条件: ambient process read 0（process の env・argv・clock を core が直接読まない。args() は request snapshot だけを読む）（Environment/args/Clock。受入 ID が未採番。CAP-AT-05・06・27 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C4 の完了条件: deny/EOF/HostError の分離（Input/Output trait。受入 ID が未採番。CAP-AT-09 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C5 の完了条件: path/symlink/oracle（mount routing/DirectoryHandle/FileHandle。受入 ID が未採番。CAP-AT-10〜14・29 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C6 の完了条件: runtime resolver 0（ModuleResolver/stream/link 接続。受入 ID が未採番。CAP-AT-16 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C7 の完了条件: structured Exited（ProcessExit。受入 ID が未採番。CAP-AT-18 と EMB-AT-11 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C8 の完了条件: name/arity/redaction/panic（HostFunctionRegistry metadata/grant。受入 ID が未採番。CAP-AT-19〜22 が近い内容を別行で持つ）"
+
+[[unnumbered]]
+phase  = 2
+source = { doc = "docs/capability-model.md", section = "18. 実装slice" }
+note   = "C10 の完了条件: core 直接 OS access 0（ambient 実装削除。受入 ID が未採番。CAP-AT-27 が近い内容を別行で持つ）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-01"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "要素ごとの対応: env は src/embedding.rs の c3_env_ungranted_is_runtime_error・c3_env_ungranted_is_catchable、clock は c3_now_ungranted_is_runtime_error・c3_now_ungranted_is_catchable、stdin・stdout は c4_input_ungranted_*・c4_print_ungranted_*、exit は c7_exit_ungranted_is_runtime_error・c7_exit_ungranted_is_catchable、host function は e7_registered_but_ungranted_is_capability_runtime_error と src/eval.rs の registered_but_ungranted_is_capability_error_callback_zero、resolver は cap_at_16_import_without_resolver_is_denied_call_0（link で Denied・resolver call 0）が確かめる。空の set で FS 7 操作を各 1 回試して adapter call 0 を見るテストは無い（空の set で見ているのは read_file だけ〔tests/audit_hostcall.rs の denied_fs_call_emits_triple_with_deny_and_denied_none〕で、list_dir・metadata は tests/list_dir_metadata_grant.rs の lmg_at_01_missing_metadata_or_list_is_denied_before_adapter、rename は tests/rename_destination_delete.rs が部分的に見るだけ）ので tests は空にする。全 authority を 1 本で試す網羅のテストも無い"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-02"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "src/capability.rs の single_grant_isolated は Clock だけを grant して set の contains が隣接 7 authority で false になることを見る（操作の成功は見ない）。FS は tests/cli_safe_profile.rs の fs_op_mapping_and_adjacent_deny（read→write deny、metadata の 4 builtin）と src/vm.rs の operation_not_granted_is_sandbox_denial が一部の組だけを tree/VM で見る。全 authority・全 FS 操作について「grant した 1 操作だけが成功し隣接が deny」を見るテストは無いので tests は空にする"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-03"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "clone の ID・権限一致は src/capability.rs の clone_has_equal_id_and_permissions が確かめる。「変更/revoke API が無い」ことを固定するテスト（compile-fail 等）は無く、「start 後の snapshot が不変」は c3_env_snapshot_is_fixed_and_isolated_from_process_env が env の分だけ間接的に見るが、set 全体を start 前後で比べるテストは無いので tests は空にする"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-04"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "Phase 2 の範囲（cancel 後に新しい set で別実行できる。「旧実行だけ Cancelled」は Phase 3）。src/embedding.rs の e5_pre_run_cancel_does_not_poison が、cancel 済みの実行のあと同じ context で別の実行が成功すること（poison しない）を確かめる。ただし 2 つの request はどちらも空の set で、「新しい capability set を渡して別実行する」ことを見るテストは無いので tests は空にする"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-05"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/embedding.rs::c3_env_snapshot_is_fixed_and_isolated_from_process_env", "src/embedding.rs::c3_env_granted_missing_key_is_null", "src/embedding.rs::c3_env_ungranted_is_runtime_error", "src/embedding.rs::c3_env_ungranted_is_catchable", "src/vm.rs::c3_vm_env_granted_missing_key_is_null", "src/vm.rs::c3_vm_env_ungranted_is_capability_error"]
+note   = "要素: snapshot が process env の変更に影響されない（process env に実在する key が snapshot に無ければ null）・missing は null・capability 不足は catch 可能な capability error で未捕捉時 RuntimeError を、tree（Engine 経由）と VM（builtin）で確かめる。Environment は snapshot（データ）で adapter を持たないので「adapter call 0」は空の set に呼ぶ対象が無いことで成り立つ"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-06"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/embedding.rs::c3_now_fixed_clock_is_deterministic", "src/embedding.rs::c3_now_granted_reads_fixed_clock", "src/embedding.rs::c3_now_ungranted_is_runtime_error", "src/embedding.rs::c3_now_ungranted_is_catchable", "src/vm.rs::c3_vm_now_granted_reads_fixed_clock", "src/vm.rs::c3_vm_now_ungranted_is_capability_error"]
+note   = "要素: fixed clock で同じ結果（3 回の実行で同値）・Clock なしは catch 可能な capability error で未捕捉時 RuntimeError を、tree と VM で確かめる。Clock なしの set には呼ぶ trait object が無いので「trait call 0」は空の set で成り立ち、call 数を数えるテストは無い。逸脱一覧の「同期 adapter のメソッドが context 引数を取らない」（Clock::now_utc の戻り値）は Phase 3 の課金の受け皿の差で、この ID の Phase 2 の要素に当たらない"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-09"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+open   = ["fix-fs-metadata-host-error"]
+note   = "確かめている部分: EOF は null（c4_input_granted_eof_is_null）、print の AdapterError::Host は catch 可能な host error（c4_print_host_failure_is_host_error）、authority 不足は catch 可能な capability error（c4_input_ungranted_*・c4_print_ungranted_*）。確かめていない部分: AdapterError::Control は実装に variant が無い（逸脱一覧の AdapterError の形の行。直すスライスは slices.toml に無い）、input の Host 失敗、第4節の canonical name 全件の exact match、link 前 failure の terminal channel の分離。path_exists・is_file・is_dir が metadata の Host 失敗を false に畳む逸脱は fix-fs-metadata-host-error で直す"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-10"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/capability.rs::fs_target_parse_rejects_lexical_errors", "src/capability.rs::fs_capability_root_lookup_is_exact_match"]
+note   = "fs_target_parse_rejects_lexical_errors が FilesystemTarget::parse で absolute・dot・dotdot・NUL・empty・backslash・drive・UNC（と不正な mount 名）の拒否を確かめ、fs_capability_root_lookup_is_exact_match が mount の prefix 一致をしないことを確かめる（原文の「prefix衝突」は drive prefix と mount の prefix 一致の両方に読んで両方を覆う）。parse の単体テストで、builtin 経由の拒否は VM の lexical_path_error_is_argument が `..` を見るだけだが、この ID の原文は path の拒否そのものなので範囲は覆う"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-11"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+open   = ["fix-remove-junction-contract3"]
+note   = "確かめた部分: dangling final symlink の Upsert を 3 policy（DenyAll・FollowWithinRoot・OperateOnFinalEntry）× 2 mode で拒否し root 外が作られない（src/capability.rs の dangling_final_symlink_upsert_denied_for_all_policies）、final symlink の open 拒否（DenyAll）、中間 symlink の拒否（DenyAll・root 外へ出る FollowWithinRoot）、rename の src が symlink なら拒否（OperateOnFinalEntry のみ）、final symlink の削除が target に触れない。確かめていない部分: 途中・final・rename を 3 policy の全組合せで見ること、race の stress gate（テストが無い。TOCTOU の逸脱一覧の行〔§8.3・§14.1。OS adapter が root の判定と利用を同じ handle へ bind しない〕を直す open のスライスは無い）。Windows の削除の junction の行は open のスライスで直す"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-12"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+open   = ["fix-fs-metadata-host-error"]
+note   = "確かめた部分: adapter 呼び出し 0 回で同じ sandbox error になる（存在の有無で message も同じ）のは list_dir（tests/list_dir_metadata_grant.rs の lmg_at_01）と rename の移動先（tests/rename_destination_delete.rs の rdd_at_01_destination_without_delete_is_denied_before_adapter。どちらも tree と VM）。VM の file_size で存在と不存在の error が同じ（src/vm.rs の existence_oracle_denied_and_missing_are_indistinguishable。adapter の呼び出し回数は数えない）。root 内の not-found が host error・false になるのは VM の read_missing_file_in_granted_root_is_host_error・list_dir_and_metadata。確かめていない部分: 上の 2 builtin 以外の filesystem builtin で adapter 呼び出し 0 と同 denial を数えること、tree 側の存在 oracle の確認。path_exists・is_file・is_dir が root 内の adapter 失敗を false に畳む行（§4・§8.3）は open のスライスで直す"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-13"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "確かめた部分: authority 欠落ごとの事前 denial を adapter 呼び出し 0 回で数えるのは list_dir の Metadata・List（tests/list_dir_metadata_grant.rs の lmg_at_01）と rename の Delete・Create（tests/rename_destination_delete.rs の rdd_at_01_*）で、どちらも catch 可能な sandbox error（tree と VM）。VM の write_file・remove・remove_dir・remove_tree・未登録 mount の sandbox error は src/vm.rs の fs_capability の各テストが見る（adapter の呼び出し回数は数えない）。確かめていない部分: 14 個の filesystem builtin × operation の全組合せで 1 authority 欠落ごとの I/O 前の denial と catch・未捕捉時 RuntimeError を見るテストが無い（fs_builtin_host_call_charge の fhc_at_02 は host call の回数だけ）。逸脱一覧に直接当たる行は無い"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-14"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+open   = ["fix-fs-metadata-host-error"]
+note   = "確かめた部分: grant 済み root 内の adapter 失敗が catch 可能な host error になる（src/capability.rs の missing_file_maps_to_host_error、src/vm.rs の read_missing_file_in_granted_root_is_host_error・list_dir の host error）。確かめていない部分: SecureResolutionUnsupported を返す adapter が fail closed で文字列 fallback 0 になること、それが catch 可能な host error（未捕捉は RuntimeError）になること（SecureResolutionUnsupported を使うテストは fake adapter の置き場だけ。link 側の secure_resolution_unsupported の写像のテストも無い）。path_exists・is_file・is_dir は SecureResolutionUnsupported を含む adapter 失敗を false に畳む（逸脱一覧の行〔§4・§8.3〕を open のスライスで直す）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-16"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "確かめた部分: import があり resolver 未 grant の link が resolver を 1 回も呼ばず LinkError::Denied（ResourceNotGranted・ModuleResolver・module.resolve）になる（src/embedding.rs の cap_at_16_import_without_resolver_is_denied_call_0・link_denies_imports_without_resolver）、grant 時は link の中で 1 回だけ解決する（cap_at_16_import_with_resolver_resolves_at_link）、run の間の resolver 呼び出し 0（ilg_at_02a_run_uses_in_memory_module_without_resolver_calls）。確かめていない部分: 「terminal Denied」。公開 ExecutionOutcome に Denied が無く、拒否は Engine::link の LinkError::Denied で返す（embedding-api の逸脱一覧の 1 行目、§8。直す open のスライスは無い）ので、tests に置かず残りに数える"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-18"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/embedding.rs::c7_exit_ungranted_is_runtime_error", "src/embedding.rs::c7_exit_ungranted_is_catchable", "src/embedding.rs::c7_exit_granted_maps_to_exited", "src/embedding.rs::c7_exit_boundary_codes_are_exited", "src/embedding.rs::c7_exit_out_of_range_is_runtime_error", "src/embedding.rs::c7_exit_does_not_poison_context"]
+note   = "未 grant の exit() は catch 可能な capability error で、未捕捉なら RuntimeError(capability)（process を終えず、テストの process が続く。resolve_exit は OS に触れない）。grant 済みは 0・255 が Exited、-1・256 が RuntimeError(argument)、exit のあとの context は poison されず再利用できる。確かめるのは Engine API（tree）の経路で、VM の exit は tests に置かない（原文は backend を分けていない）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-19"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/host_function.rs::unknown_name_returns_none", "src/host_function.rs::registered_but_ungranted_is_capability_error", "src/host_function.rs::registered_and_granted_invokes_callback", "src/host_function.rs::granted_arity_mismatch_is_argument_error", "src/eval.rs::granted_call_invokes_callback", "src/eval.rs::registered_but_ungranted_is_capability_error_callback_zero", "src/eval.rs::ungranted_capability_error_is_catchable", "src/eval.rs::arity_mismatch_is_argument_error_callback_zero", "src/eval.rs::unknown_name_is_normal_name_error", "src/embedding.rs::e7_registered_and_granted_is_invokable", "src/embedding.rs::e7_registered_but_ungranted_is_capability_runtime_error", "src/embedding.rs::e7_registered_but_ungranted_is_catchable", "src/embedding.rs::e7_granted_arity_mismatch_is_argument_runtime_error"]
+note   = "Phase 2 の部分（Phase 3 の fuel N-1/N/N+1 は範囲外）。登録済み×grant 済みは callback を呼び、登録済みで未 grant は callback 0 の catch 可能な capability error（未捕捉は RuntimeError(capability)）、未登録は grant の有無によらず通常の name error、arity 不一致は callback 0 の argument error。tree の Evaluator と Engine API の経路で確かめ、VM に host function の経路は無い（CAP-AT-20 の行と同じ逸脱一覧の行）。引数の評価が capability・arity の検査より先で、arity と capability の順が目標と逆（逸脱一覧の行〔§11.2〕）だが、callback 0 と error の種類はこのテストで確かめた範囲では変わらない"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-20"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "確かめた部分: registry の公開名・BuiltinId に重複が無い（tests/builtin_registry_contract.rs の public_names_have_no_duplicates・builtin_ids_have_no_duplicates と src/builtin_registry.rs の単体テスト）、生成 docs が registry の描画と byte 一致する（generated_docs_match_registry・generated_docs_contain_every_builtin）、言語仕様の表と registry の名前・arity が一致する（language_spec_table_matches_registry_arity）、tree が全 public builtin を名前解決し固定 arity の誤りを弾く（tree_engine_resolves_every_public_builtin）、VM の Compiler が全 public builtin の呼び出しを compile する（vm_compiler_accepts_every_public_builtin。名前だけで arity・metadata は見ない）、host function の名前・ID の重複が register の error になる（src/host_function.rs の register_rejects_duplicate_name_and_id）。確かめていない部分: VM の実行時の arity・metadata と catalog の一致、VM・compiler の host function の経路（無い。逸脱一覧の行〔§17・§19、延期先は E9 の残り〕。open にできるスライスは今無い）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-21"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "Phase 2 の範囲は原文のうち「Phase 3で result N+1 BudgetExceeded」を除く 3 要素。callback success は src/embedding.rs の e7_registered_and_granted_is_invokable、catch 可能 host error の種別（host）は src/eval.rs の host_failure_is_catchable_host_error と src/embedding.rs の e7_host_failure_is_host_runtime_error が確かめる（どちらも未捕捉の error の種別だけで、script の try/catch で捕まえる検査は無い）。未確認: host callback の panic を host error と分離する検査（InternalFailure への写しは run 境界に注入した panic の e6_run_panic_maps_to_internal_failure_and_poisons だけ）、link 前の host failure の terminal HostError（ExecutionOutcome に HostError variant が無く resolver の失敗は LinkError::Resolve で返る。embedding-api の逸脱一覧の ExecutionOutcome の行。直すスライスは無い）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-22"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["src/host_function.rs::redact_produces_no_value_body"]
+note   = "Phase 2 の部分（Omit・TypeOnly・LengthOnly の serializer に fake secret の本文が出ない）。3 policy すべてで出力が AuditValue（本文の field を持たない）に写り、期待値の完全一致と Debug に fake secret が無いことを確かめる。Phase 6 の「sink event も同じ」は範囲外（tests/audit_redaction.rs の ahf_at_03 が見る）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-23"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "tests/cli_safe_profile.rs の safe_default_grants_only_stdout・deny_stdout_blocks_print（stdout 以外の deny と --deny-stdout の stdout 0）、tests/ambient_access_audit.rs の safe_default_denies_all_ambient_operations（input・exit を含む）、fs_op_mapping_and_adjacent_deny（read・metadata の mapping と隣接 deny）、remove_tree_is_never_granted_in_safe、at_syntax_import_runs_in_both_engines・relative_import_tree_requires_import_root・relative_import_vm_requires_import_root・unqualified_path_requires_default_mount（--allow-import-root と @NAME・default routing の end-to-end）が tree と VM で確かめる。src/cli_capability.rs の fs_op_accepts_all_six_tokens・fs_op_rejects_import_and_unknown_tokens は 6 トークンの解析だけを見る。未確認: write・create・delete・list の各トークンが対応操作だけを許す end-to-end の完全一致、tree・VM の set ID が module_resolver group を含むこと（CLI から set ID は観測できず、検査が無い）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-24"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "Phase 2 の範囲は原文のうち「Phase 6でも…維持」を除く部分。tests/cli_legacy_profile.rs の legacy_grants_env_clock_stdout・sandbox_routes_old_absolute_path・out_of_sandbox_path_is_denied（互換）、empty_sandbox_emits_single_warning・empty_env_allow_emits_single_warning（警告各 1）、separator_only_sandbox_denies_all_filesystem_operations・separator_only_sandbox_emits_single_list_warning（実質空の sandbox の read_file 拒否・catch・警告 1）、legacy_symlink_follow_within_root_intermediate・legacy_symlink_escaping_root_is_denied（FollowWithinRoot。Unix のみ）、ambiguous_root_selection_is_profile_error（失敗の確認と文言。exit code が 1 であることは見ない）が tree と VM で確かめる。未確認: 実質空の sandbox で read_file 以外の全 filesystem 操作が sandbox error になること、同じ設定で形式の誤りが argument になること（legacy profile の検査が無い。safe の FPS-AT-01 は別）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-25"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["tests/cli_default_profile_golden.rs::default_profile_equals_safe", "tests/cli_default_profile_golden.rs::legacy_profile_warnings_are_golden"]
+note   = "原文は Phase の列が N で、E8b の完了条件が名指すので Phase 2 に置く。「無指定 = safe」と「--profile legacy」の profile 選択差 2 点を、前者は無指定と --profile safe の観測の一致（stdout・stderr 空・env deny）、後者は legacy の警告 2 行の文言の完全一致で固定する。CapabilitySetId は CLI から観測できないので観測挙動と警告文言で固定している（テストの冒頭に明記）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-26"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "tests/cli_safe_ignores_legacy_env.rs の safe_ignores_legacy_env_for_env_and_fs（env だけを見る。fs は読まない）・safe_stdout_behavior_is_stable_across_legacy_env（stdout）が env・stdout を、tests/cli_safe_profile.rs の ilg_at_04_file_import_ignores_tsumugi_sandbox が import が TSUMUGI_SANDBOX に依存しないことを tree と VM で確かめる。未確認: fs・clock・stdin・exit の各経路が旧 env で変わらないこと、set ID への影響 0（CLI から観測できず検査が無い）"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-27"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = ["tests/ambient_access_audit.rs::core_has_no_direct_ambient_os_access", "tests/ambient_access_audit.rs::safe_default_denies_all_ambient_operations"]
+open   = ["fix-ambient-audit-pattern-gaps"]
+note   = "src/ の production コードの env・fs・stdio・process・clock（と net）の直接利用が理由付き許可リストの外で 0 であること（静的）と、safe 既定で fs・env・clock・stdin・exit が未 grant で拒否されること（動的、tree と VM）を確かめる。静的検査は照合の文字列にない形（stdio のマクロ、Path のメソッド、std::os の fs・net・process、path::absolute・Backtrace など）を検出しない（capability-model の逸脱一覧）ので、open のスライスで満たす"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-28"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "src/capability.rs の empty_id_golden_bytes が空の CapabilitySet の ID だけを golden bytes（SHA-256）で固定する。id_is_deterministic_and_content_addressed・filesystem_id_independent_of_root_order は決定性・順序不変を相対比較で見るだけで、値は固定しない。未確認: filesystem group を含む set の encoding・非空の set の ID の golden bytes/hash"
+
+[[gate]]
+phase  = 2
+id     = "CAP-AT-29"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "src/capability.rs の fs_capability_root_lookup_is_exact_match（1 mount の登録名の完全一致・default 不在・prefix 不一致）、fs_target_parse_qualified_mount・fs_target_parse_unqualified_uses_default_mount（qualified・default の解析）、duplicate_mount_rejected（重複の拒否）、tests/audit_redaction.rs の r_at_02c_deny_mount_unregistered（未登録 mount の拒否）、tests/cli_safe_profile.rs の unqualified_path_requires_default_mount が部分を確かめる。未確認: 複数 mount を同時に登録して qualified・default・missing の routing 先を完全一致で照合する検査"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-05"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = []
+note   = "Phase 2 の部分。link 時の import 解決の経路を確かめるテストは cap_at_16_import_with_resolver_resolves_at_link, cap_at_16_import_without_resolver_is_denied_call_0, link_denies_imports_without_resolver, unregistered_mount_is_denied, ilg_at_02a_run_uses_in_memory_module_without_resolver_calls, hil_at_01_import_without_resolver_grant_is_denied, aid_at_01_resolver_not_granted_denial_stream（terminal の Denied は公開 ExecutionOutcome に variant が無く、link の拒否は LinkError::Denied で返るため、原文の要素を全体として確かめたとは数えず tests を空にする）。原文が「Phase 2で」と分けて書く部分（import は link 時に resolver capability で解決・resolver 未 grant は terminal Denied）だけ。(a) resolver を grant した import が link の中で解決され graph に入るのは cap_at_16_import_with_resolver_resolves_at_link、run が link 時の graph を使い resolver を呼ばないのは ilg_at_02a_run_uses_in_memory_module_without_resolver_calls。(b) 未 grant（resolver call 0）の Denied は cap_at_16_import_without_resolver_is_denied_call_0・link_denies_imports_without_resolver（facade の Engine::link が LinkError::Denied）、mount 未登録の Denied は unregistered_mount_is_denied、scheduler の handle 経路は hil_at_01_import_without_resolver_grant_is_denied（Terminal の LinkError、error_type は capability）、監査の最終 Terminal(Denied) は aid_at_01_resolver_not_granted_denial_stream が確かめる。公開 ExecutionOutcome に Denied の variant が無く link の拒否は Engine::link の Result で返す差は embedding-api の逸脱一覧の 1 行目（直すスライスは無い。open は空）。Phase 1 の部分は Phase 1 の行"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-09"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = []
+note   = "原文が「Phase 2で」と分けて書く部分（Exited と link/control-plane の Denied/HostError を構造化 terminal channel だけで返す）。Exited は Engine::run の戻り値 ExecutionOutcome::Exited で c7_exit_granted_maps_to_exited・c7_exit_boundary_codes_are_exited（src/embedding.rs）が確かめる。link の Denied は LinkError::Denied と監査の Terminal(Denied)（link_denies_imports_without_resolver・aid_at_01_resolver_not_granted_denial_stream）、scheduler の Terminal(LinkError)（tests/engine_api.rs の link_error_surfaces_as_link_error_outcome）で確かめるが、公開 ExecutionOutcome に Denied・HostError の variant が無く、link の拒否と resolver の host 失敗（LinkError::Resolve）は Engine::link の Result で返る（embedding-api の逸脱一覧の 1 行目。直すスライスは無い）。resolver の HostError を terminal channel（outcome・監査の Terminal(HostError)）で確かめるテストも無い。そのため全体を確かめるテストとして数えない"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-10"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = []
+open   = ["fix-run-audit-failure-outcome"]
+note   = "確かめた要素: (1) 通常 runtime error の catch は src/embedding.rs の e4_caught_error_then_completed_commits、(2) 未 grant の capability error の catch は c7_exit_ungranted_is_catchable・c3_env_ungranted_is_catchable・c3_now_ungranted_is_catchable・e7_registered_but_ungranted_is_catchable と tests/cli_safe_profile.rs の safe_capability_deny_is_catchable_via_profile（tree/VM）、(4) link/control-plane の拒否が catch されず terminal になるのは tests/engine_api.rs の link_error_surfaces_as_link_error_outcome と tests/cli_safe_profile.rs の relative_import_tree_requires_import_root・relative_import_vm_requires_import_root、(5) budget・deadline・cancel・exit が catch されないのは e11_budget_exceeded_is_uncatchable・e11_deadline_is_uncatchable・e11_runtime_cancel_is_uncatchable・c7_granted_exit_is_uncatchable。確かめていない要素: host function の失敗が script の try/catch で catch される end-to-end（host_failure_is_catchable_host_error は resolve_host_call の error_type が host であることだけ）、link の resolver の host 失敗が catch されないこと、panic が catch されないこと（try の中の panic を確かめるテストが無い）、audit の失敗が catch されないこと（audit 失敗の outcome が Cancelled になる差は embedding-api の逸脱一覧、open の fix-run-audit-failure-outcome）、record/replay の失敗が catch されないこと（record/replay は未実装）"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-11"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = ["src/embedding.rs::c7_exit_out_of_range_is_runtime_error", "src/embedding.rs::c7_exit_boundary_codes_are_exited", "src/embedding.rs::c7_exit_ungranted_is_runtime_error", "src/embedding.rs::c7_exit_ungranted_is_catchable", "src/embedding.rs::c7_exit_does_not_poison_context", "tests/cli_safe_profile.rs::allow_exit_out_of_range_maps_to_runtime_error_via_profile", "tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile", "tests/cli_safe_profile.rs::safe_capability_deny_is_catchable_via_profile"]
+note   = "(a) exit(-1/256) は RuntimeError（exit(256)・exit(0 - 1) を c7_exit_out_of_range_is_runtime_error〔ErrorKind::Argument〕と tests/cli_safe_profile.rs の allow_exit_out_of_range_maps_to_runtime_error_via_profile〔tree/VM、exit 1〕）、(b) 0/255 は Exited（c7_exit_boundary_codes_are_exited と allow_exit_propagates_exit_code_via_profile〔tree/VM、実 process exit code 0/42/255〕）、(c) capability なしは catch 可能な capability error（c7_exit_ungranted_is_catchable・c7_exit_ungranted_is_runtime_error と safe_capability_deny_is_catchable_via_profile）、(d) library process 継続（c7_exit_does_not_poison_context と safe_capability_deny_is_catchable_via_profile の後続 print）。-1 は 0 - 1 の式で確かめる。逸脱一覧に当たる行は無い"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-13"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = []
+note   = "原文が「Phase 2で」と分けて書く部分（import graph hash の golden bytes/SHA-256 を固定し、1 byte の変更で差が出る）。確かめたのは、src/embedding.rs の link_import_less_produces_empty_graph_and_hashes が graph_hash を hash::import_graph_hash の出力と照合すること（実装の関数との照合で、固定の hex・byte 列ではない）、import_graph_is_populated_and_hash_deterministic と golden_hashes_are_stable が同じ入力で graph_hash が変わらないこと、tests/audit_handle_path.rs の hps_at_01_link_terminals_and_graph_hash が import の有無で graph hash が変わることだけ。import graph hash の golden（固定の byte 列 SHA-256）を持つテストと、1 byte の変更（module の source や specifier 1 byte）で graph hash が変わることを確かめるテストは無い。直すスライスも無く、open は空"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-15"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = ["tests/integration.rs::eca_at_01_cli_arguments_reach_args_in_both_engines", "tests/integration.rs::eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts", "src/main.rs::eca_at_02_tree_cli_forwards_arguments_through_execution_request"]
+open   = ["cli-vm-engine-route"]
+note   = "Phase 1 の行と同じ原文の全体（(a) 0 個〜(f) ExecutionRequest.arguments への転送。絞らない）で、tests・open も Phase 1 の行と同じ（capability-model §20 の AUD-018 の CLI 引数の契約を C9 の完了条件として開いた。Q3=A）。(a) 0 個・(b) 1 個・(c) 複数・(d) `--`・(e) 非 UTF-8 は tree と VM の subprocess（tests/integration.rs）、(f) の Engine API の ExecutionRequest.arguments 経由の転送は tree の bin の単体テスト（src/main.rs）で確かめる。VM の CLI は Engine API を通らず Vm::set_script_args で引数を渡す（embedding-api の逸脱一覧の CLI の VM 経路の行）ので、(f) の VM 側は open のスライスで満たす。args() が request snapshot だけを読む側は C3 の [[unnumbered]] と CAP-AT-27 の行が持つ"
+
+[[gate]]
+phase  = 2
+id     = "EMB-AT-16"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = ["tests/integration.rs::eca_at_03_cli_exit_codes_match_outcome_mapping", "tests/integration.rs::eca_at_04_tree_cli_deadline_exceeded_exits_one", "tests/integration.rs::eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts", "tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile", "src/main.rs::cancelled_outcome_maps_to_exit_130", "src/main.rs::internal_failure_outcome_maps_to_exit_70"]
+open   = ["phase1-emb-gate-cli-exit-unreachable", "cli-vm-engine-route"]
+note   = "Phase 1 の行と同じ原文の全体（表の Phase の列 1〜3、実装済み outcome。絞らない）で、tests・open も Phase 1 の行と同じ。Phase 2 で足された Exited（--allow-exit。eca_at_03 の Exited と allow_exit_propagates_exit_code_via_profile）と Denied（eca_at_03）の exit code は subprocess の完全一致（tree と VM）で確かめる。Completed・RuntimeError・BudgetExceeded・LinkError・compile error・CLI usage・UTF-8・file read error・stdin read error も同じ。DeadlineExceeded は tree だけ（--vm の CLI は deadline を持たない。open の cli-vm-engine-route）。Cancelled（130）・InternalFailure（70）は今の CLI に subprocess で起こす入力が無く、写像は bin の単体テストだけが確かめる（open の phase1-emb-gate-cli-exit-unreachable）。公開 ExecutionOutcome に Denied・HostError・AuditFailure の variant が無い差（embedding-api の逸脱一覧の 1 行目）は、CLI の exit code の写像には現れない"
