@@ -3489,7 +3489,8 @@ mod yep_tests {
         drop(handle);
         assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
 
-        // drop でも AuditFailure で閉じる。
+        // callback の外の drop でも AuditFailure で閉じ、Terminal を 1 回 submit する。Engine は
+        // 監査できる状態のまま（issue #833 の Q1=A）。
         let sink = HandleSink::acking();
         let engine = audited(&sink, limits(1, 0));
         let mut context = ExecutionContext::new();
@@ -3501,6 +3502,93 @@ mod yep_tests {
         handle.pause().unwrap();
         drop(handle);
         assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
+        let terminals = sink
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AuditEvent::Terminal { .. }))
+            .count();
+        assert_eq!(terminals, 1);
+        let mut context = ExecutionContext::new();
+        assert!(
+            engine
+                .create_execution(&script, &mut context, request(2))
+                .is_ok()
+        );
+    }
+
+    /// callback の中で、控えた失敗を持つ handle を drop する sink（issue #833 の Q1=A）。
+    struct DropInCallback {
+        inner: Arc<HandleSink>,
+    }
+
+    impl AuditSink for DropInCallback {
+        fn submit(
+            &self,
+            batch: Arc<[crate::audit::AuditEnvelope]>,
+            waker: crate::audit::AuditWaker,
+        ) -> crate::audit::AuditSubmit {
+            drop(DEFERRED_HANDLE.with(|slot| slot.borrow_mut().take()));
+            self.inner.submit(batch, waker)
+        }
+    }
+
+    thread_local! {
+        static DEFERRED_HANDLE: std::cell::RefCell<Option<ExecutionHandle<'static, 'static, 'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    /// YEP-AT-03（issue #833 の Q1=A）: 同じ Engine の sink callback の中で、控えた失敗を持つ handle を
+    /// drop すると、その drop からの submit は 0 回で、Engine は監査できない状態になる。
+    fn yep_at_03_deferred_failure_dropped_in_callback_is_not_submitted() {
+        let inner = HandleSink::acking();
+        let sink = Arc::new(DropInCallback {
+            inner: Arc::clone(&inner),
+        });
+        let engine: &'static Engine = Box::leak(Box::new(Engine::with_audit_sink(
+            limits(4, 0),
+            Arc::clone(&sink) as Arc<dyn AuditSink>,
+        )));
+        let script: &'static CompiledScript = Box::leak(Box::new(engine.compile(LOOP).unwrap()));
+        let context: &'static mut ExecutionContext = Box::leak(Box::new(ExecutionContext::new()));
+        let mut deferred = engine
+            .create_execution(script, context, request(8))
+            .unwrap();
+        deferred
+            .context
+            .evaluator
+            .exhaust_yield_poll_index_for_test();
+        deferred.pause().unwrap();
+        assert!(deferred.audit.as_ref().unwrap().has_deferred_failure());
+        DEFERRED_HANDLE.with(|slot| *slot.borrow_mut() = Some(deferred));
+
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(script, &mut context, request(7))
+            .unwrap();
+        handle.poll(small()).unwrap();
+        assert!(DEFERRED_HANDLE.with(|slot| slot.borrow().is_none()));
+        assert!(
+            inner
+                .log()
+                .iter()
+                .all(|e| e.execution_id == execution_id(7)),
+            "callback の中で drop した handle の event は submit しない: {:#?}",
+            inner.events()
+        );
+        drop(handle);
+        let mut context = ExecutionContext::new();
+        assert_eq!(
+            engine
+                .create_execution(script, &mut context, request(9))
+                .err(),
+            Some(StartError::AuditUnavailable)
+        );
+        let mut context = ExecutionContext::new();
+        assert_eq!(
+            engine.start(script, &mut context, request(10)).err(),
+            Some(StartError::AuditUnavailable)
+        );
     }
 
     #[test]

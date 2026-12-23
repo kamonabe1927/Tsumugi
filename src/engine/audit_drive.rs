@@ -532,18 +532,15 @@ impl HandleAudit {
         let _ = self.append_terminal(evaluator, envelope);
     }
 
+    /// `pause`・`resume` の中の記録の失敗を控えているか（テスト用）。
+    #[cfg(test)]
+    pub(super) fn has_deferred_failure(&self) -> bool {
+        self.deferred_failure.is_some()
+    }
+
     /// 非 terminal の handle の drop（session の rollback の後）。残りの event と Terminal を待たずに
     /// 配送し、し切れなければ Engine を監査できない状態にする。
     pub(super) fn finish_dropped(&mut self, evaluator: &mut Evaluator) {
-        if self.deferred_failure.take().is_some() && !self.journal.is_terminated() {
-            // `pause`・`resume` の中の記録の失敗（Q3=A）。drop でも `AuditFailure` で閉じる
-            // （session の rollback は呼び出し側が済ませた）。
-            self.close_failed(evaluator);
-            if !self.can_submit {
-                self.engine.unavailable.store(true, Ordering::Release);
-            }
-            return;
-        }
         self.detached = true;
         if crate::audit::in_sink_callback(self.engine.id) {
             self.can_submit = false;
@@ -554,6 +551,21 @@ impl HandleAudit {
             }
             self.can_submit = false;
         }
+        if self.deferred_failure.take().is_some() && !self.journal.is_terminated() {
+            // `pause`・`resume` の中の記録の失敗（Q3=A）。drop でも `AuditFailure` で閉じる
+            // （session の rollback は呼び出し側が済ませた）。再入と ack の確認の後に置くので、
+            // sink callback の中の drop は submit しない（issue #833 の Q1=A）。
+            self.close_failed(evaluator);
+        } else {
+            self.finish_dropped_cancelled(evaluator);
+        }
+        if !self.can_submit {
+            self.engine.unavailable.store(true, Ordering::Release);
+        }
+    }
+
+    /// 控えた失敗の無い drop の Terminal（`Cancelled`、unwind なら `InternalFailure`）。
+    fn finish_dropped_cancelled(&mut self, evaluator: &mut Evaluator) {
         let unwound = self.in_poll;
         if unwound || !matches!(self.held, Some(Held::Terminal { .. })) {
             self.held = Some(Held::Terminal {
@@ -568,9 +580,6 @@ impl HandleAudit {
         }
         if self.pump(evaluator).is_err() {
             self.close_failed(evaluator);
-        }
-        if !self.can_submit {
-            self.engine.unavailable.store(true, Ordering::Release);
         }
     }
 }
