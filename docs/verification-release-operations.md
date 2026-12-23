@@ -50,7 +50,7 @@ D-99・D-100 で capability-model に合わせた）。
 | OCI image が無い（`Dockerfile` が無い） | §9・§17 VRO-AT-12 | — |
 | Kubernetes の参照用 Job・NetworkPolicy が無い（`deploy/` が無い。§1.1 のとおり image の公開前には作らない） | §10・§11・§17 VRO-AT-13/14 | — |
 | 運用 SLO・運用指標が無い | §13・§17 VRO-AT-15 | — |
-| Phase の完了 gate の一覧（`docs/phase-gates.toml`）に Phase 2〜7 の行が無い。形と検査（`tests/phase_gates_contract.rs`）と Phase 0・1 の行は phase-gates-a で作った。ロードマップの「完了 gate」列は Phase 2〜7 では節・spec の slice・受入 ID を文章で並べるだけで、残りを数えられない | §19 | —（未実装範囲。Phase 2〜4 は phase-gates-b、Phase 5〜7 は phase-gates-c で作る） |
+| Phase の完了 gate の一覧（`docs/phase-gates.toml`）に Phase 2〜7 の行が無い。形と検査（`tests/phase_gates_contract.rs`）と Phase 0・1 の行は phase-gates-a で作った。ロードマップの「完了 gate」列は Phase 2〜7 では節・spec の slice・受入 ID を文章で並べるだけで、残りを数えられない | §19 | —（未実装範囲。Phase 2 は phase-gates-b、Phase 3・4 は phase-gates-b2、Phase 5〜7 は phase-gates-c で作る） |
 
 ## 1. 目的と適用範囲
 
@@ -1482,6 +1482,109 @@ KD-2・KD-3（`for` の反復の peak heap）・KD-4（REPL の error の入力�
     設計で守ること: 足す行の host・Tsumugi・OS の各列は §6・§8 の 1 に既にある語（別process・非root・最小mount・cgroup または同等の CPU/memory 制限・OS deadline・必要なら network namespace、
     defense-in-depth）の範囲で書き、新しい保証・非保証・host の義務を足さない（実装範囲 3・TMG-AT-01 のレビュー役の確認）。採らなかった A（今の記述で足りるとし threat-model を変えない）は、
     主体を書かない文と一部の行だけを見るテストで (c) を満たしたに数えうる（原則 9・「現在地の扱い」に反しうる）。
+
+### phase-gates-b 実装スライス（Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる）
+
+issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-a 小節の分け方の表）。目標は §19。phase-gates-a の小節は「b・c はスライスの大きさを a の結果（1 Phase あたりの行数）で見積もり直して設計する」とし、
+`slices.toml` の phase-gates-b の見積もりは「大きければ設計で Phase ごとに分ける」としている。a の結果は Phase 0・1 で `[[gate]]` 15 行・`[[unnumbered]]` 8 行で、実装 PR は 2 度 `blocked` になった
+（issue #560・#574。行ごとの要素の対応表の不足）。Phase 2 だけで `[[gate]]` が 32 行・`[[unnumbered]]` が 9 行になり（下の実装範囲 1。Phase 1 の 2 倍強）、Phase 3・4 は execution-control の受入 ID の無い節
+（第3〜12・15・16節）を `[[unnumbered]]` に開く読み方を別に決める必要があるので、Phase ごとに分ける（判断役が選択（PR #831）、Q1=A。下の決定記録）。
+
+| スライス | 範囲 |
+|---|---|
+| phase-gates-b（本節） | Phase 2 の行（Capability 第18〜19節 C1〜C10・Phase 2 の CAP-AT、Embedding E7・E8b） |
+| phase-gates-b2（`todo`） | Phase 3・4 の行（execution-control 第3〜12・15・16節、EMB-AT-21・22 ほか） |
+| phase-gates-c（`todo`） | Phase 5・6・7 の行（変えない） |
+
+- **Phase 2 の gate の開き方**（[ロードマップ](roadmap.md)の Phase 2 の「完了 gate」列「Capability 第18〜19節 C1〜C10・Phase 2 CAP-AT、Embedding E7・E8b」を §19.2 のとおり受入 ID に開く）:
+  - **Phase 2 の CAP-AT**: [Capability Model仕様](capability-model.md) §19 の表で Phase の列に 2 を含む 24 件（CAP-AT-01・02・03・04・05・06・09・10・11・12・13・14・16・18・19・20・21・22・23・24・26・27・28・29）。
+    `source` は `{ doc = "docs/capability-model.md", section = "19. 受入基準" }`。
+  - **C1〜C10**（Capability §18 の表の「完了条件」の列）: 受入 ID の無い文章なので、Phase 1 の E1〜E6 と同じく `[[unnumbered]]` に 1 slice 1 行で置く（`source` は `"18. 実装slice"`）。
+    C2 の完了条件「AUD-049」は §20 が「単一catalogとCAP-AT-20を完了条件とする」と開くので、CAP-AT-20 は上の行に任せ、`[[unnumbered]]` には単一 catalog の条件を置く。
+    C9 の完了条件「AUD-018」は Phase 1 の E8a と同じく EMB-AT-15 に開く（判断役が選択（PR #831）、Q3=A）。C9 の migration warning は descope 済み（§14.4）で行を置かない。`[[unnumbered]]` は C1〜C8・C10 の 9 行になる。
+  - **E7**（[組み込みAPI仕様](embedding-api.md) §14 の表、完了条件「capability Phase 2基準」）: 完了条件は上の Phase 2 の CAP-AT そのものなので別の行を置かない。あわせて、E7 の内容の列
+    （capability/import graph/Denied/Exited/HostError/host function接続）に当たり、原文が「Phase 2で」と書き分けている EMB-AT-05・09・13 の Phase 2 の部分を行にする（判断役が選択（PR #831）、Q2=A）。
+  - **E8b**（完了条件「EMB-AT-10/11/16、CAP-AT-23〜26」）: EMB-AT-10・11・16 の行を置く（`source` は `"15. 受入基準"`）。CAP-AT-23〜26 は Capability の行で、CAP-AT-25（Phase の列は `N`）も E8b の完了条件が名指しするので Phase 2 の行に入れる。
+  - 置かないもの: [脅威モデル](threat-model.md) §11 の Phase 2 の TM-AT（ロードマップの Phase 2 の列が threat-model を挙げない。phase0-tm-at-12-gate が Phase 1 の gate に TM-AT-12 の engine 部分を足さなかったのと同じ扱い。判断役が選択（PR #831）、Q4=A）、
+    EMB-AT-14（ロードマップの Phase 2 の列・E7 と E8b の完了条件・embedding §16 の Phase 2 の段落が名指しせず、E7 の内容の列も secret の非表示を挙げない。原文は表の Phase の列が `1/2` だけで
+    「Phase 2で」の書き分けが無い。Phase 1 の gate〔ロードマップの Phase 1 の列・embedding §16 の Phase 1〕も EMB-AT-14 を挙げない。判断役が選択（PR #831）、レビュー指摘 1 の Q1=A）。
+- **実装範囲**:
+  1. `docs/phase-gates.toml` に `# ── Phase 2（…）──` の見出しのコメントと、上の開き方の行（`[[gate]]` 32 行〔CAP-AT 25・EMB-AT-05・09・10・11・13・15・16〕、`[[unnumbered]]` 9 行）を足す。冒頭のフィールド定義と Phase 0・1 の行は変えない。
+  2. 各行の `tests` と `open` は phase-gates-a 小節の実装範囲 2 と同じ基準で置く（`tests` には受入 ID の Phase 2 の範囲を全体として確かめるテストだけを置き、受入 ID の原文を要素ごとに分けて、テストの無い要素が 1 つでも残る ID は
+     `tests = []` にして部分を確かめるテストの名前と確かめていない部分を `note` に書く。逸脱一覧に行が残る ID は、その行を直すスライスを `open` に書く。直すスライスが無ければ `open` を空にし、`note` に逸脱一覧の行を指す）。
+     範囲を原文より絞ってよいのは、原文が「Phase N で」と分けて書いているときだけ（phase-gates-a の決定記録（判断役が選択（PR #580）、Q1=A））。設計時点で該当するのは CAP-AT-04・19・21（「Phase 3で」）・22（「Phase 6で」）・24（「Phase 6でも」）と、
+     EMB-AT-05・09・13（「Phase 2で」の部分だけを要素に分ける）である。CAP-AT-09（`2/3`）・11（`2/7`）・EMB-AT-10（`2〜6`）・16（`1〜3`）は表の Phase の列だけなので絞らない。
+     Phase 2 の EMB-AT-15 の行（Q3=A）は Phase 1 の EMB-AT-15 の行と同じ原文の全体（(a) 0 個〜(f) `ExecutionRequest.arguments` への転送）を範囲にして絞らず、要素の分け方と `tests`・`open` の置き方を Phase 1 の行
+     （`docs/phase-gates.toml` の Phase 1 の EMB-AT-15 の行。設計時点は `open = ["cli-vm-engine-route"]`）と食い違わせない。実装の時点で Phase 1 の行が変わっていれば、それに揃える。
+     capability-model §20 の AUD-018 の「`args()` は request snapshot だけを読み」の側は、C3 の `[[unnumbered]]`（ambient process read 0）と CAP-AT-27 の行が持つ。
+     文書の記述を求める行（「明記される」の形）が出たら、§19.2 の TM-AT-12 の決定記録（PR #716、Q2=B）を根拠に一般化するかを判断の候補にして止まる（設計時点の Phase 2 の原文には見当たらない）。
+  3. [ロードマップ](roadmap.md)のマイルストーン表の Phase 2 の「完了 gate」列を、Phase 0・1 と同じ形（「受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 2（元の gate: …）」）に直す。元の gate の文章は残してよいが、残りの数は書かない（§19.1）。
+  4. 本書の逸脱一覧の §19 の行を、Phase 3〜7 の行がまだ無いことだけを書く形に直す（延期先は Phase 3・4 が phase-gates-b2、Phase 5〜7 が phase-gates-c）。
+- **範囲外**: Phase 3〜7 の行（phase-gates-b2・c）。§19.2・§19.3・`tests/phase_gates_contract.rs` の検査の中身（形は phase-gates-a で決まっている）。§19.4 の各項目。
+  足りない要素を確かめるテストを書くこと（行は `tests = []` か `open` にして残りに数える。phase-gates-a の #574 の進め方 A と同じ）。受入 ID の無い条件に新しく ID を振ること。
+  Capability・Embedding の逸脱一覧の行を足す・消すこと（行が残る ID を `open`・`note` で指すだけ）。
+  探し方の限界: 開き方は、ロードマップの Phase 2 の列・Capability §18〜20・Embedding §14〜16 の文言を読んで決めた（Phase の列を目で数えた）。他の spec の受入 ID で Phase 2 を名乗るもの（threat-model §11 の Phase 2 ほか）は、列が挙げないので数えていない。
+  EMB-AT-14（「fake secretがpublic error/Debugへ現れない」、Phase の列 `1/2`）は、ロードマップの Phase 1・2 の列、embedding §16 の Phase 1・Phase 2 の段落、E7・E8b の完了条件のどれも名指ししないので、Phase 1・2 のどちらの gate にも挙がらず、一覧に現れない（設計時点の main 43926a9 の `docs/phase-gates.toml` の Phase 1 の `[[gate]]` は EMB-AT-01〜09・13・15〜17 で、EMB-AT-14 の行は無い）。EMB-AT-14 をどの Phase の gate に入れるか（ロードマップの列を変えるか）は本スライスでは決めない。
+- **受入基準（phase-gates-b）**:
+  - **PGB-AT-01**（行の過不足）: `docs/phase-gates.toml` の Phase 2 の `[[gate]]` の `id` の集合が、上の開き方（CAP-AT 25 件・EMB-AT-05・09・10・11・13・15・16）と一致し、同じ `phase` と `id` の組が 1 行だけで、
+    `[[unnumbered]]` が C1〜C8・C10 の完了条件の 9 行である。Phase 2 の EMB-AT-15 の行の `tests`・`open` が実装範囲 2 のとおり Phase 1 の行と食い違わない（Q3=A の設計で守ること）。各行の `source` の見出しが完全一致で存在し、`[[gate]]` の `id` がその節の本文に現れる。
+    確かめ方: `cargo test --test phase_gates_contract`（§19.3 の 1〜3）と、PR 本文に開き方と行の対応（ロードマップの列の項目ごとに、置いた行の `id` または `[[unnumbered]]` の `note`）を書き、レビュー役が Capability §18〜20・Embedding §14〜16 の原文と突き合わせる。
+  - **PGB-AT-02**（tests の基準）: `tests` が空でない Phase 2 の `[[gate]]` の行は、紐づけたテストが受入 ID の Phase 2 の範囲を全体として確かめる（実装範囲 2 の基準）。テストの無い要素が残る行は `tests = []` で、
+    `note` に部分を確かめるテストの名前と確かめていない部分がある。範囲を原文より絞った行は、絞る根拠になる原文の「Phase N で」の箇所を対応表に引く。確かめ方: 行ごとの対応表
+    （原文の要素、要素ごとに紐づけたテスト、テストの無い要素）を実装 PR の本文に書き、レビュー役が受入 ID の原文と突き合わせる（phase-gates-a の PGT-AT-04 と同じ形）。
+  - **PGB-AT-03**（数）: `cargo test --test phase_gates_contract -- --nocapture` の Phase 2 の行が `一覧なし` でなく、`全` が PGB-AT-01 の `[[gate]]` の行数、`ID 未採番` が `[[unnumbered]]` の行数になる。Phase 0・1 の行は設計時点と同じで、
+    Phase 3〜7 は `一覧なし` のまま。確かめ方: 実装前後の出力を PR 本文に貼る。
+  - **PGB-AT-04**（参照と逸脱一覧）: ロードマップの Phase 2 の「完了 gate」列が `docs/phase-gates.toml` の Phase 2 を参照し、残りの数を書かない。本書の逸脱一覧の §19 の行が Phase 3〜7 の行の無いことだけを書く。
+    `cargo test`（`slices_contract`・`phase_gates_contract` を含む）がすべて通る。確かめ方: 差分と CI。
+- **想定の変更規模**: `src/` の差分は 0 行。`docs/phase-gates.toml` +250〜350 行（41 行のエントリ）、ロードマップ 1 行、本書の逸脱一覧 1 行。テストの変更は無い。触る仕組みは文書の契約テストの入力 1 つ、受入基準は 4 項目で、
+  [開発ループ手順書](loop-runbook.md) §14.1 に収まる。行数より、41 行それぞれの要素の対応表（PGB-AT-02）が実装の手間の大半で、Phase 0・1（23 行）の 2 倍弱になる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威**: 該当なし。文書だけを足し、[脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界の実行時の挙動も変えない。一覧は capability（B2・B3 の境界）の受入 ID の現在地を数える観測で、
+  確かめていない要素を「満たした」に数えないこと（PGB-AT-02）が、保証の範囲を過大に見せない守りになる（[マニフェスト](manifesto.md)原則 9、「現在地の扱い」）。
+- **設計時点の事実**（main 43926a9。初めの設計 PR #831 は main bf4846e で書き、一時停止のあと閉じた〔[開発ループ手順書](loop-runbook.md) §6.6〕。出し直しの PR で、下の各項を main 43926a9 で確かめ直した。
+  bf4846e から 43926a9 までの `docs/phase-gates.toml` の差分は Phase 1 の EMB-AT-08 の行の `note` 1 行だけで、下で引く行番号は変わらない。`docs/capability-model.md`・`docs/embedding-api.md`・`docs/roadmap.md`・`tests/phase_gates_contract.rs` に差分は無い）:
+  - `docs/phase-gates.toml` は Phase 0・1 だけを持ち（`[[gate]]` 15 行・`[[unnumbered]]` 8 行）、`cargo test --test phase_gates_contract -- --nocapture` の出力は `Phase 0: 満たした 1 / 全 2（残り 1。ID 未採番 2）`、
+    `Phase 1: 満たした 4 / 全 13（残り 9。ID 未採番 6）`、Phase 2〜7 は `一覧なし` で、5 テストが通る。Phase 1 の見出しのコメント（`docs/phase-gates.toml:47-50`）が E1〜E6 を `[[unnumbered]]` に置き、E8a の完了条件の AUD-018 を
+    「EMB-AT-15 の原文が引く CLI 引数の契約」として EMB-AT-15 に開いている（Q3 の材料）。
+  - `tests/phase_gates_contract.rs` の `phase_gates_follow_field_definitions` は `docs/phase-gates.toml` を読み、§19.3 の 1〜3 に反する行で失敗し、数では失敗しない。`pgt_at_01_shape_violations_are_reported`・
+    `pgt_at_02_test_and_open_links_are_checked`・`counts_distinguish_satisfied_open_and_empty` は埋め込みの文字列を使い、`docs/phase-gates.toml` を読まないので、行を足しても期待値は変わらない。
+    `open` の id は `slices.toml` にあり `done` でないことを見るので、`open` に置けるのは `todo`・`ready`・`blocked` のスライスだけである。
+  - 見出し: `docs/capability-model.md` に `## 18. 実装slice`（844 行）・`## 19. 受入基準`（1896 行）があり、§19 の表に CAP-AT-01〜30 の 30 件がある（Phase の列: 2 が 17 件、`2/3` が 4 件〔04・09・19・21〕、`2/6` が 2 件〔22・24〕、
+    `2/7` が 1 件〔11〕、3 が 4 件〔07・08・15・17〕、`N` が 1 件〔25〕、6 が 1 件〔30〕）。`docs/embedding-api.md` に `## 14. 実装slice`（638 行）・`## 15. 受入基準`（1954 行）がある。
+  - Embedding §16 の Phase 2 の段落は「E7・E8b、EMB-AT-10/11/16、CAP-AT-23〜26と capability model の Phase 2 基準を完了する」「E8b の Phase 2 受入は EMB-AT-10/11/16・CAP-AT-23〜26」と書く。
+    EMB-AT-05・09・13 の原文は「Phase 2で」の部分を持つが、§16 の Phase 2 の段落とロードマップの列は名指ししない（Q2 の材料）。Phase 1 の EMB-AT-05 の行（`docs/phase-gates.toml:114-118`）の `note` は Phase 2 の部分を範囲外として書く。
+  - Capability §20 の Phase 2 の項は「C1〜C10とPhase 2のCAP-ATを完了条件とする」、AUD-049 の項は「単一catalogとCAP-AT-20を完了条件とする」と書く。
+  - ロードマップの Phase 2 の行（`docs/roadmap.md:24`）の完了 gate 列は節・slice の文章で、`docs/phase-gates.toml` を参照しない。本書の逸脱一覧の §19 の行（53 行）は延期先を「Phase 2〜4 は phase-gates-b、Phase 5〜7 は phase-gates-c」とする
+    （設計 PR #831 とその出し直しの PR で Phase 2 を phase-gates-b、Phase 3・4 を phase-gates-b2 に直した）。
+
+- **決定記録（判断役が選択（PR #831）、Q1=A・Q2=A・Q3=A・Q4=A）:**
+  - Q1=A（分け方）: phase-gates-b を Phase 2 だけにし、Phase 3・4 を phase-gates-b2 に分ける。理由: `slices.toml` の見積もり（「大きければ設計で Phase ごとに分ける」）と phase-gates-a 小節（「b・c は a の結果で見積もり直して設計する」）が
+    設計での分割を予定しており、Phase 2 だけで 41 行（main の Phase 0・1 は `[[gate]]` 15・`[[unnumbered]]` 8 の 23 行）になる。行ごとの要素の対応表（PGB-AT-02）が「確かめていない要素を満たしたに数えない」守りなので、
+    1 回の実装で丁寧に突き合わせられる量にする（[マニフェスト](manifesto.md)原則 9、「再現可能な検証」、[開発ループ手順書](loop-runbook.md) §14.1・§14.3）。Phase 単位の分割なので §19.3 の 4 の出力は Phase ごとに全数を表す。
+    採らなかった B（分けずに Phase 2・3・4 を 1 本にする）は、60〜80 行で対応表の突き合わせが粗くなり、a が 23 行で 2 度 `blocked` になった形を大きくして繰り返す。C（Phase 2 をさらに CAP-AT とそれ以外に分ける）は、
+    同じ Phase の行が 2 本の PR にまたがり、途中の `Phase 2: 満たした M / 全 K` が Phase 2 の全数を表さない（§19.3 の 4、「現在地の扱い」）。
+  - Q2=A（E7 の開き方）: EMB-AT-05・09・13 の Phase 2 の部分を Phase 2 の `[[gate]]` に置く。理由: [組み込みAPI仕様](embedding-api.md) §15 の表はこの 3 つの Phase の列を `1/2` とし、原文が「Phase 2で」と分けて書く。
+    Phase 1 の EMB-AT-05 の行の `note` は Phase 2 の部分を「範囲外」としており（`docs/phase-gates.toml:118`）、Phase 2 に置かなければ、この部分はどの Phase の残りにも数えられないまま Phase 1 の行が満たしたになりうる。
+    とくに EMB-AT-13 の import graph hash の golden は、Phase 2 の CAP-AT に同じ内容の行が無い（CAP-AT-28 は CapabilitySetId・filesystem encoding の golden）。ロードマップの列は E7 を名指しし、E7 の内容の列
+    （import graph/Denied/Exited/HostError）がこの部分に当たるので、§19.2 の「slice の受入基準にある受入 ID に開く」の範囲内で、範囲を絞る根拠も phase-gates-a の決定記録（判断役が選択（PR #580）、Q1=A。原文が「Phase N で」と分けるときだけ）と揃う（原則 9、「現在地の扱い」）。
+    採らなかった B（列と embedding §16 が名指しする ID だけに留める）は、文言どおりで読みの余地は無いが、受入 ID の原文が Phase 2 と名指しする部分が一覧のどこにも現れず、残りを少なく見せる側に倒れる。
+  - Q3=A（C9 の AUD-018）: Phase 2 の EMB-AT-15 の行に開く。理由: Phase 1 の見出しのコメント（`docs/phase-gates.toml:48-49`）が E8a の AUD-018 を「EMB-AT-15 の原文が引く CLI 引数の契約」として EMB-AT-15 に開いており、
+    同じ監査項目を Phase によって別の読み方にしない。§19.2 は同じ ID を「完了 gate に挙がる Phase ごとに 1 行」持つ形を認めている。受入 ID とテストに結びつくので残りを検査の出力で数えられ（原則 9）、
+    Phase 1 の行は `open`（cli-vm-engine-route）で残りに数えられているので、Phase 2 でも残りに数える側に倒れる。設計で守ること: Phase 2 の行は Phase 1 の行と同じ原文の全体を範囲にし（絞らない）、
+    `tests`・`open` の基準を Phase 1 の行と食い違わせない（実装範囲 2・PGB-AT-01）。capability-model §20 の AUD-018 の「`args()` は request snapshot だけを読み」の側は C3 の `[[unnumbered]]`（ambient process read 0）と CAP-AT-27 の行が持つ。
+    採らなかった B（`[[unnumbered]]` に置き Phase 1 の行を指す）は、受入 ID のある契約を ID 未採番として全数の外に置き、テストに結びつかないまま残り、Phase 1 と読み方が食い違う。
+  - Q4=A（threat-model の Phase 2）: [脅威モデル](threat-model.md) §11 の Phase 2 の TM-AT は Phase 2 の gate に置かず、範囲外と探し方の限界に書く。理由: §19 の一覧はロードマップの「完了 gate」列を受入 ID に開くもので（§19 冒頭・§19.2）、
+    Phase 2 の列（`docs/roadmap.md:24`）は threat-model を挙げない。Phase 1 の行も、列が embedding-api だけを挙げるので threat-model §11 Phase 1 の TM-AT を持たない（phase0-tm-at-12-gate 小節は「Phase 1 の gate に TM-AT-12 の行を足すかどうか」を範囲外としたまま）。
+    Q2 と違い、列が名指しする slice の受入 ID ではない。数えていないことは範囲外の「探し方の限界」に残るので、未解決事項の記録（原則 9）は保たれる。採らなかった B（置く）は、列に無い ID を一覧だけが足し、
+    完了 gate の正本（ロードマップの列）と一覧が食い違う。足すならロードマップの列を変える設計が先に要り、Phase 1 の扱いとも揃わなくなる。
+
+- **決定記録（判断役が選択（PR #831）、レビュー指摘 1 の Q1=A。レビュー 647f0df の指摘 1 の問いで、上の決定記録の Q1 とは別）:** EMB-AT-14 は Phase 2 の `[[gate]]` に置かないまま、「置かないもの」の理由を事実に合わせて直し、
+  「探し方の限界」に一覧に現れないことを書く。理由: 設計時点（main bf4846e）の `docs/phase-gates.toml` の Phase 1 の `[[gate]]` は EMB-AT-01〜09・13・15〜17 で EMB-AT-14 の行は無く、ロードマップの Phase 1 の列（`docs/roadmap.md:23`）と
+  embedding §16 の Phase 1 も 14 を挙げない。Phase 2 の列（24 行）・§16 の Phase 2（EMB-AT-10/11/16、CAP-AT-23〜26）・E8b の完了条件も挙げず、E7 の内容の列に secret の非表示は無い。EMB-AT-14 の原文（§15）は Phase の列が `1/2` だけで「Phase 2で」の書き分けが無い。
+  初めの「置かないもの」の理由は事実と違っていた。事実と違う理由を消し、一覧に現れないことを記録として残せば未解決を隠さない（[マニフェスト](manifesto.md)原則 9）。列が名指ししない ID を一覧だけが足さない Q4=A と、原文が「Phase N で」と分けるときだけ部分を行にする Q2=A
+  （phase-gates-a の決定記録（判断役が選択（PR #580）、Q1=A））と揃う。変えるのは小節の文だけで、`[[gate]]` 32 行・`[[unnumbered]]` 9 行・PGB-AT-01〜04 は変えない（原則 8）。
+  採らなかった B（Phase 2 の `[[gate]]` に EMB-AT-14 を置く）は、根拠が表の Phase の列の `2` だけになり、Q4=A・Q2=A の線引きと食い違う。原文が Phase ごとに分けていないので Phase 2 の行が何を満たせば「満たした」かを原文から決められず、
+  同じ列の `1` を根拠に Phase 1 にも行が要ることになるが、Phase 0・1 の行は本スライスで変えないので片側だけの扱いになる。完了 gate の正本（ロードマップの列）と一覧も食い違う。
+  Phase 1 の `[[unnumbered]]` の E1 の行（`docs/phase-gates.toml:52-55`、「secret-free Debug」）は受入 ID の無い slice の完了条件で、EMB-AT-14 の行ではない。
 
 ## 17. 最終受入基準
 
