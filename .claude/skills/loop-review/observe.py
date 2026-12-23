@@ -219,6 +219,11 @@ def audit(expected, stream):
                 issues["invalid_slot"] += 1
                 continue
             role, pr, cycle, key = fields
+            try:
+                target, sequence = optional(pr), number(cycle)
+            except ValueError:
+                issues["invalid_slot"] += 1
+                continue
             if key in seen:
                 issues["duplicate"] += 1
                 continue
@@ -233,7 +238,7 @@ def audit(expected, stream):
             if not row:
                 issues["missing_begin"] += 1
             elif row["conflict"] or (row["role"], row["pr"], row["cycle"]) != (
-                    role, optional(pr), number(cycle)):
+                    role, target, sequence):
                 issues["conflict"] += 1
             elif row["result"] in (None, "unknown", "error"):
                 issues["unfinished"] += 1
