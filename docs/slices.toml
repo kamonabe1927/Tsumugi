@@ -3176,7 +3176,7 @@ issues     = [560, 574]
 #   Phase 3・4 を phase-gates-b2 に分けた（Q1）。開き方（E7 を EMB-AT-05・09・13 の Phase 2 の部分に開く Q2、C9 の AUD-018 を EMB-AT-15 に開く Q3、
 #   threat-model §11 の Phase 2 の TM-AT を置かない Q4）は判断の候補の推奨案の形で小節に書き、判断役が Q1〜Q4 = A とレビュー指摘 1 の Q1 = A を選んだ（判断役が選択（PR #831））。spec の小節の決定記録に書いた。
 # PR #831 はレビュー・審査（適合）を通ったあと、判断で一時停止になり（再開の条件 fix-f1-at-09-cli-timeout が done）、その条件のスライスが blocked になったので
-#   loop:stuck で閉じた（loop-runbook §6.6 の「閉じるとき」。loop-guard §7 の完了できなかった回に 1 回数える）。出し直しの PR（ブランチ docs/phase-gates-b-2、main 43926a9）で、
+#   loop:stuck で閉じた（loop-runbook §6.6 の「閉じるとき」。loop-guard §7 の完了できなかった回に 1 回数える）。出し直しの PR #842（ブランチ docs/phase-gates-b-2、main 43926a9）で、
 #   #831 の小節をそのまま土台にし、設計時点の事実を main 43926a9 で確かめ直し、order の付け直しを今の main に合わせた。
 # 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +250〜350 行（41 行のエントリ）、ロードマップ 1 行、逸脱一覧 1 行。受入基準 4（PGB-AT-01..04）。
 [[slice]]
@@ -3186,6 +3186,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b 実装スライス（Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる）" }
 acceptance = ["PGB-AT-01..04"]
+design_pr  = 842
 depends_on = ["phase-gates-a"]
 order      = 148
 

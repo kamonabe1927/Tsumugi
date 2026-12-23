@@ -1540,7 +1540,7 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
   [開発ループ手順書](loop-runbook.md) §14.1 に収まる。行数より、41 行それぞれの要素の対応表（PGB-AT-02）が実装の手間の大半で、Phase 0・1（23 行）の 2 倍弱になる。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
 - **触る trust boundary と脅威**: 該当なし。文書だけを足し、[脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界の実行時の挙動も変えない。一覧は capability（B2・B3 の境界）の受入 ID の現在地を数える観測で、
   確かめていない要素を「満たした」に数えないこと（PGB-AT-02）が、保証の範囲を過大に見せない守りになる（[マニフェスト](manifesto.md)原則 9、「現在地の扱い」）。
-- **設計時点の事実**（main 43926a9。初めの設計 PR #831 は main bf4846e で書き、一時停止のあと閉じた〔[開発ループ手順書](loop-runbook.md) §6.6〕。出し直しの PR で、下の各項を main 43926a9 で確かめ直した。
+- **設計時点の事実**（main 43926a9。初めの設計 PR #831 は main bf4846e で書き、一時停止のあと閉じた〔[開発ループ手順書](loop-runbook.md) §6.6〕。出し直しの PR #842 で、下の各項を main 43926a9 で確かめ直した。
   bf4846e から 43926a9 までの `docs/phase-gates.toml` の差分は Phase 1 の EMB-AT-08 の行の `note` 1 行だけで、下で引く行番号は変わらない。`docs/capability-model.md`・`docs/embedding-api.md`・`docs/roadmap.md`・`tests/phase_gates_contract.rs` に差分は無い）:
   - `docs/phase-gates.toml` は Phase 0・1 だけを持ち（`[[gate]]` 15 行・`[[unnumbered]]` 8 行）、`cargo test --test phase_gates_contract -- --nocapture` の出力は `Phase 0: 満たした 1 / 全 2（残り 1。ID 未採番 2）`、
     `Phase 1: 満たした 4 / 全 13（残り 9。ID 未採番 6）`、Phase 2〜7 は `一覧なし` で、5 テストが通る。Phase 1 の見出しのコメント（`docs/phase-gates.toml:47-50`）が E1〜E6 を `[[unnumbered]]` に置き、E8a の完了条件の AUD-018 を
@@ -1554,7 +1554,7 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
     EMB-AT-05・09・13 の原文は「Phase 2で」の部分を持つが、§16 の Phase 2 の段落とロードマップの列は名指ししない（Q2 の材料）。Phase 1 の EMB-AT-05 の行（`docs/phase-gates.toml:114-118`）の `note` は Phase 2 の部分を範囲外として書く。
   - Capability §20 の Phase 2 の項は「C1〜C10とPhase 2のCAP-ATを完了条件とする」、AUD-049 の項は「単一catalogとCAP-AT-20を完了条件とする」と書く。
   - ロードマップの Phase 2 の行（`docs/roadmap.md:24`）の完了 gate 列は節・slice の文章で、`docs/phase-gates.toml` を参照しない。本書の逸脱一覧の §19 の行（53 行）は延期先を「Phase 2〜4 は phase-gates-b、Phase 5〜7 は phase-gates-c」とする
-    （設計 PR #831 とその出し直しの PR で Phase 2 を phase-gates-b、Phase 3・4 を phase-gates-b2 に直した）。
+    （設計 PR #831 とその出し直しの PR #842 で Phase 2 を phase-gates-b、Phase 3・4 を phase-gates-b2 に直した）。
 
 - **決定記録（判断役が選択（PR #831）、Q1=A・Q2=A・Q3=A・Q4=A）:**
   - Q1=A（分け方）: phase-gates-b を Phase 2 だけにし、Phase 3・4 を phase-gates-b2 に分ける。理由: `slices.toml` の見積もり（「大きければ設計で Phase ごとに分ける」）と phase-gates-a 小節（「b・c は a の結果で見積もり直して設計する」）が
