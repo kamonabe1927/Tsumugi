@@ -1636,6 +1636,13 @@ sleep_round = 1
 # Q1=A を選んだ。設計し直しの PR（main 716da22）で反映した: close_failed の入口 1 か所で、journal に append 済みで未配送の Started を先に配送してから
 # Terminal(AuditFailure) を置く。Started の submit が Pending・失敗なら Terminal も submit せず、callback の中の drop は submit 0 回のまま
 # （spec の小節の実装範囲 3・YEP-AT-03・決定記録）。見積もりは変えない（src/ 約 150〜300 行、受入基準 5 のまま）。
+# 実装 PR #843 は審査の疑い（原則 7。ack 待ちの handle が控えた失敗を持つと、次の poll の poll_and_deliver が take_ack より前に
+# fail_audit → close_failed に進んで ticket を ack を見ずに取り消し、ack 済みの sink に Terminal(AuditFailure) が届かない）で閉じ、
+# needs-design issue #844（このスライスの審査の疑いの 3 件目、前提の見直し）で判断役が Q1=A を選んだ。設計し直しの PR（main 2e5d89e）で反映した:
+# 控えた失敗を閉じる専用の分岐を無くし、控えた失敗を held の Terminal(AuditFailure) の印として、次の poll・drop の既存の配送の順
+# （callback の中の確認 → take_ack → pump → 末尾の Terminal）に載せる。close_failed は main の形のまま（#840 の反映の「Started を先に配送する」は置き換えた）。
+# 反映で出た判断の候補 Q1（印を見た poll で実行を止める処理の置き場所）・Q2（ack 待ちの deadline・cancel の error）は設計 PR に出した。
+# 見積もりは変えない（src/ 約 150〜300 行、受入基準 5 のまま。#843 の close_failed・finish_dropped の分岐が要らなくなる分は減る側）。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
@@ -1646,7 +1653,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-emi
 acceptance = ["YEP-AT-01..05"]
 design_pr  = 829
 depends_on = ["B-1", "audit-handle-path-sink"]
-issues     = [833, 840]
+issues     = [833, 840, 844]
 order      = 116
 
 # audit-yield-emission-engine-poll の前提（同スライスの設計の回、2026-12-05。spec「audit-yield-emission-engine-poll の設計」小節）。未設計。
