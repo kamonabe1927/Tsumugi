@@ -1626,6 +1626,11 @@ sleep_round = 1
 # 触る仕組みは handle の経路の yield の emission 1 つ、受入基準 YEP-AT-01..05。判断の候補 Q1〜Q5（数え方・入れ子・HostPaused の記録点・配送の時点・
 # poll を挟まない pause/resume のまとめ）は設計 PR に出し、判断役がすべて A を選んだ（判断役が選択（PR #829）。決定記録と設計で守ることは小節、§8・§15.3 の入れ子の読み方は目標の章）。
 # order の付け直し: 110 → 116（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 実装 PR #832 は審査の疑い（原則 1。pause・resume の中で控えた記録の失敗を持つ handle を同じ Engine の sink callback の中で drop すると、
+# finish_dropped の控えた失敗の分岐が in_sink_callback の確認より前で close_failed → submit に進み、callback の中から sink を呼ぶ）で閉じ、
+# needs-design issue #833 で判断役が Q1=A を選んだ。設計し直しの PR（main 6184925）で反映した: 控えた失敗を閉じる分岐も in_sink_callback と
+# take_ack の確認の後に置き、callback の中の drop は submit 0 回で Engine を監査できない状態に、外の drop だけが Terminal(AuditFailure) を 1 回配送する
+# （spec の小節の実装範囲 3・YEP-AT-03・決定記録）。見積もりは変えない（src/ 約 150〜300 行、受入基準 5 のまま）。
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
@@ -1636,6 +1641,7 @@ spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-emi
 acceptance = ["YEP-AT-01..05"]
 design_pr  = 829
 depends_on = ["B-1", "audit-handle-path-sink"]
+issues     = [833]
 order      = 116
 
 # audit-yield-emission-engine-poll の前提（同スライスの設計の回、2026-12-05。spec「audit-yield-emission-engine-poll の設計」小節）。未設計。
