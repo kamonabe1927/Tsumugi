@@ -26,7 +26,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
-use self::audit_drive::{EngineAudit, HandleAudit};
+use self::audit_drive::{EngineAudit, HandleAudit, SchedulerWait};
 use crate::ast::Program;
 use crate::audit::{AuditFailure, AuditSink};
 use crate::budget::BudgetUsage;
@@ -811,6 +811,8 @@ impl ExecutionHandle<'_, '_, '_> {
             }
             // 昇格済み: resume_to（Created/Linked）へ遷移して step 5 以降へ落とす。昇格直後は
             // まだ run-turn 未登録なので、step 5 の登録ロジックが push_back して head を待つ。
+            // sink を持つ handle は、待ちの組の `Resumed` を link より前に積む（Q1=A）。
+            self.close_scheduler_wait(SchedulerWait::Admission);
             self.state = match resume_to {
                 AdmissionPhase::Created => ExecutionState::Created,
                 AdmissionPhase::Linked => ExecutionState::Linked,
@@ -884,6 +886,8 @@ impl ExecutionHandle<'_, '_, '_> {
             });
         }
 
+        // sink を持つ handle は、非 head の待ちの組の `Resumed` を slice より前に積む（Q1=A）。
+        self.close_scheduler_wait(SchedulerWait::Preempted);
         // (6) head 路: 1 slice 進める（設計 §4.3 step 6）。
         self.state = ExecutionState::Running;
         let poll = self.drive_one_slice(slice.max_fuel);
@@ -1068,6 +1072,8 @@ impl ExecutionHandle<'_, '_, '_> {
                     self.run_turn_registered = false;
                     self.run_turn_removed_by_pause = true;
                 }
+                // sink を持つ handle は `Yielded(HostPaused)` を buffer に積む（sink は呼ばない）。
+                self.record_audited_pause();
                 Ok(())
             }
             None => Err(HandleError::InvalidState {
@@ -1101,6 +1107,8 @@ impl ExecutionHandle<'_, '_, '_> {
                     self.run_turn_registered = true;
                     self.run_turn_removed_by_pause = false;
                 }
+                // sink を持つ handle は `Resumed(HostPaused)` を buffer に積む（sink は呼ばない）。
+                self.record_audited_resume();
                 Ok(())
             }
             _ => Err(HandleError::InvalidState {
@@ -3367,5 +3375,388 @@ mod tests {
             assert!(context.evaluator.drain_audit_events().is_empty());
             assert_eq!(context.evaluator.audit_queue_bytes(), None);
         }
+    }
+}
+
+/// audit-yield-emission-engine-poll（YEP-AT-03・05）: 公開 API から届かない case（評価器の buffer・
+/// audit drain queue の計上・記録の失敗）。stream の形は `tests/audit_handle_yield.rs`。
+#[cfg(test)]
+mod yep_tests {
+    use super::handle_audit_sink::{HandleSink, execution_id, outcome_of};
+    use super::*;
+    use crate::audit::{AuditEvent, AuditYieldReason, TerminalOutcome};
+
+    const LOOP: &str = "let i = 0\nwhile i < 30\n  i = i + 1\nend\n";
+
+    fn limits(active: usize, queued: usize) -> EngineLimits {
+        EngineLimits {
+            max_active_executions: std::num::NonZeroUsize::new(active).unwrap(),
+            max_queued_executions: queued,
+            default_slice_fuel: std::num::NonZeroU64::new(10_000).unwrap(),
+        }
+    }
+
+    fn small() -> PollSlice {
+        PollSlice { max_fuel: 16 }
+    }
+
+    fn request(id: u128) -> ExecutionRequest {
+        ExecutionRequest::new().with_execution_id(execution_id(id))
+    }
+
+    fn audited(sink: &Arc<HandleSink>, limits: EngineLimits) -> Engine {
+        Engine::with_audit_sink(limits, Arc::clone(sink) as Arc<dyn AuditSink>)
+    }
+
+    fn buffered(handle: &ExecutionHandle<'_, '_, '_>) -> Vec<AuditEvent> {
+        handle.context.evaluator.audit_buffered_events().to_vec()
+    }
+
+    #[test]
+    fn yep_at_03_pause_flushes_and_merges_without_growing_buffer() {
+        let sink = HandleSink::acking();
+        let engine = audited(&sink, limits(1, 1));
+        let script = engine.compile(LOOP).unwrap();
+        let (mut first_context, mut second_context) =
+            (ExecutionContext::new(), ExecutionContext::new());
+        let _first = engine
+            .create_execution(&script, &mut first_context, request(1))
+            .unwrap();
+        let mut second = engine
+            .create_execution(&script, &mut second_context, request(2))
+            .unwrap();
+        second.poll(small()).unwrap();
+        second.pause().unwrap();
+        // pause の前に accumulator を flush し、buffer の末尾が Yielded(HostPaused)。
+        assert_eq!(second.context.evaluator.audit_buffered_counts().1, 0);
+        assert!(matches!(
+            buffered(&second).last(),
+            Some(AuditEvent::Yielded {
+                reason: AuditYieldReason::HostPaused,
+                ..
+            })
+        ));
+        second.resume().unwrap();
+        let len = buffered(&second).len();
+        let bytes = second.context.evaluator.audit_queue_bytes();
+        for _ in 0..3 {
+            second.pause().unwrap();
+            second.resume().unwrap();
+            // 何も積まない待ちの poll を挟む。
+            second.poll(small()).unwrap();
+            assert_eq!(buffered(&second).len(), len);
+            assert_eq!(second.context.evaluator.audit_queue_bytes(), bytes);
+        }
+        let events = buffered(&second);
+        let pauses = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AuditEvent::Yielded {
+                        reason: AuditYieldReason::HostPaused,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(pauses, 1, "{events:#?}");
+    }
+
+    #[test]
+    fn yep_at_03_record_failure_in_pause_becomes_audit_failure() {
+        // 次の poll で AuditFailure。
+        let sink = HandleSink::acking();
+        let engine = audited(&sink, limits(1, 0));
+        let script = engine.compile(LOOP).unwrap();
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(&script, &mut context, request(1))
+            .unwrap();
+        handle.poll(small()).unwrap();
+        handle.context.evaluator.exhaust_yield_poll_index_for_test();
+        handle.pause().unwrap();
+        handle.resume().unwrap();
+        assert_eq!(
+            handle.poll(small()).unwrap(),
+            PollResult::Terminal {
+                outcome: ExecutionOutcome::AuditFailure {
+                    error: AuditFailure::InvariantViolation
+                },
+                usage: handle.context.budget_usage(),
+            }
+        );
+        drop(handle);
+        assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
+
+        // callback の外の drop でも AuditFailure で閉じ、Terminal を 1 回 submit する。Engine は
+        // 監査できる状態のまま（issue #833 の Q1=A）。
+        let sink = HandleSink::acking();
+        let engine = audited(&sink, limits(1, 0));
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(&script, &mut context, request(1))
+            .unwrap();
+        handle.poll(small()).unwrap();
+        handle.context.evaluator.exhaust_yield_poll_index_for_test();
+        handle.pause().unwrap();
+        drop(handle);
+        assert_eq!(outcome_of(&sink.log()), TerminalOutcome::AuditFailure);
+        let terminals = sink
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AuditEvent::Terminal { .. }))
+            .count();
+        assert_eq!(terminals, 1);
+        let mut context = ExecutionContext::new();
+        assert!(
+            engine
+                .create_execution(&script, &mut context, request(2))
+                .is_ok()
+        );
+    }
+
+    fn started_count(sink: &HandleSink) -> usize {
+        sink.events()
+            .iter()
+            .filter(|e| matches!(e, AuditEvent::ExecutionStarted { .. }))
+            .count()
+    }
+
+    #[test]
+    /// YEP-AT-03（issue #840 の Q1=A）: 一度も `poll` していない handle に控えた失敗を立てると、
+    /// callback の外の drop でも次の `poll` でも、sink の log は Started（sequence 0）から
+    /// `Terminal(AuditFailure)` までで、Started が 1 回だけ届き、sequence に欠番が無い。
+    fn yep_at_03_deferred_failure_before_first_poll_keeps_started() {
+        use super::handle_audit_sink::assert_stream;
+        for poll_instead_of_drop in [false, true] {
+            let sink = HandleSink::acking();
+            let engine = audited(&sink, limits(1, 0));
+            let script = engine.compile(LOOP).unwrap();
+            let mut context = ExecutionContext::new();
+            let mut handle = engine
+                .create_execution(&script, &mut context, request(1))
+                .unwrap();
+            handle.context.evaluator.exhaust_yield_poll_index_for_test();
+            handle.pause().unwrap();
+            assert!(handle.audit.as_ref().unwrap().has_deferred_failure());
+            assert_eq!(sink.submits(), 0);
+            if poll_instead_of_drop {
+                handle.resume().unwrap();
+                assert!(matches!(
+                    handle.poll(small()).unwrap(),
+                    PollResult::Terminal {
+                        outcome: ExecutionOutcome::AuditFailure { .. },
+                        ..
+                    }
+                ));
+            }
+            drop(handle);
+            let log = sink.log();
+            assert!(
+                matches!(
+                    assert_stream(&log),
+                    AuditEvent::Terminal {
+                        outcome: TerminalOutcome::AuditFailure,
+                        ..
+                    }
+                ),
+                "{:#?}",
+                sink.events()
+            );
+            assert_eq!(log[0].sequence, 0);
+            assert_eq!(started_count(&sink), 1);
+            // Engine は監査できる状態のまま。
+            let mut context = ExecutionContext::new();
+            assert!(
+                engine
+                    .create_execution(&script, &mut context, request(2))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    /// YEP-AT-03（issue #840 の Q1=A）: 一度 `poll` して Started を配送した後に控えた失敗を立てた
+    /// handle の drop と `poll` でも、Started は 1 回だけ届く。
+    fn yep_at_03_deferred_failure_after_first_poll_sends_started_once() {
+        use super::handle_audit_sink::assert_stream;
+        for poll_instead_of_drop in [false, true] {
+            let sink = HandleSink::acking();
+            let engine = audited(&sink, limits(1, 0));
+            let script = engine.compile(LOOP).unwrap();
+            let mut context = ExecutionContext::new();
+            let mut handle = engine
+                .create_execution(&script, &mut context, request(1))
+                .unwrap();
+            handle.poll(small()).unwrap();
+            assert_eq!(started_count(&sink), 1);
+            handle.context.evaluator.exhaust_yield_poll_index_for_test();
+            handle.pause().unwrap();
+            if poll_instead_of_drop {
+                handle.resume().unwrap();
+                handle.poll(small()).unwrap();
+            }
+            drop(handle);
+            let log = sink.log();
+            assert!(matches!(
+                assert_stream(&log),
+                AuditEvent::Terminal {
+                    outcome: TerminalOutcome::AuditFailure,
+                    ..
+                }
+            ));
+            assert_eq!(started_count(&sink), 1);
+        }
+    }
+
+    #[test]
+    /// YEP-AT-03（issue #840 の Q1=A の (b)）: 一度も `poll` していない handle の Started の submit が
+    /// `Pending` なら、控えた失敗を閉じる drop は Terminal を submit せず、Started だけの列で止まる。
+    fn yep_at_03_deferred_failure_started_pending_submits_no_terminal() {
+        let sink = HandleSink::pending();
+        let engine = audited(&sink, limits(1, 0));
+        let script = engine.compile(LOOP).unwrap();
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(&script, &mut context, request(1))
+            .unwrap();
+        handle.context.evaluator.exhaust_yield_poll_index_for_test();
+        handle.pause().unwrap();
+        drop(handle);
+        let events = sink.events();
+        assert_eq!(sink.submits(), 1, "{events:#?}");
+        assert!(matches!(events[0], AuditEvent::ExecutionStarted { .. }));
+    }
+
+    /// callback の中で、控えた失敗を持つ handle を drop する sink（issue #833 の Q1=A）。
+    struct DropInCallback {
+        inner: Arc<HandleSink>,
+    }
+
+    impl AuditSink for DropInCallback {
+        fn submit(
+            &self,
+            batch: Arc<[crate::audit::AuditEnvelope]>,
+            waker: crate::audit::AuditWaker,
+        ) -> crate::audit::AuditSubmit {
+            drop(DEFERRED_HANDLE.with(|slot| slot.borrow_mut().take()));
+            self.inner.submit(batch, waker)
+        }
+    }
+
+    thread_local! {
+        static DEFERRED_HANDLE: std::cell::RefCell<Option<ExecutionHandle<'static, 'static, 'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    /// YEP-AT-03（issue #833 の Q1=A）: 同じ Engine の sink callback の中で、控えた失敗を持つ handle を
+    /// drop すると、その drop からの submit は 0 回で、Engine は監査できない状態になる。
+    fn yep_at_03_deferred_failure_dropped_in_callback_is_not_submitted() {
+        let inner = HandleSink::acking();
+        let sink = Arc::new(DropInCallback {
+            inner: Arc::clone(&inner),
+        });
+        let engine: &'static Engine = Box::leak(Box::new(Engine::with_audit_sink(
+            limits(4, 0),
+            Arc::clone(&sink) as Arc<dyn AuditSink>,
+        )));
+        let script: &'static CompiledScript = Box::leak(Box::new(engine.compile(LOOP).unwrap()));
+        let context: &'static mut ExecutionContext = Box::leak(Box::new(ExecutionContext::new()));
+        let mut deferred = engine
+            .create_execution(script, context, request(8))
+            .unwrap();
+        deferred
+            .context
+            .evaluator
+            .exhaust_yield_poll_index_for_test();
+        deferred.pause().unwrap();
+        assert!(deferred.audit.as_ref().unwrap().has_deferred_failure());
+        DEFERRED_HANDLE.with(|slot| *slot.borrow_mut() = Some(deferred));
+
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(script, &mut context, request(7))
+            .unwrap();
+        handle.poll(small()).unwrap();
+        assert!(DEFERRED_HANDLE.with(|slot| slot.borrow().is_none()));
+        assert!(
+            inner
+                .log()
+                .iter()
+                .all(|e| e.execution_id == execution_id(7)),
+            "callback の中で drop した handle の event は submit しない: {:#?}",
+            inner.events()
+        );
+        drop(handle);
+        let mut context = ExecutionContext::new();
+        assert_eq!(
+            engine
+                .create_execution(script, &mut context, request(9))
+                .err(),
+            Some(StartError::AuditUnavailable)
+        );
+        let mut context = ExecutionContext::new();
+        assert_eq!(
+            engine.start(script, &mut context, request(10)).err(),
+            Some(StartError::AuditUnavailable)
+        );
+    }
+
+    #[test]
+    /// YEP-AT-05: sink の無い Engine は、待ち・pause・resume を含めても評価器の監査の buffer が 0 のまま。
+    fn yep_at_05_sinkless_engine_buffers_nothing() {
+        let engine = Engine::with_limits(limits(2, 1));
+        let script = engine.compile(LOOP).unwrap();
+        let mut contexts = [
+            ExecutionContext::new(),
+            ExecutionContext::new(),
+            ExecutionContext::new(),
+        ];
+        let [c1, c2, c3] = &mut contexts;
+        let mut first = engine.create_execution(&script, c1, request(1)).unwrap();
+        let mut second = engine.create_execution(&script, c2, request(2)).unwrap();
+        let mut third = engine.create_execution(&script, c3, request(3)).unwrap();
+        let zero = (0, 0);
+        // admission 待ち・非 head・pause・resume。
+        assert!(matches!(
+            third.poll(small()).unwrap(),
+            PollResult::Yielded {
+                reason: YieldReason::AdmissionQueued { .. },
+                ..
+            }
+        ));
+        third.pause().unwrap();
+        third.resume().unwrap();
+        first.poll(small()).unwrap();
+        assert!(matches!(
+            second.poll(small()).unwrap(),
+            PollResult::Yielded {
+                reason: YieldReason::SchedulerPreempted,
+                ..
+            }
+        ));
+        second.pause().unwrap();
+        second.resume().unwrap();
+        for handle in [&first, &second, &third] {
+            assert_eq!(handle.context.evaluator.audit_buffered_counts(), zero);
+        }
+        let mut done = [false; 3];
+        for _ in 0..100_000 {
+            for (i, handle) in [&mut first, &mut second, &mut third]
+                .into_iter()
+                .enumerate()
+            {
+                if !done[i] {
+                    done[i] = matches!(handle.poll(small()).unwrap(), PollResult::Terminal { .. });
+                    assert_eq!(handle.context.evaluator.audit_buffered_counts(), zero);
+                }
+            }
+            if done.iter().all(|d| *d) {
+                break;
+            }
+        }
+        assert!(done.iter().all(|d| *d));
     }
 }
