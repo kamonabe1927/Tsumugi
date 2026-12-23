@@ -3559,6 +3559,12 @@ order      = 177
 #   scheduler の経路の stdout・filesystem 以外の完了済み外部効果（§10 規則 6 の network・database・process・host function 等）も、このスライスの範囲
 #   （phase1-emb-gate-rollback-scheduler の小節の要素の表。判断役が選択（PR #793）の設計で守ること (1)）。
 #   order は phase1-emb-gate-rollback-scheduler とその引き継ぎ fix-scheduler-deadline-per-execution の次。depends_on の fix-run-audit-failure-outcome が done になるまで ready にしない。
+#   scheduler の経路で、RuntimeError 以外の terminal（commit 側の Completed・Exited・catch のあとの Completed・Exited、rollback 側の BudgetExceeded・DeadlineExceeded・
+#   実行中の Cancelled）のあと完了済みの外部 I/O を audit へ記録すること（書き込みの HostCallFinished の effect_status = Committed と、最終 Terminal の
+#   context_committed・host_effects_may_remain。監査 sink を持つ scheduler の Engine〔Engine::with_audit_sink〕で確かめる）も、このスライスの範囲
+#   （loop:drift #755 の D-197。判断役が選択（issue #755）、Q1=A。RuntimeError の case は hps_at_02_committed_write_survives_rollback_and_ids_restart が EMB-AT-08 の行の tests にある）。
+#   このスライスが done になっても、その terminal の audit への記録を scheduler の経路で確かめるテストが EMB-AT-08 の行の tests に無いまま「満たした」に数えない。
+#   done のあと、そのテストを tests に足してから数える（phase-gates.toml の EMB-AT-08 の note）。
 [[slice]]
 id         = "phase1-emb-gate-rollback-mapped-terminals"
 title      = "Phase 1 の gate の EMB-AT-07・EMB-AT-08 の行に、監査失敗・capability 拒否など写像を通って到達する terminal の case を、到達する terminal の全数を 2 種類の探し方で突き合わせてから置く（embedding-api §15、phase1-emb-gate-rollback の後続、issue #745）"
