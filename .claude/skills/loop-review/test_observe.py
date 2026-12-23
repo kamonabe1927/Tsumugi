@@ -243,7 +243,31 @@ class Observer(unittest.TestCase):
         bad = (b[0], "other", "1", b[3])
         self.assertEqual(self.audit(3, [a, bad, unknown])["reasons"],
                          {"conflict": 1, "unfinished": 1, "missing_begin": 1})
-        self.assertEqual(self.audit(1, [(a[0], "senior", "1", "?")], ok=False)["status"], "hold")
+        self.assertEqual(self.audit(1, [(a[0], "senior", "1", "?")])["reasons"],
+                         {"invalid_slot": 1, "missing_slot": 1})
+
+    def test_audit_numeric_validation_before_lookup_and_duplicate(self):
+        valid = self.start()
+        self.end(valid)
+        pending = self.start("gate")
+        absent = ("0"*32, "gate", "1", "1")
+        for key in (valid[0], absent[0]):
+            for pr, cycle in (("0", "1"), ("?", "1"), ("1", "-"), ("1", "01"),
+                              ("1", "9"*19), ("9"*19, "1")):
+                with self.subTest(registered=key == valid[0], pr=pr, cycle=cycle):
+                    bad = (key, "senior", pr, cycle)
+                    rows = [bad, valid, pending, absent, valid, bad]
+                    report = self.audit(4, rows)
+                    self.assertEqual((report["declared"], report["bound"]),
+                                     ("inconsistent", 1))
+                    self.assertEqual(report["reasons"], {
+                        "invalid_slot": 2, "duplicate": 1, "missing_slot": 1,
+                        "missing_begin": 1, "unfinished": 1})
+
+    def test_invalid_numbers_do_not_require_storage(self):
+        report = self.audit(1, [("1"*32, "senior", "-1", "1")])
+        self.assertEqual(report["reasons"], {"invalid_slot": 1, "missing_slot": 1})
+        self.assertFalse(self.root.exists())
 
     def test_audit_no_storage(self):
         self.root.touch()
