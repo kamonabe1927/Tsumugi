@@ -280,7 +280,7 @@ id     = "CAP-AT-09"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
 tests  = []
 open   = ["fix-fs-metadata-host-error"]
-note   = "確かめている部分: EOF は null（c4_input_granted_eof_is_null）、print の AdapterError::Host は catch 可能な host error（c4_print_host_failure_is_host_error）、authority 不足は catch 可能な capability error（c4_input_ungranted_*・c4_print_ungranted_*）。確かめていない部分: AdapterError::Control は実装に variant が無い（逸脱一覧の AdapterError の形の行。直すスライスは slices.toml に無い）、input の Host 失敗、第4節の canonical name 全件の exact match、link 前 failure の terminal channel の分離。path_exists・is_file・is_dir が metadata の Host 失敗を false に畳む逸脱は fix-fs-metadata-host-error で直す"
+note   = "確かめている部分: EOF は null（c4_input_granted_eof_is_null）、print の AdapterError::Host は catch 可能な host error（c4_print_host_failure_is_host_error）、authority 不足は catch 可能な capability error（c4_input_ungranted_*・c4_print_ungranted_*）。確かめていない部分: AdapterError::Control の variant は src/capability.rs にあり、link 中の resolver が Control(BudgetExceeded) を返すと terminal の BudgetExceeded になることは tests/scheduler_api.rs の hil_at_03_link_budget_exceeded_maps_to_budget_error が確かめるが、これは link 経路の 1 つで、同期 adapter（Input・Output など）の Control が terminal control outcome に写ることは確かめていない、input の Host 失敗、第4節の canonical name 全件の exact match、link 前 failure の terminal channel の分離（上の hil_at_03 は resolver の Control の 1 件だけで、link 前の host failure〔HostError〕と Denied の分離は確かめていない）。path_exists・is_file・is_dir が metadata の Host 失敗を false に畳む逸脱は fix-fs-metadata-host-error で直す"
 
 [[gate]]
 phase  = 2
