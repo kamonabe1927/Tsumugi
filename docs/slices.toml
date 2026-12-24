@@ -3244,10 +3244,11 @@ order      = 149
 # 見積もり: docs/phase-gates.toml に Phase 3・4 の行（100〜250 行）。src/ 0 行。受入基準は設計で決める。
 # order の付け直し: 149 → 152（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # 設計（main 6f62bfb）: execution-control は目標の章に受入 ID を採番していないので、§15.1〜§15.5 の箇条を 1 箇条 1 行、§16 の段落を Phase ごとに 1 行の [[unnumbered]] に置き、
-#   第3〜12節には別の行を置かない（判断の候補 Q2、phase-gates-c の Q2=A と同じ形）。§15.3 は両方の列が挙げるので Phase 3・4 の両方に置く（Q1）。
-#   [[gate]] は EMB-AT-21・22 と、原文が「Phase 3で」と書き分ける CAP-AT-04・19・21・EMB-AT-12 の Phase 3 の部分（Q3）、Phase の列が 3 だけの CAP-AT-07・08・15・17（Q4）。
-#   51 行（[[gate]] 10 行）で phase-gates-c（49 行）と同じ程度なので分けない。
-# 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +240〜330 行（51 行のエントリ。[[gate]] は 10 行）、ロードマップ 2 行、逸脱一覧 1 行。受入基準 4（PGB2-AT-01..04）。
+#   第3〜12節には別の行を置かない（Q2=A、phase-gates-c の Q2=A と同じ形）。§15.3 は両方の列が挙げるので Phase 3・4 の両方に置く（Q1=A）。
+#   [[gate]] は EMB-AT-21・22 と、原文が「Phase 3で」と書き分ける CAP-AT-04・19・21・EMB-AT-12 の Phase 3 の部分（Q3=A）。Phase の列が 3 だけの CAP-AT-07・08・15・17 は
+#   列が挙げないので置かず、探し方の限界に書く（Q4=B）。判断役が選択（PR #852）、Q1=A・Q2=A・Q3=A・Q4=B。spec の小節の決定記録に書いた。
+#   47 行（[[gate]] 6 行）で phase-gates-c（49 行）と同じ程度なので分けない。
+# 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +220〜310 行（47 行のエントリ。[[gate]] は 6 行）、ロードマップ 2 行、逸脱一覧 1 行。受入基準 4（PGB2-AT-01..04）。
 [[slice]]
 id         = "phase-gates-b2"
 title      = "Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる（verification-release-operations §19、issue #547）"
