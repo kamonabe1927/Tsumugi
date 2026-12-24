@@ -6290,7 +6290,7 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
 | scheduler の `ExecutionContext::reset_step_budget` | fix-scheduler-context-reset-step-budget | todo・88 |
 | scheduler の使用量を execution ごとに新しく数えない（D-136） | fix-execution-budget-usage-fresh | todo・90 |
 | scheduler の cancellation token を execution ごとに作らない（issue #363） | fix-handle-execution-cancel-token | todo・143（設計 PR #423 で小節あり） |
-| scheduler の request が budget・capability・token を持てない（§3・§9.1 の逸脱一覧の行） | placeholder-e10-scheduler-facade-unify（embedding-api E10） | todo・180 |
+| scheduler の request が budget・capability・token を持てない（§3・§9.1 の逸脱一覧の行） | placeholder-e10-scheduler-facade-unify（embedding-api E10） | todo・181 |
 | REPL の submission の budget | fix-repl-submission-budget | done |
 | terminal で未消費の host call を捨てる | fix-resumed-host-call-leak | done |
 
