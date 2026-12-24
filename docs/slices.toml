@@ -1659,6 +1659,7 @@ acceptance = ["YEP-AT-01..05"]
 design_pr  = 829
 depends_on = ["B-1", "audit-handle-path-sink"]
 issues     = [833, 840, 844]
+impl_pr    = 849
 order      = 116
 
 # audit-yield-emission-engine-poll の設計 PR #845（issue #844 の反映）の審査（manifesto-gate、head 8190edc。判定は適合）の引き継ぎ（loop-guard §4.3。原則 7。
