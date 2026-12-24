@@ -6260,6 +6260,60 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
   - **Q1 = blocked（決めない 2）**: 争点は kamonabe の書き込み（issue #615）の読み方で、判断役は字義どおりで最も厳しい読み方を採った（[開発ループの守り](loop-guard.md) §4.3）。#615 の「望むこと」は `f1_fuel_limit_is_not_catchable_in_both_engines` と `cli_default_budget_is_finite_in_both_engines` を名指しし、期限やスライスの限定を書いていない。最も厳しい読み方は「この 2 つのテストは、既定の上限まで回す重い実行を、CLI の 30 秒の上限の下に置いたまま保つ」で、A・B・C のどれもこれを満たさない。A の (a) は本体が空の無限ループの上限を下げるので、この script では「軽くする」と中身が同じで、(b) は重い実行を子プロセスの 30 秒の上限の外に移すので、上限を延ばすより強い緩め方になる。HSC-AT-04・05 は実装 PR の本文に 1 回貼った計測で、CI で続けて測るものではなく、HSC-AT-03 は 2 つのテストの本体と属性を変えないことを #615 の「緩めない」として記録している。issue #663 の資料（GitHub の外の kamonabe の説明）は、#615 の方針がすべてのテストには当てはまらないと言うまでで、名指しされたこの 2 つに当てはまらないとは言っていない。採らなかったもの: A（原則 9 に照らした比較では 3 つの中で最もよく、測る中身は減らないが、#615 の最も厳しい読み方を満たさない）、B（既定の上限で F1-AT-09 の script を流す観測が無くなり、#615 の字義にも反する。原則 9）、C（出荷するバイナリの終了コードと診断を F1-AT-09 で測らなくなる。原則 9）。
   - 反映: スライスを `blocked`（`blocked_reason` の末尾に `決めない 2`、`blocked_at = "2026-12-22T23:37:00Z"`、`sleep_round = 1`）にし、設計 PR #835 をその状態整理の PR に直した（`Closes #834`。[開発ループの守り](loop-guard.md) §4.3・§4.5、[開発ループ手順書](loop-runbook.md) §7.3 の 3）。寝かせたあとの再挑戦（目覚め）では、#615 の「テストを緩めない」がこの 2 つのテストに今も掛かるか（kamonabe の書き込みがあればそれに従う）と、重い実行を 30 秒の上限の下に残したまま直す形（#615 のときのような実装の側の直し）を見直す。判断役の材料: 設計役の手元の計測（debug、`bf4846e`、既定の上限の `--vm` 6.00 秒）は #615 の時点（debug 8.3〜11.1 秒）より速く、実装の退行は今回は示されていない（判断役は測り直していない）。
 
+### placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）
+
+ロードマップの REV-007（`ExecutionContext` の session state と run meter を request ごとに分離）の残りを棚卸しし、分割案を示す。
+このスライスは placeholder で、分割前の 1 本のままでは「触る仕組みは 1 つまで」「受入基準は 5 項目以内」（[開発ループ手順書](loop-runbook.md) §14.1）に収まらないので、
+この小節では実装範囲を決めず、`slices.toml` は `todo` のまま置く。選択肢のある点は下の「判断の候補」にする。判断が決まったら、分割したスライスの小節を別に書いて `ready` にする。
+
+**目標（どの節が求めているか）**
+
+- §13: budget の使用量は execution ごとに新しい `BudgetUsage` で数え、同じ context の使用量を手で戻す公開 API は持たない。execution 間では context だけを引き継ぐ。
+- §3・§9.1: budget・deadline・capability・cancellation token は execution の request（`ExecutionRequest`）が所有する。
+- [組み込みAPI仕様](embedding-api.md) §10 規則 7: capability・arguments・environment・stdio・token は context へ保存せず、terminal 後に破棄する。
+
+**設計時点の事実**（main `f68e5684beb9f059a7c6cef6953d3afad3866720` のコードを読んで確かめた。実行での再現はしていない）
+
+1. tree の評価器 `Evaluator`（`src/eval.rs:554`）は、context に残すべき state（`env`、展開済み module の `graph_expanded`・`graph_record_tokens`、`next_function_id`、closure の retain の表など）と、execution ごとの state・meter（`budget: BudgetLedger`〔使用量・deadline・cancellation token を持つ〕、`slice_fuel`、`session`、`capabilities`、`script_args`、`pending_exit`、`pending_host_call`・`open_host_call`、`next_host_operation_id`、`audited_host_elements_left`、`yield_pairs`、`audit_events`、`host_effects_may_remain`、`last_budget_resource` など）を同じ struct の field として持つ。scheduler の `ExecutionContext`（`src/engine.rs:385`）も facade の `ExecutionContext`（`src/embedding.rs:2725`）も、この `Evaluator` を 1 つ所有する。
+2. execution ごとの state を execution の開始で戻す処理は、入口ごとに手で並べた 3 つの列にある: `Evaluator::reset_budget`（`src/eval.rs:869`。台帳を作り直す）、`rearm_budget_for_repl`（`:907`。facade の `Engine::run`・`run_audited`・REPL。台帳を作り直さず使用量を 0 から数え直す）、`begin_handle_audit`（`:1503`。scheduler の監査付きの handle。監査の field だけを戻し、使用量・deadline・token は戻さない）。3 つの列は戻す field が揃っておらず、`begin_handle_audit` が台帳に触れないことが、下の表の scheduler の 3 つの逸脱（使用量・deadline・token の持ち越し）の共通の原因である。terminal で捨てる側は `finalize_session`（`:1930-1954`）が pending host call などを捨てる（fix-resumed-host-call-leak）。
+3. VM（`src/vm.rs`）も同じ形で、`begin_repl_submission`（`:905`）・`begin_execution`（`:914`）が共通の `begin_submission_with` で台帳と監査の field を戻す。
+4. facade の tree の経路は、`install_execution_state`（`src/embedding.rs:4177`）で request の arguments と capability を評価器へ入れ、terminal のあと capability と host function registry は戻す（`:4166-4167`）が、`script_args` は戻さない。VM の経路（`install_vm_execution_state`、`:3939`。terminal のあとの `:3927-3932`）も capability だけを空に戻し、`script_args` は残す。次の `run` は必ず arguments を入れ直すので公開 API から前の arguments は読めないが、§10 規則 7 の「terminal 後に破棄する」とは食い違う。この差は embedding-api の逸脱一覧に行が無いので、この PR で行を足した。
+5. scheduler の `ExecutionContext` は、request でなく context の公開メソッドで execution の入力を受け取る: `set_script_args`（`src/engine.rs:427`）、`set_capabilities`（`:453`）、`set_host_registry`（`:461`）、使用量を手で戻す `reset_step_budget`（`:440`）。
+
+**すでにあるスライスとの重なり**
+
+REV-007 の残りのうち、観測できる挙動の差はすでに別のスライスにしてある（どれも `parent` は REV-007 でない）。
+
+| 残り | スライス | 状態・order |
+|---|---|---|
+| scheduler の deadline を execution ごとに据え直さない | fix-scheduler-deadline-per-execution | todo・65 |
+| scheduler の `ExecutionContext::reset_step_budget` | fix-scheduler-context-reset-step-budget | todo・88 |
+| scheduler の使用量を execution ごとに新しく数えない（D-136） | fix-execution-budget-usage-fresh | todo・90 |
+| scheduler の cancellation token を execution ごとに作らない（issue #363） | fix-handle-execution-cancel-token | todo・143（設計 PR #423 で小節あり） |
+| scheduler の request が budget・capability・token を持てない（§3・§9.1 の逸脱一覧の行） | placeholder-e10-scheduler-facade-unify（embedding-api E10） | todo・180 |
+| REPL の submission の budget | fix-repl-submission-budget | done |
+| terminal で未消費の host call を捨てる | fix-resumed-host-call-leak | done |
+
+これらに入っていない REV-007 の残りは次の 2 つである。
+
+- **R1（構造）**: 事実 1〜3 の、execution ごとの state・meter を context と同じ struct に置き、入口ごとの手の列で戻す形。tree と VM の両方にある。列が揃わないこと自体が、上の scheduler の 3 つの逸脱を生んだ原因で、直さなければ field を足すたびに同じずれが起きうる。
+- **R2（§10 規則 7 の arguments）**: 事実 4 の、facade の tree・VM の経路が terminal のあと `script_args` を context に残すこと。公開 API からは観測できない。
+
+**分割案**（Q1・Q2 が A のとき）
+
+- `rev-007-exec-state-tree`: tree の `Evaluator` の execution ごとの field を 1 つの内部 struct に集め、3 つの入口（`reset_budget`・`rearm_budget_for_repl`・scheduler の execution の開始）がその struct を同じ constructor で作り直す形にする。terminal で struct ごと捨て、arguments も捨てる（R2）。観測できる挙動は変えない（既存テストの期待値を変えない）。公開 API は変えない。
+- `rev-007-exec-state-vm`: VM の同じ field を同じ形にする。tree と分けるのは、挙動・課金・監査を変えない内部の組み替えで、§14.1 の「tree と VM を同じスライスに入れる」の対象（言語の挙動・課金・監査を変える変更）に当たらないからである（Q2）。
+- どちらも `depends_on` に、上の表の todo の 4 本（fix-scheduler-deadline-per-execution・fix-scheduler-context-reset-step-budget・fix-execution-budget-usage-fresh・fix-handle-execution-cancel-token）を置く。観測できる差を先にそれぞれの受入基準で直し、組み替えはそのあと既存テストを変えずに行う。E10（placeholder-e10-scheduler-facade-unify）は公開 API の breaking 変更で順序が決まっていないので、`depends_on` に置かない。
+- 見積もり（粗い）: tree は `src/` 300〜600 行（field の移動と 3 入口の置き換え）、VM は 200〜400 行。受入基準は各 3〜4 項目の見込み（既存テストが変わらないこと、入口ごとに前の execution の field が残らないことの単体テスト、arguments が terminal 後に残らないこと）。
+
+**触る trust boundary と脅威**（分割したスライスの小節で詰める）: [脅威モデル](threat-model.md) §6 の B2（認可境界。前の execution の capability が次の execution の判定に使われないこと）。§10 の TM-020（context の再利用で前の実行の capability・args などが次の実行へ漏れる）の持ち越しを、入口ごとの手の列でなく構造で防ぐ。受入試験は §11 の TM-AT-20（context 部分・capability 部分）を指す。
+
+判断の候補（PR 本文にも同じものを書く）:
+
+- **Q1**: すでにあるスライスと重なる REV-007 の残りをどう扱うか。A（推奨）: 表の 4 本の fix はそのまま先に進め、このスライスは構造の組み替え（R1・R2）だけにして、分割案の 2 本に置き換える（`lineage = "placeholder-rev-007"`、4 本に `depends_on`）。B: 4 本を取り下げてこのスライスに吸収し、組み替えと挙動の直しを一緒に設計する。C: このスライスを取り下げ、REV-007 の残りは 4 本の fix と E10 で足りるとする。根拠: A は観測できる差を小さなスライスの受入基準で 1 つずつ直し、組み替えは挙動を変えない形で既存テストに守らせるので、どの段階でも同じ入力で結果が変わらない（原則 5）。手の列が揃わないという原因も残さない。B は 4 本の受入基準と組み替えが 1 本に入り、§14.1 の受入基準 5 項目・触る仕組み 1 つに収まらず、すでに小節のある fix-handle-execution-cancel-token の設計もやり直しになる。C は事実 2 の原因（入口ごとの手の列）が残り、field を足すたびに同じ持ち越しが起きうる。R2（§10 規則 7）も直すスライスが無いまま残る。マニフェストに反しうる選択肢: なし。
+- **Q2**: 組み替えを tree と VM で分けてよいか。A（推奨）: 分ける（`rev-007-exec-state-tree`・`rev-007-exec-state-vm`）。挙動・課金・監査を変えない内部の組み替えなので §14.1 の同じスライスに入れる規則に当たらず、片方だけが入った間も同じ入力で結果は変わらない。B: 1 本にまとめる（§14.1 の tree・VM の行数の上限 2 倍を使う）。根拠: §14.1 の規則の理由は「片方だけが入った間に、同じ入力で結果が変わる」ことで、組み替えだけならそれが起きない。B は 1 本の差分が大きくなり、レビューで挙動不変を確かめる範囲が広がる。ただし組み替えの途中で挙動の差が見つかったときは、そのスライスで直さず止まり（documentation-guide「実装中に止まる場合」）、tree と VM の両方に当てる fix にする。マニフェストに反しうる選択肢: なし（B も反しない）。
+- **Q3**: execution ごとの state の内部の形をどうするか（公開 API には現れない内部のデータ構造）。A（推奨）: `Evaluator`・`Vm` の中に execution ごとの field を集めた 1 つの struct を field として持ち、execution の開始で新しい値に置き換え、terminal で既定の値に戻す。評価器の関数の引数は変えない。B: execution ごとの struct を `Evaluator` の外に出し、`run_slice` などに `&mut` で渡す。根拠: A は今の関数の形と呼び出し元を変えずに「開始で作り直す」を 1 か所にでき、差分が §14.1 に収まる見込み。B は context と execution の分離が型の上でも明確になるが、評価器の内部の関数のほとんどの引数が変わり、tree だけで 1000 行を超えうる。B の形は E10（facade と scheduler の統合）で request と handle の型を決めるときに改めて選べる。マニフェストに反しうる選択肢: なし。
+
 ## 15. 境界受入テスト
 
 実装完了には、通常unit testに加えて次をすべて自動化する。

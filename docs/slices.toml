@@ -3684,11 +3684,15 @@ order      = 69
 # order の付け直し: 148 → 149（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 149 → 152（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 154 → 155（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計（棚卸しと分割案）: execution-control §14「placeholder-rev-007 の棚卸しと分割案」。観測できる差はすでに fix-scheduler-deadline-per-execution・
+#   fix-scheduler-context-reset-step-budget・fix-execution-budget-usage-fresh・fix-handle-execution-cancel-token・placeholder-e10-scheduler-facade-unify にあり、
+#   残りは構造（execution ごとの state を入口ごとの手の列で戻す形、R1）と embedding-api §10 規則 7 の arguments（R2）。判断の候補 Q1〜Q3 が決まるまで todo のまま置く。
 [[slice]]
 id         = "placeholder-rev-007"
 title      = "placeholder: ExecutionContext の session state と run meter を request ごとに分離する（REV-007 の残り。分割前）"
 status     = "todo"
 parent     = "REV-007"
+spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
 order      = 156
 
 # 見積もり: 32-bit target の i64 as usize の wrap を try_from / checked へ。src/ の変換箇所の洗い出しと置き換えで 100〜400 行、1〜2 本。
