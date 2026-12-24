@@ -331,8 +331,8 @@ note   = "確かめた部分: import があり resolver 未 grant の link が r
 phase  = 2
 id     = "CAP-AT-18"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
-tests  = ["src/embedding.rs::c7_exit_ungranted_is_runtime_error", "src/embedding.rs::c7_exit_ungranted_is_catchable", "src/embedding.rs::c7_exit_granted_maps_to_exited", "src/embedding.rs::c7_exit_boundary_codes_are_exited", "src/embedding.rs::c7_exit_out_of_range_is_runtime_error", "src/embedding.rs::c7_exit_does_not_poison_context"]
-note   = "未 grant の exit() は catch 可能な capability error で、未捕捉なら RuntimeError(capability)（process を終えず、テストの process が続く。resolve_exit は OS に触れない）。grant 済みは 0・255 が Exited、-1・256 が RuntimeError(argument)、exit のあとの context は poison されず再利用できる。確かめるのは Engine API（tree）の経路で、VM の exit は tests に置かない（原文は backend を分けていない）"
+tests  = ["src/embedding.rs::c7_exit_ungranted_is_runtime_error", "src/embedding.rs::c7_exit_ungranted_is_catchable", "src/embedding.rs::c7_exit_granted_maps_to_exited", "src/embedding.rs::c7_exit_boundary_codes_are_exited", "src/embedding.rs::c7_exit_out_of_range_is_runtime_error", "src/embedding.rs::c7_exit_does_not_poison_context", "tests/cli_safe_profile.rs::safe_capability_deny_is_catchable_via_profile", "tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile", "tests/cli_safe_profile.rs::allow_exit_out_of_range_maps_to_runtime_error_via_profile"]
+note   = "未 grant の exit() は catch 可能な capability error で、未捕捉なら RuntimeError(capability)（process を終えず、テストの process が続く。resolve_exit は OS に触れない）。grant 済みは 0・255 が Exited、-1・256 が RuntimeError(argument)、exit のあとの context は poison されず再利用できる。Engine API（tree）の経路は src/embedding.rs のテストが、tree と VM の両方で同じ要素を見るのは tests/cli_safe_profile.rs の safe_capability_deny_is_catchable_via_profile（未 grant の exit が catch 可能）・allow_exit_propagates_exit_code_via_profile（0・42・255 が実 exit code）・allow_exit_out_of_range_maps_to_runtime_error_via_profile（範囲外が exit 1）が確かめる"
 
 [[gate]]
 phase  = 2
