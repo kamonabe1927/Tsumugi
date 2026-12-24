@@ -3266,11 +3266,12 @@ order      = 152
 [[slice]]
 id         = "phase-gates-c"
 title      = "Phase の完了 gate の一覧に Phase 5・6 の受入 ID と未採番の条件を載せる（verification-release-operations §19、issue #547）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-c 実装スライス（Phase の完了 gate の一覧に Phase 5・6 の受入 ID と未採番の条件を載せる）" }
 acceptance = ["PGC-AT-01..04"]
 design_pr  = 847
+impl_pr    = 853
 depends_on = ["phase-gates-a"]
 order      = 154
 

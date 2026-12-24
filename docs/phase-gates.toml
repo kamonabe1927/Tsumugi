@@ -463,3 +463,269 @@ source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
 tests  = ["tests/integration.rs::eca_at_03_cli_exit_codes_match_outcome_mapping", "tests/integration.rs::eca_at_04_tree_cli_deadline_exceeded_exits_one", "tests/integration.rs::eca_at_01_cli_non_utf8_argument_exits_one_before_script_starts", "tests/cli_safe_profile.rs::allow_exit_propagates_exit_code_via_profile", "src/main.rs::cancelled_outcome_maps_to_exit_130", "src/main.rs::internal_failure_outcome_maps_to_exit_70"]
 open   = ["phase1-emb-gate-cli-exit-unreachable", "cli-vm-engine-route"]
 note   = "Phase 1 の行と同じ原文の全体（表の Phase の列 1〜3、実装済み outcome。絞らない）で、tests・open も Phase 1 の行と同じ。Phase 2 で足された Exited（--allow-exit。eca_at_03 の Exited と allow_exit_propagates_exit_code_via_profile）と Denied（eca_at_03）の exit code は subprocess の完全一致（tree と VM）で確かめる。Completed・RuntimeError・BudgetExceeded・LinkError・compile error・CLI usage・UTF-8・file read error・stdin read error も同じ。DeadlineExceeded は tree だけ（--vm の CLI は deadline を持たない。open の cli-vm-engine-route）。Cancelled（130）・InternalFailure（70）は今の CLI に subprocess で起こす入力が無く、写像は bin の単体テストだけが確かめる（open の phase1-emb-gate-cli-exit-unreachable）。公開 ExecutionOutcome に Denied・HostError・AuditFailure の variant が無い差（embedding-api の逸脱一覧の 1 行目）は、CLI の exit code の写像には現れない"
+
+
+# ── Phase 5（Determinism 第14節 Slice 1〜4・6、第15節 15.1・15.2・15.5、第16節。ロードマップの Phase 5 の「完了 gate」列）──
+# Determinism は受入 ID を採番していないので、すべて [[unnumbered]] に置く（§19.2。ID の採番は各 spec の設計で行う）。§15 は 1 箇条 1 行、§14 は 1 Slice 1 行
+# （Slice の下の実装スライス小節の受入 ID には開かない）、§16 は Phase ごとに 1 行。note は原文の箇条をそのまま写す。第2〜6節の目標は §15・§16 が持つ。
+# 置かないもの: threat-model の TM-AT-10・11、EMB-AT-10・17、semantic-decisions（列が名指ししない。phase-gates-c の小節の「置かないもの」）。
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: same DeterminismInputを100回実行し、value/outcome、context、effect log、budget、semantic audit eventが一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: fresh contextだけでなく、binding/loaded module/FunctionId counterが異なる`ContextSnapshot`を復元し、同snapshotでは一致・1 field差では規定差を検出する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: 同じpoll scheduleではyield/resume/poll indexまで一致する。sliceだけを変えるmetamorphic testは、fake monotonic tick固定・deadline未到達・pauseなし・host completion checkpoint固定のprofileでterminal/context/effect/budget totalだけを比較する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: OS locale、timezone、current directory、environment、worker数を変えてもFakeHost実行結果が変わらない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: source hashはLF/CRLF、BOM、Unicode normalization差を区別し、同じbyte列では一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: module map挿入順を変えてもimport graph hashと実行結果が変わらない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: Dict iteration、nested serialization、path sortがBTreeMap/normalized byte順になる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: NaN payloadを変えて入力してもcanonical output/error/audit fingerprintになる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }
+note   = "§15.1 決定性: slice fuel、worker割当、pause位置を変えても、control eventを同じsemantic checkpointへ正規化した場合のterminal結果とside effect順が一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: clock/env/args/input/output/module/host functionがambient OSへアクセスしないことをdeny adapterで検証する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: recordした全fixtureをnetwork/filesystemなしでreplayし、terminal/context/effect/audit semantic streamが一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: RecordStoreのprepare/finish各失敗、idempotent retry、prepareだけ残るcrash recovery、Cancelled/Detached/Unknownを検証し、外部効果前後のfailure channelが規定どおりになる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: request順、引数、call ID、entry countを1つ変えると必ずReplayMismatchになる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: replayがcapabilityまたはbudgetをbypassしない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.2 fake host・record/replay" }
+note   = "§15.2 fake host・record/replay: record/audit store失敗時、外部効果開始前にfail-closedになる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.5 tree/VM differential" }
+note   = "§15.5 tree/VM differential: stdout/stderrではなくFakeHost effect logをbyte単位・順序込みで比較する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.5 tree/VM differential" }
+note   = "§15.5 tree/VM differential: StableError全field、function identity生成履歴、context rollback、fuel/yield、`normalize_for_conformance`後のaudit payloadを完全一致させる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.5 tree/VM differential" }
+note   = "§15.5 tree/VM differential: §3の「terminal時`BudgetUsage`のbackend一致」に従い、charge traceの突合はREPL持続closureがretainするcode（tree=本体AST／VM=prototype chunk）の課金も含める。[実行予算・協調実行仕様](execution-control.md) §5.3のA-1モデル（closure寿命トークンで課金）により、retained closureのcodeがreachableな限り両engineとも課金し続ける（従来の片側だけrelease-時に落ちるunder-chargeが解消する）ことを突合する。突合対象は**課金の有無とrelease寿命が両engineで一致すること**であり、課金額はengineごとのartifact単位（tree=`ast_node`／VM=`bytecode_chunk`）のままで、§5.3「ASTまたはbytecode」どおりcode artifactの`live_heap`/`peak_heap`数値はengine固有であってよい（byte単位の数値一致まで求めるA-2は採らない）（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.5 tree/VM differential" }
+note   = "§15.5 tree/VM differential: AUD-019/024/048の専用fixtureと、AUD-022の生成matrix/fuzzで差分0件を確認する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "15.5 tree/VM differential" }
+note   = "§15.5 tree/VM differential: 差分が1件でもあるbuildではVM production featureを有効化できないCI gateを置く（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 1: deterministic primitive" }
+note   = "Slice 1 の完了条件: `LanguageRevision`、`DeterminismRulesRevision`、StableError、ModuleId、source/import graph hashを実装。locale/Unicode/Float/NaN/BTreeMap/path規則を共有helperへ集約。AUD-048のFunctionIdをtreeへ導入（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 2: HostBoundaryとFakeHost" }
+note   = "Slice 2 の完了条件: clock、env、args、stdio、module resolver、exit、filesystemをambient APIから注入hostへ移す。FakeHostのscripted response/effect logを実装。CLIは必要capabilityと実OS adapterを明示構築する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 3: tree規範化" }
+note   = "Slice 3 の完了条件: 全言語fixtureをFakeHost経由にし、value/error/effect/budgetを規範化。AUD-019とAUD-024をtreeのStableError・transactionへ反映。import実行前解決とmodule snapshot/hashを固定（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 4: record/replay" }
+note   = "Slice 4 の完了条件: canonical request fingerprint、encrypted store interface、strict replay matcherを実装。clock、input、output、host error、effect statusをrecord/replayする。mismatchをcatch不能terminalへ接続（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 6: VM conformance" }
+note   = "Slice 6 の完了条件: Charge opcode、StableError、FunctionId、host boundary、transaction、audit semantic eventをtreeと一致させる。differential matrix/fuzzを通し、既知非適合が0件になったcommitでのみexperimental flagを外す（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 5
+source = { doc = "docs/determinism-and-audit.md", section = "16. Phase完了条件" }
+note   = "§16 の Phase 5 の完了条件: Phase 5は、treeが唯一のproduction backendとなり、すべてのambient inputがHostBoundaryへ移り、DeterminismInputとbackend非依存規則が自動検証され、VMのproduction化に差分0件gateが設定された時点で完了とする。（受入 ID が未採番）"
+
+# ── Phase 6（Determinism 第14節 Slice 5、第15節 15.3・15.4、第16節、EMB-AT-23・CAP-AT-30、CAP-AT-22・24 の Phase 6 の部分。ロードマップの Phase 6 の「完了 gate」列）──
+# [[gate]] 4 行は EMB-AT-23・CAP-AT-30（列が Phase 6 だけ。原文の全体が範囲）と、CAP-AT-22・24 の原文が「Phase 6で」「Phase 6でも」と書き分けている部分だけ（Phase 2 の行は同じ部分を範囲外にする）。
+# [[unnumbered]] の 19 行は §15.3 の 11 箇条・§15.4 の 6 箇条・Slice 5・§16 の Phase 6 の段落。置かないもの: threat-model の TM-AT-10・11、EMB-AT-10（phase-gates-c の小節の「置かないもの」）。
+# 行ごとの対応表（原文の要素、確かめるテスト、確かめていない要素）は実装 PR の本文に書いた。tests は範囲の全要素を確かめるテストがあるときだけ置く。
+
+[[gate]]
+phase  = 6
+id     = "EMB-AT-23"
+source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
+tests  = []
+open   = ["audit-failed-terminal", "audit-yield-deferred-failure-acked-terminal", "fix-heap-charge-baseline-notify"]
+note   = "原文の 3 要素（ExecutionStarted から Terminal までの canonical sequence、fail-closed、BudgetUsage 完全性）のうち、sequence は tests/audit_core.rs の with_sink_emits_started_then_terminal_in_order・assert_journal_invariants（Started が sequence 0、Terminal が最後に 1 件）、fail-closed は failing_sink_is_fail_closed_and_not_success・terminal_submit_failure_is_fail_closed_and_not_success、BudgetUsage は hcn_at_01_heap_charges_reconcile_with_terminal_on_tree_and_vm が部分的に確かめる。未確認: 全 terminal path での sequence（Started の ack 後の監査失敗で Terminal を append しない経路と、Terminal の submit が Pending の handle の食い違いは determinism-and-audit の逸脱一覧の行。open の audit-failed-terminal・audit-yield-deferred-failure-acked-terminal）、値の残った context の 2 回目以降の実行の heap の BudgetCharged と Terminal の突合（同 逸脱一覧の行。open の fix-heap-charge-baseline-notify）、VM の heap の突合（同 逸脱一覧の行。直すスライスは無い）、監査付きの facade の driver で監査の flush が失敗すると pending host call を閉じる HostCallFinished が sink に届かない経路と、scheduler の handle の経路の監査失敗で監査の予算が足りないと開いた host call を HostCallFinished で閉じないまま Terminal(AuditFailure) を置く経路（どちらも determinism-and-audit の逸脱一覧の行。直すスライスは無い）。全 terminal path を 1 つで確かめるテストは無い"
+
+[[gate]]
+phase  = 6
+id     = "CAP-AT-30"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+open   = ["audit-failed-terminal", "audit-yield-deferred-failure-acked-terminal", "audit-handle-link-resolver"]
+note   = "原文の要素（ExecutionStarted・CapabilityDecision・host call pair・budget・yield/resume・最後の Terminal に欠番・重複がないこと、sink failure で fail-closed）のうち、tests/audit_core.rs（Started→Terminal の順、BudgetCharged の位置、fail-closed）、tests/audit_hostcall.rs の granted_fs_calls_emit_ordered_triples_with_correlated_ids・denied_fs_call_emits_triple_with_deny_and_denied_none（CapabilityDecision を含む triple と call ID の対応）、tests/audit_yield_resume.rs の multi_slice_execution_emits_alternating_yielded_resumed が部分ごとに確かめる。未確認: 欠番・重複のなさを全要素について 1 つの実行で確かめるテスト、全 terminal path（EMB-AT-23 の行と同じ逸脱一覧の行。open の audit-failed-terminal・audit-yield-deferred-failure-acked-terminal）、scheduler の handle の経路の link の resolver の呼び出しが event を出さないこと（open の audit-handle-link-resolver）、host call の途中の panic と audit の失敗で開いた triple を閉じない経路（逸脱一覧の行。直すスライスは無い）、監査付きの facade の driver で監査の flush が失敗すると pending host call を閉じる HostCallFinished が sink に届かない経路と、scheduler の handle の経路の監査失敗で監査の予算が足りないと開いた host call を HostCallFinished で閉じないまま Terminal(AuditFailure) を置く経路（どちらも determinism-and-audit の逸脱一覧の行。直すスライスは無い）"
+
+[[gate]]
+phase  = 6
+id     = "CAP-AT-22"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "Phase 6 の部分（原文「Phase 6でsink eventも同じ」。Omit・TypeOnly・LengthOnly の fake secret 本文が sink に届く event に 0）。引数に Omit・TypeOnly・LengthOnly、結果に LengthOnly を宣言した登録 host function に fake secret を渡し、body の allow-list を全部開けて上限を十分にとっても、sink の全 envelope の Debug に fake secret が 1 度も現れず、request・response の field が宣言どおりの型名と value unit 数だけになることを確かめる。Phase 2 の部分（serializer 単体）は Phase 2 の行（src/host_function.rs の redact_produces_no_value_body）。部分を確かめるテスト: tests/audit_redaction.rs の ahf_at_03_registered_values_never_revealed_by_allow_list（引数の 3 policy と結果の LengthOnly）、tests/audit_hostcall.rs の ahf_at_03_shape_follows_descriptor_metadata（結果の Omit の形。fake secret の不在は見ない）、tests/sync_run_host_call.rs の ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result（消費されない pending の結果の TypeOnly の形。fake secret は使わない）。確かめていない部分: 結果の policy が Omit・TypeOnly の場合に、fake secret を結果として返す response の本文が sink に届く event に 0 であること（sink event は request と response の両方を運ぶので原文の範囲）。このため tests は空（判断役が選択（PR #853）、Q1=A）"
+
+[[gate]]
+phase  = 6
+id     = "CAP-AT-24"
+source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
+tests  = []
+note   = "Phase 6 の部分（原文「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」）。この要素だけを名指しで確かめるテストは無い。canonical schema 全体と fail-closed は tests/audit_core.rs・tests/audit_redaction.rs が audit を設定した Engine の実行で確かめるが、legacy profile の CLI は sink を設定しても実行が監査を通らない（determinism-and-audit の逸脱一覧の先頭の行。直すスライスは無い）ので、legacy の警告・互換の経路が別 event を出さないことは確かめようがない。Phase 2 の部分は Phase 2 の行"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: 全terminal pathでStartedがsequence 0に1件、Terminalが最後に1件だけある（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: sequenceが0からgap・重複なく、再送してもsinkのlogical recordが重複しない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: 全host callにStarted/Finishedのpairがあり、call IDが一致する。deny、cancel、detach、host errorもpairを閉じる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: audit残量がHostCallStartedだけには足りるがlifecycle 3 eventには足りない境界で、Started/外部効果を0件のままAuditFailureになり、予約後のsink failureではclose reserveからDecision/Finishedを出す（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: capability allow/denyが外部効果前にackされ、HostCallFinishedがscriptへの結果公開前にackされる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: BudgetChargedの合計とTerminal usageがcumulative/live resourceで一致し、SingleString/SingleSource/CollectionElementsはTerminal `BudgetPeaks`と実測最大candidateが一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: YieldedとResumedが交互に対応し（入れ子の組は §8 のとおり一番内側から閉じる）、pause、host pending、audit backpressureを区別できる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: sink permanent error、protocol error、永続Pending、event/byte上限でscriptが成功扱いにならずAuditFailure terminalになる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: max_events/max_encoded_bytesを通常eventで使い切っても、予約済みevent 1件・64 KiBからTerminalを必ずappendできる（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: Pending ticketのwake、spurious wake、ack/error一度だけ、cancel/drop後のorphan queue引継ぎでeventを欠落・重複しない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.3 audit完全性" }
+note   = "§15.3 audit完全性: sink callbackのEngine再入を拒否し、deadlockしない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: path、source、input/output body、host args/result、env value、credentialへ異なるcanary secretを入れ、audit encoded byteとsink diagnosticに平文が1 byteも現れない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: `AuditField`全variant/classをcanonical CBORでround-tripし、original byte count、HMAC digest、Omitted、Body allow-listをschemaどおり保持する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: deny/error/backtrace相当の経路でもraw path・body・secretが漏れない（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: HMAC keyが違えばPath hashが変わり、同じkey/normalized pathなら一致する（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: Secret型がDebug/Display/serializeできないcompile-fail testを持つ（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "15.4 redaction" }
+note   = "§15.4 redaction: Body Reveal allow-listとbyte上限がない限り、hostがRevealを要求してもomitする（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "Slice 5: audit core" }
+note   = "Slice 5 の完了条件: schema version 1、logical journal、sequence、BudgetCharged集約、redactionを実装。nonblocking sink、ack/retry、reentrancy guard、fail-closed、emergency Terminal slotを実装。execution-controlのyield/resume/terminalへeventを接続（受入 ID が未採番）"
+
+[[unnumbered]]
+phase  = 6
+source = { doc = "docs/determinism-and-audit.md", section = "16. Phase完了条件" }
+note   = "§16 の Phase 6 の完了条件: Phase 6は、schema version 2（§7.1）の全event、redaction、bounded journal、fail-closed sink、host call correlation、budget集約、Started/Terminal完全性、record/replay連携が全terminal pathで検証された時点で完了とする。（受入 ID が未採番）"
