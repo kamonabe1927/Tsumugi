@@ -3243,11 +3243,18 @@ order      = 149
 # order は phase-gates-b の次の 149 に置き、149 以降の todo・ready を 1 つ後ろの todo・ready の値へ付け直した（150・151・153 は done で動かさない。最後は空いている 180。done の order は変えない）: phase-gates-c 149 → 152、placeholder-rev-007 152 → 154、placeholder-rev-010 154 → 155、placeholder-rev-011 155 → 156、placeholder-rev-014 156 → 157、placeholder-rev-016 157 → 158、placeholder-rev-019 158 → 159、placeholder-rev-024 159 → 160、placeholder-rev-025 160 → 161、placeholder-aud-021 161 → 162、placeholder-aud-022 162 → 163、placeholder-aud-045 163 → 164、placeholder-phase5-rest 164 → 165、placeholder-quality 165 → 166、robustness-seed-b 166 → 167、audit-queue-engine-limit 167 → 168、phase1-emb-gate-cli-exit-unreachable 168 → 169、cli-vm-engine-route 169 → 170、fix-remove-junction-contract3 170 → 171、audit-failed-terminal 171 → 172、record-replay-io-record 172 → 173、record-replay-io-replay 173 → 174、record-replay-fs 174 → 175、record-replay-host-fn-import 175 → 176、determinism-input-snapshot 176 → 177、placeholder-e10-scheduler-facade-unify 177 → 178、audit-handle-orphan-queue 178 → 179、audit-handle-link-resolver 179 → 180。
 # 見積もり: docs/phase-gates.toml に Phase 3・4 の行（100〜250 行）。src/ 0 行。受入基準は設計で決める。
 # order の付け直し: 149 → 152（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計（main 6f62bfb）: execution-control は目標の章に受入 ID を採番していないので、§15.1〜§15.5 の箇条を 1 箇条 1 行、§16 の段落を Phase ごとに 1 行の [[unnumbered]] に置き、
+#   第3〜12節には別の行を置かない（判断の候補 Q2、phase-gates-c の Q2=A と同じ形）。§15.3 は両方の列が挙げるので Phase 3・4 の両方に置く（Q1）。
+#   [[gate]] は EMB-AT-21・22 と、原文が「Phase 3で」と書き分ける CAP-AT-04・19・21・EMB-AT-12 の Phase 3 の部分（Q3）、Phase の列が 3 だけの CAP-AT-07・08・15・17（Q4）。
+#   51 行（[[gate]] 10 行）で phase-gates-c（49 行）と同じ程度なので分けない。
+# 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +240〜330 行（51 行のエントリ。[[gate]] は 10 行）、ロードマップ 2 行、逸脱一覧 1 行。受入基準 4（PGB2-AT-01..04）。
 [[slice]]
 id         = "phase-gates-b2"
-title      = "Phase の完了 gate の一覧に Phase 3・4 の受入 ID とテストを載せる（verification-release-operations §19、issue #547）"
-status     = "todo"
+title      = "Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる（verification-release-operations §19、issue #547）"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b2 実装スライス（Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる）" }
+acceptance = ["PGB2-AT-01..04"]
 depends_on = ["phase-gates-b"]
 order      = 152
 
