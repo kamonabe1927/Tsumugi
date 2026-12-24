@@ -625,8 +625,8 @@ note   = "原文の要素（ExecutionStarted・CapabilityDecision・host call pa
 phase  = 6
 id     = "CAP-AT-22"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
-tests  = ["tests/audit_redaction.rs::ahf_at_03_registered_values_never_revealed_by_allow_list"]
-note   = "Phase 6 の部分（原文「Phase 6でsink eventも同じ」。Omit・TypeOnly・LengthOnly の fake secret 本文が sink に届く event に 0）。引数に Omit・TypeOnly・LengthOnly、結果に LengthOnly を宣言した登録 host function に fake secret を渡し、body の allow-list を全部開けて上限を十分にとっても、sink の全 envelope の Debug に fake secret が 1 度も現れず、request・response の field が宣言どおりの型名と value unit 数だけになることを確かめる。Phase 2 の部分（serializer 単体）は Phase 2 の行（src/host_function.rs の redact_produces_no_value_body）。結果の policy が Omit・TypeOnly の場合の sink event は別に確かめていない（引数側は 3 policy とも確かめる）"
+tests  = []
+note   = "Phase 6 の部分（原文「Phase 6でsink eventも同じ」。Omit・TypeOnly・LengthOnly の fake secret 本文が sink に届く event に 0）。引数に Omit・TypeOnly・LengthOnly、結果に LengthOnly を宣言した登録 host function に fake secret を渡し、body の allow-list を全部開けて上限を十分にとっても、sink の全 envelope の Debug に fake secret が 1 度も現れず、request・response の field が宣言どおりの型名と value unit 数だけになることを確かめる。Phase 2 の部分（serializer 単体）は Phase 2 の行（src/host_function.rs の redact_produces_no_value_body）。部分を確かめるテスト: tests/audit_redaction.rs の ahf_at_03_registered_values_never_revealed_by_allow_list（引数の 3 policy と結果の LengthOnly）、tests/audit_hostcall.rs の ahf_at_03_shape_follows_descriptor_metadata（結果の Omit の形。fake secret の不在は見ない）、tests/sync_run_host_call.rs の ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result（消費されない pending の結果の TypeOnly の形。fake secret は使わない）。確かめていない部分: 結果の policy が Omit・TypeOnly の場合に、fake secret を結果として返す response の本文が sink に届く event に 0 であること（sink event は request と response の両方を運ぶので原文の範囲）。このため tests は空（判断役が選択（PR #853）、Q1=A）"
 
 [[gate]]
 phase  = 6
