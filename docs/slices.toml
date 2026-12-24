@@ -3693,6 +3693,7 @@ title      = "placeholder: ExecutionContext の session state と run meter を 
 status     = "todo"
 parent     = "REV-007"
 spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
+design_pr  = 848
 order      = 156
 
 # 見積もり: 32-bit target の i64 as usize の wrap を try_from / checked へ。src/ の変換箇所の洗い出しと置き換えで 100〜400 行、1〜2 本。
