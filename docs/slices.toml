@@ -2209,7 +2209,7 @@ spec        = { doc = "docs/determinism-and-audit.md", section = "audit-queue-en
 acceptance  = ["EQL-AT-01..05"]
 depends_on  = ["B-2", "audit-vm-triple-c", "audit-failed-terminal"]
 design_pr   = 670
-order       = 170
+order       = 171
 sleep_round = 2
 woken_at    = "2026-12-12T19:28:05Z"
 blocked_at  = "2026-12-04T20:05:06Z"
@@ -2237,8 +2237,7 @@ title      = "Started の ack の後に監査が失敗して AuditFailed を返�
 status     = "todo"
 parent     = "Phase 6 残"
 lineage    = "audit-queue-engine-limit"
-order      = 174
-
+order      = 175
 # issue #327（kamonabe）から作った 3 本（PR #339）。判断役の Q1=A・Q2=A・Q3=A（issue #327）を capability-model §10 に書いた。
 # order は loop-runbook §8 の既定（「優先」でも不具合の報告でもないので、すべてのスライスより後）。parent は #291 の 2 本と同じ AUD-020。
 # REPL の 2 本（fix-repl-import-gate-tree〔90〕・fix-repl-import-gate-vm〔91〕）は issue #353 で blocked（原則 5）にした後、
@@ -3641,8 +3640,7 @@ title      = "placeholder: scheduler の Engine と facade の Engine を統合�
 status     = "todo"
 parent     = "AUD-022"
 lineage    = "phase1-emb-gate-rollback-scheduler"
-order      = 180
-
+order      = 181
 # phase1-emb-gate-rollback の前提の見直し（issue #745 の判断 Q1=A）で分けた後続の (ii)。写像を通って到達する terminal の case を確かめる:
 #   facade の Engine::run が監査失敗を返す経路（into_execution_outcome の Cancelled）、run_audited の AuditedOutcome::AuditFailed、
 #   未捕捉の capability 拒否が RuntimeError（ErrorKind::Capability）に写る経路、VmExperimental の engine での EMB-AT-07 の (c)。
@@ -3684,17 +3682,35 @@ order      = 69
 # order の付け直し: 148 → 149（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 149 → 152（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 154 → 155（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# 設計（棚卸しと分割案）: execution-control §14「placeholder-rev-007 の棚卸しと分割案」。観測できる差はすでに fix-scheduler-deadline-per-execution・
-#   fix-scheduler-context-reset-step-budget・fix-execution-budget-usage-fresh・fix-handle-execution-cancel-token・placeholder-e10-scheduler-facade-unify にあり、
-#   残りは構造（execution ごとの state を入口ごとの手の列で戻す形、R1）と embedding-api §10 規則 7 の arguments（R2）。判断の候補 Q1〜Q3 が決まるまで todo のまま置く。
+# placeholder-rev-007 を分割した（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A）。上の見積もり・order の付け直しのコメントは placeholder-rev-007 のときのもの。
+#   観測できる差は fix-scheduler-deadline-per-execution・fix-scheduler-context-reset-step-budget・fix-execution-budget-usage-fresh・fix-handle-execution-cancel-token
+#   が先に直し、この 2 本は挙動を変えない組み替え（R1：execution ごとの field を 1 つの struct に集め、開始で作り直す。R2：terminal 後に arguments を捨てる）だけを行う。
+#   tree と VM を分けたのは Q2=A（挙動・課金・監査を変えない内部の組み替えで、手順書 §14.1 の同じスライスに入れる規則に当たらない）。
+#   depends_on の 4 本が done になるまで ready にしない（documentation-guide「ready の条件」の 3）。小節（実装範囲・受入基準）はその後の設計 PR で書く。
+#   見積もり: tree は src/ 300〜600 行、VM は 200〜400 行（execution ごとの field への参照が src/vm.rs に約 240 か所あるので上に外れうる。1000 行には収まる見込み）。受入基準は各 3〜4 項目の見込み。
+#   order: placeholder-rev-007 の 156 を tree に、VM をその次の 157 に置き、157〜182 の todo を 1 つ後ろへ付け直した（最後は空いている 183。done の order は変えない。todo・ready どうしの相対順は変えない）: placeholder-rev-010 157 → 158、placeholder-rev-011 158 → 159、placeholder-rev-014 159 → 160、placeholder-rev-016 160 → 161、placeholder-rev-019 161 → 162、placeholder-rev-024 162 → 163、placeholder-rev-025 163 → 164、placeholder-aud-021 164 → 165、placeholder-aud-022 165 → 166、placeholder-aud-045 166 → 167、placeholder-phase5-rest 167 → 168、placeholder-quality 168 → 169、robustness-seed-b 169 → 170、audit-queue-engine-limit 170 → 171、phase1-emb-gate-cli-exit-unreachable 171 → 172、cli-vm-engine-route 172 → 173、fix-remove-junction-contract3 173 → 174、audit-failed-terminal 174 → 175、record-replay-io-record 175 → 176、record-replay-io-replay 176 → 177、record-replay-fs 177 → 178、record-replay-host-fn-import 178 → 179、determinism-input-snapshot 179 → 180、placeholder-e10-scheduler-facade-unify 180 → 181、audit-handle-orphan-queue 181 → 182、audit-handle-link-resolver 182 → 183。
 [[slice]]
-id         = "placeholder-rev-007"
-title      = "placeholder: ExecutionContext の session state と run meter を request ごとに分離する（REV-007 の残り。分割前）"
+id         = "rev-007-exec-state-tree"
+title      = "tree の評価器の execution ごとの state・meter を 1 つの struct に集め、execution の開始で作り直し terminal で arguments を捨てる（挙動不変の組み替え、execution-control §13・embedding-api §10 規則 7、REV-007）"
 status     = "todo"
 parent     = "REV-007"
+lineage    = "placeholder-rev-007"
 spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
+depends_on = ["fix-scheduler-deadline-per-execution", "fix-scheduler-context-reset-step-budget", "fix-execution-budget-usage-fresh", "fix-handle-execution-cancel-token"]
 design_pr  = 848
 order      = 156
+
+# placeholder-rev-007 を分割した VM の側（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A）。見積もり・order は上の rev-007-exec-state-tree のコメントを参照。
+[[slice]]
+id         = "rev-007-exec-state-vm"
+title      = "VM の execution ごとの state・meter を 1 つの struct に集め、execution の開始で作り直し terminal で arguments を捨てる（挙動不変の組み替え、execution-control §13・embedding-api §10 規則 7、REV-007）"
+status     = "todo"
+parent     = "REV-007"
+lineage    = "placeholder-rev-007"
+spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
+depends_on = ["fix-scheduler-deadline-per-execution", "fix-scheduler-context-reset-step-budget", "fix-execution-budget-usage-fresh", "fix-handle-execution-cancel-token"]
+design_pr  = 848
+order      = 157
 
 # 見積もり: 32-bit target の i64 as usize の wrap を try_from / checked へ。src/ の変換箇所の洗い出しと置き換えで 100〜400 行、1〜2 本。
 # order の付け直し: 135 → 136（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3708,8 +3724,7 @@ id         = "placeholder-rev-010"
 title      = "placeholder: 32-bit target の i64 as usize の wrap を try_from / checked へ直す（REV-010。分割前）"
 status     = "todo"
 parent     = "REV-010"
-order      = 157
-
+order      = 158
 # 見積もり: language revision・engine 差・status の機械可読な単一正本と生成。owning spec が未定（ロードマップの表で —）で、設計の前に置き場所の判断が要る見込み。2〜4 本。
 # order の付け直し: 136 → 137（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 137 → 138（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3722,8 +3737,7 @@ id         = "placeholder-rev-011"
 title      = "placeholder: language revision・engine 差・status を機械可読な単一正本から生成する（REV-011。分割前）"
 status     = "todo"
 parent     = "REV-011"
-order      = 158
-
+order      = 159
 # 見積もり: sandbox / env / limits / stdio / clock を EngineConfig / ExecutionRequest へ移す。公開 API に触れ、3〜6 本に分かれる見込み。
 # order の付け直し: 137 → 138（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 138 → 139（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3736,8 +3750,7 @@ id         = "placeholder-rev-014"
 title      = "placeholder: sandbox / env / limits / stdio / clock を EngineConfig / ExecutionRequest へ移す（REV-014。分割前）"
 status     = "todo"
 parent     = "REV-014"
-order      = 159
-
+order      = 160
 # 見積もり: script からの Rc cycle による回収不能 heap の扱い（baseline 課金・clear・tenant 分離）。design.md に設計の詳細が要る見込みで、2〜4 本。
 # order の付け直し: 138 → 139（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 139 → 140（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3750,8 +3763,7 @@ id         = "placeholder-rev-016"
 title      = "placeholder: script からの Rc cycle による回収不能 heap を扱う（baseline 課金・clear・tenant 分離。REV-016。分割前）"
 status     = "todo"
 parent     = "REV-016"
-order      = 160
-
+order      = 161
 # 見積もり: now() の epoch 前 / clock error と u64 as i64 を clock capability と checked で扱う。src/ 100〜300 行（tree・VM）、1〜2 本。
 # order の付け直し: 139 → 140（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 140 → 143（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3764,8 +3776,7 @@ id         = "placeholder-rev-019"
 title      = "placeholder: now() の epoch 前 / clock error と u64 as i64 を clock capability と checked で扱う（REV-019。分割前）"
 status     = "todo"
 parent     = "REV-019"
-order      = 161
-
+order      = 162
 # 見積もり: MSRV 固定・action pin・release / fuzz / stress gate の段階導入の残り。action pin は .github/**（凍結）に触れるので、ループの外の分がある。2〜4 本。
 # order の付け直し: 140 → 143（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 143 → 144（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3778,8 +3789,7 @@ id         = "placeholder-rev-024"
 title      = "placeholder: MSRV 固定・action pin・release / fuzz / stress gate の段階導入の残り（REV-024。分割前）"
 status     = "todo"
 parent     = "REV-024"
-order      = 162
-
+order      = 163
 # 見積もり: parse diagnostic の件数の上限。src/ 50〜200 行、1 本の見込み。
 # order の付け直し: 143 → 144（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 144 → 145（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3792,8 +3802,7 @@ id         = "placeholder-rev-025"
 title      = "placeholder: parse diagnostic の件数に上限を置く（REV-025。分割前）"
 status     = "todo"
 parent     = "REV-025"
-order      = 163
-
+order      = 164
 # 見積もり: language-spec / LANG_GUIDE / design の drift の解消。文書だけで、整合点検の輪番と重なる。1〜3 本。
 # order の付け直し: 144 → 145（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 145 → 146（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3806,8 +3815,7 @@ id         = "placeholder-aud-021"
 title      = "placeholder: language-spec / LANG_GUIDE / design の drift を解消する（AUD-021。分割前）"
 status     = "todo"
 parent     = "AUD-021"
-order      = 164
-
+order      = 165
 # 見積もり: fuzz・stress・failure injection の gate（verification-release-operations Slice 3）。fuzz/ と CI job（凍結）に触れる分がある。3〜5 本。
 # order の付け直し: 145 → 146（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 146 → 147（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3820,8 +3828,7 @@ id         = "placeholder-aud-022"
 title      = "placeholder: REPL / differential / limit / defensive に加えて fuzz・stress・failure injection の gate を置く（AUD-022 の残り。分割前）"
 status     = "todo"
 parent     = "AUD-022"
-order      = 165
-
+order      = 166
 # 見積もり: MSRV・CI・install / release・artifact・署名 / SBOM / OCI・運用 gate（verification-release-operations Slice 1〜7）。
 #   .github/**（凍結）に触れる分が多く、ループの外の分がある。5〜10 本。
 # order の付け直し: 146 → 147（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3835,8 +3842,7 @@ id         = "placeholder-aud-045"
 title      = "placeholder: MSRV・stable / MSRV CI・install / release・artifact・署名 / SBOM / OCI・運用 gate（AUD-045。分割前）"
 status     = "todo"
 parent     = "AUD-045"
-order      = 166
-
+order      = 167
 # 見積もり: determinism Slice 2〜6（HostBoundary / FakeHost・VM parity・audit normalize・record/replay 等）の残り。VM parity は §6.7 のフェーズのスライスが持つ。5〜10 本。
 # order の付け直し: 147 → 148（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 148 → 149（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3849,8 +3855,7 @@ id         = "placeholder-phase5-rest"
 title      = "placeholder: determinism Slice 2〜6 の残り（HostBoundary / FakeHost・audit normalize・record/replay 等。Phase 5 残。分割前）"
 status     = "todo"
 parent     = "Phase 5 残"
-order      = 167
-
+order      = 168
 # 見積もり: dispatch の match 分割・exec_stmt 分割・sandbox の OnceLock のテスタビリティ・fuzzing 導入。リファクタで 4 本前後。
 # order の付け直し: 148 → 149（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 149 → 152（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -3863,8 +3868,7 @@ id         = "placeholder-quality"
 title      = "placeholder: 未着手の処理改善（dispatch の match 分割・exec_stmt 分割・sandbox の OnceLock のテスタビリティ・fuzzing 導入。品質改善。分割前）"
 status     = "todo"
 parent     = "品質改善"
-order      = 168
-
+order      = 169
 # issue #548（kamonabe、仕分け「受け入れ」）。order は §8 の「それ以外」の既定（すべてのスライスより後）。
 [[slice]]
 id         = "robustness-seed-a"
@@ -3902,8 +3906,7 @@ title      = "頑健性テストに fuel・budget の各カウンタ・heap の�
 status     = "todo"
 parent     = "AUD-022"
 depends_on = ["robustness-seed-a"]
-order      = 169
-
+order      = 170
 # kamonabe の issue #615（「優先」）から作ったスライス。vm-parity-for-iter-peak-heap（PR #607）が VM の while・for の反復ごとに足した
 #   HeapFrameEnter・HeapFrameExit の課金と返却と命令ごとの共通処理の固定費を下げ、計装ビルド（CI の Coverage）の重いループの CLI の test の
 #   VM の時間を #607 の前の水準に戻す。観測値は変えない。#607 の決定記録「CI の件の 2 回目、Q1=A」の未解決事項を解く。
@@ -3949,8 +3952,7 @@ status     = "todo"
 parent     = "AUD-022"
 lineage    = "phase1-emb-gate-cli-args-exit"
 depends_on = ["phase1-emb-gate-cli-args-exit"]
-order      = 171
-
+order      = 172
 # phase1-emb-gate-cli-args-exit の設計（判断の候補 Q3 の推奨 A）で分けたスライス。CLI の VM file/stdin（src/main.rs の run_source_vm・execute_vm_with_path）が Compiler・Vm を
 #   直接呼ぶのをやめ、VmExperimental の engine の Engine API（run_for_cli。vm-engine-run-route で VM を回す）へ載せる。embedding-api の逸脱一覧の CLI の VM 経路の行（E9 の残り）、
 #   §16 の Phase 1 の E8a（CLI の tree/VM 両経路を Engine API だけへ）、EMB-AT-15 の (f) と EMB-AT-16 の VM の DeadlineExceeded（VM の CLI は deadline を持たない）に当たる。VM REPL は範囲を設計で決める。
@@ -3971,8 +3973,7 @@ parent     = "AUD-018"
 spec_slice = "E9"
 lineage    = "phase1-emb-gate-cli-args-exit"
 depends_on = ["phase1-emb-gate-cli-args-exit"]
-order      = 172
-
+order      = 173
 # issue #732（kamonabe の不具合の報告。仕分け「受け入れ」）から作るスライス。registry の print の arity（Exact(0)）を言語仕様の print(値, ...) に合わせて
 #   Variadic { min: 0 } にし、生成リファレンスを再生成し、言語仕様の組み込み関数の表と registry の arity の一致を見るテストを足して tree の名前解決のテストの print の除外を外す。
 #   あわせて src/main.rs の exit_code_for_outcome の DeadlineExceeded の腕のコメントを事実（tree は standard の 30 秒の deadline、--vm は deadline なし）に合わせる。
@@ -4063,8 +4064,7 @@ status     = "todo"
 parent     = "AUD-020"
 depends_on = ["fix-remove-rejects-plain-dir"]
 lineage    = "fix-remove-rejects-plain-dir"
-order      = 173
-
+order      = 174
 # 週次計画 #753 の P-1 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の D-184（tree の user 関数の再帰が深度上限 128 の手前で
 #   host の stack を使い切って abort する。loop:drift #720、language-spec・threat-model の逸脱一覧の行、phase-gates.toml の TM-AT-07 の note）を直すスライス。
 # 見積もり: src/ 100〜400 行（同期経路 `Evaluator::run` 系、`can_yield = false` の式の途中の user 関数呼び出しの評価）。触る仕組み: tree の同期経路の呼び出しの評価 1 つ
@@ -4103,8 +4103,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 depends_on = ["audit-record-replay"]
-order      = 175
-
+order      = 176
 # 3 本目: replay mode を print・input・now に入れる。replay の entry を渡す入口、ReplayMismatch の outcome、output の effect log、capability と budget の再評価（§6.2）、
 #   mode = Replay の監査を現在の redaction policy で作り直す（§12、未実装範囲の redaction 再適用の行）。§6.2 の byte 数の比較と prepare だけが残る entry の扱いもここで決める。
 #   tree と VM のどちらで受けるかを設計で決める（loop-runbook §14.1）。
@@ -4121,8 +4120,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 depends_on = ["record-replay-io-record"]
-order      = 176
-
+order      = 177
 # 4 本目: filesystem builtin の 14 個を record と replay の両方に入れる（§4.3）。response の型、mutating な builtin の effect_status、§6.1 の cancel の Cancelled・Detached を扱う。
 # order の付け直し: 160 → 161（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 161 → 162（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -4137,8 +4135,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 depends_on = ["record-replay-io-replay"]
-order      = 177
-
+order      = 178
 # 5 本目: 登録 host function（同期と cooperative）と import resolver を record と replay に入れる。§12 は record entry と audit の host call に同じ call ID を使うので、
 #   先に host-call triple を入れる audit-host-function-scope・audit-import-resolver-scope が要る。
 # order の付け直し: 161 → 162（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -4154,8 +4151,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 depends_on = ["record-replay-fs", "audit-host-function-scope", "audit-import-resolver-scope"]
-order      = 178
-
+order      = 179
 # 6 本目: DeterminismInput tuple と ContextSnapshot（§3.1、未実装範囲の行）。§15.2 の「record した全 fixture を replay して一致」の gate は、§5 の FakeHost
 #   （placeholder-phase5-rest）との関係とあわせてこのスライスの設計で決める。
 # order の付け直し: 162 → 163（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -4171,8 +4167,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 4"
 depends_on = ["record-replay-host-fn-import"]
-order      = 179
-
+order      = 180
 # audit-handle-path-sink の設計で分けた 2 本（判断役が選択（PR #820）Q3=A・Q6=A）。未設計。lineage は付けない（大きさで分けたスライスで、前提の見直し・
 # 審査の引き継ぎのどちらでもない。先例 audit-handle-path-sink）。order は付け直しをせず、空いている末尾の 177・178 に置いた。
 # 1 本目: handle の drop で sink が Pending の journal を Engine の bounded orphan-audit queue へ移し、満杯のときだけ AuditUnavailable にする
@@ -4186,8 +4181,7 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-handle-path-sink"]
-order      = 181
-
+order      = 182
 # 2 本目: handle の Link フェーズの resolver の呼び出しを facade の link の stream（LinkAudit）と同じ形で記録する。link の operation_id の渡し方
 #   （公開 API）は設計で決める。
 # order の付け直し: 178 → 179（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
@@ -4199,4 +4193,4 @@ status     = "todo"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-handle-path-sink"]
-order      = 182
+order      = 183
