@@ -3226,11 +3226,12 @@ issues     = [560, 574]
 [[slice]]
 id         = "phase-gates-b"
 title      = "Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる（verification-release-operations §19、issue #547）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b 実装スライス（Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる）" }
 acceptance = ["PGB-AT-01..04"]
 design_pr  = 842
+impl_pr    = 846
 depends_on = ["phase-gates-a"]
 order      = 149
 
