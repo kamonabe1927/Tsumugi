@@ -94,6 +94,16 @@ enum Held {
     },
 }
 
+/// 開いている scheduler の待ち（audit-yield-emission-engine-poll Q1=A）。ひと続きの待ちごとに
+/// `Yielded`/`Resumed` を 1 組積むため、最初の `Yielded` を積んだ待ちを控える。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SchedulerWait {
+    /// admission queue 待ち（`AdmissionQueued`）。昇格を見た step 3 で終わる。
+    Admission,
+    /// run-turn の非 head（`SchedulerPreempted`）。head になった step 5 で終わる。
+    Preempted,
+}
+
 /// sink が `Pending` を返した batch。
 struct Waiting {
     ticket: AuditTicket,
@@ -132,6 +142,13 @@ pub(super) struct HandleAudit {
     /// `poll` の途中か（unwind で抜けると真のまま残る）。
     in_poll: bool,
     waker: Arc<WakerCell>,
+    /// `Yielded` を積んで、まだ `Resumed` を積んでいない scheduler の待ち。
+    open_wait: Option<SchedulerWait>,
+    /// `pause`・`resume` の中で記録に失敗し、`held` を `Terminal(AuditFailure)` の印にしたか
+    /// （Q3=A、issue #844 の Q1=A）。印は次の `poll`・drop のいつもの配送の順で閉じる。
+    marked: bool,
+    /// 印を立てる前に cancel で結果が決まっていたか（PR #845 の Q3=A）。`cancel_decided` が読む。
+    cancel_decided_before_mark: bool,
 }
 
 impl HandleAudit {
@@ -162,6 +179,9 @@ impl HandleAudit {
             committed: false,
             in_poll: false,
             waker: Arc::default(),
+            open_wait: None,
+            marked: false,
+            cancel_decided_before_mark: false,
             engine,
         };
         let started = audit.envelope(AuditEvent::ExecutionStarted {
@@ -289,13 +309,42 @@ impl HandleAudit {
     }
 
     fn cancel_decided(&self) -> bool {
-        matches!(
-            self.held,
-            Some(Held::Terminal {
-                outcome: ExecutionOutcome::Cancelled,
-                ..
-            })
-        )
+        self.cancel_decided_before_mark
+            || matches!(
+                self.held,
+                Some(Held::Terminal {
+                    outcome: ExecutionOutcome::Cancelled,
+                    ..
+                })
+            )
+    }
+
+    /// `pause`・`resume` の中の記録の失敗の印を立てる（Q3=A、issue #844 の Q1=A）。`held` を
+    /// `Terminal(AuditFailure)` に置き換えるだけで、sink・ticket・journal・session・run-turn には
+    /// 触れない。それまでに cancel で結果が決まっていたことは保つ（PR #845 の Q3=A）。`committed` は
+    /// 変えない。
+    fn mark_failed(&mut self) {
+        self.cancel_decided_before_mark = self.cancel_decided();
+        self.marked = true;
+        self.held = Some(Held::Terminal {
+            outcome: ExecutionOutcome::AuditFailure {
+                error: AuditFailure::InvariantViolation,
+            },
+            audit: TerminalOutcome::AuditFailure,
+            error: None,
+        });
+    }
+
+    /// 印が立っているか（テスト用）。
+    #[cfg(test)]
+    pub(super) fn is_marked(&self) -> bool {
+        self.marked
+    }
+
+    /// cancel で決まった Terminal が、Terminal でない event の ack を待っているか（テスト用）。
+    #[cfg(test)]
+    pub(super) fn waits_with_cancel_decided(&self) -> bool {
+        self.waiting.is_some() && self.cancel_decided() && !self.journal.is_terminated()
     }
 
     /// 次に append する event。列が空なら評価器の buffer と accumulator を facade の
@@ -620,7 +669,38 @@ impl ExecutionHandle<'_, '_, '_> {
                 audit.hold_terminal(&self.context.evaluator, outcome);
             }
             PollResult::Yielded { reason, .. } if slice_ran => audit.hold_yield(reason.clone()),
-            // semantic work をしていない（admission 待ち・非 head・host call 待ち）。
+            // semantic work をしていない（admission 待ち・非 head・host call 待ち）。待ちの最初の
+            // `poll` だけ `Yielded` を buffer へ積み、sink は呼ばない（Q1=A・Q4=A）。
+            PollResult::Yielded { reason, .. } => {
+                let (wait, audit_reason) = match reason {
+                    YieldReason::AdmissionQueued { resume_to } => (
+                        SchedulerWait::Admission,
+                        crate::audit::AuditYieldReason::AdmissionQueued {
+                            resume_to: *resume_to,
+                        },
+                    ),
+                    YieldReason::SchedulerPreempted => (
+                        SchedulerWait::Preempted,
+                        crate::audit::AuditYieldReason::SchedulerPreempted,
+                    ),
+                    _ => return Ok(result),
+                };
+                if audit.open_wait == Some(wait) {
+                    return Ok(result);
+                }
+                if self
+                    .context
+                    .evaluator
+                    .record_wait_yield(audit_reason)
+                    .is_err()
+                {
+                    // 深さの上限・poll_index の枯渇（通常到達不能）。待つ ticket は無い
+                    // （`resume_delivery` の後）。
+                    return Ok(self.fail_audit(AuditFailure::InvariantViolation));
+                }
+                audit.open_wait = Some(wait);
+                return Ok(result);
+            }
             _ => return Ok(result),
         }
         Ok(self.deliver().unwrap_or(result))
@@ -628,8 +708,13 @@ impl ExecutionHandle<'_, '_, '_> {
 
     /// 前の `poll` から残る配送を進める。`None` なら同じ `poll` で通常の段へ入る。
     fn resume_delivery(&mut self) -> Option<PollResult> {
-        let audit = self.audit.as_mut()?;
+        let audit = self.audit.as_ref()?;
         audit.held.as_ref()?;
+        if audit.marked {
+            // 印を見た `poll`: 配送の前に実行を止める（PR #845 の Q1=A。冪等）。script は進めない。
+            self.stop_execution();
+        }
+        let audit = self.audit.as_mut()?;
         let evaluator = &mut self.context.evaluator;
         if audit.waiting.is_some() {
             // ack を先に見る。ack が無いときだけ deadline と cancel を見る（§10）。
@@ -697,16 +782,65 @@ impl ExecutionHandle<'_, '_, '_> {
 
     /// 監査の失敗で execution を終える（fail-closed、§10.1）。
     fn fail_audit(&mut self, error: AuditFailure) -> PollResult {
+        self.stop_execution();
+        if let Some(audit) = self.audit.as_mut() {
+            audit.close_failed(&mut self.context.evaluator);
+        }
+        self.settle_audited(ExecutionOutcome::AuditFailure { error })
+    }
+
+    /// 監査の失敗で実行を止める（§10.1 の「新しい script work を停止 → pending host call を閉じる →
+    /// rollback」）。`fail_audit` と、印を見た `poll` が共有する（PR #845 の Q1=A）。sink・ticket の
+    /// ack・journal には触れない。どれも冪等で、2 回目以降は何も変えない。
+    fn stop_execution(&mut self) {
         if let Some(ticket) = self.pending_ticket.take() {
             ticket.cancel();
         }
         self.context.evaluator.abort_session();
         self.shared.run_turn_remove(self.slot_id);
         self.run_turn_registered = false;
-        if let Some(audit) = self.audit.as_mut() {
-            audit.close_failed(&mut self.context.evaluator);
+    }
+
+    /// scheduler の待ちが終わったとき、開いていれば対の `Resumed` を次の仕事より前に積む（Q1=A）。
+    pub(super) fn close_scheduler_wait(&mut self, wait: SchedulerWait) {
+        let Some(audit) = self.audit.as_mut() else {
+            return;
+        };
+        if audit.open_wait != Some(wait) {
+            return;
         }
-        self.settle_audited(ExecutionOutcome::AuditFailure { error })
+        audit.open_wait = None;
+        self.context
+            .evaluator
+            .record_wait_resume(|reason| match wait {
+                SchedulerWait::Admission => {
+                    matches!(
+                        reason,
+                        crate::audit::AuditYieldReason::AdmissionQueued { .. }
+                    )
+                }
+                SchedulerWait::Preempted => {
+                    matches!(reason, crate::audit::AuditYieldReason::SchedulerPreempted)
+                }
+            });
+    }
+
+    /// 成功した `pause` の `Yielded(HostPaused)` を積む（Q3=A・Q5=A）。sink を呼ばない。記録の失敗は
+    /// 印にする。印の後は何も積まない（実装範囲 3 の (iv)）。
+    pub(super) fn record_audited_pause(&mut self) {
+        let Some(audit) = self.audit.as_mut() else {
+            return;
+        };
+        if !audit.marked && self.context.evaluator.record_host_pause().is_err() {
+            audit.mark_failed();
+        }
+    }
+
+    /// 成功した `resume` の `Resumed(HostPaused)` を積む（Q3=A）。sink を呼ばない。印の後は積まない。
+    pub(super) fn record_audited_resume(&mut self) {
+        if self.audit.as_ref().is_some_and(|audit| !audit.marked) {
+            self.context.evaluator.record_host_resume();
+        }
     }
 
     /// Terminal の配送の後（または監査の失敗の後）に結果を確定する。
