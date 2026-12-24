@@ -1711,7 +1711,7 @@ Phase 3・4 の gate の正本（[ロードマップ](roadmap.md)の列）は [�
   - 置かないもの:
     - [脅威モデル](threat-model.md) §11 の Phase 3 の TM-AT（TM-AT-05・06・08・13・16・18・19）。列が threat-model を挙げない。phase-gates-b の決定記録（判断役が選択（PR #831）、Q4=A）と同じ扱い。
     - Phase の列が 3 だけの CAP-AT-07（input）・08（output）・15（file read/write）・17（source）の N-1/N/N+1。列が capability-model もこの 4 つの ID も挙げず、原文に「Phase 3で」の書き分けも無い（判断役が選択（PR #852）、Q4=B）。budget の境界の条件そのものは §15.1 の箇条（「全fieldについてlimitちょうどが成功し…」）が Phase 3 の `[[unnumbered]]` に入る。
-    - EMB-AT-07・08（Phase の列 `1〜4`）・EMB-AT-16（`1〜3`）と CAP-AT-09（`2/3`）。原文に「Phase 3で」「Phase 4で」の書き分けが無く、列も名指ししない（phase-gates-b の EMB-AT-14 の決定記録、phase-gates-c の EMB-AT-10・17 と同じ扱い）。
+    - EMB-AT-07・08（Phase の列 `1〜4`）・EMB-AT-10（`2〜6`）・EMB-AT-16（`1〜3`）と CAP-AT-09（`2/3`）。原文に「Phase 3で」「Phase 4で」の書き分けが無く、列も名指ししない（phase-gates-b の EMB-AT-14 の決定記録、phase-gates-c の EMB-AT-10・17 と同じ扱い）。
       どれも Phase 1 または Phase 2 の `[[gate]]` に原文の全体を範囲にした行がある。
     - Capability §20 の「Phase 3/4」の項と embedding §16 の段落。前者は execution-control を正本とするとだけ書き、後者に Phase 3・4 の段落は無い。
 - **実装範囲**:
@@ -1731,7 +1731,7 @@ Phase 3・4 の gate の正本（[ロードマップ](roadmap.md)の列）は [�
   足りない要素を確かめるテストを書くこと（行は `tests = []` か `open` にして残りに数える）。[実行予算・協調実行仕様](execution-control.md)の §15 の箇条に受入 ID を振ること（各 spec の設計で行う。§19.2 の決定記録（PR #558、Q3=A））。
   execution-control・Capability・Embedding の逸脱一覧の行を足す・消すこと（行が残る ID を `open`・`note` で指すだけ）。§14 の実装スライス小節（F-1・F-2・fuel-bulk-charge など）の受入 ID を一覧に入れること（列が §14 を挙げない。小節は経緯の記録で目標として読まない）。
   探し方の限界: 開き方は、ロードマップの Phase 3・4 の列と、execution-control §15・§16、Embedding §15・Capability §19 の表の Phase の列と原文の「Phase 3で」「Phase 4で」の文言を読んで決めた（目で数え、箇条は各見出しから次の見出しまでの `- ` で始まる行を数えた）。
-  ほかの spec の受入 ID で Phase 3・4 を名乗るもの（threat-model §11 の TM-AT-05・06・08・13・16・18・19、CAP-AT-07・08・15・17、EMB-AT-07・08・16、CAP-AT-09）は Phase 3・4 の一覧に現れない（EMB-AT-07・08・16・CAP-AT-09 は Phase 1・2 の行にある）。
+  ほかの spec の受入 ID で Phase 3・4 を名乗るもの（threat-model §11 の TM-AT-05・06・08・13・16・18・19、CAP-AT-07・08・15・17、EMB-AT-07・08・10・16、CAP-AT-09）は Phase 3・4 の一覧に現れない（EMB-AT-07・08・10・16・CAP-AT-09 は Phase 1・2 の行にある）。
   TM-AT-05・06・08・13・16・18・19 と CAP-AT-07・08・15・17 はどの Phase の一覧にも現れない（Q4=B）。
   EMB-AT-12 の Phase 1 の部分（「pre-cancelは命令0」）は、ロードマップの Phase 1 の列（EMB-AT-01〜09・13・15〜17）が挙げないので、どの Phase の一覧にも現れない。
   execution-control 第3〜12節の目標のうち §15・§16 に書かれていないものは一覧に現れない。これらをどの Phase の gate に入れるか（ロードマップの列を変えるか、execution-control に受入 ID を振るか）は本スライスでは決めない。
@@ -1761,7 +1761,7 @@ Phase 3・4 の gate の正本（[ロードマップ](roadmap.md)の列）は [�
     `pgt_at_01_shape_violations_are_reported` などの 4 テストは埋め込みの文字列を使い `docs/phase-gates.toml` を読まないので、行を足しても期待値は変わらない（phase-gates-c 小節の設計時点の事実と同じで、main 6f62bfb でも同じ）。
   - 見出し: `docs/execution-control.md` に `## 15. 境界受入テスト`（6327 行）・`### 15.1 budget`（6331）・`### 15.2 heap`（6341）・`### 15.3 state・race`（6349）・`### 15.4 fairness・backpressure・host`（6361）・`### 15.5 differential`（6370）・
     `## 16. 完了条件`（6403）が 1 つずつある。§15・§16 に受入 ID は無い。箇条（`- ` で始まる行）は 15.1 が 7、15.2 が 5、15.3 が 9、15.4 が 6、15.5 が 3 である（15.5 の引用の段落の `> - ` の行は数えない）。§16 は Phase 3・Phase 4 の 2 段落である。
-  - `docs/embedding-api.md` の `## 15. 受入基準`（1955 行）の表で Phase の列が 3 だけのものは EMB-AT-21、4 だけのものは EMB-AT-22 で、3・4 を含むのは EMB-AT-07・08（`1〜4`）・12（`1/3`）・16（`1〜3`）である。原文が「Phase 3で」の部分を持つのは EMB-AT-12 だけである。
+  - `docs/embedding-api.md` の `## 15. 受入基準`（1955 行）の表で Phase の列が 3 だけのものは EMB-AT-21、4 だけのものは EMB-AT-22 で、3・4 を含むのは EMB-AT-07・08（`1〜4`）・10（`2〜6`）・12（`1/3`）・16（`1〜3`）である。原文が「Phase 3で」の部分を持つのは EMB-AT-12 だけである。
     embedding §16 に Phase 3・4 の段落は無い。
   - `docs/capability-model.md` の `## 19. 受入基準`（1896 行）の表で 3 を含むのは CAP-AT-04・09・19・21（`2/3`）と 07・08・15・17（`3`）で、4 を含むものは無い。原文が「Phase 3で」の部分を持つのは 04・19・21 である。
     §20 の「Phase 3/4」の項は「finite budget/controlとcooperative `Pending`は実行予算・協調実行仕様を正本とし」とだけ書く。
