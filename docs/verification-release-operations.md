@@ -1592,7 +1592,7 @@ issue #547 を受け入れて足した §19 の一覧の 3 本目（phase-gates-
 phase-gates-a 小節は「b・c はスライスの大きさを a の結果（1 Phase あたりの行数）で見積もり直して設計する」としている。Phase 5・6・7 をロードマップの列のとおり開くと、Phase 5 が `[[unnumbered]]` 26 行、
 Phase 6 が `[[gate]]` 4 行・`[[unnumbered]]` 19 行、Phase 7 が `[[gate]]` 15 行（VRO-AT-01〜15）と `[[unnumbered]]` 数行になり、合わせて 65 行を超える（phase-gates-b は 41 行で Phase ごとに分けた）。
 Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-and-audit.md)）の §14〜§16 からほぼ `[[unnumbered]]` に開くだけで、要素の対応表が要る `[[gate]]` は 4 行である。Phase 7 は別の spec（本書）の
-`[[gate]]` 15 行で、要素の対応表が実装の手間の大半になる。そこで本スライスを Phase 5・6 にし、Phase 7 を phase-gates-c2 に分ける（判断の候補 Q1 の推奨案。判断役が選ぶまで仮）。
+`[[gate]]` 15 行で、要素の対応表が実装の手間の大半になる。そこで本スライスを Phase 5・6 にし、Phase 7 を phase-gates-c2 に分ける（判断役が選択（PR #847）、Q1=A。下の決定記録）。
 
 | スライス | 範囲 |
 |---|---|
@@ -1600,7 +1600,7 @@ Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-
 | phase-gates-c2（`todo`） | Phase 7 の行（本書 §6 matrix・§17 VRO-AT-01〜15・§18） |
 
 - **Phase 5・6 の gate の開き方**（[ロードマップ](roadmap.md)の Phase 5 の列「Determinism 第2〜6・14節 Slice 1〜4/6・15.1/15.2/15.5・16節」と Phase 6 の列「第7〜12・14節 Slice 5・15.3/15.4・16節、EMB-AT-23・CAP-AT-30」を §19.2 のとおり開く）:
-  - [決定性・実行時監査仕様](determinism-and-audit.md)は受入 ID を採番していない（§15 は箇条だけで ID が無い）。§19.2 の「受入 ID が採番されていない条件は `[[unnumbered]]` に 1 行ずつ置く」に従い、次を `[[unnumbered]]` に置く（判断の候補 Q2 の推奨案）。
+  - [決定性・実行時監査仕様](determinism-and-audit.md)は受入 ID を採番していない（§15 は箇条だけで ID が無い）。§19.2 の「受入 ID が採番されていない条件は `[[unnumbered]]` に 1 行ずつ置く」に従い、次を `[[unnumbered]]` に置く（判断役が選択（PR #847）、Q2=A）。
     - §15 の箇条: 1 箇条 1 行。Phase 5 は `15.1 決定性`（9 箇条）・`15.2 fake host・record/replay`（6 箇条）・`15.5 tree/VM differential`（5 箇条）の 20 行、Phase 6 は `15.3 audit完全性`（11 箇条）・`15.4 redaction`（6 箇条）の 17 行。
       `source` はその箇条の見出し（例 `{ doc = "docs/determinism-and-audit.md", section = "15.1 決定性" }`）。§15.5 の引用の段落（「PR-6c 線引き」）は箇条でなく経緯の記録なので行にしない。
     - §14 の Slice: 1 slice 1 行（Phase 1 の E1〜E6、Phase 2 の C1〜C10 と同じ）。Phase 5 は Slice 1〜4・6 の 5 行、Phase 6 は Slice 5 の 1 行。`source` は `"Slice 1: deterministic primitive"` などの見出しで、`note` にその Slice の箇条を書く。
@@ -1609,7 +1609,7 @@ Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-
     - 第2〜6節・第7〜12節（目標の章）は別の行を置かない。§15 の冒頭が「Phase 5/6実装完了には次をすべて自動化する」とし、章の目標を確かめる条件は §15 の箇条と §16 の段落が持つ。
   - **EMB-AT-23**（[組み込みAPI仕様](embedding-api.md) §15、Phase の列 6）・**CAP-AT-30**（[Capability Model仕様](capability-model.md) §19、Phase の列 6）: 列が名指しするので Phase 6 の `[[gate]]` に置く。
   - **CAP-AT-22・24 の Phase 6 の部分**: 原文が「Phase 6でsink eventも同じ」「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」と書き分けている。phase-gates-b の Phase 2 の行はこの部分を範囲外にするので
-    （phase-gates-b 小節の実装範囲 2）、Phase 6 の `[[gate]]` にその部分だけを範囲にした行を置く（判断の候補 Q3 の推奨案。phase-gates-b の決定記録（判断役が選択（PR #831）、Q2=A）と同じ形）。
+    （phase-gates-b 小節の実装範囲 2）、Phase 6 の `[[gate]]` にその部分だけを範囲にした行を置く（判断役が選択（PR #847）、Q3=A。phase-gates-b の決定記録（判断役が選択（PR #831）、Q2=A）と同じ形）。
   - 置かないもの: [脅威モデル](threat-model.md) §11 の Phase 6 の TM-AT（TM-AT-10・11）と Phase 7 の TM-AT-03 stress（列が threat-model を挙げない。phase-gates-b の決定記録（判断役が選択（PR #831）、Q4=A）と同じ扱い）、
     EMB-AT-10（Phase の列 `2〜6`）・EMB-AT-17（`1/5`）（原文に「Phase 5で」「Phase 6で」の書き分けが無く、列も名指ししない。phase-gates-b の EMB-AT-14 の決定記録と同じ扱い）、
     [次期意味論・実装決定](semantic-decisions.md)（Phase 5 の設計正本の列にあるが、完了 gate の列が挙げない）。
@@ -1659,6 +1659,22 @@ Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-
     `docs/capability-model.md` の `## 19. 受入基準`（1896 行）の表で 6 を含むのは CAP-AT-22・24（`2/6`）・30（`6`）で、22・24 の原文が「Phase 6で」「Phase 6でも」の部分を持つ（Q3 の材料）。
   - ロードマップの Phase 5・6 の行（`docs/roadmap.md:27-28`）の完了 gate 列は節・slice の文章で、`docs/phase-gates.toml` を参照しない。本書の逸脱一覧の §19 の行（53 行）は延期先を「Phase 5〜7 は phase-gates-c」とする（本 PR で Phase 5・6 を phase-gates-c、Phase 7 を phase-gates-c2 に直した）。
   - [脅威モデル](threat-model.md) §11 は TM-AT-10・11 を「（Phase 6）」、TM-AT-03 stress を「（Phase 7）」と書く（`docs/threat-model.md:246-247・252`）。ロードマップの Phase 6・7 の列は threat-model を挙げない。
+
+- **決定記録（判断役が選択（PR #847）、Q1=A・Q2=A・Q3=A）:**
+  - Q1=A（分け方）: 本スライスを Phase 5・6 にし、Phase 7 を phase-gates-c2（`todo`）に分ける。理由: `slices.toml` の見積もり（「大きければ設計で Phase ごとに分ける」）と phase-gates-a 小節（「b・c は a の結果で見積もり直す」）に沿う。
+    Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-and-audit.md) §14〜§16）から `[[unnumbered]]` に写す行が大半で、要素の対応表が要る `[[gate]]` は 4 行、Phase 7 は別の spec（本書 §17）の `[[gate]]` 15 行で対応表が手間の大半になり、
+    突き合わせる原文と手間の種類で切れる。レビュー役が原文と行を 1 回で突き合わせられる大きさにするのは再現可能な検証（[マニフェスト](manifesto.md)原則 9）と[開発ループ手順書](loop-runbook.md) §14.1 に合う。Phase 単位なので §19.3 の 4 の出力は Phase ごとに全数を表す。
+    採らなかった B（分けずに 1 本）は、65 行超で 2 つの spec と 19 行の対応表を 1 本の PR で突き合わせることになり、phase-gates-a の実装 PR が対応表の不足で 2 度 `blocked` になった形（issue #560・#574）を大きくする。
+    C（Phase ごとに 3 本）は、Phase 5 と 6 が同じ spec の同じ節（§14〜§16）を同じ読み方で開くので、分けても突き合わせは軽くならず PR が 1 本増えるだけである（原則 8）。
+  - Q2=A（受入 ID の無い条件の粒度）: §15 の箇条を 1 箇条 1 行、§14 の Slice を 1 slice 1 行（その下の実装スライス小節の受入 ID には開かない）、§16 の段落を Phase ごとに 1 行にし、第2〜6・7〜12節には別の行を置かない。
+    理由: §19.2 は節・slice で書かれた gate をその節・slice の受入基準に開き、受入 ID の無い条件を `[[unnumbered]]` に 1 行ずつ置くとし、Determinism §15 冒頭の「Phase 5/6実装完了には次をすべて自動化する」が目標の章の受入基準に当たる。
+    箇条ごとなら残りを 1 条件ずつ数えられる（原則 9、「現在地の扱い」）。Slice を 1 行にするのは `docs/phase-gates.toml` の Phase 1 の E1〜E6 と同じ形で、実装スライス小節は経緯の記録で目標として読まない（tsumugi の `CLAUDE.md`「spec の読み方」）。
+    第2〜6・7〜12節の目標のうち §15・§16 に無いものが一覧に現れないことは、範囲外の「探し方の限界」に書いてあり隠れない。
+    採らなかった B（1 章 1 行を足す）は、「章の目標どおり」の 11 行が何を満たせば消えるかを原文から決められず、§15 の箇条と重なって同じ条件を 2 度数える。C（§15 を小節ごとに 1 行）は、1 行に 5〜11 個の条件がまとまり未解決の条件の数が見えなくなるので、原則 9・「現在地の扱い」に反しうるとして外した。
+  - Q3=A（CAP-AT-22・24 の Phase 6 の部分）: その部分だけを範囲にした行を Phase 6 の `[[gate]]` に置く（EMB-AT-23・CAP-AT-30 と合わせて 4 行）。理由: [Capability Model仕様](capability-model.md) §19 の表はこの 2 つの Phase の列を `2/6` とし、
+    原文が「Phase 6でsink eventも同じ」「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」と分けて書く。phase-gates-b 小節の実装範囲 2 は Phase 2 の行からこの部分を外すので、置かなければどの Phase の残りにも数えられず、残りを少なく見せる（原則 9、「現在地の扱い」）。
+    内容はロードマップの Phase 6 の列が挙げる第7〜12節（§9 redaction、§7・§10 の schema と fail-closed）の受入に当たり、範囲を絞る根拠は「原文が Phase N で分けるときだけ」（判断役が選択（PR #580）、Q1=A。判断役が選択（PR #831）、Q2=A）と揃う。
+    列が名指ししない ID を足さない PR #831 の Q4=A・EMB-AT-14 の記録とは、原文が Phase を書き分けている点で分かれる。採らなかった B（置かずに探し方の限界に書く）は、原文が Phase 6 と名指しする部分が Phase 2 でも Phase 6 でも残りに数えられない。
 
 ## 17. 最終受入基準
 

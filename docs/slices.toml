@@ -3258,8 +3258,8 @@ order      = 152
 # order の付け直し: 148 → 149（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 152 → 154（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # 設計（main f485a0e）: Phase 5・6・7 を開くと 65 行を超える（Phase 5 は [[unnumbered]] 26 行、Phase 6 は [[gate]] 4 行・[[unnumbered]] 19 行、Phase 7 は [[gate]] 15 行ほか）ので、
-#   上の見積もりの「大きければ設計で Phase ごとに分ける」に従い、本スライスを Phase 5・6 にし、Phase 7 を phase-gates-c2 に分けた（判断の候補 Q1 の推奨案）。
-#   Determinism は受入 ID を採番していないので §15 の箇条・§14 の Slice・§16 の段落を [[unnumbered]] に開く（Q2）。CAP-AT-22・24 の「Phase 6で」の部分を Phase 6 の [[gate]] に置く（Q3）。
+#   上の見積もりの「大きければ設計で Phase ごとに分ける」に従い、本スライスを Phase 5・6 にし、Phase 7 を phase-gates-c2 に分けた（判断役が選択（PR #847）、Q1=A）。
+#   Determinism は受入 ID を採番していないので §15 の箇条・§14 の Slice・§16 の段落を [[unnumbered]] に開く（Q2=A）。CAP-AT-22・24 の「Phase 6で」の部分を Phase 6 の [[gate]] に置く（Q3=A）。spec の小節の決定記録に書いた。
 # 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +230〜320 行（49 行のエントリ。[[gate]] は 4 行）、ロードマップ 2 行、逸脱一覧 1 行。受入基準 4（PGC-AT-01..04）。
 [[slice]]
 id         = "phase-gates-c"
@@ -3272,7 +3272,7 @@ design_pr  = 847
 depends_on = ["phase-gates-a"]
 order      = 154
 
-# phase-gates-c の設計 PR で、元の phase-gates-c（Phase 5・6・7）から Phase 7 を分けた（判断の候補 Q1 の推奨案。spec「phase-gates-c 実装スライス」の分け方の表）。未設計。
+# phase-gates-c の設計 PR で、元の phase-gates-c（Phase 5・6・7）から Phase 7 を分けた（判断役が選択（PR #847）、Q1=A。spec「phase-gates-c 実装スライス」の分け方の表）。未設計。
 # Phase 7 の gate は本書 §6 matrix（6.1〜6.4）・§17 VRO-AT-01〜15・§18 で、§6 の各 matrix を VRO-AT-06〜09 に任せるか [[unnumbered]] に置くか、§18 の箇条をどう開くか、
 #   VRO-AT-01（branch protection の required checks、GitHub の設定）・VRO-AT-13（「存在せず」の形）のようにテストで確かめにくい要素の扱いは、このスライスを ready にする設計 PR で決める。
 # order は phase-gates-c の次の 155 に置き、155〜181 の todo を 1 つ後ろへ付け直した（最後は空いている 182。done の order は変えない）: placeholder-rev-007 155 → 156、placeholder-rev-010 156 → 157、placeholder-rev-011 157 → 158、placeholder-rev-014 158 → 159、placeholder-rev-016 159 → 160、placeholder-rev-019 160 → 161、placeholder-rev-024 161 → 162、placeholder-rev-025 162 → 163、placeholder-aud-021 163 → 164、placeholder-aud-022 164 → 165、placeholder-aud-045 165 → 166、placeholder-phase5-rest 166 → 167、placeholder-quality 167 → 168、robustness-seed-b 168 → 169、audit-queue-engine-limit 169 → 170、phase1-emb-gate-cli-exit-unreachable 170 → 171、cli-vm-engine-route 171 → 172、fix-remove-junction-contract3 172 → 173、audit-failed-terminal 173 → 174、record-replay-io-record 174 → 175、record-replay-io-replay 175 → 176、record-replay-fs 176 → 177、record-replay-host-fn-import 177 → 178、determinism-input-snapshot 178 → 179、placeholder-e10-scheduler-facade-unify 179 → 180、audit-handle-orphan-queue 180 → 181、audit-handle-link-resolver 181 → 182。
