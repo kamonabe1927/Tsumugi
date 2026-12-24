@@ -3684,7 +3684,8 @@ order      = 69
 # order の付け直し: 148 → 149（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 149 → 152（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 154 → 155（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
-# placeholder-rev-007 を分割した（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A）。上の見積もり・order の付け直しのコメントは placeholder-rev-007 のときのもの。
+# placeholder-rev-007 を分割した（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A・Q4=A）。上の見積もり・order の付け直しのコメントは placeholder-rev-007 のときのもの。
+#   lineage は付けない（Q4=A。大きさ（手順書 §14.1）で分けたスライスで、前提の見直し・審査の引き継ぎのどちらでもない。先例 audit-handle-path-sink）。
 #   観測できる差は fix-scheduler-deadline-per-execution・fix-scheduler-context-reset-step-budget・fix-execution-budget-usage-fresh・fix-handle-execution-cancel-token
 #   が先に直し、この 2 本は挙動を変えない組み替え（R1：execution ごとの field を 1 つの struct に集め、開始で作り直す。R2：terminal 後に arguments を捨てる）だけを行う。
 #   tree と VM を分けたのは Q2=A（挙動・課金・監査を変えない内部の組み替えで、手順書 §14.1 の同じスライスに入れる規則に当たらない）。
@@ -3696,19 +3697,18 @@ id         = "rev-007-exec-state-tree"
 title      = "tree の評価器の execution ごとの state・meter を 1 つの struct に集め、execution の開始で作り直し terminal で arguments を捨てる（挙動不変の組み替え、execution-control §13・embedding-api §10 規則 7、REV-007）"
 status     = "todo"
 parent     = "REV-007"
-lineage    = "placeholder-rev-007"
 spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
 depends_on = ["fix-scheduler-deadline-per-execution", "fix-scheduler-context-reset-step-budget", "fix-execution-budget-usage-fresh", "fix-handle-execution-cancel-token"]
 design_pr  = 848
 order      = 156
 
-# placeholder-rev-007 を分割した VM の側（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A）。見積もり・order は上の rev-007-exec-state-tree のコメントを参照。
+# placeholder-rev-007 を分割した VM の側（判断役が選択（PR #848）、Q1=A・Q2=A・Q3=A・Q4=A）。見積もり・order は上の rev-007-exec-state-tree のコメントを参照。
+# lineage は付けない（Q4=A。理由・先例は上の rev-007-exec-state-tree のコメントと同じ）。
 [[slice]]
 id         = "rev-007-exec-state-vm"
 title      = "VM の execution ごとの state・meter を 1 つの struct に集め、execution の開始で作り直し terminal で arguments を捨てる（挙動不変の組み替え、execution-control §13・embedding-api §10 規則 7、REV-007）"
 status     = "todo"
 parent     = "REV-007"
-lineage    = "placeholder-rev-007"
 spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）" }
 depends_on = ["fix-scheduler-deadline-per-execution", "fix-scheduler-context-reset-step-budget", "fix-execution-budget-usage-fresh", "fix-handle-execution-cancel-token"]
 design_pr  = 848
