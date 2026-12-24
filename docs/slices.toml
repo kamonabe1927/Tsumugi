@@ -1651,7 +1651,7 @@ sleep_round = 1
 [[slice]]
 id         = "audit-yield-emission-engine-poll"
 title      = "AdmissionQueued / SchedulerPreempted / HostPaused の yield emission（engine-poll 経路）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-emission-engine-poll 実装スライス（scheduler の handle の経路で `AdmissionQueued`・`SchedulerPreempted`・`HostPaused` の `Yielded`/`Resumed` を出す）" }

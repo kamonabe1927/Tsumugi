@@ -1661,20 +1661,24 @@ impl AuditQueueMeter {
     }
 }
 
+/// 同時に開いてよい yield/resume の組の深さの上限（audit-yield-emission-engine-poll Q2=A）。
+///
+/// slice の yield・`AdmissionQueued` か `SchedulerPreempted`・`HostPaused`・`AuditBackpressure` の 4 段。
+pub(crate) const MAX_OPEN_YIELD_PAIRS: usize = 4;
+
 /// yield/resume lifecycle 監査 event（§7.2 CBOR tag 5/6）の pair の状態（Phase 6。
 /// audit-vm-triple-c で tree と VM の共有へ移した）。
 ///
 /// `poll_index` は execution ごとに 0 始まりで単調増加し、1 回の yield/resume pair（`Yielded` と
-/// その直後の `Resumed`）へ同値を使う。`last_yield_reason` / `last_yield_poll_index` は直前の
-/// yield の事由と poll_index、`saved_yield_before_backpressure` は backpressure yield が外側の
-/// yield（SliceFuel/Explicit）の内側で起きたときの退避 slot（B-1、§5.1）。tree（`Evaluator`）と
-/// VM（`Vm`）が同じ型・同じ関数で持ち、実行の入口で [`Self::reset`] する。
+/// 対の `Resumed`）へ同値を使う。`open` は開いた組（事由と poll_index）の stack で、`Yielded` は
+/// push、`Resumed` は一番内側の組を閉じる（§8・§15.3 の入れ子、audit-yield-emission-engine-poll
+/// Q2=A。B-1 の backpressure の 1 段の退避を一般化した形）。深さは
+/// [`MAX_OPEN_YIELD_PAIRS`] までで、超える push は内部の不整合として fail-closed にする。
+/// tree（`Evaluator`）と VM（`Vm`）が同じ型・同じ関数で持ち、実行の入口で [`Self::reset`] する。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AuditYieldPairs {
     poll_index: u64,
-    last_yield_reason: Option<AuditYieldReason>,
-    last_yield_poll_index: u64,
-    saved_yield_before_backpressure: Option<(AuditYieldReason, u64)>,
+    open: Vec<(AuditYieldReason, u64)>,
 }
 
 impl AuditYieldPairs {
@@ -1693,26 +1697,59 @@ impl AuditYieldPairs {
         Ok(index)
     }
 
-    /// 直前の yield が残した事由を取り出し、pair の `Resumed` を返す（slice の先頭の resume）。
+    /// 開いた組を 1 つ push する。深さの上限を超えるなら fail-closed（internal error）。
+    fn push_open(
+        &mut self,
+        reason: AuditYieldReason,
+        poll_index: u64,
+    ) -> Result<(), crate::error::TsumugiError> {
+        if self.open.len() >= MAX_OPEN_YIELD_PAIRS {
+            return Err(crate::error::TsumugiError::internal(
+                0,
+                "開いた yield の組が上限を超えました",
+            ));
+        }
+        self.open.push((reason, poll_index));
+        Ok(())
+    }
+
+    /// 一番内側の開いた組を閉じ、pair の `Resumed` を返す（slice の先頭の resume）。
     pub(crate) fn take_resume(&mut self, usage: BudgetUsage) -> Option<AuditEvent> {
-        let previous_reason = self.last_yield_reason.take()?;
+        let (previous_reason, poll_index) = self.open.pop()?;
         Some(AuditEvent::Resumed {
             previous_reason,
-            poll_index: self.last_yield_poll_index,
+            poll_index,
             usage,
         })
     }
 
-    /// slice の境界の yield へ poll_index を発番し、pair の `Resumed` が再利用できるよう退避して
-    /// `Yielded` を返す。
+    /// 一番内側の開いた組が `matches` を満たすときだけ閉じ、pair の `Resumed` を返す。
+    pub(crate) fn take_resume_if(
+        &mut self,
+        matches: impl Fn(&AuditYieldReason) -> bool,
+        usage: BudgetUsage,
+    ) -> Option<AuditEvent> {
+        if !self.open.last().is_some_and(|(reason, _)| matches(reason)) {
+            return None;
+        }
+        self.take_resume(usage)
+    }
+
+    /// yield へ poll_index を発番し、組を開いて `Yielded` を返す。深さの上限・poll_index の枯渇は
+    /// fail-closed（`Err`。状態は変えない）。
     pub(crate) fn record_yield(
         &mut self,
         reason: AuditYieldReason,
         usage: BudgetUsage,
     ) -> Result<AuditEvent, crate::error::TsumugiError> {
+        if self.open.len() >= MAX_OPEN_YIELD_PAIRS {
+            return Err(crate::error::TsumugiError::internal(
+                0,
+                "開いた yield の組が上限を超えました",
+            ));
+        }
         let poll_index = self.alloc_poll_index(0)?;
-        self.last_yield_reason = Some(reason.clone());
-        self.last_yield_poll_index = poll_index;
+        self.push_open(reason.clone(), poll_index)?;
         Ok(AuditEvent::Yielded {
             reason,
             poll_index,
@@ -1720,46 +1757,40 @@ impl AuditYieldPairs {
         })
     }
 
+    /// 閉じた直後の組（取り消した `Resumed` の事由と poll_index）を開き直す（Q5=A の pause の
+    /// まとめ）。発番はしない。
+    pub(crate) fn reopen(
+        &mut self,
+        reason: AuditYieldReason,
+        poll_index: u64,
+    ) -> Result<(), crate::error::TsumugiError> {
+        self.push_open(reason, poll_index)
+    }
+
     /// backpressure（sink の `Pending`）の `Yielded(AuditBackpressure)` を返す（B-1、§5.1）。
     ///
-    /// 外側 yield の pair 情報を退避してから発番する。発番に失敗したら退避を戻して `Err`。
-    /// 呼び出し元は先に accumulator を flush する（§8 規則7）。
+    /// 外側の組は stack に残したまま内側に組を開く。呼び出し元は先に accumulator を flush する
+    /// （§8 規則7）。
     pub(crate) fn record_backpressure_yield(
         &mut self,
         usage: BudgetUsage,
     ) -> Result<AuditEvent, crate::error::TsumugiError> {
-        self.saved_yield_before_backpressure = self
-            .last_yield_reason
-            .take()
-            .map(|reason| (reason, self.last_yield_poll_index));
-        match self.record_yield(AuditYieldReason::AuditBackpressure, usage) {
-            Ok(event) => Ok(event),
-            Err(e) => {
-                self.restore_saved_yield();
-                Err(e)
-            }
-        }
+        self.record_yield(AuditYieldReason::AuditBackpressure, usage)
     }
 
-    /// backpressure から resume したときの `Resumed(AuditBackpressure)` を返す。直前の事由が
-    /// `AuditBackpressure` のときだけ pair を張り、退避した外側 yield の pair 情報を戻す。
+    /// backpressure から resume したときの `Resumed(AuditBackpressure)` を返す。一番内側の組が
+    /// `AuditBackpressure` のときだけ閉じる（外側の組は stack に残る）。
     pub(crate) fn record_backpressure_resume(&mut self, usage: BudgetUsage) -> Option<AuditEvent> {
-        if !matches!(
-            self.last_yield_reason,
-            Some(AuditYieldReason::AuditBackpressure)
-        ) {
-            return None;
-        }
-        let event = self.take_resume(usage);
-        self.restore_saved_yield();
-        event
+        self.take_resume_if(
+            |reason| matches!(reason, AuditYieldReason::AuditBackpressure),
+            usage,
+        )
     }
 
-    fn restore_saved_yield(&mut self) {
-        if let Some((reason, index)) = self.saved_yield_before_backpressure.take() {
-            self.last_yield_reason = Some(reason);
-            self.last_yield_poll_index = index;
-        }
+    /// poll_index を使い切った状態にする（テスト用。記録の失敗を起こす）。
+    #[cfg(test)]
+    pub(crate) fn exhaust_poll_index_for_test(&mut self) {
+        self.poll_index = u64::MAX;
     }
 }
 
@@ -3369,6 +3400,52 @@ mod tests {
     use crate::budget::{BudgetUsage, FakeClock};
     use crate::error::ErrorKind;
     use std::num::NonZeroU128;
+
+    /// YEP-AT-04: 開いた組の stack。`Resumed` は一番内側を閉じ、上限を超える push は fail-closed。
+    #[test]
+    fn yep_at_04_yield_pairs_stack_nests_and_fails_closed() {
+        let usage = BudgetUsage::default();
+        let mut pairs = AuditYieldPairs::default();
+        let reasons = [
+            AuditYieldReason::SliceFuelExhausted,
+            AuditYieldReason::SchedulerPreempted,
+            AuditYieldReason::HostPaused,
+            AuditYieldReason::AuditBackpressure,
+        ];
+        for reason in &reasons {
+            pairs.record_yield(reason.clone(), usage).expect("push");
+        }
+        assert_eq!(pairs.open.len(), MAX_OPEN_YIELD_PAIRS);
+        // 上限を超える push は Err で、状態（poll_index・stack）を変えない。
+        let error = pairs
+            .record_yield(AuditYieldReason::ExplicitYield, usage)
+            .expect_err("上限");
+        assert_eq!(error.kind(), Some(ErrorKind::Internal));
+        assert_eq!(pairs.open.len(), MAX_OPEN_YIELD_PAIRS);
+        assert!(pairs.reopen(AuditYieldReason::HostPaused, 9).is_err());
+        // 一番内側から閉じる。backpressure の resume は内側が backpressure のときだけ。
+        assert!(pairs.record_backpressure_resume(usage).is_some());
+        assert!(pairs.record_backpressure_resume(usage).is_none());
+        for (index, reason) in reasons[..3].iter().enumerate().rev() {
+            match pairs.take_resume(usage) {
+                Some(AuditEvent::Resumed {
+                    previous_reason,
+                    poll_index,
+                    ..
+                }) => {
+                    assert_eq!(&previous_reason, reason);
+                    assert_eq!(poll_index, index as u64);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(pairs.take_resume(usage).is_none());
+        // 次の発番は続きから（組ごとに異なる）。
+        match pairs.record_yield(AuditYieldReason::ExplicitYield, usage) {
+            Ok(AuditEvent::Yielded { poll_index, .. }) => assert_eq!(poll_index, 4),
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn exec_id(n: u128) -> ExecutionId {
         ExecutionId::new(NonZeroU128::new(n).expect("nonzero"))
