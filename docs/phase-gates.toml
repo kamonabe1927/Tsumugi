@@ -264,8 +264,8 @@ note   = "Phase 2 の範囲（cancel 後に新しい set で別実行できる�
 phase  = 2
 id     = "CAP-AT-05"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
-tests  = ["src/embedding.rs::c3_env_snapshot_is_fixed_and_isolated_from_process_env", "src/embedding.rs::c3_env_granted_missing_key_is_null", "src/embedding.rs::c3_env_ungranted_is_runtime_error", "src/embedding.rs::c3_env_ungranted_is_catchable", "src/vm.rs::c3_vm_env_granted_missing_key_is_null", "src/vm.rs::c3_vm_env_ungranted_is_capability_error"]
-note   = "要素: snapshot が process env の変更に影響されない（process env に実在する key が snapshot に無ければ null）・missing は null・capability 不足は catch 可能な capability error で未捕捉時 RuntimeError を、tree（Engine 経由）と VM（builtin）で確かめる。Environment は snapshot（データ）で adapter を持たないので「adapter call 0」は空の set に呼ぶ対象が無いことで成り立つ"
+tests  = []
+note   = "部分を確かめるテスト: src/embedding.rs の c3_env_snapshot_is_fixed_and_isolated_from_process_env（snapshot に無い key が process env にあっても env() が null）・c3_env_granted_missing_key_is_null・c3_env_ungranted_is_runtime_error・c3_env_ungranted_is_catchable、src/vm.rs の c3_vm_env_granted_missing_key_is_null・c3_vm_env_ungranted_is_capability_error が、missing は null・capability 不足は catch 可能な capability error で未捕捉時 RuntimeError を tree（Engine 経由）と VM（builtin）で確かめる。確かめていない要素: 原文（capability-model.md:1904）の「env snapshot後process env変更が不変」。c3_env_snapshot_is_fixed_and_isolated_from_process_env の set_var は明示 entry から snapshot を作る前にあり、snapshot にある key の値が作ったあとの process env の変更で変わらないこと、process env から作る snapshot（src/cli_capability.rs）が作ったあとの変更を受けないことは、どのテストも見ていないので tests は空にする（CAP-AT-03 の行と同じ形）。Environment は snapshot（データ）で adapter を持たないので「adapter call 0」は空の set に呼ぶ対象が無いことで成り立つ"
 
 [[gate]]
 phase  = 2
@@ -287,7 +287,7 @@ phase  = 2
 id     = "CAP-AT-10"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
 tests  = ["src/capability.rs::fs_target_parse_rejects_lexical_errors", "src/capability.rs::fs_capability_root_lookup_is_exact_match"]
-note   = "fs_target_parse_rejects_lexical_errors が FilesystemTarget::parse で absolute・dot・dotdot・NUL・empty・backslash・drive・UNC（と不正な mount 名）の拒否を確かめ、fs_capability_root_lookup_is_exact_match が mount の prefix 一致をしないことを確かめる（原文の「prefix衝突」は drive prefix と mount の prefix 一致の両方に読んで両方を覆う）。parse の単体テストで、builtin 経由の拒否は VM の lexical_path_error_is_argument が `..` を見るだけだが、この ID の原文は path の拒否そのものなので範囲は覆う"
+note   = "fs_target_parse_rejects_lexical_errors が FilesystemTarget::parse で absolute・dot・dotdot・NUL・empty・backslash・drive・UNC（と不正な mount 名）の拒否を確かめ、fs_capability_root_lookup_is_exact_match が mount の prefix 一致をしないことを確かめる（原文の「prefix衝突」は capability-model に定義が無いが、threat-model の TM-002 の行〔threat-model.md:183〕が受入 ID に TM-AT-02 と CAP-AT-10 を並べ、TM-AT-02〔:228〕が「mount prefix衝突を拒否」と書き、capability-model §8.2〔:370〕が「mountは完全一致し、prefix一致や登録順fallbackをしない」と定めるので、drive prefix と mount の prefix 一致の両方に読んで両方を覆う。mount を 2 つ以上登録したときの routing は CAP-AT-29 の行が未確認として持ち、ここでは覆ったと数えない。root の文字列 prefix の fallback 禁止（:472）の adapter 契約は CAP-AT-14 の範囲）。parse の単体テストで、builtin 経由の拒否は VM の lexical_path_error_is_argument が `..` を見るだけだが、この ID の原文は path の拒否そのものなので範囲は覆う"
 
 [[gate]]
 phase  = 2

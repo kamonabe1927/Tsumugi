@@ -1586,6 +1586,18 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
   同じ列の `1` を根拠に Phase 1 にも行が要ることになるが、Phase 0・1 の行は本スライスで変えないので片側だけの扱いになる。完了 gate の正本（ロードマップの列）と一覧も食い違う。
   Phase 1 の `[[unnumbered]]` の E1 の行（`docs/phase-gates.toml:52-55`、「secret-free Debug」）は受入 ID の無い slice の完了条件で、EMB-AT-14 の行ではない。
 
+- **決定記録（判断役が選択（PR #846）、Q1=A・Q2=A。実装 PR #846 のレビュー指摘 R1・R2 の問い）:**
+  - Q1=A（CAP-AT-10 の「prefix衝突」）: 今のまま（tests 2 本）満たしたに数える。理由: 「prefix衝突」は capability-model に定義が無いが、[脅威モデル](threat-model.md)の TM-002 の行（183 行）が受入 ID に TM-AT-02 と CAP-AT-10 を並べ、
+    TM-AT-02（228 行）は「mount prefix衝突を拒否」と書く。mount の規範は capability-model §8.2（370 行）「mountは完全一致し、prefix一致や登録順fallbackをしない」で、`fs_capability_root_lookup_is_exact_match`（`src/capability.rs`）は
+    `data` を登録した set で `dat` が引けないことを assert する。読み方の根拠が原文にあり、その要素をテストが直接見るので PGB-AT-02 の基準に合う（原則 9、「現在地の扱い」）。設計で守ること: note の読み方の根拠に TM-AT-02 と §8.2 を引き
+    （「定義が無いので note の明記で足りる」だけを根拠にしない）、mount を 2 つ以上登録したときの routing は CAP-AT-29 の行（`tests = []`）が未確認として持つので CAP-AT-10 の note で覆ったと書かない。
+    採らなかった B（root の文字列 prefix と読み、tests に 1 本を残して note に「未確認」）は、root の文字列 prefix と読む根拠が原文に無く（472 行は adapter 契約で受入は CAP-AT-14）、tests を残したまま未確認を書くと一覧の定義
+    （tests が空でなく open が空 = 満たした）で未確認の要素を持ったまま満たしたに数わり、PGB-AT-02 と食い違う。
+  - Q2=A（CAP-AT-05 の「snapshot後process env変更が不変」）: 満たしたに数えない。理由: `c3_env_snapshot_is_fixed_and_isolated_from_process_env` は set_var のあとに明示の entry から snapshot を作るので、snapshot のあとの変更を見ていない。
+    実装範囲 2 の「テストの無い要素が 1 つでも残る ID は `tests = []`」に当たり、CAP-AT-03 の行と基準が揃う（原則 9、「現在地の扱い」）。設計で守ること: CAP-AT-05 を `tests = []` にし、6 本の名前は note に「部分を確かめるテスト」として移し、
+    確かめていない要素（snapshot 後の変更）を note に書く。Phase 2 の数は `満たした 7 / 全 32` になる。これは新しい決定ではなく小節の既存の基準の当てはめである。
+    採らなかった B（「構造上同じ」と読んで数える）は実装の読みでテストが観測した事実ではなく、C（足りないテストを書く）は小節の範囲外である。
+
 ## 17. 最終受入基準
 
 本文書の「実装済み」への変更は次をすべて満たした場合だけ許可する。
