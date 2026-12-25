@@ -50,7 +50,7 @@ D-99・D-100 で capability-model に合わせた）。
 | OCI image が無い（`Dockerfile` が無い） | §9・§17 VRO-AT-12 | — |
 | Kubernetes の参照用 Job・NetworkPolicy が無い（`deploy/` が無い。§1.1 のとおり image の公開前には作らない） | §10・§11・§17 VRO-AT-13/14 | — |
 | 運用 SLO・運用指標が無い | §13・§17 VRO-AT-15 | — |
-| Phase の完了 gate の一覧（`docs/phase-gates.toml`）に Phase 3〜7 の行が無い。形と検査（`tests/phase_gates_contract.rs`）と Phase 0・1 の行は phase-gates-a で、Phase 2 の行は phase-gates-b で作った。ロードマップの「完了 gate」列は Phase 3〜7 では節・spec の slice・受入 ID を文章で並べるだけで、残りを数えられない | §19 | —（未実装範囲。Phase 3・4 は phase-gates-b2、Phase 5・6 は phase-gates-c、Phase 7 は phase-gates-c2 で作る） |
+| Phase の完了 gate の一覧（`docs/phase-gates.toml`）に Phase 2〜4・7 の行が無い。形と検査（`tests/phase_gates_contract.rs`）と Phase 0・1 の行は phase-gates-a で、Phase 5・6 の行は phase-gates-c で作った。ロードマップの「完了 gate」列は Phase 2〜4・7 では節・spec の slice・受入 ID を文章で並べるだけで、残りを数えられない | §19 | —（未実装範囲。Phase 2 は phase-gates-b、Phase 3・4 は phase-gates-b2、Phase 7 は phase-gates-c2 で作る） |
 
 ## 1. 目的と適用範囲
 
@@ -1586,18 +1586,6 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
   同じ列の `1` を根拠に Phase 1 にも行が要ることになるが、Phase 0・1 の行は本スライスで変えないので片側だけの扱いになる。完了 gate の正本（ロードマップの列）と一覧も食い違う。
   Phase 1 の `[[unnumbered]]` の E1 の行（`docs/phase-gates.toml:52-55`、「secret-free Debug」）は受入 ID の無い slice の完了条件で、EMB-AT-14 の行ではない。
 
-- **決定記録（判断役が選択（PR #846）、Q1=A・Q2=A。実装 PR #846 のレビュー指摘 R1・R2 の問い）:**
-  - Q1=A（CAP-AT-10 の「prefix衝突」）: 今のまま（tests 2 本）満たしたに数える。理由: 「prefix衝突」は capability-model に定義が無いが、[脅威モデル](threat-model.md)の TM-002 の行（183 行）が受入 ID に TM-AT-02 と CAP-AT-10 を並べ、
-    TM-AT-02（228 行）は「mount prefix衝突を拒否」と書く。mount の規範は capability-model §8.2（370 行）「mountは完全一致し、prefix一致や登録順fallbackをしない」で、`fs_capability_root_lookup_is_exact_match`（`src/capability.rs`）は
-    `data` を登録した set で `dat` が引けないことを assert する。読み方の根拠が原文にあり、その要素をテストが直接見るので PGB-AT-02 の基準に合う（原則 9、「現在地の扱い」）。設計で守ること: note の読み方の根拠に TM-AT-02 と §8.2 を引き
-    （「定義が無いので note の明記で足りる」だけを根拠にしない）、mount を 2 つ以上登録したときの routing は CAP-AT-29 の行（`tests = []`）が未確認として持つので CAP-AT-10 の note で覆ったと書かない。
-    採らなかった B（root の文字列 prefix と読み、tests に 1 本を残して note に「未確認」）は、root の文字列 prefix と読む根拠が原文に無く（472 行は adapter 契約で受入は CAP-AT-14）、tests を残したまま未確認を書くと一覧の定義
-    （tests が空でなく open が空 = 満たした）で未確認の要素を持ったまま満たしたに数わり、PGB-AT-02 と食い違う。
-  - Q2=A（CAP-AT-05 の「snapshot後process env変更が不変」）: 満たしたに数えない。理由: `c3_env_snapshot_is_fixed_and_isolated_from_process_env` は set_var のあとに明示の entry から snapshot を作るので、snapshot のあとの変更を見ていない。
-    実装範囲 2 の「テストの無い要素が 1 つでも残る ID は `tests = []`」に当たり、CAP-AT-03 の行と基準が揃う（原則 9、「現在地の扱い」）。設計で守ること: CAP-AT-05 を `tests = []` にし、6 本の名前は note に「部分を確かめるテスト」として移し、
-    確かめていない要素（snapshot 後の変更）を note に書く。Phase 2 の数は `満たした 7 / 全 32` になる。これは新しい決定ではなく小節の既存の基準の当てはめである。
-    採らなかった B（「構造上同じ」と読んで数える）は実装の読みでテストが観測した事実ではなく、C（足りないテストを書く）は小節の範囲外である。
-
 ### phase-gates-c 実装スライス（Phase の完了 gate の一覧に Phase 5・6 の受入 ID と未採番の条件を載せる）
 
 issue #547 を受け入れて足した §19 の一覧の 3 本目（phase-gates-a 小節の分け方の表）。目標は §19。`slices.toml` の phase-gates-c の見積もりは「大きければ設計で Phase ごとに分ける」とし、
@@ -1687,6 +1675,9 @@ Phase 5・6 は 1 つの spec（[決定性・実行時監査仕様](determinism-
     原文が「Phase 6でsink eventも同じ」「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」と分けて書く。phase-gates-b 小節の実装範囲 2 は Phase 2 の行からこの部分を外すので、置かなければどの Phase の残りにも数えられず、残りを少なく見せる（原則 9、「現在地の扱い」）。
     内容はロードマップの Phase 6 の列が挙げる第7〜12節（§9 redaction、§7・§10 の schema と fail-closed）の受入に当たり、範囲を絞る根拠は「原文が Phase N で分けるときだけ」（判断役が選択（PR #580）、Q1=A。判断役が選択（PR #831）、Q2=A）と揃う。
     列が名指ししない ID を足さない PR #831 の Q4=A・EMB-AT-14 の記録とは、原文が Phase を書き分けている点で分かれる。採らなかった B（置かずに探し方の限界に書く）は、原文が Phase 6 と名指しする部分が Phase 2 でも Phase 6 でも残りに数えられない。
+- **決定記録（判断役が選択（PR #853）、Q1=A。実装 PR #853 のレビュー役の確かめ d7db6cd〔Gemini の指摘 G1〕の問い。判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/853#issuecomment-8044018437 、判断 https://github.com/kamonabe1927/Tsumugi/pull/853#issuecomment-8044058040 ）:** CAP-AT-22 の Phase 6 の行を `tests = []` にし、`tests/audit_redaction.rs` の ahf_at_03 と `tests/audit_hostcall.rs` の ahf_at_03_shape_follows_descriptor_metadata・`tests/sync_run_host_call.rs` の ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result を「部分を確かめるテスト」として `note` に移し、結果側の Omit・TypeOnly を fake secret で確かめていないと書く。Phase 6 は `満たした 0 / 全 4（残り 4。ID 未採番 19）` になる（PGC-AT-03 の `全` が 4・`ID 未採番` が 19 は変わらない）。
+  理由: 実装範囲 2・PGC-AT-02（テストの無い要素が 1 つでも残る ID は `tests = []`）と、マニフェスト原則 9・優先順位の表「再現可能な検証 > 根拠のない性能・安全性の主張」・「現在地の扱い」（再現可能なテストで裏付けられるまで保証として扱わない）。原文（capability-model §19 の「Phase 6でsink eventも同じ」）の範囲は、sink に届く event のどこにも 3 つの policy で fake secret の本文が出ないことで、sink event は request（引数）と response（結果）の両方を運ぶ。ahf_at_03 は結果が LengthOnly だけで、ahf_at_03_shape_follows_descriptor_metadata は結果の Omit の形を見るが fake secret の不在を見ず、ahf_at_04 は消費されない pending の結果の TypeOnly の形を見るが fake secret を使わない。
+  採らなかったもの: B（引数側で 3 つとも確かめているので「満たした」のまま、`note` の書き方だけ直す）は、原文が引数と結果を分けていないことが結果側を範囲の外に置く根拠にならず、範囲を絞ってよいのは原文が「Phase N で」と書き分けているときだけ（実装範囲 2）で、確かめていない経路を残して数えると保証を過大に見せうる（原則 9）。C（2 本を `tests` に足して「満たした」のまま）は、足す 2 本が形を見るテストで結果側の Omit・TypeOnly を fake secret で確かめず、テストの無い要素が残るので B と同じ。
 
 ### phase-gates-b2 実装スライス（Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる）
 
