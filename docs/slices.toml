@@ -3252,10 +3252,13 @@ sleep_round = 1
 #   列が挙げないので置かず、探し方の限界に書く（Q4=B）。判断役が選択（PR #852）、Q1=A・Q2=A・Q3=A・Q4=B。spec の小節の決定記録に書いた。
 #   47 行（[[gate]] 6 行）で phase-gates-c（49 行）と同じ程度なので分けない。
 # 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +220〜310 行（47 行のエントリ。[[gate]] は 6 行）、ロードマップ 2 行、逸脱一覧 1 行。受入基準 4（PGB2-AT-01..04）。
+# todo に戻した（判断役が選択（PR #852）、2026-12-26 の Q1=A）: 依存の phase-gates-b の実装 PR #846 が取り消され（PR #854）、phase-gates-b が blocked になったため。
+#   #846 の取り消しで Phase 2 の行は main に無い（main 2ffa01c の docs/phase-gates.toml の phase は 0・1・5・6 だけ）。小節の「設計時点の事実」は main 6f62bfb の記録のまま。
+#   phase-gates-b が done になったら、設計時点の事実（Phase 2 の行の数・note・行番号・phase_gates_contract の出力）をその時点の main で確かめ直して ready にする。
 [[slice]]
 id         = "phase-gates-b2"
 title      = "Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる（verification-release-operations §19、issue #547）"
-status     = "ready"
+status     = "todo"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b2 実装スライス（Phase の完了 gate の一覧に Phase 3・4 の受入 ID と未採番の条件を載せる）" }
 acceptance = ["PGB2-AT-01..04"]

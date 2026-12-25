@@ -1779,6 +1779,15 @@ Phase 3・4 の gate の正本（[ロードマップ](roadmap.md)の列）は [�
     一覧に現れないことは「探し方の限界」に残り（原則 9）、Phase 3 の `[[unnumbered]]` には §15.1 の「全fieldについてlimitちょうどが成功し、同一操作の`+1`が対応する`BudgetExceeded`になる」が入るので、budget の境界の条件そのものは Phase 3 の残りに数えられる。
     設計で守ること: 行の数（実装範囲 1・PGB2-AT-01・03、見積もり、`slices.toml` のコメント）を Phase 3 の `[[gate]]` 5 行〔EMB-AT-21・EMB-AT-12・CAP-AT-04・19・21〕にし、「探し方の限界」に CAP-AT-07・08・15・17 がどの Phase の一覧にも現れないことを TM-AT と並べて書く。
     採らなかった A（Phase 3 の `[[gate]]` に置く）は、マニフェストには反しないが、列が名指しせず原文の書き分けも無い ID を一覧だけが足す新しい規則になり、TM-AT を置かない扱いと両立しない。
+- **決定記録（phase-gates-b の取り消しのあとの扱い。判断役が選択（PR #852）、2026-12-26 の Q1=A。上の Q1〜Q4〔2026-12-24〕とは別の Q）:**
+  - Q1=A: phase-gates-b の実装 PR #846 が取り消され（PR #854、main 2ffa01c で `phase-gates-b` は `blocked`）、本スライスの依存が `done` でなくなったので、`phase-gates-b2` を `todo` に戻す（`depends_on` は変えない）。
+    小節・受入基準・上の決定記録・`spec`・`acceptance`・`design_pr` は消さない。上の「設計時点の事実」は main 6f62bfb の記録のまま書き換えない（main 2ffa01c の `docs/phase-gates.toml` に Phase 2 の行は無く、`phase =` の値は 0・1・5・6 だけ）。
+    理由: [文書運用ガイド](documentation-guide.md)「ready の条件」3（`depends_on` のスライスがすべて `done`）を今は満たせない。小節は Phase 2 の行を前提にしており（実装範囲 1「Phase 2 の行の後に」、設計時点の事実の行番号と `Phase 2: 満たした 7 / 全 32`）、
+    ready の条件 6 を今の main で満たしたことにしない。決定記録と小節と、取り消しで前提が崩れた経緯が残る（[マニフェスト](manifesto.md)原則 9）。
+    設計で守ること: `ready` に戻す設計 PR では、phase-gates-b が `done` になった時点の main で、Phase 2 の行の数・`note`・行番号・`phase_gates_contract` の出力を取り直す。
+    採らなかった B（PR を開いたまま phase-gates-b の完了を待つ）は、CI が赤の PR が `loop:design` の枠（手順書 §4）を塞ぎ、phase-gates-b の目覚めの PR を出せなくなる。
+    C（`depends_on` を phase-gates-a に変えて書き直す）は、Q3=A の前提（Phase 2 の行の `note` が範囲外にした部分を切り出す）を変える設計のやり直しになり、phase-gates-b の `sleep_round` は 1 で依存の組み直しを比べる場面（loop-guard §4.5）でもない。
+    D（PR を閉じる）は、決定記録と小節が main に残らず同じ判断をやり直す（原則 9 で A に劣る）。
 
 ## 17. 最終受入基準
 
