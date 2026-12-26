@@ -146,7 +146,8 @@ phase  = 1
 id     = "EMB-AT-09"
 source = { doc = "docs/embedding-api.md", section = "15. 受入基準" }
 tests  = ["src/embedding.rs::e4_completed_commits_language_state", "src/embedding.rs::e4_runtime_error_does_not_poison", "src/embedding.rs::e4_internal_failure_poisons_and_blocks_reuse", "src/embedding.rs::e6_run_panic_maps_to_internal_failure_and_poisons", "src/embedding.rs::e5_pre_run_cancel_returns_cancelled_without_running"]
-note   = "原文が「Phase 1で」と分けて書く部分（Completed・Runtime・InternalFailure・pre-run Cancelled）。どれも Engine::run の戻り値 ExecutionOutcome（Result でも panic でもない terminal channel）の variant を確かめ、run の中の panic も InternalFailure として返る（e6）。Exited と link/control-plane Denied/HostError は「Phase 2で」の部分で範囲外"
+open   = ["fix-host-unwind-payload-drop"]
+note   = "原文が「Phase 1で」と分けて書く部分（Completed・Runtime・InternalFailure・pre-run Cancelled）。どれも Engine::run の戻り値 ExecutionOutcome（Result でも panic でもない terminal channel）の variant を確かめ、run の中の panic も InternalFailure として返る（e6）。Exited と link/control-plane Denied/HostError は「Phase 2で」の部分で範囲外。run の中の panic の payload の Drop が panic すると、2 つ目の panic が catch_host_unwind の外で起きて run の入口を unwind が貫通し、InternalFailure が terminal channel で返らない（embedding-api の逸脱一覧の catch_host_unwind の行）ので、それを直す open のスライスで満たす（verification-release-operations §19.2 の D-198 の決定記録。PR #855 の審査の引き継ぎ）"
 
 [[gate]]
 phase  = 1

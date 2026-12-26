@@ -2815,6 +2815,9 @@ order      = 126
 # 見積もり: src/ 約 10〜40 行（src/embedding.rs の catch_host_unwind）、テスト +40〜100 行。触る仕組みは host boundary の panic の捕捉 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 130 → 131（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 131 → 139（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# PR #855（loop:drift #755 の D-198 のずれの修正）の審査の引き継ぎ: docs/phase-gates.toml の Phase 1 の EMB-AT-09 の行（run の中の panic も InternalFailure として terminal channel で返る）に
+#   この逸脱が当たる。#855 で行の open にこのスライスを置いた。done にする実装 PR は、EMB-AT-09 の行の open からこのスライスを外し、payload の Drop が panic する場合の run の
+#   InternalFailure を確かめるテストを tests に足す（範囲を覆うかは実装の時点で確かめる）。
 [[slice]]
 id         = "fix-host-unwind-payload-drop"
 title      = "catch_host_unwind が panic の payload をその場で drop し、payload の Drop の panic が host boundary を貫通する道を無くす（embedding-api §11 規則 1、PR #790 の審査の引き継ぎ）"
