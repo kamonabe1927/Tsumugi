@@ -1863,6 +1863,26 @@ note   = "actor・asset・trust boundary・保証/非保証・責任分界が re
   満たしたに数える余地が生まれる（原則 9）。PR #572 の決定記録と同じく、b・c の設計で同種の行が実際に出たら、この記録を根拠にその設計 PR で一般化する。詳細は
   「phase0-tm-at-12-gate 実装スライス」の決定記録。
 - **満たした**: `tests` が空でなく、`open` が空のもの。`tests` があっても `open` があるもの（逸脱一覧の行が残る部分実装）と、`tests` が空のもの（まだ無い）は残りに数える。
+- **決定記録（逸脱一覧に行が残る ID。判断役が選択（loop:drift #755 の D-198）、Q1=A）:** 逸脱一覧に行が残る受入 ID（行がその Phase の範囲の要素に当たるもの）は、
+  直すスライスが無くても「満たした」に数えない。行を直すスライスがあれば `open` に書き、無ければ `tests = []` にして、部分を確かめるテストの名前と逸脱一覧の行を `note` に書く（残りに数える）。
+  上の「満たした」の定義・§19.3 の検査・`tests/phase_gates_contract.rs` は変えない。phase-gates-a・b・c・b2 の小節の実装範囲 2 にある「直すスライスが無ければ `open` を空にし、
+  `note` に逸脱一覧の行を指す」は、この記録より前の規則である。小節は設計時点の記録として残し、以後の行の置き方（phase-gates-b・b2・c2 の設計と実装を含む）はこの記録に従う。
+  理由: マニフェストの「現在地の扱い」（正本に「満たしている」と記録され、再現可能なテストで裏付けられるまでは現行実装の保証として扱わない）と原則 9。上の項は `open` のある行を
+  「逸脱一覧の行が残る部分実装」として残りに数えるので、逸脱が残る ID を残りに数えるのがこの定義の趣旨である。直すスライスが無いときだけ `open` を空にすると、同じ逸脱が「満たした」に入る
+  （脅威モデルの D-184 の決定記録〔判断役が選択（PR #722）、Q1=A〕も「`note` は数に効かない」とこの穴を記録している）。テストの無い要素が 1 つでも残る ID を `tests = []` にする
+  規則（phase-gates-a 小節の実装範囲 2）ともそろう。phase-gates-a の決定記録（PR #572）は基準を小節だけに置いたが、b・c の設計で §19.2 の文言では足りないと分かれば
+  目標の章を直すとしており、これはその場合に当たる。採らなかった B（直さないと決めた逸脱は受け入れた差として「満たした」に数える）は、目標との差を逸脱一覧に残したまま
+  Phase の完了の数に入れる。差を受け入れるなら目標の章か受入 ID の原文を変えるのが筋で、gate の数え方で吸収しない。
+  反映の時点（main 190d4b9）で当たる行は Phase 1 の EMB-AT-09 の 1 行で、`open` に `fix-host-unwind-payload-drop` と `fix-run-audit-sink-panic` を置いた（`cargo test --test phase_gates_contract -- --nocapture` の Phase 1 の行が `満たした 4 / 全 13` から `満たした 3 / 全 13` になる）。
+  `note` は e6 のテストで「run の中の panic も InternalFailure として返る」とするが、[組み込みAPI仕様](embedding-api.md)の逸脱一覧の `catch_host_unwind` の行（payload の `Drop` の panic が
+  `run` の入口を貫通する。§11）と、sink の `submit` の unwind panic の行（公開の `Engine::run` は常に監査付きの `run_audited_inner` を通り、e6 のテストも audit sink を持つ engine で `run` を呼ぶ。その sink の `submit` の panic が `run` の入口を貫通する。§11）が、その要素に ID を名指しせずに当たる。これらは最初の探し方では見つからず、前者は PR #855 の審査の引き継ぎで、後者は同 PR の再レビューの指摘で挙がった（下の探し方の限界の形そのもの）。探し方: `docs/phase-gates.toml` の `[[gate]]` のうち「満たした」に数える 5 行（Phase 0 の TM-AT-12、
+  Phase 1 の EMB-AT-01・04・09・13。Phase 5 は `[[gate]]` が無く、Phase 6 の 4 行と残りの Phase 0・1 の行は `open` があるか `tests = []` で、もともと残りに数える）の `note` を読んだ。
+  あわせて、`source` の spec（[脅威モデル](threat-model.md)・[組み込みAPI仕様](embedding-api.md)）の逸脱一覧の表に、5 行の ID を名指しする行があるかを ID の文字列で探した（無かった）。
+  審査の引き継ぎのあと、EMB-AT-09 の行を `note` の要素ごとに embedding-api の逸脱一覧の §11 の行と突き合わせた。残りの 4 行（TM-AT-12・EMB-AT-01・04・13）は要素ごとの突き合わせをしていない。
+  EMB-AT-04 の `note` が指す `StartError` の行（`ContextBusy` が無い）は、原文が「borrowまたはContextBusyで拒否」で borrow による拒否で足りるので、当たらない。
+  逸脱一覧の行が ID を名指しせずにその要素に当たり、`note` も触れていないものは、この探し方では見つからない（残りうる。ほかの spec の逸脱一覧も ID の名指しでは探していない）。
+  Phase 2 の行は phase-gates-b の実装 PR #846 の取り消し（PR #854）で main に無い。#846 の CAP-AT-19 の行（`tests` 13 本・`open` なし。`note` が [Capability](capability-model.md) の
+  逸脱一覧の §11.2 の行〔延期先は C8〕を指す。main 6f62bfb）が当たる例で、phase-gates-b の設計し直しでこの記録に従う。
 
 ### 19.3 検査（`tests/phase_gates_contract.rs`）
 
