@@ -6298,7 +6298,7 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界も動かさない（VM の内部の命令の取り出しと課金の経路の内部の速さだけで、capability・host function・audit sink の口と OS の境界は変えない）。触る脅威は TM-005（CPU の枯渇。fuel・watchdog の判定の点を変えずに 1 命令の重さを下げる向きで、§11 の TM-AT-05 の既存の受入試験（このテストを含む）と FCW-AT-01 で確かめる）と TM-016（予算超過を script が捕まえて続ける。F1-AT-09 のテストを変えずに通すことで TM-AT-16 の観測を保つ）。
 - **想定の変更規模**: `src/` 約 40〜200 行（`src/vm.rs` の `run_frames_loop` の命令の取り出しと `dispatch` の引数 30〜120、2 に手を入れたときの `src/budget.rs`・`src/audit.rs` 20〜80）。test は 0〜120 行（FCW-AT-02 の crate 内の test）。触る仕組みは VM の 1 命令の固定費 1 つ。受入基準 5（FCW-AT-01..05）。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。計測（2 つの commit の計装ビルドと実行）に 20〜30 分かかるので、実装役は先に main の値を取ってから手を入れる。
 - **done PR で行う逸脱一覧の更新**: この spec の逸脱一覧は変えない（観測値の逸脱ではない）。FCW-AT-04 の値は実装 PR 本文に残す。
-- **ほかのスライスとの関係**: PR #831 は一時停止のあと `loop:stuck` で閉じ、出し直し（PR #842）で進んだので、このスライスを待つ PR は今は無い。fix-vm-heap-scope-charge-cost（done）の HSC-AT-01・02 のテストを FCW-AT-01 の確かめに使う。
+- **ほかのスライスとの関係**: この小節の設計 PR は #856（`design_pr` を #835 から #856 にした）。PR #831 は一時停止のあと `loop:stuck` で閉じ、出し直し（PR #842）で進んだので、このスライスを待つ PR は今は無い。fix-vm-heap-scope-charge-cost（done）の HSC-AT-01・02 のテストを FCW-AT-01 の確かめに使う。
 
 判断の候補（PR 本文にも同じものを書く）:
 

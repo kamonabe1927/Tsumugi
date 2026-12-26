@@ -1608,7 +1608,7 @@ order      = 136
 # 目覚め（2026-12-26、loop-guard §4.5、手順書 §6.2 の 6。main 1449143）: 止まった原因（issue #615 の「テストを緩めない」の最も厳しい読み方）は残っている
 # （#615 のあと kamonabe の書き込みは無い）。前提を見直し、直す対象をテストの形から実装の側（計装ビルドの --vm の 1 命令の固定費。
 # run_frames_loop の命令ごとの OpCode の複製、届かなければ fuel の課金の経路の内部）に置き換え、テスト・cli_fixture.rs・script・上限の値を変えない形にした
-# （spec「fix-f1-at-09-cli-timeout の目覚めの設計」小節。判断の候補 Q1・Q2 は設計 PR）。時間切れは run 51537178740（12/24、docs だけの PR）でも出ている。
+# （spec「fix-f1-at-09-cli-timeout の目覚めの設計」小節。判断の候補 Q1・Q2 は設計 PR #856。design_pr を #835 から #856 にした）。時間切れは run 51537178740（12/24、docs だけの PR）でも出ている。
 # 見積もり: src/ 約 40〜200 行、test 0〜120 行、触る仕組みは VM の 1 命令の固定費 1 つ、受入基準 5（FCW-AT-01..05）。
 [[slice]]
 id         = "fix-f1-at-09-cli-timeout"
@@ -1617,12 +1617,12 @@ status     = "ready"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/execution-control.md", section = "fix-f1-at-09-cli-timeout の目覚めの設計（テストを変えず、VM の 1 命令の固定費を下げて計装ビルドの時間に余裕を戻す）" }
 acceptance = ["FCW-AT-01..05"]
-design_pr  = 835
+design_pr  = 856
 issues     = [834]
 order      = 110
 blocked_at = "2026-12-22T23:37:00Z"
 sleep_round = 1
-woken_at   = "WOKEN"
+woken_at   = "2026-12-26T07:38:16Z"
 
 # 設計の回（2026-12-05、loop-runbook §6.2 の 6）で、前提の sink を持つ handle の経路（scheduler の crate::engine::Engine・ExecutionHandle）が
 # main に無いことを確かめた（spec「audit-yield-emission-engine-poll の設計（sink を持つ handle の経路が無いため todo のまま）」小節）。
