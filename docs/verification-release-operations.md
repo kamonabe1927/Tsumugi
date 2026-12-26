@@ -1873,9 +1873,9 @@ note   = "actor・asset・trust boundary・保証/非保証・責任分界が re
   規則（phase-gates-a 小節の実装範囲 2）ともそろう。phase-gates-a の決定記録（PR #572）は基準を小節だけに置いたが、b・c の設計で §19.2 の文言では足りないと分かれば
   目標の章を直すとしており、これはその場合に当たる。採らなかった B（直さないと決めた逸脱は受け入れた差として「満たした」に数える）は、目標との差を逸脱一覧に残したまま
   Phase の完了の数に入れる。差を受け入れるなら目標の章か受入 ID の原文を変えるのが筋で、gate の数え方で吸収しない。
-  反映の時点（main 190d4b9）で当たる行は Phase 1 の EMB-AT-09 の 1 行で、`open` に `fix-host-unwind-payload-drop` を置いた（`cargo test --test phase_gates_contract -- --nocapture` の Phase 1 の行が `満たした 4 / 全 13` から `満たした 3 / 全 13` になる）。
+  反映の時点（main 190d4b9）で当たる行は Phase 1 の EMB-AT-09 の 1 行で、`open` に `fix-host-unwind-payload-drop` と `fix-run-audit-sink-panic` を置いた（`cargo test --test phase_gates_contract -- --nocapture` の Phase 1 の行が `満たした 4 / 全 13` から `満たした 3 / 全 13` になる）。
   `note` は e6 のテストで「run の中の panic も InternalFailure として返る」とするが、[組み込みAPI仕様](embedding-api.md)の逸脱一覧の `catch_host_unwind` の行（payload の `Drop` の panic が
-  `run` の入口を貫通する。§11）がその要素に ID を名指しせずに当たる。これは最初の探し方では見つからず、PR #855 の審査の引き継ぎで挙がった（下の探し方の限界の形そのもの）。探し方: `docs/phase-gates.toml` の `[[gate]]` のうち「満たした」に数える 5 行（Phase 0 の TM-AT-12、
+  `run` の入口を貫通する。§11）と、sink の `submit` の unwind panic の行（公開の `Engine::run` は常に監査付きの `run_audited_inner` を通り、e6 のテストも audit sink を持つ engine で `run` を呼ぶ。その sink の `submit` の panic が `run` の入口を貫通する。§11）が、その要素に ID を名指しせずに当たる。これらは最初の探し方では見つからず、前者は PR #855 の審査の引き継ぎで、後者は同 PR の再レビューの指摘で挙がった（下の探し方の限界の形そのもの）。探し方: `docs/phase-gates.toml` の `[[gate]]` のうち「満たした」に数える 5 行（Phase 0 の TM-AT-12、
   Phase 1 の EMB-AT-01・04・09・13。Phase 5 は `[[gate]]` が無く、Phase 6 の 4 行と残りの Phase 0・1 の行は `open` があるか `tests = []` で、もともと残りに数える）の `note` を読んだ。
   あわせて、`source` の spec（[脅威モデル](threat-model.md)・[組み込みAPI仕様](embedding-api.md)）の逸脱一覧の表に、5 行の ID を名指しする行があるかを ID の文字列で探した（無かった）。
   審査の引き継ぎのあと、EMB-AT-09 の行を `note` の要素ごとに embedding-api の逸脱一覧の §11 の行と突き合わせた。残りの 4 行（TM-AT-12・EMB-AT-01・04・13）は要素ごとの突き合わせをしていない。

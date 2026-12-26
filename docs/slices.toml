@@ -2839,6 +2839,9 @@ order      = 139
 # 見積もり: src/ 約 40〜150 行（src/embedding.rs の run_audited_inner と AuditDelivery）、触る仕組みは run の監査付き経路の sink 呼び出しの境界 1 つ、受入基準は設計で決める（5 以内）。
 # order の付け直し: 131 → 139（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 139 → 140（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# PR #855（loop:drift #755 の D-198 のずれの修正）の再レビューの指摘: docs/phase-gates.toml の Phase 1 の EMB-AT-09 の行（run の中の panic も InternalFailure として terminal channel で返る。
+#   公開の Engine::run は常に監査付きの経路を通る）にこの逸脱が当たる。#855 で行の open にこのスライスを置いた。done にする実装 PR は、EMB-AT-09 の行の open からこのスライスを外し、
+#   sink の submit の panic で run が InternalFailure を返すことを確かめるテストを tests に足す（範囲を覆うかは実装の時点で確かめる）。
 [[slice]]
 id         = "fix-run-audit-sink-panic"
 title      = "sink を持つ Engine の Engine::run・run_audited で、Started の submit・Terminal の配送の sink callback の unwind panic をホストへ伝えず InternalFailure にする（embedding-api §11 規則 1〜3、issue #787 の設計で確かめた逸脱）"
