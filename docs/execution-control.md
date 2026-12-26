@@ -6260,6 +6260,59 @@ context baseline を課金済みの状態である。facade の `Engine::run` �
   - **Q1 = blocked（決めない 2）**: 争点は kamonabe の書き込み（issue #615）の読み方で、判断役は字義どおりで最も厳しい読み方を採った（[開発ループの守り](loop-guard.md) §4.3）。#615 の「望むこと」は `f1_fuel_limit_is_not_catchable_in_both_engines` と `cli_default_budget_is_finite_in_both_engines` を名指しし、期限やスライスの限定を書いていない。最も厳しい読み方は「この 2 つのテストは、既定の上限まで回す重い実行を、CLI の 30 秒の上限の下に置いたまま保つ」で、A・B・C のどれもこれを満たさない。A の (a) は本体が空の無限ループの上限を下げるので、この script では「軽くする」と中身が同じで、(b) は重い実行を子プロセスの 30 秒の上限の外に移すので、上限を延ばすより強い緩め方になる。HSC-AT-04・05 は実装 PR の本文に 1 回貼った計測で、CI で続けて測るものではなく、HSC-AT-03 は 2 つのテストの本体と属性を変えないことを #615 の「緩めない」として記録している。issue #663 の資料（GitHub の外の kamonabe の説明）は、#615 の方針がすべてのテストには当てはまらないと言うまでで、名指しされたこの 2 つに当てはまらないとは言っていない。採らなかったもの: A（原則 9 に照らした比較では 3 つの中で最もよく、測る中身は減らないが、#615 の最も厳しい読み方を満たさない）、B（既定の上限で F1-AT-09 の script を流す観測が無くなり、#615 の字義にも反する。原則 9）、C（出荷するバイナリの終了コードと診断を F1-AT-09 で測らなくなる。原則 9）。
   - 反映: スライスを `blocked`（`blocked_reason` の末尾に `決めない 2`、`blocked_at = "2026-12-22T23:37:00Z"`、`sleep_round = 1`）にし、設計 PR #835 をその状態整理の PR に直した（`Closes #834`。[開発ループの守り](loop-guard.md) §4.3・§4.5、[開発ループ手順書](loop-runbook.md) §7.3 の 3）。寝かせたあとの再挑戦（目覚め）では、#615 の「テストを緩めない」がこの 2 つのテストに今も掛かるか（kamonabe の書き込みがあればそれに従う）と、重い実行を 30 秒の上限の下に残したまま直す形（#615 のときのような実装の側の直し）を見直す。判断役の材料: 設計役の手元の計測（debug、`bf4846e`、既定の上限の `--vm` 6.00 秒）は #615 の時点（debug 8.3〜11.1 秒）より速く、実装の退行は今回は示されていない（判断役は測り直していない）。
 
+### fix-f1-at-09-cli-timeout の目覚めの設計（テストを変えず、VM の 1 命令の固定費を下げて計装ビルドの時間に余裕を戻す）
+
+> 状態: **ready**（目覚め。[開発ループの守り](loop-guard.md) §4.5、[開発ループ手順書](loop-runbook.md) §6.2 の 6）。上の「fix-f1-at-09-cli-timeout 実装スライス」小節（PR #835）の実装範囲・受入基準 FCT-AT-01..03 は blocked の前の記録で、着手の対象ではない。着手の対象はこの小節の実装範囲と受入基準 FCW-AT-01..05 である。判断の候補 Q1・Q2 は判断役が選択（PR #856。Q1=A・Q2=A、末尾の決定記録）。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。
+
+**止まった原因と前提の見直し。** PR #835 の判断（Q1=blocked（決めない 2））は、issue #615 の kamonabe の「テストを緩めない（30 秒の上限を延ばさない、ignore にしない、スクリプトを軽くしない）」を字義どおりで最も厳しく読み、「名指しされた 2 つのテスト（`f1_fuel_limit_is_not_catchable_in_both_engines`・`cli_default_budget_is_finite_in_both_engines`）は、既定の上限まで回す重い実行を、CLI の 30 秒の上限の下に置いたまま保つ」とした。PR #835 の候補 A・B・C はどれもテストの形を変えるもので、これを満たさなかった。決定記録は、目覚めで「重い実行を 30 秒の上限の下に残したまま直す形（#615 のときのような実装の側の直し）」を見直すよう書いている。
+
+- いまの main（`1449143`）で確かめたこと: #615 のあと、この 2 つのテストについての kamonabe（user id 19951033）の GitHub 上の書き込みは無い（2026-12-20 以降の issue のコメント・issue を REST で読んだ）。止まった原因（#615 の書き込み）は残っている。
+- 前提の見直し: 共通する原因は「直す対象をテストの形に置いたこと」である。#615 と同じく直す対象を実装の側（計装ビルドの `--vm` の 1 命令あたりの固定費）に置けば、テスト・`cli_fixture.rs`・スクリプト・上限の値に触れずに済み、最も厳しい読み方を満たす。スライスの ID・`order` は変えず、目標を「テストを作り直す」から「テストを変えずに、テストが 30 秒の上限の下で余裕を持って通るように VM の固定費を下げる」に置き換える。テストの形を変える案（PR #835 の A・B・C）はこの小節では採らない。
+
+設計時点（main `1449143`）の事実:
+
+- 時間切れは続いている: PR の CI の run 51537178740（`docs/placeholder-rev-007`、763b157、2026-12-24、docs だけの PR）で、`Coverage` だけが `tests/support/cli_fixture.rs:33` の `uncatchable [vm=true]: 30秒以内に完了しませんでした` で落ちた（`f1_fuel_limit_is_not_catchable_in_both_engines`。ほかのジョブは成功）。main の push の CI は 2026-12-22 の ae72743（run 51095577608）のあと、`Coverage` の失敗は無い（2026-12-26 までの 17 回。失敗した run は `Test (macos-latest)` の runner 起因の取り消しだけ）。通ったり落ちたりで、壁時計が余裕の際にある。
+- テストは変わっていない: `tests/integration.rs:4322-4346`（`f1_fuel_limit_is_not_catchable_in_both_engines`。`while true` を legacy の上書き無しで CLI の tree と `--vm` に流し、期待する診断は `上限: 20000000`）、`tests/integration.rs:684`（`cli_default_budget_is_finite_in_both_engines`）、`tests/support/cli_fixture.rs:8` の `DEFAULT_TIMEOUT` 30 秒。
+- 手元の時間（4 コアの macOS、debug、`1449143`、F1-AT-09 の script を CLI のバイナリで 1 本）: tree 4.56 秒、`--vm` 5.97 秒。落ちるのは `--vm` の側だけである（issue #834・PR #835・run 51537178740 とも `[vm=true]`）。
+- `--vm` の実行の内訳（同じ機械、debug、macOS の `sample` で 4 秒、実行中のスレッドの top of stack の上位）: `_platform_memmove` 354、`Vm::dispatch` 352、`Vm::run_frames_loop` 273、`OpCode::clone` 229、`Vm::finish_instruction` 92、`CumulativeRequest` の iter の `next` 92、`memcpy` の stub 81、`BudgetChargeAccumulator::note`・`position`・`group_key` の合計 約 120、`BudgetLedger::reserve`・`Reservation::commit_all`・`committed_of`・`move_to_committed` の合計 約 100。`memmove`・`memcpy`・`OpCode::clone` の合計（約 660）は、`run_frames_loop` が `HeapFrameEnter`・`HeapFrameExit` 以外の命令を 1 つ実行するたびに `OpCode` を複製する箇所（`src/vm.rs:1621-1627` の `FastOp::Other(other.clone())`）から来る。`OpCode` は `String` を持つ腕（`GetGlobal(String)` など。`src/opcode.rs:32` 以下）を含む enum で、`Charge(ChargeKind)`・`Loop(usize)` のような小さい命令でも enum 全体を写す。
+- fuel の課金は `Vm::charge`（`src/vm.rs:2153-2160`）が `BudgetLedger::charge_fuel`（`src/budget.rs:1885`）を呼び、その中で予約（`src/budget.rs:1772` の `reserve`）と確定（`src/budget.rs:1234` の `commit_all`）と accumulator への通知（`src/audit.rs:1198` の `note`）を通る。`Charge(LoopIteration)` は反復ごとに 1 回（`src/compiler.rs:800`・`:893`）。この経路は tree と共有である。
+- fix-vm-heap-scope-charge-cost（done、issue #615）は `HeapFrameEnter`・`HeapFrameExit` を複製せずに実行する形にした（`src/vm.rs:1617-1647` のコメント）。ほかの命令の複製はそのまま残っている。
+
+- **実装範囲**:
+  1. `run_frames_loop` の命令の取り出しで、命令ごとの `OpCode` の複製をやめる（参照で実行する、または `Rc` で共有した chunk の位置で引くなど。形は実装役が選び、実装 PR 本文に書く）。`dispatch` の腕の処理の中身と順序は変えない。
+  2. 1 で FCW-AT-04 に届かなければ、fuel の課金の経路（`BudgetLedger::charge_fuel` の予約・確定と accumulator の通知）の内部の固定費を下げる。課金の点・量・順序、`BudgetCharged` の 256 charge の切り出し、`flush` の時点は変えない。
+  3. opcode の集合・compiler の出力・verifier・yield 可能点の side table・`DEFAULT_TOTAL_FUEL`・`BudgetConfig::standard` は変えない。
+  4. 届かなければ、テストを緩めず、数値（下の「時間の測り方」の値）を添えて止まり、判断の候補を出す。
+- **範囲外**（変えないもの）:
+  - `tests/support/cli_fixture.rs`、`f1_fuel_limit_is_not_catchable_in_both_engines`・`cli_default_budget_is_finite_in_both_engines` の本体と属性、テストの `#[ignore]`・`cfg_attr(..., ignore)` の有無、`.github/` の CI の設定（凍結）。
+  - 言語の挙動、出荷する CLI の口と振る舞い（stdout・stderr・終了コード）、課金の点と量、監査の event の件数・中身・順、tree と VM の一致。
+  - tree の実行の速さ（落ちているのは `--vm` だけ。2 で共有の課金の経路が軽くなるのは副作用として許す）。
+  - 同じ時間切れがほかのテストで出れば、手順書 §6.1 の 6 のとおり別の issue で扱う。
+- **受入基準**:
+  - **FCW-AT-01（観測値が変わらない）**: `cargo test` が既存の期待値を変えずに通り、`tests/vm_parity.rs` の既知の差分一覧が 0 件のまま gate が通る。fix-vm-heap-scope-charge-cost の HSC-AT-01・HSC-AT-02 のテスト（`tests/vm_parity.rs` の `hsc_at_01_heap_scope_cost_cases_match`、`src/vm.rs` の `heap_scope_charge_cost_tests::hsc_at_02_scope_charge_points_unchanged`）も無改変で通る。確かめ方: CI。
+  - **FCW-AT-02（課金の通知が変わらない）**: 2 に手を入れたときは、crate 内の `#[cfg(test)]` の test で、fuel と `HeapBytes` のグループを交互に通知したときの 256 charge の切り出しと `flush` の後の `BudgetCharged` の列が、実装の前の main と同じになることを確かめる（期待値は数値で持つ。実装の前の main で同じ test を流した値）。1 だけのときは該当なし（実装 PR 本文にそう書く）。
+  - **FCW-AT-03（テストを緩めていない）**: `git diff origin/main...HEAD -- tests/support/cli_fixture.rs` が空で、`tests/integration.rs` の 2 つのテストの本体と属性に差分が無く、`.github/` に差分が無い。確かめ方: 実装 PR 本文に diff の結果を貼り、レビュー役が確かめる。
+  - **FCW-AT-04（計装ビルドの時間）**: 下の「時間の測り方」で、同じ機械で測った F1-AT-09 の script の `--vm` の 4 本同時の最も遅い 1 本が、main（実装の前）の同じ値の 0.70 倍以下で、1 本ずつ 5 回の中央値も 0.70 倍以下（判断役が選択（PR #856）、Q2=A）。確かめ方: 実装 PR 本文に測った機械（コア数）・各回の値・中央値・比を貼る。
+  - **FCW-AT-05（CI）**: 実装 PR の CI の `Coverage` が成功する（再実行で通したものは数えない）。
+- **時間の測り方**（FCW-AT-04。CI の workflow は凍結されていて測る job を足せず、壁時計を `cargo test` の assertion にすると揺れるので、手順を固定して実装 PR 本文に結果を貼る。fix-vm-heap-scope-charge-cost の HSC-AT-05 の手順と同じ形）: 比べる commit（main と PR の head）ごとに `RUSTFLAGS="-C instrument-coverage" cargo build --target-dir target/cov` を作り（`LLVM_PROFILE_FILE=/dev/null`）、F1-AT-09 の script（`try\n  while true\n  end\ncatch e\n  print("caught")\nend\nprint("after")\n`）を `--vm` で 1 本ずつ 5 回流して経過時間の中央値を取り、続けて 4 本を同時に流して最も遅い 1 本の時間を取る。ほかの重い処理を止め、2 つの commit を同じ機械で続けて測る。参考に debug の `sample`（macOS）か `callgrind`（Linux）の上位も貼ってよい（基準にはしない）。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界も動かさない（VM の内部の命令の取り出しと課金の経路の内部の速さだけで、capability・host function・audit sink の口と OS の境界は変えない）。触る脅威は TM-005（CPU の枯渇。fuel・watchdog の判定の点を変えずに 1 命令の重さを下げる向きで、§11 の TM-AT-05 の既存の受入試験（このテストを含む）と FCW-AT-01 で確かめる）と TM-016（予算超過を script が捕まえて続ける。F1-AT-09 のテストを変えずに通すことで TM-AT-16 の観測を保つ）。
+- **想定の変更規模**: `src/` 約 40〜200 行（`src/vm.rs` の `run_frames_loop` の命令の取り出しと `dispatch` の引数 30〜120、2 に手を入れたときの `src/budget.rs`・`src/audit.rs` 20〜80）。test は 0〜120 行（FCW-AT-02 の crate 内の test）。触る仕組みは VM の 1 命令の固定費 1 つ。受入基準 5（FCW-AT-01..05）。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。計測（2 つの commit の計装ビルドと実行）に 20〜30 分かかるので、実装役は先に main の値を取ってから手を入れる。
+- **done PR で行う逸脱一覧の更新**: この spec の逸脱一覧は変えない（観測値の逸脱ではない）。FCW-AT-04 の値は実装 PR 本文に残す。
+- **ほかのスライスとの関係**: この小節の設計 PR は #856（`design_pr` を #835 から #856 にした）。PR #831 は一時停止のあと `loop:stuck` で閉じ、出し直し（PR #842）で進んだので、このスライスを待つ PR は今は無い。fix-vm-heap-scope-charge-cost（done）の HSC-AT-01・02 のテストを FCW-AT-01 の確かめに使う。
+
+判断の候補（PR 本文にも同じものを書く）:
+
+- **Q1**: 目覚めで直す対象をどこに置くか。A（推奨）: 上のとおり、テストを変えずに VM の 1 命令の固定費（命令の複製、届かなければ fuel の課金の経路の内部）を下げる。B: PR #835 の候補 A（CLI は上限を下げ、既定の上限は `FakeClock` で bin の test に移す）に戻す。C: 進められる形が無いとして寝かせ直す（`sleep_round` を 2 にする）。根拠: A は #615 の「テストを緩めない（30 秒の上限を延ばさない、ignore にしない、スクリプトを軽くしない）」を字義どおりで最も厳しく読んでも満たし（テスト・`cli_fixture.rs`・script・上限の値に差分が無い）、#615 と同じく実装の側を直す（原則 9、loop-guard §4.3 の kamonabe の書き込みの読み方）。観測値を変えないので原則 5 にも沿う。B は PR #835 で最も厳しい読み方を満たさないとされた形で、kamonabe の新しい書き込みが無い今、同じ理由で blocked になる。C は A という進められる形があるのに寝かせることになり、時間切れが PR の CI を偶然で止め続ける（run 51537178740）。マニフェストに反しうる選択肢: B（#615 の最も厳しい読み方に反し、原則 9 の「テストを緩めない」を弱める読み替えになりうる）。時間の上限の延長・`#[ignore]`・`Coverage` でだけ外す・assert を弱める形は選択肢に挙げない。
+- **Q2**: 余裕の基準をどう置くか。A（推奨）: 同じ機械で main と比べた比で、4 本同時の最も遅い 1 本と 1 本の中央値がどちらも 0.70 倍以下。B: fix-vm-heap-scope-charge-cost と同じく #607 の前（`a206844`）との比（1.10 倍以内）にする。C: 絶対値（4 本同時の最も遅い 1 本が 20 秒未満など）。根拠: A は機械に依らず再現できる比で（原則 9）、issue #615 の計測（計装ビルドの 4 本同時 19.9 秒、8 本 37.8 秒）では 30 秒の上限との差が並列の負荷で消えるので、0.70 倍で 4 本同時の値が 30 秒の半分前後になり、8 本同時程度の負荷にも余裕が残る。B は #615 のスライスがすでに満たした基準で、それでも時間切れが続いているので余裕の基準にならない。C は機械と負荷で値が変わり、実装役・レビュー役の手元で同じ判定にならない。マニフェストに反しうる選択肢: なし。
+
+- **決定記録（判断役が選択（PR #856）。Q1=A・Q2=A）**: 判断 https://github.com/kamonabe1927/Tsumugi/pull/856#issuecomment-8087832847 。
+  - **Q1 = A**（直す対象を実装の側に置き、テストは変えない）: kamonabe の書き込み（issue #615）の読み方が争点のときは、字義どおりで最も厳しい読み方を採る（[開発ループの守り](loop-guard.md) §4.3）。PR #835 の決定記録では、最も厳しい読み方を「名指しされた 2 つのテストは、既定の上限まで回す重い実行を、CLI の 30 秒の上限の下に置いたまま保つ」とした。A は `tests/support/cli_fixture.rs`・2 つのテストの本体と属性・script・上限の値・`.github/` に差分を作らない（FCW-AT-03）ので、この読み方を満たす。opcode の集合、課金の点と量と順、監査の event、tree と VM の一致を変えないので原則 5 に沿う。FCW-AT-01・02 と計測（FCW-AT-04）で裏付けるので、原則 9 と優先順位の表の「再現可能な検証」にも沿う。速さを競う最適化ではない。原則 6 を裏付ける F1-AT-09 の観測を runner の偶然から外すためのものなので、「目指さないもの」（最大の実行速度）にも当たらない。スライスの目標は「テストを作り直す」から「テストを変えずに VM の固定費を下げる」に変わるが、言語の挙動・公開 API は変えない。複製をやめるだけで FCW-AT-04 に届くかは、実装してみないと分からない。届かなければ、実装範囲 4 のとおりテストを緩めずに、数値を添えて止まる。採らなかったもの:
+    - B: PR #835 の判断で、#615 の最も厳しい読み方を満たさないとされた形である。kamonabe の新しい書き込みが無く、読み方は変わらないので、選べば弱い読み替えになる（原則 9）。
+    - C: A という進め方があり、それは最も厳しい読み方を満たし、マニフェストにも反しない。したがって「進められる形が無い」（loop-guard §4.5）に当たらない。寝かせると、原則 6 を裏付けるテストが通ったり落ちたりする状態が続く（原則 9）。
+  - **Q2 = A**（余裕の基準は、同じ機械で実装の前の main と比べた比で置く。計装ビルドの 4 本同時の最も遅い 1 本と、1 本ずつ 5 回の中央値が、どちらも 0.70 倍以下）: 比は機械の速さに依らないので、実装役とレビュー役が別の機械で測っても同じ判定になる（原則 9）。手順は fix-vm-heap-scope-charge-cost の HSC-AT-04・05 と同じ形である。この基準はテストを緩めるものではなく、実装の側に課す条件で、テストの 30 秒の上限はそのまま残る。CI の `Coverage` が再実行なしで通ることは、FCW-AT-05 が別に確かめる。0.70 という値は、設計役が #615 の計測から置いた目安で、判断役が選んだのは「比で置く」ことである。値に届かないときは、値を下げて通さない。実装範囲 4 のとおり止まって、判断の候補にする。採らなかったもの:
+    - B（a206844 との比で 1.10 倍以内）: #615 のスライスがすでに満たした基準で、そのあとも時間切れが出ている（run 51095577608・51148905329・51537178740）。
+    - C（絶対値）: 値が機械と負荷で変わり、測る人によって判定が変わる（原則 9）。
+
 ### placeholder-rev-007 の棚卸しと分割案（REV-007 の残り：context の state と execution ごとの state・meter の分離）
 
 ロードマップの REV-007（`ExecutionContext` の session state と run meter を request ごとに分離）の残りを棚卸しし、分割案を示す。
