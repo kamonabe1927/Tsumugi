@@ -1882,12 +1882,60 @@ impl BudgetLedger {
     /// 既存の step 課金を置き換える入口。上限超過・overflow・cancel はいずれも
     /// [`ControlStop`] として返る。amount が確定しているため commit は reserved と
     /// 同額になる。
+    ///
+    /// fuel だけの 1 要求なので、[`Self::reserve`] → [`Reservation::commit_all`] と同じ確認と記録を、
+    /// 汎用の要求の列と guard を作らずに行う（fix-f1-at-09-cli-timeout。VM の 1 命令の固定費を下げる）。
+    /// 確認の順（未 settle の印・cancel・deadline・上限）、返す [`ControlStop`]、台帳の値、
+    /// accumulator への通知（`commit_resource` と同じ `note_charge`）は汎用の経路と同じである。
+    /// 予約して同額を確定するので、`reserved` は前後で変わらない。
     pub fn charge_fuel(&mut self, amount: u64, phase: ExecutionPhase) -> Result<(), ControlStop> {
-        let req = CumulativeRequest {
-            resource: BudgetResource::Fuel,
-            amount,
+        // 故障注入（テストだけ）が張られている間は、guard を落とす汎用の経路を通す。
+        #[cfg(test)]
+        if self.inject_unsettled_at.is_some() {
+            let req = CumulativeRequest {
+                resource: BudgetResource::Fuel,
+                amount,
+            };
+            self.reserve(&[req], phase)?.commit_all();
+            return Ok(());
+        }
+        self.check_unsettled()?;
+        self.check_cancel()?;
+        self.check_deadline()?;
+        // `reserve_one` の fuel の場合と同じ判定（`used + reserved + requested` を checked add で上限と比べる）。
+        let limit = self.config.total_fuel;
+        let used = self.committed.fuel;
+        let reserved = self.reserved.fuel;
+        let requested = match used
+            .checked_add(reserved)
+            .and_then(|v| v.checked_add(amount))
+        {
+            Some(total) if total <= limit => None,
+            Some(_) => Some(amount),
+            None => Some(u64::MAX),
         };
-        self.reserve(&[req], phase)?.commit_all();
+        if let Some(requested) = requested {
+            return Err(ControlStop::BudgetExceeded(BudgetExceeded {
+                resource: BudgetResource::Fuel,
+                limit,
+                used,
+                reserved,
+                requested,
+                unit: BudgetResource::Fuel.unit(),
+                phase,
+            }));
+        }
+        // `add_reserved` と `move_to_committed` の差し引き（reserved は変わらず、committed に積む）。
+        self.committed.fuel += amount;
+        if amount > 0 {
+            let usage_after = self.committed.fuel;
+            self.accumulator.borrow_mut().note_charge(
+                BudgetResource::Fuel,
+                charge_reason_for(BudgetResource::Fuel),
+                amount,
+                usage_after,
+            );
+        }
         Ok(())
     }
 
@@ -3220,6 +3268,101 @@ mod tests {
 
     fn req(resource: BudgetResource, amount: u64) -> CumulativeRequest {
         CumulativeRequest { resource, amount }
+    }
+
+    /// FCW-AT-02 の観測: fuel と `HeapBytes` を交互に通知し、途中と末尾で drain した `BudgetCharged` の列と、
+    /// 上限の超過で返る `ControlStop`・台帳の値。
+    #[allow(clippy::type_complexity)]
+    fn fcw_at_02_observe() -> (
+        Vec<(BudgetResource, u64, u64, u64, Option<u64>, u64)>,
+        ControlStop,
+        ControlStop,
+        (u64, u64),
+    ) {
+        let mut l = ledger(BudgetConfig::for_legacy(4_000, 1_000));
+        let mut events = Vec::new();
+        for i in 0..1_200u64 {
+            // fuel は 0・1・2 を回す（0 は通知しない）。
+            l.charge_fuel(i % 3, ExecutionPhase::Run).unwrap();
+            l.charge_heap(48 + i % 2, ExecutionPhase::Run).unwrap();
+            l.release_heap(48 + i % 2);
+            if i == 799 {
+                events.extend(l.drain_budget_charges());
+            }
+        }
+        events.extend(l.drain_budget_charges());
+        let charged = events
+            .into_iter()
+            .filter_map(|event| match event {
+                crate::audit::AuditEvent::BudgetCharged {
+                    resource,
+                    committed_delta,
+                    released_delta,
+                    usage_after,
+                    peak_after,
+                    charge_count,
+                    ..
+                } => Some((
+                    resource,
+                    committed_delta,
+                    released_delta,
+                    usage_after,
+                    peak_after,
+                    charge_count,
+                )),
+                _ => None,
+            })
+            .collect();
+        // 1_200 回で 1_200 を払ったので、残り 2_800 を超える要求は超過になり、足して溢れる要求は
+        // `requested` が `u64::MAX` の超過になる。どちらも台帳を変えない。
+        let exceeded = l.charge_fuel(2_801, ExecutionPhase::Run).unwrap_err();
+        let overflow = l.charge_fuel(u64::MAX, ExecutionPhase::Run).unwrap_err();
+        let u = l.usage();
+        (
+            charged,
+            exceeded,
+            overflow,
+            (u.committed.fuel, u.reserved.fuel),
+        )
+    }
+
+    /// FCW-AT-02（fix-f1-at-09-cli-timeout）: `charge_fuel` の内部を汎用の reserve・commit から fuel 専用に
+    /// 変えても、fuel と `HeapBytes` を交互に通知したときの 256 charge の切り出しと drain の後の
+    /// `BudgetCharged` の列、超過の `ControlStop`、台帳の値が、実装の前の main（`98f3bd5`）と同じになる
+    /// （期待値は実装の前の main で同じ観測を流した値）。FCW-AT-01（観測値が変わらない）は既存の test と
+    /// `tests/vm_parity.rs` の gate、FCW-AT-03（テストを緩めていない）・FCW-AT-04（計装ビルドの時間）・
+    /// FCW-AT-05（CI）は test にせず、spec の小節の手順で確かめた結果を実装 PR 本文に残す（壁時計の assert は
+    /// CI を揺らすため）。
+    #[test]
+    fn fcw_at_02_fuel_charge_notification_unchanged() {
+        use BudgetResource::{Fuel, HeapBytes};
+        let (charged, exceeded, overflow, ledger_values) = fcw_at_02_observe();
+        assert_eq!(
+            charged,
+            vec![
+                (Fuel, 384, 0, 384, None, 256),
+                (Fuel, 384, 0, 768, None, 256),
+                (Fuel, 31, 0, 799, None, 21),
+                (HeapBytes, 38_800, 38_800, 0, Some(49), 1_600),
+                (Fuel, 384, 0, 1_183, None, 256),
+                (Fuel, 17, 0, 1_200, None, 11),
+                (HeapBytes, 19_400, 19_400, 0, Some(49), 800),
+            ]
+        );
+        let fuel_exceeded = |requested| {
+            ControlStop::BudgetExceeded(BudgetExceeded {
+                resource: Fuel,
+                limit: 4_000,
+                used: 1_200,
+                reserved: 0,
+                requested,
+                unit: BudgetUnit::Fuel,
+                phase: ExecutionPhase::Run,
+            })
+        };
+        assert_eq!(exceeded, fuel_exceeded(2_801));
+        assert_eq!(overflow, fuel_exceeded(u64::MAX));
+        assert_eq!(ledger_values, (1_200, 0));
     }
 
     // -------------------------------------------------------------------------
