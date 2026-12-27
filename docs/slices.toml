@@ -1610,14 +1610,18 @@ order      = 136
 # run_frames_loop の命令ごとの OpCode の複製、届かなければ fuel の課金の経路の内部）に置き換え、テスト・cli_fixture.rs・script・上限の値を変えない形にした
 # （spec「fix-f1-at-09-cli-timeout の目覚めの設計」小節。判断の候補 Q1・Q2 は設計 PR #856。design_pr を #835 から #856 にした）。時間切れは run 51537178740（12/24、docs だけの PR）でも出ている。
 # 見積もり: src/ 約 40〜200 行、test 0〜120 行、触る仕組みは VM の 1 命令の固定費 1 つ、受入基準 5（FCW-AT-01..05）。
+# 実装 PR #859: run_frames_loop の命令の複製をやめ（反復ごとに通る Copy の小さい命令は dispatch を呼ばずに実行）、
+# BudgetLedger::charge_fuel を fuel 専用の同じ確認・記録・通知にした。計装ビルドの --vm は main 比で 1 本の中央値 0.653 倍、
+# 4 本同時の最も遅い 1 本 0.670 倍（10 コアの macOS。値は PR 本文）。テスト・cli_fixture.rs・.github/ は変えていない。
 [[slice]]
 id         = "fix-f1-at-09-cli-timeout"
 title      = "F1-AT-09 の CLI のテストを変えずに、VM の 1 命令の固定費を下げて計装ビルドの 30 秒の上限に余裕を戻す（issue #834 Q1=A。PR #835 の Q1=blocked のあとの目覚め）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/execution-control.md", section = "fix-f1-at-09-cli-timeout の目覚めの設計（テストを変えず、VM の 1 命令の固定費を下げて計装ビルドの時間に余裕を戻す）" }
 acceptance = ["FCW-AT-01..05"]
 design_pr  = 856
+impl_pr    = 859
 issues     = [834]
 order      = 110
 blocked_at = "2026-12-22T23:37:00Z"

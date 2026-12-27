@@ -63,13 +63,18 @@ struct TryHandler {
     heap_scope_depth: usize,
 }
 
-/// 実行ループが取り出した命令（[`Vm::run_frames_loop`]）。値を持たない block の scope の heap の
-/// frame の入口・出口は命令を複製せずに実行し、ほかは複製して `dispatch` へ渡す
-/// （fix-vm-heap-scope-charge-cost）。
+/// 実行ループが取り出した命令（[`Vm::run_frames_loop`]）。値が `Copy` の小さい命令のうち反復ごとに
+/// 通るものは値だけを写して `dispatch` を呼ばずに実行し（fix-vm-heap-scope-charge-cost・
+/// fix-f1-at-09-cli-timeout）、ほかは命令を複製せず、chunk を `Rc` で控えて参照で `dispatch` へ渡す。
 enum FastOp {
     HeapFrameEnter(usize),
     HeapFrameExit(usize),
-    Other(OpCode),
+    Charge(ChargeKind),
+    LoadConst(usize),
+    Jump(usize),
+    Loop(usize),
+    JumpIfFalse(usize),
+    Other(Rc<Chunk>),
 }
 
 /// VM が開いている block の scope の heap 課金の frame（vm-parity-for-iter-peak-heap）。
@@ -1613,8 +1618,13 @@ impl Vm {
             {
                 return Ok(Value::Null);
             }
-            // 命令を取り出して ip を進める。block の scope の heap の frame の入口・出口は値を持たない
-            // 命令なので、命令を複製せずにここで実行する（`dispatch` の該当の腕と同じ処理）。
+            // 命令を取り出して ip を進める。命令は複製しない（fix-f1-at-09-cli-timeout）。
+            // 値が `Copy` の小さい命令のうち、反復ごとに通るもの（block の scope の heap の frame の
+            // 入口・出口、`Charge`、`LoadConst`、`Jump`・`Loop`・`JumpIfFalse`）は値だけを写してここで実行する
+            // （`dispatch` の該当の腕と同じ処理。fix-vm-heap-scope-charge-cost の形を広げた）。
+            // `dispatch` は腕の数だけ大きな stack frame を持つので、呼ばずに済む命令では呼ばない。
+            // ほかの命令は frame の chunk を `Rc` で控えて参照で `dispatch` へ渡す（`dispatch` の中で
+            // frame が積まれたり畳まれたりしても、控えた `Rc` が chunk を生かしておく）。
             let Some(frame) = self.frames.last_mut() else {
                 return Err(internal_error(line, "実行中のframeがありません"));
             };
@@ -1622,7 +1632,12 @@ impl Vm {
             let fast = match frame.chunk.code.get(ip_before) {
                 Some(OpCode::HeapFrameEnter(slots)) => FastOp::HeapFrameEnter(*slots),
                 Some(OpCode::HeapFrameExit(count)) => FastOp::HeapFrameExit(*count),
-                Some(other) => FastOp::Other(other.clone()),
+                Some(OpCode::Charge(kind)) => FastOp::Charge(*kind),
+                Some(OpCode::LoadConst(idx)) => FastOp::LoadConst(*idx),
+                Some(OpCode::Jump(target)) => FastOp::Jump(*target),
+                Some(OpCode::Loop(target)) => FastOp::Loop(*target),
+                Some(OpCode::JumpIfFalse(target)) => FastOp::JumpIfFalse(*target),
+                Some(_) => FastOp::Other(Rc::clone(&frame.chunk)),
                 None => return Err(internal_error(0, "命令の参照が不正です")),
             };
             // 命令を 1 つ実行する（強制 yield フックの前進保証）。
@@ -1632,28 +1647,55 @@ impl Vm {
             // （execution-control §14 F-1）。全命令ごとには、保留中の heap 超過を表に出す
             // 検査だけを行う。停止性は fuel ではなく instruction watchdog が担う（下記 (W1)、
             // および push_call_frame の (W2)）。
-            let instruction = match fast {
-                FastOp::Other(instruction) => instruction,
-                FastOp::HeapFrameEnter(slots) => {
+            let chunk = match fast {
+                FastOp::Other(chunk) => chunk,
+                fast => {
                     let result = match self.surface_pending_heap_stop(line) {
                         Err(heap_error) => Err(heap_error),
-                        Ok(()) => self.enter_heap_scope(slots, line),
-                    };
-                    self.finish_instruction(result, line, depth_before, ip_before)?;
-                    continue;
-                }
-                FastOp::HeapFrameExit(count) => {
-                    let result = match self.surface_pending_heap_stop(line) {
-                        Err(heap_error) => Err(heap_error),
-                        Ok(()) => self.exit_heap_scopes(count, line),
+                        Ok(()) => match fast {
+                            FastOp::HeapFrameEnter(slots) => self.enter_heap_scope(slots, line),
+                            FastOp::HeapFrameExit(count) => self.exit_heap_scopes(count, line),
+                            // `dispatch` の `Charge` の腕と同じ（種別の値だけを課金する。§4.1）。
+                            FastOp::Charge(kind) => self.charge(kind, line),
+                            // `dispatch` の `LoadConst` の腕は Str・List・Dict だけを `track_result` に
+                            // 通し、ほかの値はそのまま積む。そのまま積む値はここで積み、Str・List・Dict は
+                            // その腕をそのまま通す。
+                            FastOp::LoadConst(idx) => match self.constant(idx, line) {
+                                Err(error) => Err(error),
+                                Ok(Value::Str(_) | Value::List(_) | Value::Dict(_)) => {
+                                    self.dispatch(&OpCode::LoadConst(idx), line)
+                                }
+                                Ok(value) => {
+                                    self.stack.push(value);
+                                    Ok(())
+                                }
+                            },
+                            // `dispatch` の `Jump`・`Loop` の腕と同じ（`Loop` 自体は課金しない）。
+                            FastOp::Jump(target) | FastOp::Loop(target) => {
+                                self.set_ip(target, line)
+                            }
+                            // `dispatch` の `JumpIfFalse` の腕と同じ。
+                            FastOp::JumpIfFalse(target) => match self.pop(line) {
+                                Err(error) => Err(error),
+                                Ok(value) if !value.is_truthy() => self.set_ip(target, line),
+                                Ok(_) => Ok(()),
+                            },
+                            // 上の腕で取り出すので届かない（panic させない）。
+                            FastOp::Other(_) => {
+                                Err(internal_error(line, "命令の取り出しが不正です"))
+                            }
+                        },
                     };
                     self.finish_instruction(result, line, depth_before, ip_before)?;
                     continue;
                 }
             };
+            let Some(instruction) = chunk.code.get(ip_before) else {
+                return Err(internal_error(0, "命令の参照が不正です"));
+            };
             let result = match self.surface_pending_heap_stop(line) {
                 Err(heap_error) => Err(heap_error),
-                Ok(()) => match &instruction {
+                Ok(()) => match instruction {
                     OpCode::ReturnValue => {
                         let return_value = self.pop(line)?;
                         let frame = self.take_frame(line)?;
@@ -2989,8 +3031,8 @@ impl Vm {
     }
 
     /// 命令をディスパッチ（ReturnValue / Return 以外）
-    fn dispatch(&mut self, instruction: OpCode, line: usize) -> Result<(), TsumugiError> {
-        match instruction {
+    fn dispatch(&mut self, instruction: &OpCode, line: usize) -> Result<(), TsumugiError> {
+        match *instruction {
             OpCode::LoadConst(idx) => {
                 let value = self.constant(idx, line)?;
                 // 文字列・collection リテラルは dispatch を経由しないため、materialize 時に
@@ -3161,15 +3203,15 @@ impl Vm {
                     .ok_or_else(|| internal_error(line, "内部エラー: スタックが空です"))?;
                 self.set_local(slot, value, line)?;
             }
-            OpCode::GetGlobal(name) => {
-                let value = self.get_global(&name, line)?;
+            OpCode::GetGlobal(ref name) => {
+                let value = self.get_global(name, line)?;
                 self.stack.push(value);
             }
-            OpCode::GetGlobalForCall(name) => {
-                let value = self.get_global(&name, line)?;
+            OpCode::GetGlobalForCall(ref name) => {
+                let value = self.get_global(name, line)?;
                 self.stack.push(value);
             }
-            OpCode::SetGlobal(name) => {
+            OpCode::SetGlobal(ref name) => {
                 let value = self.stack.last().cloned().ok_or_else(|| {
                     TsumugiError::runtime_with_kind(
                         line,
@@ -3177,13 +3219,13 @@ impl Vm {
                         "SetGlobalの値がスタックにありません",
                     )
                 })?;
-                self.set_global(&name, value, line)?;
+                self.set_global(name, value, line)?;
             }
-            OpCode::RegisterGlobal(name, slot) => {
-                self.register_global(name, slot, line)?;
+            OpCode::RegisterGlobal(ref name, slot) => {
+                self.register_global(name.clone(), slot, line)?;
             }
-            OpCode::JumpIfGlobalDefined(name, target) => {
-                if self.globals.contains_key(&name) {
+            OpCode::JumpIfGlobalDefined(ref name, target) => {
+                if self.globals.contains_key(name) {
                     self.set_ip(target, line)?;
                 }
             }
@@ -3201,8 +3243,8 @@ impl Vm {
                     self.set_ip(target, line)?;
                 }
             }
-            OpCode::RequireGlobal(name) => {
-                self.require_global(&name, line)?;
+            OpCode::RequireGlobal(ref name) => {
+                self.require_global(name, line)?;
             }
             OpCode::Jump(target) => {
                 self.set_ip(target, line)?;
@@ -3611,15 +3653,15 @@ impl Vm {
                     )
                 })?;
             }
-            OpCode::SetIndex(target) => {
+            OpCode::SetIndex(ref target) => {
                 let value = self.pop(line)?;
                 let index = self.pop(line)?;
-                self.assign_index_binding(&target, &index, value, line)?;
+                self.assign_index_binding(target, &index, value, line)?;
             }
-            OpCode::ListPushBinding(target) => {
+            OpCode::ListPushBinding(ref target) => {
                 let value = self.pop(line)?;
                 let snapshot = self.pop(line)?;
-                self.list_push_binding(&target, snapshot, value, line)?;
+                self.list_push_binding(target, snapshot, value, line)?;
                 self.stack.push(Value::Null);
             }
             OpCode::ToIterList => {
@@ -3668,9 +3710,9 @@ impl Vm {
                 };
                 self.stack.push(list);
             }
-            OpCode::ValidateBuiltinCall(name, arg_count, first_arg_is_identifier) => {
+            OpCode::ValidateBuiltinCall(ref name, arg_count, first_arg_is_identifier) => {
                 crate::builtin_core::validate_context_builtin_call(
-                    &name,
+                    name,
                     arg_count,
                     first_arg_is_identifier,
                     line,
@@ -3697,8 +3739,8 @@ impl Vm {
                     self.stack.push(result);
                 }
             }
-            OpCode::PopBinding(target) => {
-                self.pop_binding(&target, line)?;
+            OpCode::PopBinding(ref target) => {
+                self.pop_binding(target, line)?;
             }
             OpCode::FStrConcat(count) => {
                 // スタックから count 個の値を取り出して文字列に連結
@@ -3740,8 +3782,8 @@ impl Vm {
             OpCode::HeapFrameEnter(slots) => {
                 self.enter_heap_scope(slots, line)?;
             }
-            OpCode::HeapBinding(name, slot, previous) => {
-                self.charge_heap_binding(&name, slot, previous, line)?;
+            OpCode::HeapBinding(ref name, slot, previous) => {
+                self.charge_heap_binding(name, slot, previous, line)?;
             }
             OpCode::HeapFrameExit(count) => {
                 self.exit_heap_scopes(count, line)?;
