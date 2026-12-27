@@ -4253,3 +4253,33 @@ parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 depends_on = ["audit-handle-path-sink"]
 order      = 183
+
+# loop:drift #755 の D-200（実装の変更が要る・すり抜け）から作った fix（loop-runbook §12.3 の 1、ずれの修正の PR で追加）。
+# すり抜け: D-200（loop:drift #755）
+#   OS の filesystem adapter が root の判定と利用を同じ directory/file handle へ bind しないので、safe profile の `--fs-root`（SymlinkPolicy::DenyAll、
+#   src/cli_capability.rs:495）でも、確認と利用の間に final entry を root の外への symlink へ差し替える race（TOCTOU）で、root の外のファイルの中身が
+#   read_file で読める（tree と --vm の両方。再現の記録は capability-model の逸脱一覧の同じ行）。§8.3 契約1（判定と利用を同じ handle へ bind する）・
+#   契約4（DenyAll は途中・final の symlink を拒否する）に対する逸脱で、逸脱一覧の行（§8.3・§14.1、延期先 C5・C10）はあったが、直すスライスは無かった。
+#   設計時点の事実（main 0e7c14a。コードを読んで確かめた）: OsDirectoryHandle（src/capability.rs:1765）は root の PathBuf を持つだけで OS の handle を開かない。
+#   os_secure::resolve（src/capability.rs:1945）は path 文字列に対して component ごとに fs::symlink_metadata を繰り返し、os_secure::open_file
+#   （src/capability.rs:2007）は final entry を lstat してから同じ path 文字列を fs::OpenOptions::open へ渡す。CLI の build_filesystem は
+#   OsDirectoryHandle::new（src/cli_capability.rs:570）に path を渡すだけで root を開かない。Cargo.toml の [dependencies] は空で、std には openat の
+#   相当が無い。
+# 未設計（todo）。ready にする設計 PR で決めること: handle へ bind する方法（Unix の openat・O_NOFOLLOW の相当を外部の crate に頼るか、std と自前の
+#   FFI で書くか。依存を足すかどうかは判断の候補にする）、Windows の handle の経路（§8.3 契約2・3）を同じスライスに入れるか、§14.1 の「CLI は root の
+#   directory handle を execution 作成前に開く」（存在しない PATH を起動時の error にする）を同じスライスに入れるか、legacy profile（FollowWithinRoot）
+#   の経路の扱い、確率的な再現テストを stress 型（CAP-AT-11・AUD-020 が想定する形）にするか。分けるときは lineage 付きの todo を足す。
+#   fix-remove-junction-contract3（todo）と同じ os_secure の resolve・open_file に触れうるので、設計でどちらを先にするかを確かめる（依存は今は置かない）。
+#   parent は sandbox の TOCTOU を path-handle で受入試験化する AUD-020。
+#   既存の todo / ready に handle への bind・TOCTOU を直すものは無かった（slices.toml の todo・ready の title を handle・TOCTOU・race・symlink・root・adapter で探した）。
+# order は loop-runbook §12.3 の 1 の既定（すり抜けの D-N から作るもの: 今ある ready より前）。今 ready は無いので、付け直しをせず空いている末尾の 184 に置いた
+#   （先例 fix-list-dir-metadata-grant の「今 ready は無く、『今ある ready より前』を満たす」）。設計は §6.2 の 6 の 1 の組（すり抜けの fix）で先になる。
+# 見積もり: src/capability.rs の os_secure（resolve・open_file・metadata・list・remove・rename の解決を root の handle からの相対の open にする）と
+#   OsDirectoryHandle、src/cli_capability.rs の root の構築で 300〜900 行の見込み（Unix と Windows の両方を入れると 1000 行を超えうるので、設計で分ける）。
+#   触る仕組みは OS の filesystem adapter の解決の経路 1 つ（tree と VM は同じ adapter を通る）、受入基準は設計で決める（5 以内）。
+[[slice]]
+id         = "fix-fs-handle-bind-toctou"
+title      = "OS の filesystem adapter が root の判定と利用を同じ directory/file handle へ bind し、確認と利用の間の symlink の差し替え（TOCTOU）で --fs-root の外のファイルを読めないようにする（capability-model §8.3 契約1・契約4・§14.1、loop:drift #755 D-200）"
+status     = "todo"
+parent     = "AUD-020"
+order      = 184
