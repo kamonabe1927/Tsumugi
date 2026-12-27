@@ -317,7 +317,7 @@ source = { doc = "docs/determinism-and-audit.md", section = "16. Phase完了条�
 note   = "§16 の Phase 5 の完了条件: Phase 5は、treeが唯一のproduction backendとなり、すべてのambient inputがHostBoundaryへ移り、DeterminismInputとbackend非依存規則が自動検証され、VMのproduction化に差分0件gateが設定された時点で完了とする。（受入 ID が未採番）"
 
 # ── Phase 6（Determinism 第14節 Slice 5、第15節 15.3・15.4、第16節、EMB-AT-23・CAP-AT-30、CAP-AT-22・24 の Phase 6 の部分。ロードマップの Phase 6 の「完了 gate」列）──
-# [[gate]] 4 行は EMB-AT-23・CAP-AT-30（列が Phase 6 だけ。原文の全体が範囲）と、CAP-AT-22・24 の原文が「Phase 6で」「Phase 6でも」と書き分けている部分だけ（Phase 2 の行は同じ部分を範囲外にする）。
+# [[gate]] 4 行は EMB-AT-23・CAP-AT-30（列が Phase 6 だけ。原文の全体が範囲）と、CAP-AT-22・24 の原文が「Phase 6で」「Phase 6でも」と書き分けている部分だけ（Phase 2 の行〔phase-gates-b で置く。いまの main には無い〕は同じ部分を範囲外にする）。
 # [[unnumbered]] の 19 行は §15.3 の 11 箇条・§15.4 の 6 箇条・Slice 5・§16 の Phase 6 の段落。置かないもの: threat-model の TM-AT-10・11、EMB-AT-10（phase-gates-c の小節の「置かないもの」）。
 # 行ごとの対応表（原文の要素、確かめるテスト、確かめていない要素）は実装 PR の本文に書いた。tests は範囲の全要素を確かめるテストがあるときだけ置く。
 
@@ -342,14 +342,14 @@ phase  = 6
 id     = "CAP-AT-22"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
 tests  = []
-note   = "Phase 6 の部分（原文「Phase 6でsink eventも同じ」。Omit・TypeOnly・LengthOnly の fake secret 本文が sink に届く event に 0）。引数に Omit・TypeOnly・LengthOnly、結果に LengthOnly を宣言した登録 host function に fake secret を渡し、body の allow-list を全部開けて上限を十分にとっても、sink の全 envelope の Debug に fake secret が 1 度も現れず、request・response の field が宣言どおりの型名と value unit 数だけになることを確かめる。Phase 2 の部分（serializer 単体）は Phase 2 の行（src/host_function.rs の redact_produces_no_value_body）。部分を確かめるテスト: tests/audit_redaction.rs の ahf_at_03_registered_values_never_revealed_by_allow_list（引数の 3 policy と結果の LengthOnly）、tests/audit_hostcall.rs の ahf_at_03_shape_follows_descriptor_metadata（結果の Omit の形。fake secret の不在は見ない）、tests/sync_run_host_call.rs の ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result（消費されない pending の結果の TypeOnly の形。fake secret は使わない）。確かめていない部分: 結果の policy が Omit・TypeOnly の場合に、fake secret を結果として返す response の本文が sink に届く event に 0 であること（sink event は request と response の両方を運ぶので原文の範囲）。このため tests は空（判断役が選択（PR #853）、Q1=A）"
+note   = "Phase 6 の部分（原文「Phase 6でsink eventも同じ」。Omit・TypeOnly・LengthOnly の fake secret 本文が sink に届く event に 0）。引数に Omit・TypeOnly・LengthOnly、結果に LengthOnly を宣言した登録 host function に fake secret を渡し、body の allow-list を全部開けて上限を十分にとっても、sink の全 envelope の Debug に fake secret が 1 度も現れず、request・response の field が宣言どおりの型名と value unit 数だけになることを確かめる。Phase 2 の部分（serializer 単体。src/host_function.rs の redact_produces_no_value_body）は Phase 2 の行（phase-gates-b で置く。いまの main には無い）。部分を確かめるテスト: tests/audit_redaction.rs の ahf_at_03_registered_values_never_revealed_by_allow_list（引数の 3 policy と結果の LengthOnly）、tests/audit_hostcall.rs の ahf_at_03_shape_follows_descriptor_metadata（結果の Omit の形。fake secret の不在は見ない）、tests/sync_run_host_call.rs の ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result（消費されない pending の結果の TypeOnly の形。fake secret は使わない）。確かめていない部分: 結果の policy が Omit・TypeOnly の場合に、fake secret を結果として返す response の本文が sink に届く event に 0 であること（sink event は request と response の両方を運ぶので原文の範囲）。このため tests は空（判断役が選択（PR #853）、Q1=A）"
 
 [[gate]]
 phase  = 6
 id     = "CAP-AT-24"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
 tests  = []
-note   = "Phase 6 の部分（原文「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」）。この要素だけを名指しで確かめるテストは無い。canonical schema 全体と fail-closed は tests/audit_core.rs・tests/audit_redaction.rs が audit を設定した Engine の実行で確かめるが、legacy profile の CLI は sink を設定しても実行が監査を通らない（determinism-and-audit の逸脱一覧の先頭の行。直すスライスは無い）ので、legacy の警告・互換の経路が別 event を出さないことは確かめようがない。Phase 2 の部分は Phase 2 の行"
+note   = "Phase 6 の部分（原文「Phase 6でも別eventを追加せずcanonical schemaとfail-closedを維持」）。この要素だけを名指しで確かめるテストは無い。canonical schema 全体と fail-closed は tests/audit_core.rs・tests/audit_redaction.rs が audit を設定した Engine の実行で確かめるが、legacy profile の CLI は sink を設定しても実行が監査を通らない（determinism-and-audit の逸脱一覧の先頭の行。直すスライスは無い）ので、legacy の警告・互換の経路が別 event を出さないことは確かめようがない。Phase 2 の部分は Phase 2 の行（phase-gates-b で置く。いまの main には無い）"
 
 [[unnumbered]]
 phase  = 6
