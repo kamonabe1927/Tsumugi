@@ -2,7 +2,7 @@
 
 バージョン: 0.21
 
-最終更新: 2026-12-11
+最終更新: 2026-12-29
 
 この番号は言語仕様のrevisionであり、Cargo package / REPLの実装バージョン `0.1.0` とは独立して管理する。
 
@@ -27,15 +27,18 @@
 
 ### 逸脱一覧（目標仕様に対する現在の逸脱）
 
-本書の本文は目標の仕様であり、現在の実装との差（逸脱）はこの表にだけ書く（[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）。表にある挙動へ依存するコードは移植可能とみなさない。解消した行は削除する。ツリーウォーク版と `--vm` 版の差、および本書の規範との差は、整合点検（loop:drift #382）で確かめた範囲で表に無かった。その後に issue #358 で見つかった `for` の反復列の差を表に足し（解消済み）、issue #399 の `path_join` の途中の長さの差を足した（解消済み）。loop:drift #395 の D-90 で、issue #393 のステップ上限の行番号の差を足した（解消済み）。issue #365 で見つかった `--vm` 版の `for` の隠しローカルの差を足した（解消済み）。loop:drift #475 の D-142 で、debug build の `--vm` 版で builtin の callback を通る再帰が深度上限の手前で host を abort させる差を足した。loop:drift #487 の D-143 で、fix-repl-import-gate（PR #446）で解消済みの REPL の import の行を削除した。loop:drift #610 の D-162 で、audit-vm-slice-fuel-b1（PR #597）で解消済みの `--vm` 版の callback を通る再帰の行を削除した（下の決定記録）。loop:drift #720 の D-184 で、ツリーウォーク版の user 関数の再帰が深度上限の手前で host を abort させる入力の行を足した（変わるシードの頑健性テストの失敗。開発ループ手順書 §12.3 のとおり `すり抜け` の印が無いので fix スライスは足さず、abort は表で受けられないので `#[ignore]` のテストから指す）。2026-12-10 の対話での照合で、`env`・`now` の引数個数の検査順の差の行を足した。同じ照合で、「算術」の `/`・`%` とエラー表のゼロ除算の行に、Float を含む演算がエラーにならないこと（[次期意味論・実装決定](semantic-decisions.md) の正本表の「Intの0除算・剰余」と実装に合わせた記述の訂正。仕様 revision は 0.21 のまま）を明記した。
+本書の本文は目標の仕様であり、現在の実装との差（逸脱）はこの表にだけ書く（[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）。表にある挙動へ依存するコードは移植可能とみなさない。解消した行は削除する。ツリーウォーク版と `--vm` 版の差、および本書の規範との差は、整合点検（loop:drift #382）で確かめた範囲で表に無かった。その後に issue #358 で見つかった `for` の反復列の差を表に足し（解消済み）、issue #399 の `path_join` の途中の長さの差を足した（解消済み）。loop:drift #395 の D-90 で、issue #393 のステップ上限の行番号の差を足した（解消済み）。issue #365 で見つかった `--vm` 版の `for` の隠しローカルの差を足した（解消済み）。loop:drift #475 の D-142 で、debug build の `--vm` 版で builtin の callback を通る再帰が深度上限の手前で host を abort させる差を足した。loop:drift #487 の D-143 で、fix-repl-import-gate（PR #446）で解消済みの REPL の import の行を削除した。loop:drift #610 の D-162 で、audit-vm-slice-fuel-b1（PR #597）で解消済みの `--vm` 版の callback を通る再帰の行を削除した（下の決定記録）。loop:drift #720 の D-184 で、ツリーウォーク版の user 関数の再帰が深度上限の手前で host を abort させる入力の行を足した（変わるシードの頑健性テストの失敗。開発ループ手順書 §12.3 のとおり `すり抜け` の印が無いので fix スライスは足さず、abort は表で受けられないので `#[ignore]` のテストから指す）。2026-12-10 の対話での照合で、`env`・`now` の引数個数の検査順の差の行を足した（解消済み）。同じ照合で、「算術」の `/`・`%` とエラー表のゼロ除算の行に、Float を含む演算がエラーにならないこと（[次期意味論・実装決定](semantic-decisions.md) の正本表の「Intの0除算・剰余」と実装に合わせた記述の訂正。仕様 revision は 0.21 のまま）を明記した。
 
 | 逸脱内容 | 対象の節(§) | 発生スライス |
 |---|---|---|
 | ツリーウォーク版で、user 関数の再帰が深度上限 128 に届く前に host の stack を使い切り、構造化 error にならずにプロセスごと abort する入力がある。`tests/random_input_robustness.rs` の `d184_tree_recursion_in_print_argument_does_not_abort`（`#[ignore]`。`cargo test --test random_input_robustness -- --ignored d184_` で再現）の入力で、28 行目の `print(g(g(3, q), f(q)))` の `g` の再帰が、テストの実行（`Evaluator::with_budget(BudgetConfig::for_legacy(..))` を CLI と同じ 8MB のスレッドで走らせる）では `fatal runtime error: stack overflow`（SIGABRT）になる。同じ入力を `--vm` 版で走らせると構造化 error を返し、debug build の CLI（tree・`--vm` とも）では「28行目: スタックオーバーフロー: 再帰が深すぎます (上限: 128)」（exit 1）で止まる。テストと CLI の差は実行の経路の違いによる。abort するのは同期経路（`Evaluator::run` 系、`can_yield = false`。式の途中の user 関数呼び出しを Rust の再帰で評価する）で、`Engine::run`・CLI のような poll の入口（`can_yield = true`。呼び出しの frame をヒープに積む）は同じ入力・同じ予算・8MB のスレッドで構造化 error になる。予算の設定の違いは原因ではない（loop:drift #720 の D-184。CI と同じ debug build で確かめた） | コールフレーム深度制限 | —（発生スライスは未特定。直すスライスは fix-tree-sync-recursion-stack-abort（週次計画 #753 P-1、todo）） |
+| `remove_dir` は、非空以外の失敗（存在しないパス・通常ファイルなど）でも `host` エラーの category を `directory_not_empty` にする（`host function の実行に失敗しました: remove_dir (directory_not_empty)`）。目標は、非空のときだけ `directory_not_empty`、それ以外は `filesystem`。`src/builtin_core.rs` の `"remove_dir"` の腕が adapter の失敗を種類を見ずに写すためで、ツリーウォーク版・`--vm` 版、safe・legacy profile とも同じ。操作は失敗していて何も消えない（loop:drift #755 の D-203） | 組み込み関数、[次期意味論・実装決定](semantic-decisions.md) §17.6.5 | REV-021 |
 
 この表は loop:drift #382 の D-82 を受けて、それまでの箇条書きの「現在の既知非適合」（詳細の参照先をロードマップとしていた）から移した。表に載せたのは、整合点検の輪番で tree・VM とも今も成り立つことを確かめた REPL の import の 1 行だけである。逸脱一覧の形に移す案（Q1=A）は判断役が選択した（issue #382）。理由: spec の実装状態の正本を各 spec の逸脱一覧 1 つとする [ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」に合わせ、同ガイドの移行の規則（輪番で事実を確かめたものから寄せる）どおりに移す。参照先だったロードマップには該当する節も ID も無く、状態の正本が読み手に分からなかった（[マニフェスト](manifesto.md) 原則 9）。採らなかった案B（次に本書に触れる done の実装 PR まで今の形のままにする）は、その PR がいつ来るか決まっておらず、その間ロードマップと本書に状態が分かれたままになるため採らない。
 
 `--vm` 版の callback を通る再帰の行（loop:drift #475 の D-142 で足した。debug build の `--vm` で `fn rec(x)` の本体が `return map([x], rec)` の再帰が、深度上限 128 の手前で host stack を使い切って abort する〔exit 134〕）は、loop:drift #610 の D-162 で削除し、その行を直す予定だった todo の fix スライス fix-vm-callback-recursion-stack も [`slices.toml`](slices.toml) から取り除いた。行を消し、逸脱の行と同じ形の case を既存のテストに足して裏付ける案（Q1=A）は判断役が選択した（issue #610）。理由: audit-vm-slice-fuel-b1（PR #597）で VM の `map` / `filter` / `each` の callback は Rust の再帰ではなく明示の `callback_states` で回るようになり、main 9469a8c の debug build で、行と同じスクリプトと `map` を `filter`・`each` に替えた形を tree と `--vm` で実行すると、6 通りとも「スタックオーバーフロー: 再帰が深すぎます (上限: 128)」の exit 1 で abort は起きない。逸脱一覧は実装状態の唯一の正本で、解消した行は削除する（[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）ので、事実と合わない行を残す期間は短いほうがよい。消す前に、`tests/integration.rs` の `user_call_depth_limit_applies_to_all_call_forms`（tree と `--vm` を CI と同じ debug build の subprocess で回す）に行と同じ形（関数名を直接 `map` に渡す `return map([x], rec)`）の case `callback_named_map` を足し、exit 1 と上限のメッセージを確かめる（[マニフェスト](manifesto.md) 原則 9、原則 5・6 の「backend で同じ境界」「host を abort させない」の確かめも main に残る）。スライスの目的（tree と同じ構造化 error にする）は #597 で達成済みで、直す実装が残っていない（原則 8）。採らなかった案B（スライスを残し、範囲を「回帰テストを足して行を消す」に縮めて設計にかける）は、スライスの中身がテスト 1 件と行の削除だけになり、設計・実装の 2 回のマージを使ううえ、[開発ループ手順書](loop-runbook.md) §6.7 のフェーズのあいだは順が後になって、事実と合わない行が正本に長く残るため採らない。A と比べて検証が厚くなるわけでもない。実装の挙動の変更ではなく逸脱の解消の記録なので、仕様 revision は 0.21 のまま変えない。
+
+`remove_dir` の category の行は loop:drift #755 の D-203 で足した。非空のときだけ `directory_not_empty`、それ以外の失敗は `filesystem` とする目標を変えず、今の実装との差を逸脱として記録する案（Q1=A）は判断役が選択した（https://github.com/kamonabe1927/Tsumugi/issues/755#issuecomment-8167762133 ）。理由: category は、スクリプトの `catch` とホストの記録が失敗の原因を見分ける手がかりで、存在しないパスや通常ファイルを「空でない」と伝えるのは事実と違う（[マニフェスト](manifesto.md) 原則 6・7）。[次期意味論・実装決定](semantic-decisions.md) §17.6.5 が `directory_not_empty` を割り当てるのは非空ディレクトリへの `remove_dir` だけで、`list_dir` も原因ごとに category を分けている。採らなかった案B（`remove_dir` の失敗はどれも `directory_not_empty` と書いて spec を実装に合わせる）は、原因を表さない category を仕様として固定するため採らない。目標の挙動は変えないので、仕様 revision は 0.21 のまま変えない。
 
 本書の文法どおり、複数行lambdaの終端`end`は必須である。
 
@@ -516,7 +519,7 @@ let result = add(3, 4)
 
 `map` / `filter` / `each`は外側の2引数を左から右へ評価した後で、第1引数がListか検査する。callbackのcallable・arity検査は各要素を処理するときに行い、空Listではcallbackを呼び出さない。
 
-`env`・`now`をこの一覧に入れたのは issue #730 の判断（Q1=B。判断役が選択、https://github.com/kamonabe1927/Tsumugi/issues/730#issuecomment-7608753504 ）による。理由: `env`・`now`は単一registryで`Context`（capabilityを引くhost call）に分類され、pure/core builtinではない。[次期意味論・実装決定](semantic-decisions.md) §3.7 と[設計](design.md)のAUD-012の決定は「context builtinは引数評価の前にarityを検査する」で、`print`（可変長）を除くcontext builtinを同じ1つの規則にそろえる。個数が誤っているときに引数の副作用（出力・fuel）を起こさない側で、ユーザー関数・host function・ほかのcontext builtinと同じ順になる。採らなかった案: A（一覧を8つのままにし、ツリーウォーク版の`env`・`now`を「評価してから個数を検査」に変える）は、本文を変えずに済むが、context builtinの中に検査の順の違う2つが残り、ツリーウォーク版の同期・poll（式frameの扱いを含む）の2経路を変える必要がある。実装の差の解消は fix-env-now-arity-precheck（[Capability Model仕様](capability-model.md) §18）で行う。
+`env`・`now`をこの一覧に入れたのは issue #730 の判断（Q1=B。判断役が選択、https://github.com/kamonabe1927/Tsumugi/issues/730#issuecomment-7608753504 ）による。理由: `env`・`now`は単一registryで`Context`（capabilityを引くhost call）に分類され、pure/core builtinではない。[次期意味論・実装決定](semantic-decisions.md) §3.7 と[設計](design.md)のAUD-012の決定は「context builtinは引数評価の前にarityを検査する」で、`print`（可変長）を除くcontext builtinを同じ1つの規則にそろえる。個数が誤っているときに引数の副作用（出力・fuel）を起こさない側で、ユーザー関数・host function・ほかのcontext builtinと同じ順になる。採らなかった案: A（一覧を8つのままにし、ツリーウォーク版の`env`・`now`を「評価してから個数を検査」に変える）は、本文を変えずに済むが、context builtinの中に検査の順の違う2つが残り、ツリーウォーク版の同期・poll（式frameの扱いを含む）の2経路を変える必要がある。実装の差は fix-env-now-arity-precheck（[Capability Model仕様](capability-model.md) §18）で解消した。
 
 ### 第一級関数
 
@@ -879,7 +882,7 @@ runtime error は operation ごとの共通 constructor から `kind`・メッ�
 
 - `print` は標準出力、`env` は環境変数、`now` は時刻、`input` はスクリプトの標準入力、`exit` はプロセス終了の許可を要する。許可が無ければ catch 可能な `capability` エラー（`host function の実行が許可されていません: {name}`）になる
 - ファイルシステム関数（`read_file` / `read_lines` / `write_file` / `append_file` / `path_exists` / `is_file` / `is_dir` / `mkdir` / `remove` / `remove_dir` / `remove_tree` / `rename` / `list_dir` / `file_size`）は、対象パスを含む root と操作の許可を要する。許可が無ければ catch 可能な `sandbox` エラー（`ファイルシステム操作が許可されていません`）になる。safe profile のパスは `@NAME/...` か、root `default` に対する相対パスで書く。safe profile では、絶対パス・`.`・`..` を含むパスは、root の許可の有無にかかわらず catch 可能な `argument` エラーになる。パスの形式は許可より先に検査する（[Capability Model仕様](capability-model.md) §8.2・§8.5・§14.1）。`remove_tree` は `remove` / `remove_dir` の削除の許可（`Delete`）とは別の再帰削除の許可（`RecursiveDelete`）を要し、`Delete` から暗黙に昇格しない。safe profile の CLI の `--fs-op` には再帰削除のトークンが無く付与できないため、safe profile の CLI からの `remove_tree` は常に `sandbox` エラーになる。再帰削除が動くのは、legacy profile と、埋め込みホストが `RecursiveDelete` を許可したときである（同 §8.4・§14.1、CAP-AT-23）
-- 許可された操作の失敗（存在しないファイルの読み込み、親ディレクトリの無い場所への書き込み、既存ディレクトリへの `mkdir` など）は、`null` や `false` を返さず catch 可能な `host` エラー（`host function の実行に失敗しました: {name} (filesystem)`）になる。legacy profile でも同じである
+- 許可された操作の失敗（存在しないファイルの読み込み、親ディレクトリの無い場所への書き込み、既存ディレクトリへの `mkdir` など）は、`null` や `false` を返さず catch 可能な `host` エラー（`host function の実行に失敗しました: {name} ({category})`）になる。category の既定は `filesystem` で、次の失敗は原因を表す category になる: 非空ディレクトリへの `remove_dir` は `directory_not_empty`（それ以外の `remove_dir` の失敗は `filesystem`）、`list_dir` は、列挙を始めた後の個別のエントリの取得の失敗が `directory_read`、UTF-8 でないエントリ名が `invalid_encoding`、adapter が返した不正なエントリ名（空・`.`・`..`・`/` を含む）が `invalid_entry_name`（[次期意味論・実装決定](semantic-decisions.md) §17.4・§17.6.5、[Capability Model仕様](capability-model.md) §8.4）。legacy profile でも同じである
 - 下の表の説明は、必要な許可があるときの挙動である
 
 | 関数 | 説明 |
@@ -910,7 +913,7 @@ runtime error は operation ごとの共通 constructor から `kind`・メッ�
 | `path_join(parts...)` | パーツを結合してパス文字列を返す。全引数はStrである必要があり、非Strは左から順に検査して最初の1つで `builtin_type` エラー（結合は開始しない）。引数0個は空文字列。正規化・存在確認はせず、separator/absolute component/prefixの扱いは実行OSのRust `PathBuf` と同じ。引数を左から1つずつ結合し、途中の長さが `max_single_string_bytes`（[実行予算・協調実行仕様](execution-control.md) §5.3）を超えた時点で、後ろの引数が absolute component で置き換える場合でも結合を止めて予算超過（`SingleStringBytes`）になる |
 | `mkdir(path)` | ディレクトリを 1 つ作成する（再帰的には作らない）。親ディレクトリが無い場合と既存のディレクトリの場合は `host` エラー（`host function の実行に失敗しました: mkdir (filesystem)`）。途中のディレクトリが要るときは親から順に呼ぶ。成功で true |
 | `remove(path)` | ファイルまたは symlink を削除する。final symlinkはlink自体だけを削除する。ディレクトリは空でも削除せず、全 OS で `host` エラー（`host function の実行に失敗しました: remove (filesystem)`）にする（空ディレクトリは `remove_dir`、中身ごとは `remove_tree`）。成功で true（issue #731 の判断 Q1=A。[Capability Model仕様](capability-model.md) §8.3 の `FileOrSymlink`） |
-| `remove_dir(path)` | **空ディレクトリのみ**を削除する。非空ディレクトリは削除しない（再帰削除は `remove_tree`）。成功で true |
+| `remove_dir(path)` | **空ディレクトリのみ**を削除する。非空ディレクトリは削除せず、`host` エラー（`host function の実行に失敗しました: remove_dir (directory_not_empty)`）にする（再帰削除は `remove_tree`）。存在しないパス・通常ファイルなど、それ以外の失敗の category は `filesystem`。成功で true |
 | `remove_tree(path)` | ディレクトリを中身ごと**再帰削除**する。final symlinkはlink自体だけを削除し、targetをたどらない。成功で true |
 | `rename(from, to)` | ファイル/ディレクトリを移動・リネーム。from/toのfinal symlinkはtargetでなくdirectory entry自体として扱う。成功で true |
 | `list_dir(path)` | ディレクトリ内のエントリ名をリストで返す。名前（Str）は `sort` と同じ全順序 `TotalOrder` で整列する（Str 帯のコードポイント順。REV-017） |
@@ -1012,8 +1015,8 @@ CLI の既定（safe profile）では、ファイル操作の範囲は `--fs-roo
 `--profile legacy` では、環境変数 `TSUMUGI_SANDBOX` でファイル操作（read_file, write_file, append_file 等）の対象パスを制限する。
 
 - カンマ区切りで複数パスを許可可能
-- 許可パスのプレフィックスに合致しないアクセスはサンドボックス違反エラー
-- 読み書き・metadataは、解決可能なfinal symlinkではtargetを認可対象とする
+- 許可パスのプレフィックスに合致しないアクセスはサンドボックス違反エラー（`sandbox`）。指定したパスは合致するが、symlink をたどると許可パスの外に出るアクセス（下の `remove` などの、final symlinkのentry自体への操作を除く）は、許可の判定でなく操作の失敗として拒否し、`host` エラー（category `filesystem`）にする（[Capability Model仕様](capability-model.md) §4・§8.3。`path_exists` / `is_file` / `is_dir` の今の挙動は同仕様の逸脱一覧を見る）
+- metadata（`file_size` / `path_exists` / `is_file` / `is_dir`）は、解決可能なfinal symlinkではtargetを認可対象とする。読み書き（`read_file` / `read_lines` / `write_file` / `append_file`）と `list_dir` は、targetが許可パスの中にあってもfinal symlinkを拒否し、`host` エラー（category `filesystem`）にする（[Capability Model仕様](capability-model.md) §8.3 契約4）
 - `remove` / `remove_dir` / `remove_tree` / `rename`は中間symlinkを解決したうえでfinal directory entryを認可対象とし、final symlinkのtargetは操作しない
 - targetが未作成のdangling final symlinkを含むfinal symlinkは、final entryをopen前にlstatして拒否する。root外を指すdangling final symlinkへの`write_file` / `append_file`の拒否はUnixの試験で確かめており、Windowsは未検証。lstatとopenの間の差し替えraceは防がない（AUD-020）
 - 検査と実I/Oの間のsymlink差し替えraceまでは防止しない
