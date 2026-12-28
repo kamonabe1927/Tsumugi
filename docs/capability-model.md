@@ -1896,7 +1896,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
 ### fix-fs-handle-bind-toctou 実装スライス（Unix の `DenyAll` の OS adapter を、root の directory handle からの相対の操作にする）
 
 loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1（判定と利用を同じ handle へ bind する）・契約4（`DenyAll` は途中/final symlink を拒否する）・契約5 と、§14.1 の「CLI は root directory handle を execution 作成前に開く」で、目標の章は変えない。
-設計の判断 Q1〜Q4 は、判断役が選んだ（下の「決定記録」）。root 自身（`@r` のように component が空の path）への `remove`・`rename` の扱いは未決で、PR #871 の判断の候補 Q5 に置く。
+設計の判断 Q1〜Q5 は、判断役が選んだ（下の「決定記録」）。
 
 **設計時点の事実**（main `adc4b70`。「実行」は macOS で同じ commit を build した `tsumugi` の結果）
 
@@ -1916,10 +1916,12 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
   - `PATH` が通常 file: `read_file("@r")`・`write_file("@r", ..)` は成功し、`is_file("@r")` は `true`。
   - `PATH` が存在しない: `mkdir("@r")` は root の directory を、`write_file("@r", ..)` は file を作って成功する。
   - root が mode 0311 の directory: `read_file("@r/z")` は読め、`list_dir("@r")` は `host` error。
+  - 削除と改名: 空の root への `remove_dir("@r")` は成功して root が消える（空でなければ `host` error）。`remove("@r")` は、`PATH` が symlink・通常 file ならそれを消して成功し、directory なら `host` error。`rename("@r", "@r")` は何も変えずに成功し、`rename("@r", "@r/q")`・`rename("@r/z", "@r")` は `host` error。
+    `remove_tree("@r")` は CLI の safe profile では権限を付けられない。`RecursiveDelete` を付けた埋め込み host では、コードを読む限り root ごと消える（実行していない）。
 - 探索の権限だけで開いた fd からは列挙できない。その fd からの `openat(".")` を読み取りで開き直すと列挙できる（macOS で試作を実行）。
 - 期待値が変わる既存テストは見つからなかった。探し方: `src/`・`tests/` で `unix::fs::symlink(` を grep し、`DenyAll` で final symlink の metadata（`follow_final=true`）を期待するテストが無いことを読んで確かめた。別の作り方の symlink を使うテストは、この探し方では見つからない。
 
-**決定記録**（判断役が選択（PR #871）。候補は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155323107 、判断は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155406970 ）
+**決定記録**（判断役が選択（PR #871）。候補は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155323107 、判断は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155406970 。Q5 の候補は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155610144 、判断は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155653444 ）
 
 - **Q1=A**: handle からの相対の操作は、外部 crate `rustix`（`cfg(unix)` だけ、`fs` feature だけ）で書く。理由: 契約1 が同じ handle への bind を求め、production は `unsafe` を使えないので、safe な API で openat を呼べる依存を足すのが、[マニフェスト](manifesto.md) 原則2 の穴を閉じつつ [組み込みAPI仕様](embedding-api.md) §11 規則6 を保つ道である。
   足す先は言語中核でなく host 境界の adapter で、Unix と `fs` に絞るので原則8 にも沿う。採らなかった案: B（`cap-std`）は `DenyAll` を別に書く必要があり、依存の数も確かめていない（原則8・9）。C（自前の FFI）は規則6 を緩める（原則1・6 に反しうる）。D（std だけで、開いた後に照合する）は照合が path 文字列のままで、契約1 の禁じる形が残る（原則2 に反しうる）。
@@ -1929,6 +1931,10 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
   採らなかった案: B（構築を失敗させ、CLI は起動時の error にする）は公開 API と CLI の起動結果の変更が加わり、別の変更が 1 本に混ざる（原則に反しはしないので、後続で扱える）。C（最初の操作で開く）は §14.1 と食い違う。
 - **Q4=A**: このスライスは Unix の `DenyAll` の全操作にし、`FollowWithinRoot`・`OperateOnFinalEntry` と Windows は後続の 2 本に分ける。理由: D-200 で root の外が読めたのは safe profile の経路で、deny-by-default の profile の穴を先に閉じる（原則2）。分ければ各スライスが [開発ループ手順書](loop-runbook.md) §14.1 に収まり、検証で裏付けられる（原則8・9）。
   採らなかった案: B（Unix の全 policy）は絶対 path の link の扱いなど未決の判断が加わる。C（Windows も含めた全部）は 1000 行を超えうるうえ、Windows を手元で確かめられない（原則9）。
+
+- **Q5=A**: `DenyAll` で root 自身（`@r` のように component が空の path）への `remove`（3 つの `RemoveKind`）と `rename`（移動元・移動先）は、どれも `AdapterError::Host` にし、何も変えない。`remove_tree` は中身も消さない。言語の挙動の変更で、変わる結果は「観測される変化」に書く。
+  理由: root は host が指定した境界で、その名前は root の外の親 directory の entry なので、それを消す・変えるのは host が付与していない directory への操作になる（原則2）。root の fd だけでは root 自身の名前を扱えず、契約1 を保つには拒否が唯一の形で、制御された失敗になり（原則6）、経路も増えない（原則8）。
+  採らなかった案: B（root の親の fd と名前も持つ）は、付与した root の外で削除・改名をし（原則2 に反しうる）、その名前が root の fd と同じものを指す保証も無い（契約1）。C（`remove_tree` だけ中身を消して root を残す）は、結果と実際の効果が食い違う（原則6）。中身を空にしたいときは、中の entry を個別に消せる。
 
 **実装範囲**
 
@@ -1940,8 +1946,8 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
    - `create_dir`: 親の fd からの `mkdirat`。作成時の mode は今の `std::fs::create_dir` と同じ（0777 から umask を引く）にする。
    - `metadata`: 親の fd からの `statat`（symlink を追従しない）。`follow_final=true` で symlink なら拒否する（Q2）。空の path は root の fd を見る。
    - `list`: 対象の directory を親の fd から読み取りで開き（`O_DIRECTORY`・`O_NOFOLLOW`。空の path は root の fd からの `.`）、その fd から列挙し、entry の種別も同じ fd からの `statat` で決める。`.` と `..` は除く。列挙中の失敗・非 UTF-8 名の `AdapterError` は今と同じ variant にする。
-   - `remove`: `unlinkat`。`FileOrSymlink` は通常の directory を拒否し、symlink は link 自体を消す。`Tree` は、各 directory を親の fd から読み取りで（`O_DIRECTORY`・`O_NOFOLLOW`）開いて降りる走査で消し、symlink は link だけを消す。走査は Rust の再帰でなく明示の stack で書く。
-   - `rename`: 移動元と移動先の親の fd による 1 回の `renameat`。src・既存 dst の symlink の拒否、`replace=false` の存在検査、policy ID が違う handle の拒否は今と同じにする。
+   - `remove`: `unlinkat`。`FileOrSymlink` は通常の directory を拒否し、symlink は link 自体を消す。`Tree` は、各 directory を親の fd から読み取りで（`O_DIRECTORY`・`O_NOFOLLOW`）開いて降りる走査で消し、symlink は link だけを消す。走査は Rust の再帰でなく明示の stack で書く。空の path は 3 つの `RemoveKind` とも、何も消す前に拒否する（Q5）。
+   - `rename`: 移動元と移動先の親の fd による 1 回の `renameat`。src・既存 dst の symlink の拒否、`replace=false` の存在検査、policy ID が違う handle の拒否は今と同じにする。移動元か移動先が空の path なら、`renameat` を呼ばずに拒否する（Q5）。
    - `EINTR` は再試行する。失敗はすべて今と同じく、OS の message や path を含まない固定文字列の `AdapterError::Host` にする。
 4. `FollowWithinRoot`・`OperateOnFinalEntry` と Windows は、今の `os_secure` の経路のまま残す。
 5. `tests/ambient_access_audit.rs` の `PATTERNS` に `rustix` の key を足し、`ALLOWLIST` は adapter を置くファイルだけにする（`std::fs` の照合では `rustix` の直接利用を検出できないため）。
@@ -1964,6 +1970,7 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - `PATH` の final が directory への symlink のとき、`list_dir("@r")` が `host` error から成功に変わる。
 - `PATH` が通常 file のとき、`read_file("@r")`・`write_file("@r", ..)` が成功から `host` error に、`is_file("@r")` が `true` から `false` に変わる。
 - `PATH` が存在しないとき、`mkdir("@r")`・`write_file("@r", ..)` が、root を作って成功していたのが `host` error に変わる。
+- root 自身への削除と改名が、すべて何も変えない `host` error になる（Q5）。成功から変わるのは、空の root への `remove_dir("@r")`、`PATH` が symlink・通常 file のときの `remove("@r")`、`rename("@r", "@r")` と、`RecursiveDelete` を付けた埋め込み host の `remove_tree("@r")` である。
 - root ごとに fd を 1 つ持つ。
 - 公開 API のシグネチャ、`CapabilitySetId`、監査の event の形、fuel・予算の課金は変わらない。
 
@@ -1971,11 +1978,11 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 
 - **FHB-AT-01**（決定的な差し替え）: adapter の単体テストで、(a) handle を作った後に root の directory を別名へ移し、元の path に root の外の directory への symlink を置いても、読み書きが元の directory に効き、外の file を読まず変えない。(b) 中間 directory の fd を得た後にその名前を外への symlink に差し替えても、続きの操作が外へ届かない。(c) final を外への symlink に差し替えてから final の open だけを行うと拒否される。(d) 存在しない root で作った handle は、その後で同じ path に directory を作っても、全操作が `AdapterError::Host` のままで、作った directory を変えない（fallback しない）。
   (b)・(c) は解決と利用を分けた内部関数の間で差し替える。確かめ方: `cargo test --lib fhb_at_01`。(a) が main の実装で失敗することを実装 PR に書く。
-- **FHB-AT-02**（全操作）: `DenyAll` で、中間が root の外への symlink の path に対する 3 の全操作（`remove` は 3 つの `RemoveKind`、`rename` は移動元・移動先）が `AdapterError::Host` になり、外の file・directory が変わらない。symlink を含まない path では全操作が成功する。root の path の途中が symlink でも使える。実行権限だけの root と、実行権限だけの中間 directory の、それぞれの下の file を読める（Linux・macOS）。`create_dir` が作る directory の mode は `std::fs::create_dir` と同じになる。確かめ方: `cargo test --lib fhb_at_02`。
+- **FHB-AT-02**（全操作）: `DenyAll` で、中間が root の外への symlink の path に対する 3 の全操作（`remove` は 3 つの `RemoveKind`、`rename` は移動元・移動先）が `AdapterError::Host` になり、外の file・directory が変わらない。symlink を含まない path（component が 1 つ以上）では全操作が成功する。空の path への `remove`（3 つの `RemoveKind`）と `rename`（移動元・移動先・両方）は `AdapterError::Host` になり、root も中身も残る（`remove_dir` は空の root、`remove_tree` は中身のある root で見る）。root の path の途中が symlink でも使える。実行権限だけの root と、実行権限だけの中間 directory の、それぞれの下の file を読める（Linux・macOS）。`create_dir` が作る directory の mode は `std::fs::create_dir` と同じになる。確かめ方: `cargo test --lib fhb_at_02`。
 - **FHB-AT-03**（D-200 の再現）: root の中の名前を、外の file への symlink と中の file とに別 thread から `rename` で差し替え続ける間、CLI の safe profile で `read_file` を繰り返す script を tree・`--vm` で流し、外の中身が 1 回も出ない（1 回ごとの結果は中の中身か `host` error のどちらか）。中間 directory の差し替えでも同じ。差し替えの thread が 1 回以上差し替えたことを待ってから script を始め、読む回数は固定し、時間で成否を決めない。
   続けて、差し替えを止めて中の entry に戻し、同じ path の `read_file` が中の中身を返すことを確かめる（拒否し続けるだけの実装を通さないため）。race の間に中の中身が読めた回数は、thread の順序次第なので条件にしない。直っていればどの確認も決定的に通り、確率的なのは直っていないときに失敗する側だけなので、通常の `cargo test` に入れる。
   確かめ方: `cargo test fhb_at_03`。実装 PR に、main で外の中身が出た回数を書く。
-- **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、「観測される変化」に挙げた root 自身への操作（`PATH` が directory への symlink・通常 file・存在しない、の 3 通り）が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。確かめ方: `cargo test fhb_at_04`。
+- **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、「観測される変化」に挙げた root 自身への操作（`PATH` が directory への symlink・通常 file・存在しない、の 3 通りと、Q5 の `remove_dir`・`remove`・`rename`・`remove_tree`）が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。`remove_tree` は CLI で権限を付けられないので、`tests/vm_parity.rs` で `RecursiveDelete` を付けて見る。確かめ方: `cargo test fhb_at_04`。
 - **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。確かめ方: `cargo test` と差分の読み合わせ。
 
 **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-003（check/use 間の symlink 差し替え）を FHB-AT-01〜03 で、TM-002（root の脱出）を FHB-AT-02 で、TM-017（backend 差）を FHB-AT-04 で確かめる。TM-012（依存 crate）は面が増える: production の依存が 0 から上に挙げた crate になるので、`fs` feature と Unix に絞り、`Cargo.lock` で固定する。B2 の事前認可は変えない。
