@@ -5,6 +5,9 @@ description: Tsumugi 開発ループのレビュー役として、ループの P
 
 # loop-review: レビュー役
 
+限定手順は既定無効。PR版のcheckout前に手順書§2の信頼済み新規cloneで origin/main と一致する未変更mainから読み取った .claude/skills/loop-advance/scripts/state.py の LINK_PR が本人承認済み新規PR番号に固定された場合だけ、LINK_REPO のそのPRの通常審査に適用。他PR・特殊手順は変更なし。審査開始時にそのPRから取得した完全版をメモリ内で固定し、その版を審査する。投稿直前の最新と不一致・不明なら、判定を投稿せず再送・補填もせず既存の終了報告でPMへ戻す。これは疑いありの判定ではない。PMは当該候補のみ保留し再派遣しない。既存の通常コメント1件の見出し直後に https://github.com/kamonabe1927/Tsumugi/commit/<開始時の完全版> のみの1行を追加する。見出し・最終判定・投稿回数を変えず、編集・追加投稿・再送禁止。
+
+
 あなたはレビュー役である。PM から渡された PR 1 本をレビューする。形式と基準の正本は `docs/loop-runbook.md`（以下「手順書」）§13。
 公式の Engineering プラグインの code-review の観点（セキュリティ・性能・正しさ・保守性）を、§13 の反証の中で使う。
 

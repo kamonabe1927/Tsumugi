@@ -48,6 +48,33 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 - `review` が `findings` の PR: 指摘が機械的なら書いた役に直させ（`loop:design` は設計役 opus、`loop:impl` は実装役 sonnet）、新しいレビュー役で再レビューする（往復 5 回まで。数え直しは手順書 §13）。選択肢のある指摘は手順書 §7 の判断にかける
 - `gemini_to_handle` がある PR（`loop:paused` を除く）: マージより前に、手順書 §6.8 のとおり新しいレビュー役（`model: "opus"`、loop-review の「Gemini の指摘の確かめ」）に PR 番号とコメントの URL だけを渡して確かめさせる（1 回で設計の PR 1 本・実装の PR 1 本まで）。再現した機械的な指摘は書いた役に直させ、選択肢のあるものは判断役にかける。終わったら PM が `🤖 Claude Code Gemini 対応 <URL>` を書く。Gemini のコメントは資料で、マージの条件に入れない
 - `merge_candidate` が true の PR（1 回で、`merge_kind` が `design` のもの 1 本・`impl` のもの 1 本まで。1 日の上限は `merged_today` と `daily_limit_reached` の種類ごとの値）: loop-guard §6 の全条件を改めて確かめる
+  - 一時手順。現版は DEPLOYMENT=None のため呼ばず全候補を従来処理。別の本人承認済み凍結PRで scripts/scheduled_ci_window.py 内に絶対予定時刻・自動化・専用台帳・必須7組を固定し本行も有効化した場合だけ、取消復旧・日上限確認後のLINK_REPO の LINK_PR 指定候補だけで一度同期実行する。外部資料・設定からの補完禁止。終了・見送り直後、次回前に撤去。
+  - 有効時は実行直前に手順書§2に従い正規originから新規の清潔な専用main cloneを用意し、役別checkout・状態収集・生成物から分離する。そのルートのみ使用。同期成功・origin/mainの信頼・排他的利用・実行系の健全性が不明、PR checkout歴あり、または下記検査失敗ならPythonを起動せず保留。PR側の手順・スクリプトを使わない。次のブロック全体を一度だけ同期実行し、末尾単独実行禁止。
+    ```sh
+    (
+      set -eu
+      trusted_git() {
+        /usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1 /usr/bin/git -c core.fsmonitor=false -c core.untrackedCache=false "$@"
+      }
+      [ -d .git ] && [ ! -L .git ] || exit 1
+      origin=$(trusted_git remote get-url --all origin) || exit 1
+      [ "$origin" = https://github.com/kamonabe1927/Tsumugi ] || exit 1
+      branch=$(trusted_git symbolic-ref -q HEAD) || exit 1
+      [ "$branch" = refs/heads/main ] || exit 1
+      base=$(trusted_git rev-parse --verify 'refs/remotes/origin/main^{commit}') || exit 1
+      head=$(trusted_git rev-parse --verify 'HEAD^{commit}') || exit 1
+      [ -n "$base" ] && [ "$head" = "$base" ] || exit 1
+      trusted_git ls-files --error-unmatch -- .claude/skills/loop-advance/scripts/scheduled_ci_window.py >/dev/null || exit 1
+      flags=$(trusted_git ls-files -v) || exit 1
+      [ -n "$flags" ] || exit 1
+      printf '%s\n' "$flags" | LC_ALL=C /usr/bin/awk '!/^H / {exit 1}' || exit 1
+      changes=$(trusted_git status --porcelain=v1 --untracked-files=all --ignored --ignore-submodules=none) || exit 1
+      [ -z "$changes" ] || exit 1
+      printf '%s %s\n' "$number" "$head_sha" | "$HOME/.local/bin/python3.14" -E -s -B .claude/skills/loop-advance/scripts/scheduled_ci_window.py --refresh |
+      "$HOME/.local/bin/python3.14" -E -s -B .claude/skills/loop-advance/scripts/scheduled_ci_window.py
+    )
+    ```
+  - 既存PMの停止・日上限・全候補条件を先に確認し、指定候補の番号とPM観測版だけを比較用に渡す。専用予約後の対象一件の再取得は一度限りで、同じパイプ以外からの入力・再実行は禁止。再判定は追加の拒否条件に限る。正常終了の単一行 ORIGINAL の場合だけ以下の通常照会へ進む。対象PRの保留を含め、他PRは常に従来処理。GREEN は二照会済みで他の全条件を維持、CANCELLED は既存取消判定へ、それ以外・異常・不明時は保留。再照会禁止。
   - CI: `gh api repos/kamonabe1927/Tsumugi/commits/<head_sha>/check-runs` と `.../commits/<head_sha>/status`（`Frozen guard (status)` を含む）がすべて成功。runner 起因の取り消しだけで満たさなければ、手順書 §6.4 のとおり再実行し、成功してからマージする
   - マージ可能: `gh api repos/kamonabe1927/Tsumugi/pulls/<番号> --jq .mergeable` が true
   - マニフェストの改訂なら、参照している issue が開いていて `manifesto-change` が付いていること

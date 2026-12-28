@@ -1,4 +1,4 @@
-"""Unconnected draft. Call once after existing recovery and selection.
+"""Synchronous entry disabled until frozen deployment. Call once after existing recovery and selection.
 Only ORIGINAL delegates the two reads. GREEN still requires all merge guards.
 CANCELLED goes to the existing runner checks. Never retry an uncertain read.
 """
@@ -106,7 +106,7 @@ class Ledger:
                 or (info.st_dev, info.st_ino) != (self.device, self.inode)):
             raise ValueError
 
-    def consume(self, target, kind, sha):
+    def consume(self, target, kind, sha, required=None):
         self.verify()
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)) as db:
             self.verify()
@@ -119,16 +119,20 @@ class Ledger:
             # Never remove on error or interrupt. Even a partial attempt is spent.
             self.path.with_name("spent").mkdir(mode=0o700)
             self.verify()
-            return ci.check(_Slot(target), target, db, kind, sha)
+            if required is not None:
+                import time
+                if not target <= time.time_ns() // 1000000 < target + WINDOW_MS:
+                    return ci.Decision.HOLD
+            return ci.check(_Slot(target), target, db, kind, sha, required=required)
 
 
-def check(automation_id, target, ledger, kind, sha, reviewed):
+def check(automation_id, target, ledger, kind, sha, reviewed, *, required=None):
     """Only a reviewed synchronous caller may pin the automation and target.
 
     Caller must stop on suspected restore or restart. A non-PM can also
     match. CLI failure, skipped/missing target or eviction beyond 100 rows
     can block normal rounds. Disconnect immediately after the target or skip.
-    No CLI, local configuration, wall clock, or PR-supplied schedule.
+    The frozen target is never inferred from time. Wall time limits entry and reservation.
     """
     try:
         if (not ci.valid_slot(target) or not isinstance(automation_id, str)
@@ -177,8 +181,130 @@ def check(automation_id, target, ledger, kind, sha, reviewed):
             return ci.Decision.HOLD
         if type(ledger) is not Ledger:
             return ci.Decision.HOLD
-        result = ledger.consume(target, kind, sha)
+        result = ledger.consume(target, kind, sha, required)
         # A racing second role must not fall through to another pair of reads.
         return ci.Decision.HOLD if result is ci.Decision.ORIGINAL else result
     except Exception:
         return ci.Decision.HOLD
+WINDOW_MS = 90 * 60000
+
+
+NAMES = frozenset(("Lint (fmt + clippy)", "Loop scripts (python)", "Test (ubuntu-latest)",
+                   "Test (macos-latest)", "Test (windows-latest)", "MSRV (1.97.0)", "Coverage"))
+
+
+def trial(target, automation_id, ledger, rules, kind, head, reviewed):
+    """Direct PM call. Pin all seven issuer pairs before the approved window."""
+    import time
+    try:
+        if not ci.valid_slot(target):
+            return ci.Decision.HOLD
+        now = time.time_ns() // 1000000
+        if not target <= now < target + WINDOW_MS:
+            return ci.Decision.ORIGINAL
+        if type(ledger) is not Ledger:
+            return ci.Decision.HOLD
+        ledger.verify()
+        ledger.path.with_name("entered").mkdir(mode=0o700)
+        required = tuple(rules)
+        if (len(required) != 7 or {n for n, _ in required} != NAMES
+                or any(type(i) is not int or i <= 0 for _, i in required)):
+            return ci.Decision.HOLD
+        result = check(automation_id, target, ledger, kind, head, reviewed, required=required)
+        return ci.Decision.HOLD if result is ci.Decision.ORIGINAL else result
+    except Exception:
+        return ci.Decision.HOLD
+
+
+# Only a separate reviewed frozen change may supply (target, automation, ledger, rules).
+DEPLOYMENT = None
+
+
+def synchronous(fields):
+    if DEPLOYMENT is None:
+        return ci.Decision.ORIGINAL
+    target, automation, ledger, rules = DEPLOYMENT
+    import state
+    if type(state.LINK_PR) is not int or state.LINK_PR <= 0 or not fields:
+        return ci.Decision.HOLD
+    if fields[0] != str(state.LINK_PR):
+        return ci.Decision.ORIGINAL if fields[0].isascii() and fields[0].isdecimal() else ci.Decision.HOLD
+    if len(fields) != 4:
+        return ci.Decision.HOLD
+    kind, head, reviewed = fields[1:]
+    return trial(target, automation, ledger, rules, kind, head, reviewed)
+
+
+def from_state(data):
+    import state
+    rows = [r for r in data["open_loop_prs"] if r["number"] == state.LINK_PR]
+    if len(rows) != 1 or data["halt"] != []:
+        return ci.Decision.HOLD
+    row = rows[0]
+    if row["merge_candidate"] is not True or not row.get("linked_review"):
+        return ci.Decision.HOLD
+    return synchronous([str(row["number"]), row["merge_kind"], row["head_sha"], row["linked_review"]])
+
+
+
+
+def refresh(number, expected):
+    """One target-only refresh. Caller already checked global halt and caps."""
+    import state
+    import time
+    if DEPLOYMENT is None:
+        return {"outside": True}
+    if type(state.LINK_PR) is not int or state.LINK_PR <= 0:
+        raise ValueError
+    if not number.isascii() or not number.isdecimal() or str(int(number)) != number:
+        raise ValueError
+    if number != str(state.LINK_PR):
+        return {"outside": True}
+    target, _, ledger, _ = DEPLOYMENT
+    if not ci.valid_slot(target):
+        raise ValueError
+    if not target <= time.time_ns() // 1000000 < target + WINDOW_MS:
+        return {"outside": True}
+    if type(ledger) is not Ledger or not re.fullmatch("[0-9a-f]{40}", expected):
+        raise ValueError
+    ledger.verify()
+    ledger.path.with_name("refresh_started").mkdir(mode=0o700)
+    if any(ledger.path.with_name(n).exists() for n in ("entered", "spent")):
+        raise ValueError
+    now = state.datetime.now(state.timezone.utc)
+    prs, issues, merged, closed = state.collect(state.LINK_REPO, now, only=state.LINK_PR)
+    data = state.judge(prs, issues, merged, now, closed)
+    rows = data["open_loop_prs"]
+    if len(rows) != 1 or rows[0]["head_sha"] != expected:
+        raise ValueError
+    keys = ("number", "merge_kind", "head_sha", "linked_review", "merge_candidate")
+    return {"halt": data["halt"], "open_loop_prs": [{k: rows[0][k] for k in keys}]}
+
+
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def receive(data):
+    if type(data) is not dict:
+        return ci.Decision.HOLD
+    if set(data) == {"outside"} and data["outside"] is True:
+        return ci.Decision.ORIGINAL
+    if set(data) != {"halt", "open_loop_prs"}:
+        return ci.Decision.HOLD
+    result = from_state(data)
+    return ci.Decision.HOLD if result is ci.Decision.ORIGINAL else result
+
+
+if __name__ == "__main__":
+    import sys
+    try:
+        if sys.argv[1:2] == ["--refresh"]:
+            print(json.dumps(refresh(*sys.stdin.readline(128).split())))
+        else:
+            print(receive(json.load(sys.stdin, object_pairs_hook=unique_fields)).name)
+    except Exception:
+        print("HOLD")

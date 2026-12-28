@@ -151,6 +151,54 @@ def last_line(body: str) -> str:
     return lines[-1] if lines else ""
 
 
+
+
+# Disabled. Only a separately reviewed frozen change may select one NEW PR.
+LINK_PR = None
+LINK_REPO = "kamonabe1927/Tsumugi"
+
+
+def linked_review(repo, pr):
+    import re
+    if (type(LINK_PR) is not int or LINK_PR <= 0 or repo != LINK_REPO
+            or type(pr.get("number")) is not int or pr["number"] != LINK_PR):
+        return {}
+    hold = {"linked_review": None}
+    try:
+        current = pr["head"]["sha"]
+        if not re.fullmatch("[0-9a-f]{40}", current):
+            return hold
+        ws = writes(pr)
+        versions = []
+        for role, ok in ((REVIEW_HEAD, REVIEW_OK), (GATE_HEAD, GATE_OK)):
+            rows = [c for c in pr["comments"] if c["body"].lstrip().startswith(role)]
+            if len(rows) != 1:
+                return hold
+            c = rows[0]
+            if (who(c["user"]) != "loop" or not c["created_at"]
+                    or c["created_at"] != c["updated_at"]
+                    or c["issue_url"] != f"https://api.github.com/repos/{repo}/issues/{LINK_PR}"):
+                return hold
+            body = c["body"]
+            lines = body.splitlines()
+            prefix = f"https://github.com/{repo}/commit/"
+            match = re.fullmatch(re.escape(prefix) + "([0-9a-f]{40})", lines[1])
+            if not match or body.count(prefix) != 1:
+                return hold
+            version = match.group(1)
+            header = role + (" " if role == GATE_HEAD else "") + version[:7]
+            allowed = [header]
+            if role == GATE_HEAD:
+                allowed.append(header + "（代替: Opus）")
+            if (lines[0] not in allowed or version != current or last_line(body) != ok
+                    or verdict(ws, current, role, ok, GATE_NG if role == GATE_HEAD else None) != "ok"):
+                return hold
+            versions.append(version)
+        return {"linked_review": versions[0]} if versions[0] == versions[1] else hold
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError):
+        return hold
+
+
 def verdict(ws: list[dict], head_sha: str | None, head: str, ok: str, ng: str | None = None):
     """最新 commit を 1 行目に挙げた、先頭が head のエージェントの書き込みのうち最後のものの結論（loop-guard §4.2・§6）。
 
@@ -470,6 +518,7 @@ def judge(prs: list[dict], issues: list[dict], merged: list[dict], now: datetime
             "title": pr.get("title"),
             "labels": sorted(labels),
             "head_sha": head_sha,
+            **({"linked_review": pr["linked_review"]} if "linked_review" in pr else {}),
             "head_pushed_at": pr.get("head_pushed_at"),
             "wait_from_sha": pr.get("wait_from_sha") or head_sha,
             "wait_from_pushed_at": pr.get("wait_from_pushed_at") or pr.get("head_pushed_at"),
@@ -567,8 +616,14 @@ def is_clean_main_merge(repo: str, commit: dict, base: str) -> bool:
     return clean_main_merge(parents, vs_pr, vs_main, in_base)
 
 
-def collect(repo: str, now: datetime):
-    prs = gh(f"repos/{repo}/pulls?state=open&per_page=100")
+def collect(repo: str, now: datetime, *, only=None):
+    if only is None:
+        prs = gh(f"repos/{repo}/pulls?state=open&per_page=100")
+    else:
+        pr = gh(f"repos/{repo}/pulls/{only}", paginate=False)
+        if pr["number"] != only or pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main":
+            raise ValueError
+        prs = [pr]
     for pr in prs:
         if not {lb["name"] for lb in pr.get("labels", [])} & LOOP_LABELS:
             continue
@@ -576,13 +631,14 @@ def collect(repo: str, now: datetime):
         pr["comments"] = gh(f"repos/{repo}/issues/{n}/comments?per_page=100")
         pr["reviews"] = gh(f"repos/{repo}/pulls/{n}/reviews?per_page=100")
         pr["review_comments"] = gh(f"repos/{repo}/pulls/{n}/comments?per_page=100")
+        pr.update(linked_review(repo, pr))
         commits = gh(f"repos/{repo}/pulls/{n}/commits?per_page=100")
         pr["commit_count"] = len(commits)
         # push の時刻は、commit の日付ではなく check suite の作成時刻で見る（loop-guard §6 の 6）
         sha = (pr.get("head") or {}).get("sha")
         pr["head_pushed_at"] = pushed_time(repo, sha)
         base = (pr.get("base") or {}).get("ref", "main")
-        anchor = wait_from(commits, sha, lambda c: is_clean_main_merge(repo, c, base))
+        anchor = sha if only is not None else wait_from(commits, sha, lambda c: is_clean_main_merge(repo, c, base))
         if anchor != sha:
             at = pushed_time(repo, anchor)
             if at:  # 起点の commit に check suite が無ければ（まとめて push されたなど）、最新 commit から数える
@@ -593,6 +649,9 @@ def collect(repo: str, now: datetime):
             at = [e["created_at"] for e in events
                   if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == "loop:running"]
             pr["running_labeled_at"] = max(at) if at else None
+    if only is not None:
+        # Candidate-local veto only. Never replaces PM global halt or daily checks.
+        return prs, [], [], []
     issues = [i for i in gh(f"repos/{repo}/issues?state=open&per_page=100") if "pull_request" not in i]
     for iss in issues:
         iss["comments"] = gh(f"repos/{repo}/issues/{iss['number']}/comments?per_page=100") if iss.get("comments") else []
