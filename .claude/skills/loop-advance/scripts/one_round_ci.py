@@ -54,7 +54,12 @@ def reserve(db, slot, kind):
         db.execute("COMMIT")  # durable before either delegation or the first GET
         return first
     except BaseException:
-        db.execute("ROLLBACK")
+        # COMMIT may have succeeded before its acknowledgement was lost.
+        try:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except Exception:
+            pass  # Preserve the original error or interruption.
         raise
 
 

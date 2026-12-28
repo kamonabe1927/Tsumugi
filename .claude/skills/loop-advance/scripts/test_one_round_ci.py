@@ -322,3 +322,76 @@ class TestCandidate(unittest.TestCase):
         self.assertEqual(self.check(), D.HOLD)
         self.assertEqual(self.check("impl"), D.ORIGINAL)
         self.assertEqual(self.read.call_count, 2)
+
+    def faulting_connection(self, error, *, committed, fail_cleanup=False):
+        class Fault(sqlite3.Connection):
+            rollbacks = 0
+
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    if committed:
+                        super().execute(sql, *args)
+                    raise error
+                if sql == "ROLLBACK":
+                    self.rollbacks += 1
+                    if fail_cleanup:
+                        raise sqlite3.OperationalError("cleanup failed")
+                return super().execute(sql, *args)
+
+        db = sqlite3.connect(self.path, factory=Fault, timeout=0)
+        self.addCleanup(db.close)
+        return db
+
+    def test_interrupt_after_commit_survives_and_prevents_replay(self):
+        for kind, error in (("design", KeyboardInterrupt()), ("impl", SystemExit(7))):
+            with self.subTest(kind=kind):
+                db = self.faulting_connection(error, committed=True)
+                with self.assertRaises(type(error)) as raised:
+                    self.check(kind, db)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(db.rollbacks, 0)
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(self.db.execute(
+                    "SELECT count(*) FROM ci_claim WHERE slot=? AND kind=?", (TARGET, kind)
+                ).fetchone(), (1,))
+                self.assertEqual(self.check(kind), D.HOLD)
+                self.read.assert_not_called()
+
+    def test_interrupt_before_commit_rolls_back(self):
+        for error in (KeyboardInterrupt(), SystemExit(7)):
+            with self.subTest(error=type(error)):
+                db = self.faulting_connection(error, committed=False)
+                with self.assertRaises(type(error)) as raised:
+                    self.check(db=db)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(db.rollbacks, 1)
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(self.db.execute("SELECT * FROM ci_claim").fetchall(), [])
+                self.read.assert_not_called()
+
+    def test_cleanup_error_preserves_original(self):
+        for error in (KeyboardInterrupt(), SystemExit(7), sqlite3.OperationalError("original")):
+            with self.subTest(error=type(error)):
+                db = self.faulting_connection(error, committed=False, fail_cleanup=True)
+                with self.assertRaises(type(error)) as raised:
+                    ci.reserve(db, TARGET, "design")
+                self.assertIs(raised.exception, error)
+                self.assertEqual(db.rollbacks, 1)
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(self.check(db=db), D.HOLD)
+                db.close()
+                self.assertEqual(self.db.execute("SELECT * FROM ci_claim").fetchall(), [])
+                self.read.assert_not_called()
+
+    def test_commit_error_identity_and_hold(self):
+        error = sqlite3.OperationalError("lost commit reply")
+        db = self.faulting_connection(error, committed=True)
+        with self.assertRaises(sqlite3.OperationalError) as raised:
+            ci.reserve(db, TARGET, "design")
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.check(), D.HOLD)
+        before = self.faulting_connection(error, committed=False)
+        self.assertEqual(self.check("impl", before), D.HOLD)
+        self.assertEqual(before.rollbacks, 1)
+        self.assertEqual(self.db.execute("SELECT kind FROM ci_claim").fetchall(), [("design",)])
+        self.read.assert_not_called()
