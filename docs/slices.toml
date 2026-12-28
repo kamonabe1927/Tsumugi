@@ -3254,12 +3254,12 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b の目覚めの設計（Phase 2 の行を、テストの観測と逸脱一覧の行ごとの突き合わせで数える）" }
 acceptance = ["PGW-AT-01..05"]
-design_pr  = 0
+design_pr  = 862
 depends_on = ["phase-gates-a"]
 order      = 149
 blocked_at = "2026-12-24T22:56:06Z"
 sleep_round = 1
-woken_at   = "2026-12-28T03:32:45Z"
+woken_at   = "2026-12-28T03:33:29Z"
 
 # phase-gates-b の設計 PR #831 とその出し直しの PR で、元の phase-gates-b（Phase 2・3・4）から Phase 3・4 を分けた（判断役が選択（PR #831）、Q1=A。spec「phase-gates-b 実装スライス」の分け方の表）。未設計。
 # Phase 3・4 の gate は execution-control 第3〜12・15.1〜15.5・16節（受入 ID の無い節）と EMB-AT-21・22 で、受入 ID の無い節を [[unnumbered]] に
