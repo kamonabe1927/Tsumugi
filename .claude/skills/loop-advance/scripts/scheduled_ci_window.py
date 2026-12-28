@@ -3,6 +3,11 @@ Only ORIGINAL delegates the two reads. GREEN still requires all merge guards.
 CANCELLED goes to the existing runner checks. Never retry an uncertain read.
 """
 import json
+import os
+import re
+import sqlite3
+import stat
+from pathlib import Path
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass
@@ -20,7 +25,8 @@ class _Slot:
 
 def _read(*args):
     reply = subprocess.run(
-        ["/Applications/Orca.app/Contents/Resources/bin/orca", "automations", *args, "--json"],
+        ["/Applications/Orca.app/Contents/Resources/bin/orca", "automations", *args, "--environment", "local", "--json"],
+        env={"PATH": "/usr/bin:/bin"},
         check=True, timeout=10, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     envelope = json.loads(reply.stdout)
@@ -74,15 +80,61 @@ def verified_window(history, automation):
     return rows, scheduled, latest
 
 
-def check(automation_id, target, open_ledger, kind, sha, reviewed):
+SCHEMA = ("CREATE TABLE ci_claim(slot INTEGER NOT NULL, kind TEXT NOT NULL,"
+          "PRIMARY KEY(slot,kind))")
+
+
+@dataclass(frozen=True)
+class Ledger:
+    """Pin once at provisioning, never derive again on delivery.
+
+    Private directory, dedicated to one target. The empty sibling directory
+    survives SQLite-only rollback. Restoring both can defeat replay protection.
+    """
+    path: Path
+    device: int
+    inode: int
+
+    def verify(self):
+        path = self.path
+        parent = path.parent.stat()
+        info = path.lstat()
+        if (path.name != "ledger" or path.resolve(strict=True) != path
+                or parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700
+                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
+                or (info.st_dev, info.st_ino) != (self.device, self.inode)):
+            raise ValueError
+
+    def consume(self, target, kind, sha):
+        self.verify()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)) as db:
+            self.verify()
+            if (db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                    or db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"
+                                  ).fetchall() != [(SCHEMA,)]
+                    or db.execute("SELECT 1 FROM ci_claim LIMIT 1").fetchone()):
+                return ci.Decision.HOLD
+            # Exclusive across roles, including after a database-only rollback.
+            # Never remove on error or interrupt. Even a partial attempt is spent.
+            self.path.with_name("spent").mkdir(mode=0o700)
+            self.verify()
+            return ci.check(_Slot(target), target, db, kind, sha)
+
+
+def check(automation_id, target, ledger, kind, sha, reviewed):
     """Only a reviewed synchronous caller may pin the automation and target.
 
-    Caller must stop on suspected restore or restart. It supplies a fresh
-    connection to a dedicated, existing, identity- and schema-checked ledger.
+    Caller must stop on suspected restore or restart. A non-PM can also
+    match. CLI failure, skipped/missing target or eviction beyond 100 rows
+    can block normal rounds. Disconnect immediately after the target or skip.
     No CLI, local configuration, wall clock, or PR-supplied schedule.
     """
     try:
-        if not ci.valid_slot(target) or not automation_id or automation_id.startswith("-"):
+        if (not ci.valid_slot(target) or not isinstance(automation_id, str)
+                or not automation_id.strip() or automation_id.startswith("-")
+                or kind not in ("design", "impl") or not re.fullmatch("[0-9a-f]{40}", sha)
+                or sha != reviewed):
             return ci.Decision.HOLD
         history = _page(automation_id)
         automation = _read("show", automation_id)["automation"]
@@ -123,12 +175,9 @@ def check(automation_id, target, open_ledger, kind, sha, reviewed):
             return ci.Decision.HOLD
         if len(live) != 1 or live[0] is not row:
             return ci.Decision.HOLD
-        if sha != reviewed:
+        if type(ledger) is not Ledger:
             return ci.Decision.HOLD
-        with closing(open_ledger()) as db:
-            if db.execute("SELECT 1 FROM ci_claim LIMIT 1").fetchone():
-                return ci.Decision.HOLD
-            result = ci.check(_Slot(target), target, db, kind, sha)
+        result = ledger.consume(target, kind, sha)
         # A racing second role must not fall through to another pair of reads.
         return ci.Decision.HOLD if result is ci.Decision.ORIGINAL else result
     except Exception:
