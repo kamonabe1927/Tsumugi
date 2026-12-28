@@ -1896,7 +1896,7 @@ issue #731（kamonabe の報告。仕分け「判断つきで受け入れ」、�
 ### fix-fs-handle-bind-toctou 実装スライス（Unix の `DenyAll` の OS adapter を、root の directory handle からの相対の操作にする）
 
 loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1（判定と利用を同じ handle へ bind する）・契約4（`DenyAll` は途中/final symlink を拒否する）・契約5 と、§14.1 の「CLI は root directory handle を execution 作成前に開く」で、目標の章は変えない。
-下の Q1〜Q4 は判断の候補で、推奨案（どれも A）で書いてある。選択肢の比較はこの設計 PR の「判断の候補」のコメントに置く。
+設計の判断 Q1〜Q4 は、判断役が選んだ（下の「決定記録」）。
 
 **設計時点の事実**（main `adc4b70`。「実行」は macOS で同じ commit を build した `tsumugi` の結果）
 
@@ -1913,17 +1913,21 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - 読み取り権限の無い（実行権限だけの）中間 directory の下の file は、今は読める（mode 0311 の directory で実行）。macOS の `O_SEARCH` で開けば handle 経由でも同じく読める（試作で実行）。
 - 期待値が変わる既存テストは見つからなかった。探し方: `src/`・`tests/` で `unix::fs::symlink(` を grep し、`DenyAll` で final symlink の metadata（`follow_final=true`）を期待するテストが無いことを読んで確かめた。別の作り方の symlink を使うテストは、この探し方では見つからない。
 
-**判断の候補と推奨**
+**決定記録**（判断役が選択（PR #871）。候補は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155323107 、判断は https://github.com/kamonabe1927/Tsumugi/pull/871#issuecomment-8155406970 ）
 
-- **Q1=A（推奨）**: handle からの相対の操作は、外部 crate `rustix`（`cfg(unix)` だけ、`fs` feature だけ）で書く。
-- **Q2=A（推奨）**: `DenyAll` の metadata は、`follow_final=true` でも final symlink を拒否する（契約4 のとおり）。safe profile で root 内を指す symlink への `path_exists`・`is_file`・`is_dir` は `false`、`file_size` は `host` error に変わる。
-- **Q3=A（推奨）**: `OsDirectoryHandle::new` のシグネチャは変えず、中で root を開く。開けなければ失敗を覚え、各操作を `AdapterError::Host` にする。CLI の起動は今と同じく成功する。
-- **Q4=A（推奨）**: このスライスは Unix の `DenyAll` の全操作にし、`FollowWithinRoot`・`OperateOnFinalEntry` と Windows は後続の 2 本に分ける。
+- **Q1=A**: handle からの相対の操作は、外部 crate `rustix`（`cfg(unix)` だけ、`fs` feature だけ）で書く。理由: 契約1 が同じ handle への bind を求め、production は `unsafe` を使えないので、safe な API で openat を呼べる依存を足すのが、[マニフェスト](manifesto.md) 原則2 の穴を閉じつつ [組み込みAPI仕様](embedding-api.md) §11 規則6 を保つ道である。
+  足す先は言語中核でなく host 境界の adapter で、Unix と `fs` に絞るので原則8 にも沿う。採らなかった案: B（`cap-std`）は `DenyAll` を別に書く必要があり、依存の数も確かめていない（原則8・9）。C（自前の FFI）は規則6 を緩める（原則1・6 に反しうる）。D（std だけで、開いた後に照合する）は照合が path 文字列のままで、契約1 の禁じる形が残る（原則2 に反しうる）。
+- **Q2=A**: `DenyAll` の metadata は、`follow_final=true` でも final symlink を拒否する。safe profile（Unix）で root 内を指す symlink への `path_exists`・`is_file`・`is_dir` は `true` から `false` に、`file_size` は値から `host` error に変わる（言語の挙動の変更。tree と VM で同時に変わる）。
+  `false` になるのは既存の畳み込み（`fix-fs-metadata-host-error` の範囲）による。理由: 契約4 の文のとおりで、`read_file` の拒否と揃い、同じ entry への答えが操作で食い違わない（原則2・5）。採らなかった案: B（root 内に限って追従を続ける）は契約4 と食い違ったままで、handle の上で link を辿る処理がこのスライスに入る（原則8）。C（symlink 自体の metadata を返す）は、契約4 が `DenyAll` に認めていない扱いを足す。
+- **Q3=A**: `OsDirectoryHandle::new` のシグネチャは変えず、中で root を開く。開けなければ失敗を覚え、各操作を `AdapterError::Host` にする。CLI の起動は今と同じく成功する。理由: execution 作成前に開き（§14.1）、開けなければ fail closed で権限は広がらない（原則2・6）。公開 API を変えず、race を閉じることに絞れる（原則8）。
+  採らなかった案: B（構築を失敗させ、CLI は起動時の error にする）は公開 API と CLI の起動結果の変更が加わり、別の変更が 1 本に混ざる（原則に反しはしないので、後続で扱える）。C（最初の操作で開く）は §14.1 と食い違う。
+- **Q4=A**: このスライスは Unix の `DenyAll` の全操作にし、`FollowWithinRoot`・`OperateOnFinalEntry` と Windows は後続の 2 本に分ける。理由: D-200 で root の外が読めたのは safe profile の経路で、deny-by-default の profile の穴を先に閉じる（原則2）。分ければ各スライスが [開発ループ手順書](loop-runbook.md) §14.1 に収まり、検証で裏付けられる（原則8・9）。
+  採らなかった案: B（Unix の全 policy）は絶対 path の link の扱いなど未決の判断が加わる。C（Windows も含めた全部）は 1000 行を超えうるうえ、Windows を手元で確かめられない（原則9）。
 
 **実装範囲**
 
 1. `Cargo.toml` の `[target.'cfg(unix)'.dependencies]` に `rustix`（1.1 系、`features = ["fs"]`）を足し、`Cargo.lock` を更新する。Windows の build に依存は増えない。
-2. Unix の `OsDirectoryHandle` は、policy が `DenyAll` のとき `new` で root を directory として 1 回だけ開き、fd を持つ。root の path 自体は host の指定なので、その途中・final の symlink は今と同じく追従する。`Debug` は host path も fd も出さない。
+2. Unix の `OsDirectoryHandle` は、policy が `DenyAll` のとき `new` で root を directory として 1 回だけ開き、fd を持つ。root の path 自体は host の指定なので、その途中・final の symlink は今と同じく追従する。`Debug` は host path も fd も出さない。root を開けなかった handle は、どの操作も path 文字列の経路（`os_secure`）へ fallback しない（契約3）。
 3. `DenyAll` の全操作（`open_file`・`create_dir`・`metadata`・`list`・`remove` の 3 つの `RemoveKind`・`rename`）を、次の形にする。path 文字列を `std::fs` へ渡さない。
    - 中間 component は、親の fd から `openat`（`O_DIRECTORY`・`O_NOFOLLOW`・`O_CLOEXEC`）で 1 つずつ降りる。探索の権限だけで足りる開き方（Linux は `O_PATH`、macOS は `O_SEARCH`）にし、上の「読み取り権限の無い中間 directory」の結果を変えない。ほかの Unix で同じ指定が無ければ読み取りで開く。
    - `open_file`: 親の fd から `O_NOFOLLOW` を付けて開き、その fd を `OsFileHandle` に渡す。truncate・append・新規作成の指定と作成時の mode は今の `OpenOptions` と同じにする。
@@ -1955,13 +1959,13 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 
 **受入基準（fix-fs-handle-bind-toctou）**（新しいテストは `#[cfg(unix)]`）
 
-- **FHB-AT-01**（決定的な差し替え）: adapter の単体テストで、(a) handle を作った後に root の directory を別名へ移し、元の path に root の外の directory への symlink を置いても、読み書きが元の directory に効き、外の file を読まず変えない。(b) 中間 directory の fd を得た後にその名前を外への symlink に差し替えても、続きの操作が外へ届かない。(c) final を外への symlink に差し替えてから final の open だけを行うと拒否される。
+- **FHB-AT-01**（決定的な差し替え）: adapter の単体テストで、(a) handle を作った後に root の directory を別名へ移し、元の path に root の外の directory への symlink を置いても、読み書きが元の directory に効き、外の file を読まず変えない。(b) 中間 directory の fd を得た後にその名前を外への symlink に差し替えても、続きの操作が外へ届かない。(c) final を外への symlink に差し替えてから final の open だけを行うと拒否される。(d) 存在しない root で作った handle は、その後で同じ path に directory を作っても、全操作が `AdapterError::Host` のままで、作った directory を変えない（fallback しない）。
   (b)・(c) は解決と利用を分けた内部関数の間で差し替える。確かめ方: `cargo test --lib fhb_at_01`。(a) が main の実装で失敗することを実装 PR に書く。
 - **FHB-AT-02**（全操作）: `DenyAll` で、中間が root の外への symlink の path に対する 3 の全操作（`remove` は 3 つの `RemoveKind`、`rename` は移動元・移動先）が `AdapterError::Host` になり、外の file・directory が変わらない。symlink を含まない path では全操作が成功する。root の path の途中が symlink でも使える。実行権限だけの中間 directory の下の file を読める（Linux・macOS）。確かめ方: `cargo test --lib fhb_at_02`。
 - **FHB-AT-03**（D-200 の再現）: root の中の名前を、外の file への symlink と中の file とに別 thread から `rename` で差し替え続ける間、CLI の safe profile で `read_file` を繰り返す script を tree・`--vm` で流し、外の中身が 1 回も出ず、中の中身は 1 回以上読める。中間 directory の差し替えでも同じ。読む回数は固定し、時間で成否を決めない。
   確率的なのは直っていないときに失敗する側だけで、直っていれば外の中身は 0 回なので、通常の `cargo test` に入れる。確かめ方: `cargo test fhb_at_03`。実装 PR に、main で外の中身が出た回数を書く。
 - **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、存在しない root への操作が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。確かめ方: `cargo test fhb_at_04`。
-- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。確かめ方: `cargo test` と差分の読み合わせ。
+- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。確かめ方: `cargo test` と差分の読み合わせ。
 
 **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-003（check/use 間の symlink 差し替え）を FHB-AT-01〜03 で、TM-002（root の脱出）を FHB-AT-02 で、TM-017（backend 差）を FHB-AT-04 で確かめる。TM-012（依存 crate）は面が増える: production の依存が 0 から上に挙げた crate になるので、`fs` feature と Unix に絞り、`Cargo.lock` で固定する。B2 の事前認可は変えない。
 
