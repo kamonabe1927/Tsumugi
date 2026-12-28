@@ -3247,10 +3247,13 @@ issues     = [560, 574]
 #   行ごとに Phase 2 の ID に割り当てること、満たしたに数える行の note を語で見直すことを実装範囲と受入基準に足した（spec「phase-gates-b の目覚めの設計」小節）。
 #   行の集合・開き方（PR #831 の Q1〜Q4=A）は変えず、スライスは分けない。#846 の決定記録（判断役が選択（PR #846）、Q1=A・Q2=A）は同じ小節に残した。
 # 見積もり（目覚め後）: src/ 0 行、docs/phase-gates.toml +260〜360 行、ロードマップ 1 行、逸脱一覧 1 行。受入基準 5（PGW-AT-01..05）。
+# 実装（main e658cd1、ブランチ feat/phase-gates-b-2。取り消した #846 のブランチ feat/phase-gates-b とは別）: #846 の Phase 2 の 41 行を土台に、目覚めの設計の実装範囲 2〜4 で行ごとに確かめ直した。
+#   満たしたに数える行は CAP-AT-10・18・22・EMB-AT-11 の 4 行（#846 は 7 行）。CAP-AT-06（trait call 0 を観測しない）・CAP-AT-19（逸脱一覧の §11.2 の行）・CAP-AT-25（構成の差を観測しない）を tests = [] にし、
+#   逸脱一覧の行ごとの割り当てで CAP-AT-11・14・21・24・27・EMB-AT-09 の open に直すスライスを足した。
 [[slice]]
 id         = "phase-gates-b"
 title      = "Phase の完了 gate の一覧に Phase 2 の受入 ID とテストを載せる（verification-release-operations §19、issue #547）"
-status     = "ready"
+status     = "done"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b の目覚めの設計（Phase 2 の行を、テストの観測と逸脱一覧の行ごとの突き合わせで数える）" }
 acceptance = ["PGW-AT-01..05"]
