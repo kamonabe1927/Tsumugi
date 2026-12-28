@@ -672,12 +672,44 @@ def collect_gate_doubts(repo: str) -> list[dict]:
     return [i for i in gh(f"repos/{repo}/issues?state=all&labels=needs-design&per_page=100") if "pull_request" not in i]
 
 
+def pm_snapshot(result, fd):
+    """Optional inherited anonymous pipe, consumed by the synchronous PM only."""
+    import re
+    import os
+    import stat
+    if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise ValueError
+    rows = [r for r in result["open_loop_prs"] if r["number"] == LINK_PR]
+    if result["halt"] or len(rows) != 1 or rows[0]["merge_candidate"] is not True:
+        return
+    row = rows[0]
+    if not re.fullmatch("[0-9a-f]{40}", row["head_sha"]):
+        raise ValueError
+    data = f'{LINK_PR} {row["head_sha"]}\n'.encode("ascii")
+    if os.write(fd, data) != len(data):
+        raise ValueError
+
+
+def public_view(result):
+    for row in result["open_loop_prs"]:
+        row.pop("linked_review", None)
+        if LINK_PR is not None and row["number"] == LINK_PR:
+            row.pop("head_sha", None)
+            row.pop("wait_from_sha", None)
+            import re
+            for key, value in row.items():
+                if isinstance(value, str):
+                    row[key] = re.sub("[0-9a-fA-F]{40}", "[redacted]", value)
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default="kamonabe1927/Tsumugi")
     ap.add_argument("--now", help="判定に使う現在時刻（ISO 8601。試験用）")
     ap.add_argument("--slices", default=str(Path(__file__).resolve().parents[4] / "docs" / "slices.toml"),
                     help="slices.toml のパス（寝かせ・系統の判定に使う。既定は clone の docs/slices.toml）")
+    ap.add_argument("--pm-pipe", action="store_true")
     args = ap.parse_args()
     now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
     try:
@@ -686,10 +718,21 @@ def main() -> int:
         result = judge(prs, issues, merged, now, stuck_closed, doubts, load_slices(Path(args.slices)))
     except Exception as e:  # noqa: BLE001
         detail = getattr(e, "stderr", "") or repr(e)
+        if LINK_PR is not None:
+            import re
+            detail = re.sub("[0-9a-fA-F]{40}", "[redacted]", str(detail))
         print(json.dumps({"error": str(detail).strip()[:500]}, ensure_ascii=False))
         return 2
+    if args.pm_pipe and LINK_PR is not None:
+        try:
+            if args.repo != LINK_REPO or args.now is not None:
+                raise ValueError
+            pm_snapshot(result, 3)
+        except (OSError, ValueError, KeyError, TypeError):
+            # No snapshot means HOLD for this candidate only. Never resend.
+            pass
     result["checked_at"] = now.isoformat()
-    print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
+    print(json.dumps(public_view(result), ensure_ascii=False, indent=1, default=str))
     return 0
 
 
