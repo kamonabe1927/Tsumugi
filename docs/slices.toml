@@ -4272,24 +4272,47 @@ order      = 187
 #   （src/capability.rs:2007）は final entry を lstat してから同じ path 文字列を fs::OpenOptions::open へ渡す。CLI の build_filesystem は
 #   OsDirectoryHandle::new（src/cli_capability.rs:570）に path を渡すだけで root を開かない。Cargo.toml の [dependencies] は空で、std には openat の
 #   相当が無い。
-# 未設計（todo）。ready にする設計 PR で決めること: handle へ bind する方法（Unix の openat・O_NOFOLLOW の相当を外部の crate に頼るか、std と自前の
-#   FFI で書くか。依存を足すかどうかは判断の候補にする）、Windows の handle の経路（§8.3 契約2・3）を同じスライスに入れるか、§14.1 の「CLI は root の
-#   directory handle を execution 作成前に開く」（存在しない PATH を起動時の error にする）を同じスライスに入れるか、legacy profile（FollowWithinRoot）
-#   の経路の扱い、確率的な再現テストを stress 型（CAP-AT-11・AUD-020 が想定する形）にするか。分けるときは lineage 付きの todo を足す。
-#   fix-remove-junction-contract3（todo）と同じ os_secure の resolve・open_file に触れうるので、設計でどちらを先にするかを確かめる（依存は今は置かない）。
+# 設計（ready にした PR）: Unix の DenyAll（safe profile の --fs-root・--allow-import-root）の全操作だけをこのスライスにし、Unix の FollowWithinRoot・OperateOnFinalEntry は
+#   下の fix-fs-handle-bind-follow-policy、Windows は fix-fs-handle-bind-windows に分けた。fix-remove-junction-contract3 は Windows の経路だけなので順序の依存は無い。
 #   parent は sandbox の TOCTOU を path-handle で受入試験化する AUD-020。
 #   既存の todo / ready に handle への bind・TOCTOU を直すものは無かった（slices.toml の todo・ready の title を handle・TOCTOU・race・symlink・root・adapter で探した）。
 # order は loop-runbook §12.3 の 1 の既定（すり抜けの D-N から作るもの: 今ある ready より前）。今 ready は無いので、付け直しをせず空いている末尾の 184 に置いた
 #   （先例 fix-list-dir-metadata-grant の「今 ready は無く、『今ある ready より前』を満たす」）。設計は §6.2 の 6 の 1 の組（すり抜けの fix）で先になる。
-# 見積もり: src/capability.rs の os_secure（resolve・open_file・metadata・list・remove・rename の解決を root の handle からの相対の open にする）と
-#   OsDirectoryHandle、src/cli_capability.rs の root の構築で 300〜900 行の見込み（Unix と Windows の両方を入れると 1000 行を超えうるので、設計で分ける）。
-#   触る仕組みは OS の filesystem adapter の解決の経路 1 つ（tree と VM は同じ adapter を通る）、受入基準は設計で決める（5 以内）。
+# 見積もり: src/ の production で 350〜600 行。触る仕組みは OS の filesystem adapter 1 つ（tree と VM は同じ adapter を通る）、受入基準 5 項目。
 [[slice]]
 id         = "fix-fs-handle-bind-toctou"
-title      = "OS の filesystem adapter が root の判定と利用を同じ directory/file handle へ bind し、確認と利用の間の symlink の差し替え（TOCTOU）で --fs-root の外のファイルを読めないようにする（capability-model §8.3 契約1・契約4・§14.1、loop:drift #755 D-200）"
+title      = "Unix の DenyAll の OS filesystem adapter を root の directory handle からの相対の操作にし、確認と利用の間の symlink の差し替え（TOCTOU）で --fs-root の外へ届かないようにする（capability-model §8.3 契約1・契約4・§14.1、loop:drift #755 D-200）"
+status     = "ready"
+parent     = "AUD-020"
+spec       = { doc = "docs/capability-model.md", section = "fix-fs-handle-bind-toctou 実装スライス（Unix の `DenyAll` の OS adapter を、root の directory handle からの相対の操作にする）" }
+acceptance = ["FHB-AT-01..05"]
+order      = 188
+
+# fix-fs-handle-bind-toctou の設計で分けた残り（1）。legacy profile（FollowWithinRoot）と OperateOnFinalEntry の経路は、中間 symlink を root 内へ拘束して追従するため、
+#   handle からの相対の解決では link の中身を読んで自分で辿る必要がある。設計で決めること: 絶対 path の link（今は canonicalize の結果が root 内なら追従する）の扱い、
+#   辿る回数の上限、sandbox 未設定の legacy（root が / と CWD）の扱い、FollowWithinRoot の metadata の final symlink の追従。
+# 見積もり: src/capability.rs 150〜350 行。触る仕組みは OS の filesystem adapter 1 つ、受入基準は設計で決める（5 以内）。order は元のスライスの次。
+[[slice]]
+id         = "fix-fs-handle-bind-follow-policy"
+title      = "Unix の FollowWithinRoot・OperateOnFinalEntry（legacy profile）の OS filesystem adapter も、root の判定と利用を同じ handle へ bind する（capability-model §8.3 契約1・契約4・§14.3、loop:drift #755 D-200）"
 status     = "todo"
 parent     = "AUD-020"
-order      = 188
+depends_on = ["fix-fs-handle-bind-toctou"]
+lineage    = "fix-fs-handle-bind-toctou"
+order      = 189
+
+# fix-fs-handle-bind-toctou の設計で分けた残り（2）。Windows の OS adapter（os_secure の経路）は path 文字列で確認してから開くので、同じ形の race が残る（コードを読んだだけで、
+#   Windows での再現は確かめていない）。設計で決めること: handle へ bind する方法（std の OpenOptionsExt の custom_flags・share_mode で足りるか、外部 crate に頼るか）、
+#   reparse の拒否（§8.3 契約3）を handle の上で行う形、確かめ方（手元に Windows が無いので CI）。fix-remove-junction-contract3 と同じ削除の経路に触れるので、設計で順序を決める。
+# 見積もり: src/capability.rs 250〜500 行。触る仕組みは OS の filesystem adapter 1 つ、受入基準は設計で決める（5 以内）。order は上のスライスの次。
+[[slice]]
+id         = "fix-fs-handle-bind-windows"
+title      = "Windows の OS filesystem adapter も、root の判定と利用を同じ handle へ bind する（capability-model §8.3 契約1〜契約4、loop:drift #755 D-200）"
+status     = "todo"
+parent     = "AUD-020"
+depends_on = ["fix-fs-handle-bind-toctou"]
+lineage    = "fix-fs-handle-bind-toctou"
+order      = 190
 
 # 週次計画 #857 の P-4 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の (1)〔監査付きの facade の driver で、監査の flush が
 #   失敗する道では、pending host call を閉じる HostCallFinished が sink に届かない。determinism-and-audit の逸脱一覧の §7.2・§10.1 の行（loop:drift #420 D-113）、
