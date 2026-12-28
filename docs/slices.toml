@@ -3258,6 +3258,7 @@ parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-b の目覚めの設計（Phase 2 の行を、テストの観測と逸脱一覧の行ごとの突き合わせで数える）" }
 acceptance = ["PGW-AT-01..05"]
 design_pr  = 862
+impl_pr    = 866
 depends_on = ["phase-gates-a"]
 order      = 149
 blocked_at = "2026-12-24T22:56:06Z"
