@@ -4301,11 +4301,14 @@ order      = 188
 # parent は同じ P-4 の audit-handle-link-resolver・audit-failed-terminal に倣って Phase 6 残にした。
 # order は、P-4 より優先順の低い P-5 に結びつく todo と、どの P の項目にも結びつかない todo のうち、order が最小の fix-link-deadline-check（旧 44）より前に置いた（loop-runbook §10 の 1。今ある ready の phase-gates-b〔旧 149〕より後とは両立しないので、優先順の側を採った）。
 #   空きが無いため、旧 44〜184 を 4 つずつ後ろへ付け直した（相対順は変えない。対応は PR 本文）。
+# depends_on は判断役が選択（PR #865、Q1=A）: main の driver は flush の失敗で Terminal を組まずに AuditFailed を返し（src/embedding.rs 3546-3558 行）、§10.1 の
+#   「閉じる → Terminal(AuditFailure) → AuditFailed」の順は audit-failed-terminal が Terminal を予約 slot に置くまで確かめられないため、その done を待って設計する。
 [[slice]]
 id         = "audit-facade-flush-failure-close"
 title      = "監査付きの facade の driver で監査の flush が失敗する道でも、pending host call を HostCallFinished で閉じる（determinism-and-audit §7.2・§10.1、週次計画 #857 P-4）"
 status     = "todo"
 parent     = "Phase 6 残"
+depends_on = ["audit-failed-terminal"]
 order      = 44
 
 # 週次計画 #857 の P-4 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の (2)〔scheduler の handle の経路の監査の失敗で、
