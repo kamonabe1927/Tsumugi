@@ -1913,11 +1913,14 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - 読み取り権限の無い（実行権限だけの）中間 directory の下の file は、今は読める（mode 0311 の directory で実行）。macOS の `O_SEARCH` で開けば handle 経由でも同じく読める（試作で実行）。
 - root の `PATH` が directory 以外のときと、root 自身への操作の今の結果（safe profile、tree・`--vm` で実行。`os_secure` の各関数は、空の path では `base` の path 文字列をそのまま使う）:
   - `PATH` の final が directory への symlink: `is_dir("@r")` は `true`、`read_file("@r/z")` は読める。`list_dir("@r")` は `host` error（`list` が base を lstat して symlink を拒否する。`src/capability.rs:2104`）。
-  - `PATH` が通常 file: `read_file("@r")`・`write_file("@r", ..)` は成功し、`is_file("@r")` は `true`。
-  - `PATH` が存在しない: `mkdir("@r")` は root の directory を、`write_file("@r", ..)` は file を作って成功する。
+  - `PATH` が通常 file: `path_exists("@r")`・`is_file("@r")` は `true`、`file_size("@r")` は file の大きさ。`read_file("@r")`・`read_lines("@r")`・`write_file("@r", ..)`・`append_file("@r", ..)` は成功する。`--allow-import-root m=<file>` の `import "@m"` は、その file を module として読む（tree で実行）。
+  - `PATH` の final が通常 file への symlink: metadata の 3 つは上と同じ結果になり、読み書きは `host` error。
+  - `PATH` が存在しない: `mkdir("@r")` は root の directory を、`write_file("@r", ..)`・`append_file("@r", ..)` は file を作って成功する。
+  - root が検索（実行）権限の無い directory（mode 0444・0000）: `path_exists("@r")`・`is_dir("@r")` は `true`、`file_size("@r")` は値を返す。`list_dir("@r")` は、0444 の空の root だけ `[]` で、ほかは `host` error。macOS の `O_SEARCH` はどちらの directory でも `Permission denied` になる（試作で実行）。Linux の `O_PATH` は対象の権限を求めないので開ける見込み（実行していない）。
   - root が mode 0311 の directory: `read_file("@r/z")` は読め、`list_dir("@r")` は `host` error。
-  - 削除と改名: 空の root への `remove_dir("@r")` は成功して root が消える（空でなければ `host` error）。`remove("@r")` は、`PATH` が symlink・通常 file ならそれを消して成功し、directory なら `host` error。`rename("@r", "@r")` は何も変えずに成功し、`rename("@r", "@r/q")`・`rename("@r/z", "@r")` は `host` error。
+  - 削除と改名: 空の root への `remove_dir("@r")` は成功して root が消える（空でなければ `host` error）。`remove("@r")` は、`PATH` が symlink（dangling を含む）・通常 file ならそれを消して成功し、directory なら `host` error。`rename("@r", "@r")` は、`PATH` が通常の directory か通常 file なら何も変えずに成功し（symlink・検索権限の無い directory・不存在では `host` error）、`rename("@r", "@r/q")`・`rename("@r/z", "@r")` は `host` error。
     `remove_tree("@r")` は CLI の safe profile では権限を付けられない。`RecursiveDelete` を付けた埋め込み host では、コードを読む限り root ごと消える（実行していない）。
+  - 探し方: safe profile の CLI で、`PATH` の 12 通り（directory の mode 0755・0311・0444・0000 と、そのうち 0755・0444・0000 の空のもの、directory・通常 file・不存在への symlink、通常 file、不存在）と、root 自身とその直下への filesystem builtin の 17 の呼び出し（`remove_tree` 以外の全 builtin）を総当たりで tree・`--vm` に流し、設計後の結果と比べた。全部で tree と VM は一致した。この組にない種類の `PATH`（FIFO・device など）と Linux は確かめていない。
 - 探索の権限だけで開いた fd からは列挙できない。その fd からの `openat(".")` を読み取りで開き直すと列挙できる（macOS で試作を実行）。
 - 期待値が変わる既存テストは見つからなかった。探し方: `src/`・`tests/` で `unix::fs::symlink(` を grep し、`DenyAll` で final symlink の metadata（`follow_final=true`）を期待するテストが無いことを読んで確かめた。別の作り方の symlink を使うテストは、この探し方では見つからない。
 
@@ -1951,12 +1954,16 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
    - `EINTR` は再試行する。失敗はすべて今と同じく、OS の message や path を含まない固定文字列の `AdapterError::Host` にする。
 4. `FollowWithinRoot`・`OperateOnFinalEntry` と Windows は、今の `os_secure` の経路のまま残す。
 5. `tests/ambient_access_audit.rs` の `PATTERNS` に `rustix` の key を足し、`ALLOWLIST` は adapter を置くファイルだけにする（`std::fs` の照合では `rustix` の直接利用を検出できないため）。
-6. module の冒頭と `os_secure` の「TOCTOU は対象外」のコメントを、経路ごとの事実に直す。
+6. `src/capability.rs` の module の冒頭（1736 行〜）と `os_secure`（1838 行〜）のコメントを、経路ごとの事実に直す。直すのは、「TOCTOU は対象外」のほか、lstat による検出を「外部 crate 非依存」（1748 行）とする文、`O_NOFOLLOW` を「libc 非依存では確定できない」ので使わないとする理由（1843 行）、final を open 前に lstat するという説明である。
 7. 実装後に事実と合わなくなる文書とテストの記述を、同じ実装 PR で直す。
    - 本書の逸脱一覧に、「Windows の `DenyAll` の metadata（`follow_final=true`。`path_exists`・`is_file`・`is_dir`・`file_size`）は、契約4 に反して root 内を指す final symlink を追従する」の行を足す（対象の節は §8.3、担当は `fix-fs-handle-bind-windows`）。
    - `tests/threat_model_traceability.rs` の TM-AT-03 の `Partial` の理由から「lstat と open の間の差し替え race の試験は無い」を外し、Unix の `DenyAll` は FHB-AT-01・03 で確かめたことと、ほかの policy と Windows の race の試験は無いことを書く。足した試験を一覧に挙げる。fake adapter と Windows の試験が無いので `Partial` のままにする。
    - [設計ドキュメント](design.md) の「シンボリックリンクとsandbox制約」の項（764 行）の、final を open 前に lstat することと、差し替え race を防げないことを、Unix の `DenyAll` とそれ以外（legacy profile・Windows）に分けて書く。
+   - 本書の逸脱一覧の CAP-AT-27 の行の「外部 crate（今の `[dependencies]` は空）を通した形」を、production の依存が `rustix` だけで、その直接利用は実装範囲 5 の key が見ることに合わせて直す。
    - [言語仕様](language-spec.md) の 1018・1019 行の race の記述は legacy profile の節なので変えない。
+   - 探し方: 依存は git 管理下の全ファイル（`slices.toml` と `Cargo.lock` を除く）を「dependenc・依存 crate・外部 crate・criterion・libc・std のみ」とその表記の揺れで、race は主な spec・`src/`・`tests/` を「race・TOCTOU・差し替え・lstat」で grep した。別の言い方の文は残りうる。
+     依存に触れるほかの文のうち、過去のスライス小節・`docs/history/`・`semantic-review/` はその時点の記録なので変えない。`src/capability.rs:1862`（Windows の定数）と `src/embedding.rs` の hash の文は、実装後も正しい。
+     `.github/dependabot.yml:12` のコメント「現状は dev-dependencies の criterion のみ」も古くなるが、凍結ファイルなので変えず、実装 PR の本文に書く。
 
 **範囲外**
 
@@ -1973,8 +1980,11 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - Q2 の metadata の変化。
 - root を handle の構築時に開くので、構築後に作られた root の directory は使えず（操作は `host` error、`path_exists` などは `false`）、構築後に root の path が別の directory に差し替わっても元の directory を使い続ける。
 - `PATH` の final が directory への symlink のとき、`list_dir("@r")` が `host` error から成功に変わる。
-- `PATH` が通常 file のとき、`read_file("@r")`・`write_file("@r", ..)` が成功から `host` error に、`is_file("@r")` が `true` から `false` に変わる。
-- `PATH` が存在しないとき、`mkdir("@r")`・`write_file("@r", ..)` が、root を作って成功していたのが `host` error に変わる。
+- `PATH` が通常 file のとき、`path_exists("@r")`・`is_file("@r")` が `true` から `false` に、`file_size("@r")`・`read_file("@r")`・`read_lines("@r")`・`write_file("@r", ..)`・`append_file("@r", ..)` が成功から `host` error に変わる。`--allow-import-root` に通常 file を渡したときの `import "@m"` も、link の解決の失敗に変わる。
+  `PATH` の final が通常 file への symlink のときは、このうち `path_exists`・`is_file`・`file_size` が同じく変わる。
+- `PATH` が検索権限の無い directory（mode 0444・0000 など）のとき、macOS では root を開けないので、`path_exists("@r")`・`is_dir("@r")` が `true` から `false` に、`file_size("@r")` が値から `host` error に、0444 の空の root の `list_dir("@r")` が `[]` から `host` error に変わる。
+  Linux は root を開けるので metadata の結果は変わらない見込みで、この場合だけ OS で結果が分かれる（Linux では実行していない。実装 PR で確かめて書く）。
+- `PATH` が存在しないとき、`mkdir("@r")`・`write_file("@r", ..)`・`append_file("@r", ..)` が、root を作って成功していたのが `host` error に変わる。
 - root 自身への削除と改名が、すべて何も変えない `host` error になる（Q5）。成功から変わるのは、空の root への `remove_dir("@r")`、`PATH` が symlink・通常 file のときの `remove("@r")`、`rename("@r", "@r")` と、`RecursiveDelete` を付けた埋め込み host の `remove_tree("@r")` である。
 - root ごとに fd を 1 つ持つ。
 - 公開 API のシグネチャ、`CapabilitySetId`、監査の event の形、fuel・予算の課金は変わらない。
@@ -1987,8 +1997,8 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - **FHB-AT-03**（D-200 の再現）: root の中の名前を、外の file への symlink と中の file とに別 thread から `rename` で差し替え続ける間、CLI の safe profile で `read_file` を繰り返す script を tree・`--vm` で流し、外の中身が 1 回も出ない（1 回ごとの結果は中の中身か `host` error のどちらか）。中間 directory の差し替えでも同じ。差し替えの thread が 1 回以上差し替えたことを待ってから script を始め、読む回数は固定し、時間で成否を決めない。
   続けて、差し替えを止めて中の entry に戻し、同じ path の `read_file` が中の中身を返すことを確かめる（拒否し続けるだけの実装を通さないため）。race の間に中の中身が読めた回数は、thread の順序次第なので条件にしない。直っていればどの確認も決定的に通り、確率的なのは直っていないときに失敗する側だけなので、通常の `cargo test` に入れる。
   確かめ方: `cargo test fhb_at_03`。実装 PR に、main で外の中身が出た回数を書く。
-- **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、「観測される変化」に挙げた root 自身への操作（`PATH` が directory への symlink・通常 file・存在しない、の 3 通りと、Q5 の `remove_dir`・`remove`・`rename`・`remove_tree`）が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。`remove_tree` は CLI で権限を付けられないので、`tests/vm_parity.rs` で `RecursiveDelete` を付けて見る。確かめ方: `cargo test fhb_at_04`。
-- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。Windows の metadata の行が足され、実装範囲 7 の 3 か所の記述が実装と合っている。確かめ方: `cargo test` と差分の読み合わせ。
+- **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、「観測される変化」に挙げた root 自身への操作（`PATH` が directory への symlink・通常 file・存在しない、の 3 通り。通常 file の入力には `path_exists`・`is_file`・`file_size`・`read_file`・`write_file` を含める。加えて、Q5 の `remove_dir`・`remove`・`rename`・`remove_tree`）が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。`remove_tree` は CLI で権限を付けられないので、`tests/vm_parity.rs` で `RecursiveDelete` を付けて見る。確かめ方: `cargo test fhb_at_04`。
+- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。Windows の metadata の行が足され、実装範囲 6・7 に挙げた記述が実装と合っている。確かめ方: `cargo test` と差分の読み合わせ。
 
 **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-003（check/use 間の symlink 差し替え）を FHB-AT-01〜03 で、TM-002（root の脱出）を FHB-AT-02 で、TM-017（backend 差）を FHB-AT-04 で確かめる。TM-012（依存 crate）は面が増える: production の依存が 0 から上に挙げた crate になるので、`fs` feature と Unix に絞り、`Cargo.lock` で固定する。B2 の事前認可は変えない。
 
