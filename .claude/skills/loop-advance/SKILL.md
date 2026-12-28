@@ -22,19 +22,34 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
    - `halt` が空でなければ、何も書き込まずに終了する（loop-guard §8）
    - 終了コードが 0 でなければ、同じことを `gh api` で手で確かめてから進む
 
-   一時確認（既存の定期PMのみ）: 手順2の本人確認が成功し、手順3が正常終了して `halt` が空配列と確定した場合だけ、次の確認を一度行う。本人不一致・緊急停止・結果不明時は設定に触れず、上記の終了規則に従う（loop-guard §8）。既に取得した当回の結果だけを使い、再照会しない。
-
-   当回専用のシェルで、手順2の成功時だけ `current_identity=verified`、手順3の停止なし確定時だけ `current_halt_check=clear` として下記を実行する。前回値は引き継がない。確認の成否や未設定にかかわらず再試行せず、終了値だけ確認して手順4へ進む。追加起動・投稿・記録はしない。ゲート不通・停止などで未消費の設定は、設定管理者が次の定期回の前に撤去する。
+   一時的な端末確認（通常は無効、手順書「定期PMの端末確認」参照）。手順2で本人一致、手順3で取得成功かつ `halt` が空配列と確定した既存定期PMだけが、同期後の当回に一度だけ次を実行する。不一致・停止・不明・手動確認での復帰時は起動せず、上記の終了規則を守る。PMは本人承認や設定を作成・変更しない。終了値を進行・承認・再試行の判断に使わず、成否によらず通常の手順4へ進む。投稿・記録・再投入は禁止。未消費の設定と起動許可は設定管理者が次回前に撤去する。
 
    ```sh
-   probe_once() {
-       [ "${1-}" = verified ] && [ "${2-}" = clear ] || return 0
-       [ -f "$HOME/.local/share/tsumugi-phase2c/probe.once" ] || return 0
-       probe_result=0
-       python3 -I -B .claude/skills/loop-advance/probe.py </dev/null >/dev/null 2>&1 || probe_result=$?
-       printf '%s\n' "$probe_result"
-   }
-   probe_once "${current_identity-}" "${current_halt_check-}"
+   pm_terminal_probe() (
+       root="$HOME/.local/share/tsumugi-phase2c"
+       [ -f "$root/probe.once" ] || exit 0
+       lib="$HOME/.local/lib/tsumugi-phase2c"
+       slot=$(TZ=Asia/Tokyo /bin/date +%Y%m%d%H) || exit 0
+       ticket="$root/allow-$slot"
+       [ -d "$ticket" ] || exit 0
+       uid=$(/usr/bin/id -u) || exit 0
+       private() {
+           [ ! -L "$1" ] && [ "$(/usr/bin/stat -f '%u:%Lp' "$1")" = "$uid:$2" ]
+       }
+       private "$root" 700 && private "$lib" 700 && private "$ticket" 700 || exit 0
+       private "$root/probe.once" 600 || exit 0
+       for file in "$lib/probe.py" "$lib/approved.sha256"; do
+           [ -f "$file" ] && private "$file" 400 || exit 0
+       done
+       /bin/rmdir "$ticket" || exit 0
+       expected=$(/bin/cat "$lib/approved.sha256") || exit 0
+       actual=$(/usr/bin/shasum -a 256 < "$lib/probe.py") || exit 0
+       [ -n "$expected" ] && [ "${actual%% *}" = "$expected" ] || exit 0
+       rc=0
+       "$HOME/.local/bin/python3.14" -I -B "$lib/probe.py" </dev/null >/dev/null 2>&1 || rc=$?
+       printf '%s\n' "$rc"
+   )
+   pm_terminal_probe 2>/dev/null || :
    ```
 
 4. 読む: tsumugi の `CLAUDE.md`、`docs/loop-guard.md`、`docs/documentation-guide.md`、`docs/slices.toml`、手順書の全体

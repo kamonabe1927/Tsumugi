@@ -1,4 +1,6 @@
-"""One-shot local PM preflight. No output, project writes, or workflow actions."""
+"""One-shot local PM preflight. After the initial gate passes, consume the
+owner-provided local configuration by unlinking it before parsing. No output,
+project writes, or workflow actions."""
 import json
 import os
 import signal
@@ -117,8 +119,8 @@ def confirmed_route(pm, row, read, cfg):
 
 
 def probe():
-    # Private, owner-provisioned file. Removing the name claims this attempt
-    # before inspecting the PM. Never recreate on failure.
+    # The caller already consumed the separate launch ticket. A gate failure
+    # leaves this configuration for operator cleanup, never for another launch.
     path = LOCAL / "probe.once"
     for node, match in ((LOCAL, stat.S_ISDIR), (path, stat.S_ISREG)):
         info = node.lstat()
@@ -155,6 +157,9 @@ def probe():
 
 if __name__ == "__main__":
     try:
+        approved_path = Path.home() / ".local/lib/tsumugi-phase2c/probe.py"
+        if Path(__file__).absolute() != approved_path or approved_path.is_symlink():
+            sys.exit(1)
         signal.signal(signal.SIGALRM, lambda *_: sys.exit(1))
         signal.alarm(30)
         code = probe()
