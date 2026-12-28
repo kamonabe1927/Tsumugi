@@ -216,7 +216,7 @@ def trial(target, automation_id, ledger, rules, kind, head, reviewed):
         return ci.Decision.HOLD
 
 
-# Only a separate reviewed frozen change may supply (target, automation, ledger, rules).
+# Runtime binding only. Never provision DEPLOYMENT here. The CLI is disabled.
 DEPLOYMENT = None
 
 
@@ -299,12 +299,77 @@ def receive(data):
     return ci.Decision.HOLD if result is ci.Decision.ORIGINAL else result
 
 
+
+# A separate frozen review pins the exact bytes of a randomized private bundle.
+# Never authorize a run from the file alone. No provisioner in this module.
+PRIVATE_PIN = None
+
+
+def private_binding():
+    import hashlib
+    import hmac
+    import state
+    if PRIVATE_PIN is None:
+        if state.LINK_PR is not None:
+            raise ValueError
+        return None
+    if type(state.LINK_PR) is not int or state.LINK_PR <= 0:
+        raise ValueError
+    folder = Path.home() / ".local/share/tsumugi-ci"
+    if folder.resolve(strict=True) != folder:
+        raise ValueError
+    info = folder.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError
+    fd = os.open(folder / "binding.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError
+        raw = stream.read(8193)
+    if len(raw) > 8192 or not hmac.compare_digest(hashlib.sha256(raw).digest(), PRIVATE_PIN):
+        raise ValueError
+    cfg = json.loads(raw, object_pairs_hook=unique_fields)
+    if set(cfg) != {"nonce","pr","slot","automation","device","inode","rules"}:
+        raise ValueError
+    if (type(cfg["pr"]) is not int or cfg["pr"] != state.LINK_PR
+            or not re.fullmatch("[0-9a-f]{64}", cfg["nonce"])
+            or not ci.valid_slot(cfg["slot"])
+            or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_:-]{0,127}", cfg["automation"])
+            or any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("device","inode"))
+            or set(cfg["rules"]) != NAMES
+            or any(type(v) is not int or v <= 0 for v in cfg["rules"].values())):
+        raise ValueError
+    ledger = Ledger(folder / "ledger", cfg["device"], cfg["inode"])
+    return cfg["slot"], cfg["automation"], ledger, tuple(cfg["rules"].items())
+
+
+def dispatch(args, source):
+    global DEPLOYMENT
+    try:
+        DEPLOYMENT = private_binding()
+        if args == ["--refresh"]:
+            if DEPLOYMENT is None:
+                return json.dumps({"outside": True})
+            return json.dumps(refresh(*source.readline(128).split()))
+        if args:
+            return "HOLD"
+        return receive(json.load(source, object_pairs_hook=unique_fields)).name
+    except Exception:
+        return "HOLD"
+
+
+def entry(args, source):
+    if args == ["--refresh"] and not stat.S_ISFIFO(os.fstat(1).st_mode):
+        return "HOLD"
+    # No approved local transport without automation identity in argv.
+    import state
+    if PRIVATE_PIN is not None or state.LINK_PR is not None:
+        return "HOLD"
+    return dispatch(args, source)
+
+
 if __name__ == "__main__":
     import sys
-    try:
-        if sys.argv[1:2] == ["--refresh"]:
-            print(json.dumps(refresh(*sys.stdin.readline(128).split())))
-        else:
-            print(receive(json.load(sys.stdin, object_pairs_hook=unique_fields)).name)
-    except Exception:
-        print("HOLD")
+    print(entry(sys.argv[1:], sys.stdin))
