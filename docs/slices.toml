@@ -4287,6 +4287,7 @@ parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-fs-handle-bind-toctou 実装スライス（Unix の `DenyAll` の OS adapter を、root の directory handle からの相対の操作にする）" }
 acceptance = ["FHB-AT-01..05"]
 order      = 188
+design_pr  = 871
 
 # fix-fs-handle-bind-toctou の設計で分けた残り（1）。legacy profile（FollowWithinRoot）と OperateOnFinalEntry の経路は、中間 symlink を root 内へ拘束して追従するため、
 #   handle からの相対の解決では link の中身を読んで自分で辿る必要がある。設計で決めること: 絶対 path の link（今は canonicalize の結果が root 内なら追従する）の扱い、
