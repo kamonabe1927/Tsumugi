@@ -1586,6 +1586,85 @@ issue #547 を受け入れて足した §19 の一覧の 2 本目（phase-gates-
   同じ列の `1` を根拠に Phase 1 にも行が要ることになるが、Phase 0・1 の行は本スライスで変えないので片側だけの扱いになる。完了 gate の正本（ロードマップの列）と一覧も食い違う。
   Phase 1 の `[[unnumbered]]` の E1 の行（`docs/phase-gates.toml:52-55`、「secret-free Debug」）は受入 ID の無い slice の完了条件で、EMB-AT-14 の行ではない。
 
+### phase-gates-b の目覚めの設計（Phase 2 の行を、テストの観測と逸脱一覧の行ごとの突き合わせで数える）
+
+[開発ループの守り](loop-guard.md) §4.5 の目覚め（`sleep_round` 1、`blocked_at` 2026-12-24T22:56:06Z、main af72605）。上の「phase-gates-b 実装スライス」小節は設計 PR #842 の時点の記録で、Phase 2 の開き方（行の集合）と決定記録（判断役が選択（PR #831）、Q1〜Q4=A とレビュー指摘 1 の Q1=A）は本節でもそのまま使う。
+実装範囲・受入基準は本節のものに置き換える（受入 ID は PGW-AT-01..05。上の小節の PGB-AT-01..04 は記録として残し、着手の対象ではない）。
+
+- **止まった原因**: 実装 PR #846 は朝の点検（12/25）の事後点検で取り消された（PR #854、loop-guard §4.4）。`docs/phase-gates.toml` の CAP-AT-06 の行が、原文（[Capability Model仕様](capability-model.md) §19 の CAP-AT-06「Clockなしはtrait call 0」）の要素について
+  `note` で「call 数を数えるテストは無い」と書きながら `tests` に 6 本を置き、「満たした」に数えた（PGB-AT-02 と食い違う。原則 9）。同じ PR の CAP-AT-05 の行は「構造上同じ」と読む案を採らず `tests = []` にしており（判断役が選択（PR #846）、Q2=A）、2 つの行で基準が割れていた。
+  あわせて点検役は、逸脱一覧に行が残る ID を直すスライスが無いと `open` を空にして「満たした」に数える前の規則の穴を引き継ぎに挙げた（#846 の CAP-AT-19 の行が当たる）。
+- **原因が今も残るか**（main af72605 で確かめた）:
+  1. 逸脱一覧の行が残る ID の穴は、§19.2 の決定記録（判断役が選択（loop:drift #755 の D-198）、Q1=A）で塞がった。上の小節の実装範囲 2 の「直すスライスが無ければ `open` を空にし、`note` に逸脱一覧の行を指す」は前の規則で、本節は §19.2 に従う。
+  2. 「テストの無い要素」の読み方の割れは、上の小節の実装範囲 2 の文言（「テストの無い要素が 1 つでも残る ID は `tests = []`」）だけでは防げなかった。#846 の対応表は CAP-AT-06 の要素を「trait call 0 は clock が無いので自明（数えるテストなし）」と書き、
+     「テストの無い要素」の列に入れずに数えた。実装の構造からの読み（「adapter が無いので call 0 は自明」）をテストの観測と同じに扱う余地が文言に残っており、これが今も残る原因である。
+  3. レビュー・審査は対応表の「テストの無い要素」の列が `-` かを見ていて、`note` の文がテストの無い要素を書いていることを見落とした。`tests` が空でない行の `note` を、確かめていない要素を書く語で見直す手順が無かった。
+- **前提の見直し**（共通する原因を消す形）: 2 と 3 を、次の実装範囲 2・3 と PGW-AT-02・03 で塞ぐ。行の集合・開き方・スライスの境界は変えず、スライスは分けない（41 行で、#846 はレビューと審査を通った。止まったのは 1 行の基準の当てはめで、量ではない）。
+
+- **実装範囲**:
+  1. `docs/phase-gates.toml` に `# ── Phase 2（…）──` の見出しのコメントと、上の小節の「Phase 2 の gate の開き方」の行（`[[gate]]` 32 行〔CAP-AT 25・EMB-AT-05・09・10・11・13・15・16〕、`[[unnumbered]]` 9 行〔C1〜C8・C10〕）を、Phase 1 と Phase 5 の行のあいだに足す。
+     冒頭のフィールド定義と Phase 0・1・5・6 の行の `tests`・`open`・`phase`・`id` は変えない。PR #846 の差分は材料として使ってよいが、各行は main（実装の時点）で確かめ直す。
+  2. **テストの観測で数える。** 各行は、受入 ID の Phase 2 の範囲の原文を要素に分け、要素ごとに「その要素をテストが assert で観測するか」で分ける。次のものは **テストの無い要素** に数え、1 つでも残る行は `tests = []` にして、部分を確かめるテストの名前と確かめていない要素を `note` に書く。
+     - 実装の構造やコードの読みからは成り立つが、テストが観測していない要素（「adapter・Clock が無いので call 0 は自明」「同じ関数を通るので同じ」「構造上同じ」の形）。CAP-AT-06 の「Clockなしはtrait call 0」はこれに当たる
+       （下の設計時点の事実。`CapabilitySet` の clock は `Option` で、未 grant のテストは error の種類だけを assert し、Clock の実装の呼び出しを数えない）。CAP-AT-01・05 の「adapter call 0」も同じ基準で読む。
+     - 片方の engine・片方の入口・一部の操作だけで確かめた要素（原文がその範囲を求めるのに、テストが一部だけを見るもの。#846 の CAP-AT-01 の FS 7 操作が例）。
+     範囲を原文より絞ってよいのは、原文が「Phase N で」と分けて書いているときだけ（上の小節の実装範囲 2 と同じ。CAP-AT-04・19・21・22・24、EMB-AT-05・09・13）。
+     実装 PR #846 の決定記録（判断役が選択（PR #846）、Q1=A・Q2=A。取り消しで main から消えたので、下の「前の実装 PR の決定記録」に残す）は、この基準の当てはめとしてそのまま使う。
+  3. **逸脱一覧の行を行ごとに突き合わせる。** §19.2 の決定記録（D-198、Q1=A）に従い、逸脱一覧に行が残る ID（行がその Phase 2 の範囲の要素に当たるもの）は「満たした」に数えない（行を直すスライスがあれば `open`、無ければ `tests = []` にして `note` に逸脱一覧の行を書く）。
+     当たるかは次の 2 つの探し方で決め、PR 本文に両方の結果を書く。
+     (a) ID の文字列: `docs/*.md` の逸脱一覧の表で、Phase 2 の 32 行の ID を名指しする行。
+     (b) 行ごとの割り当て: [Capability Model仕様](capability-model.md)と[組み込みAPI仕様](embedding-api.md)の逸脱一覧の**すべての行**（設計時点で 14 行と 21 行）を 1 行ずつ読み、当たる Phase 2 の ID（無ければ「なし」と理由 1 句）を表にする。
+     (a) で見つからず (b) で見つかったもの（#846 の CAP-AT-19 と Capability の §11.2 の行の形）は、そのまま (b) の結果に従う。
+  4. **`note` の見直し。** `tests` が空でない Phase 2 の `[[gate]]` の行（「満たした」に数える行）の `note` を、確かめていない要素を書く語（「無い」「自明」「見ていない」「確かめていない」「未確認」「コード読み」「固定していない」「間接」）で探し、ヒットした句ごとに、
+     それが「Phase N で」と分けた範囲外の部分を指すのか、その行の範囲の要素を指すのかを PR 本文に書く。範囲の要素を指すなら 2 の基準で `tests = []` にする。
+  5. Phase 2 の EMB-AT-15 の行は、実装の時点の Phase 1 の EMB-AT-15 の行（設計時点は `open = ["cli-vm-engine-route"]`）と `tests`・`open` を揃える（上の小節の Q3=A の設計で守ること）。
+  6. [ロードマップ](roadmap.md)のマイルストーン表の Phase 2 の「完了 gate」列を、Phase 0・1 と同じ形（「受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 2（元の gate: …）」）に直す。残りの数は書かない（§19.1）。
+  7. 本書の逸脱一覧の §19 の行を、Phase 3・4・7 の行がまだ無いことだけを書く形に直す（延期先は Phase 3・4 が phase-gates-b2、Phase 7 が phase-gates-c2）。
+  8. `docs/phase-gates.toml` の Phase 6 の 3 か所（見出しのコメントの「Phase 2 の行〔phase-gates-b で置く。いまの main には無い〕」、CAP-AT-22・24 の `note` の「Phase 2 の行（phase-gates-b で置く。いまの main には無い）」。loop:drift #755 の D-199、PR #858）を、置いた Phase 2 の行を指す文に直す。`tests`・`open` は変えない。
+- **範囲外**: 上の小節の範囲外（Phase 3・4・7 の行、§19.2・§19.3・`tests/phase_gates_contract.rs` の検査の中身、§19.4、足りない要素を確かめるテストを書くこと、受入 ID の無い条件への採番、Capability・Embedding の逸脱一覧の行を足す・消すこと）。
+  CAP-AT-06 の「trait call 0」を数えるテストを書くこと（行は `tests = []` で残りに数える。テストを足すのは後続の設計）。
+  探し方の限界: 実装範囲 3 の (b) は Capability と Embedding の逸脱一覧だけを行ごとに読む。ほかの spec（execution-control・determinism-and-audit・threat-model ほか）の逸脱一覧は (a) の ID の文字列でだけ探すので、ID を名指しせずに Phase 2 の要素に当たる行は残りうる。
+  実装範囲 4 は語の一覧で探すので、一覧に無い言い方で確かめていない要素を書いた `note` は残りうる（2 の対応表の突き合わせがそれを補う）。EMB-AT-14 が一覧に現れないことは上の小節のまま。
+- **受入基準（phase-gates-b の目覚め）**:
+  - **PGW-AT-01**（行の過不足）: `docs/phase-gates.toml` の Phase 2 の `[[gate]]` の `id` の集合が上の小節の開き方（CAP-AT 25 件・EMB-AT-05・09・10・11・13・15・16）と一致し、同じ `phase` と `id` の組が 1 行だけで、`[[unnumbered]]` が C1〜C8・C10 の 9 行である。
+    Phase 2 の EMB-AT-15 の行の `tests`・`open` が Phase 1 の行と同じ（実装範囲 5）。確かめ方: `cargo test --test phase_gates_contract`（§19.3 の 1〜3）と、PR 本文の開き方と行の対応（ロードマップの列の項目ごとに置いた行）をレビュー役が Capability §18〜20・Embedding §14〜16 の原文と突き合わせる。
+  - **PGW-AT-02**（テストの観測で数える）: 行ごとの対応表（原文の要素、要素ごとに assert で観測するテスト、テストの無い要素）を PR 本文に書く。`tests` が空でない行は、対応表の「テストの無い要素」がすべて空で、
+    実装範囲 2 の形（構造・コード読みでの成立、一部だけの確かめ）の要素を持たない。CAP-AT-06 の行は `tests = []` で、`note` に「Clockなしはtrait call 0」を確かめていない要素として書く。CAP-AT-05 は `tests = []`、CAP-AT-10 は Q1=A のとおり数える（下の決定記録）。
+    確かめ方: レビュー役が対応表を受入 ID の原文と突き合わせ、「満たした」に数える行のテストを開いて、要素ごとに assert があることを見る。
+  - **PGW-AT-03**（逸脱一覧と `note`）: PR 本文に実装範囲 3 の (a) の結果と (b) の表（Capability 14 行・Embedding 21 行〔実装の時点で行数が変わっていればその数〕のすべて）があり、当たる行のある ID は `open` か `tests = []` になっている。
+    実装範囲 4 の語のヒットと、句ごとの扱いが PR 本文にある。確かめ方: レビュー役が (b) の表の行数を逸脱一覧の表の行数と比べ、当たると書いた行の ID の行が「満たした」でないことを見る。
+  - **PGW-AT-04**（数）: `cargo test --test phase_gates_contract -- --nocapture` の Phase 2 の行が `一覧なし` でなく、`全` が 32、`ID 未採番` が 9 になる。Phase 0・1・5・6 の行は実装前と同じで、Phase 3・4・7 は `一覧なし` のまま。確かめ方: 実装前後の出力を PR 本文に貼る。
+  - **PGW-AT-05**（参照と逸脱一覧）: ロードマップの Phase 2 の「完了 gate」列が `docs/phase-gates.toml` の Phase 2 を参照し、残りの数を書かない。本書の逸脱一覧の §19 の行が Phase 3・4・7 の行の無いことだけを書く。`docs/phase-gates.toml` に「いまの main には無い」が残らない（実装範囲 8）。
+    `cargo test`（`slices_contract`・`phase_gates_contract` を含む）がすべて通る。確かめ方: 差分・`grep` と CI。
+- **想定の変更規模**: `src/` の差分は 0 行。`docs/phase-gates.toml` +260〜360 行（41 行のエントリと Phase 6 の 3 か所）、ロードマップ 1 行、本書の逸脱一覧 1 行。テストの変更は無い。触る仕組みは文書の契約テストの入力 1 つ、受入基準 5 項目で、
+  [開発ループ手順書](loop-runbook.md) §14.1 に収まる。#846 より増えるのは PR 本文の表（逸脱一覧の 35 行の割り当てと `note` の語のヒット）で、行の数は変わらない。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威**: 該当なし。文書だけを足し、[脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界の実行時の挙動も変えない。一覧は capability（B2・B3 の境界）の受入 ID の現在地を数える観測で、
+  確かめていない要素と逸脱の残る要素を「満たした」に数えないこと（PGW-AT-02・03）が、保証の範囲を過大に見せない守りになる（[マニフェスト](manifesto.md)原則 9、「現在地の扱い」）。
+- **設計時点の事実**（main af72605）:
+  - `cargo test --test phase_gates_contract -- --nocapture` の出力は `Phase 0: 満たした 1 / 全 2（残り 1。ID 未採番 2）`、`Phase 1: 満たした 3 / 全 13（残り 10。ID 未採番 6）`、`Phase 5: 満たした 0 / 全 0（残り 0。ID 未採番 26）`、
+    `Phase 6: 満たした 0 / 全 4（残り 4。ID 未採番 19）`、Phase 2・3・4・7 は `一覧なし` で、5 テストが通る。`docs/phase-gates.toml` の見出しのコメントは Phase 0（20 行）・Phase 1（47 行）・Phase 5（184 行）・Phase 6（319 行）で、`phase  = 2` の行は無い。
+  - 上の小節が引いた事実のうち変わったもの: Embedding の見出しは `## 14. 実装slice` が 639 行・`## 15. 受入基準` が 1955 行（1 行ずれた）。Capability の `## 18. 実装slice`（844 行）・`## 19. 受入基準`（1896 行）、ロードマップの Phase 2 の行（`docs/roadmap.md:24`、`docs/phase-gates.toml` を参照しない）は同じ。
+    Phase 1 の EMB-AT-05 の行は `docs/phase-gates.toml:112-118` で、`note` は Phase 2 の部分を範囲外とする。Phase 1 の EMB-AT-15 の行（159-165 行）は `open = ["cli-vm-engine-route"]`（`slices.toml` で `todo`）のまま。
+    Phase 1 の EMB-AT-09 の行の `note` と `open` は D-198 の反映（PR #855）で変わった。Phase 2 の EMB-AT-09 の行の範囲（「Phase 2で」の部分）は Phase 1 の行と分かれているので、揃える対象ではない。
+  - CAP-AT-06 の原文は `docs/capability-model.md:1905`「fixed clockで同結果。Clockなしはtrait call 0のcatch可能capability errorで、未捕捉時RuntimeError」。`CapabilitySet` の clock は `Option<Arc<dyn Clock>>`（`src/capability.rs:1361`）で、
+    未 grant のテスト `src/embedding.rs::c3_now_ungranted_is_runtime_error`（7210 行）・`c3_now_ungranted_is_catchable`（7227 行）・`src/vm.rs::c3_vm_now_ungranted_is_capability_error`（5063 行）は outcome と error の種類だけを assert し、Clock の実装の呼び出しを数えない。
+    Engine の deadline は script 用 Clock でなく Engine の monotonic clock を使う（`src/capability.rs:281-284` の doc comment）。「trait call 0」を観測するには、数える Clock を別の口から渡して呼ばれないことを見るテストが要り、今の main には無い。
+  - 逸脱一覧の行数: Capability は 14 行（`docs/capability-model.md` の 1〜36 行の表）、Embedding は 21 行（`docs/embedding-api.md` の 1〜55 行の表）。ID の文字列で Phase 2 の ID を名指しするのは、Capability が CAP-AT-20（1 行）・CAP-AT-27（3 か所）・EMB-AT-05（1 か所）、
+    Embedding が CAP-AT-27（1 か所）。CAP-AT-19 を名指しする行は無いが、Capability の 6 行目（§11.2、登録 host function の arity の検査の順）は CAP-AT-19 の「arity」の要素に当たる（#846 の CAP-AT-19 の行の `note` が指した行。§19.2 の D-198 の記録）。ID の文字列だけでは見つからない例で、実装範囲 3 の (b) が要る理由である。
+  - `tests/phase_gates_contract.rs` の `phase_gates_follow_field_definitions` は `docs/phase-gates.toml` を読み §19.3 の 1〜3 で失敗し、数では失敗しない。ほかの 4 テストは埋め込みの文字列を使うので、行を足しても期待値は変わらない（上の小節の事実から変わっていない）。
+  - D-199（PR #858）で直した Phase 6 の 3 か所は `docs/phase-gates.toml` の 320・345・352 行で、どれも「いまの main には無い」を含む（`grep -n "いまの main には無い" docs/phase-gates.toml` の 3 件）。
+
+- **前の実装 PR の決定記録（判断役が選択（PR #846）、Q1=A・Q2=A。実装 PR #846 のレビュー指摘 R1・R2 の問い。#846 の取り消し〔PR #854〕で小節から消えたので、同じ内容をここに残す）:**
+  - Q1=A（CAP-AT-10 の「prefix衝突」）: tests 2 本で満たしたに数える。理由: 「prefix衝突」は capability-model に定義が無いが、[脅威モデル](threat-model.md)の TM-002 の行が受入 ID に TM-AT-02 と CAP-AT-10 を並べ、TM-AT-02 は「mount prefix衝突を拒否」と書く。
+    mount の規範は capability-model §8.2「mountは完全一致し、prefix一致や登録順fallbackをしない」で、`fs_capability_root_lookup_is_exact_match`（`src/capability.rs`）は `data` を登録した set で `dat` が引けないことを assert する。読み方の根拠が原文にあり、その要素をテストが直接見る（原則 9）。
+    設計で守ること: note の読み方の根拠に TM-AT-02 と §8.2 を引き、mount を 2 つ以上登録したときの routing は CAP-AT-29 の行（`tests = []`）が未確認として持つので CAP-AT-10 の note で覆ったと書かない。
+    採らなかった B（root の文字列 prefix と読み、tests に 1 本を残して note に「未確認」）は、根拠が原文に無く、tests を残したまま未確認を書くと満たしたに数わる。
+  - Q2=A（CAP-AT-05 の「snapshot後process env変更が不変」）: 満たしたに数えない。理由: `c3_env_snapshot_is_fixed_and_isolated_from_process_env` は set_var のあとに明示の entry から snapshot を作るので、snapshot のあとの変更を見ていない。
+    「テストの無い要素が 1 つでも残る ID は `tests = []`」に当たる（原則 9、「現在地の扱い」）。設計で守ること: CAP-AT-05 を `tests = []` にし、テストの名前は note に「部分を確かめるテスト」として移し、確かめていない要素を note に書く。
+    採らなかった B（「構造上同じ」と読んで数える）は実装の読みでテストが観測した事実ではなく、C（足りないテストを書く）は範囲外である。本節の実装範囲 2 は、この Q2=A の理由を CAP-AT-06 を含むすべての行に当てたものである。
+- **判断の候補**: なし。実装範囲 2 の「構造・コード読みでの成立はテストの無い要素に数える」は、上の Q2=A の理由と §19.2 の D-198 の記録の当てはめで、反対の選択（構造からの読みで満たしたに数える）は事後点検が原則 9 に反するとした形そのものなので、選択肢にしない。
+  実装範囲 3・4 は探し方の手順で、数え方（§19.2・§19.3）を変えない。
+
 ### phase-gates-c 実装スライス（Phase の完了 gate の一覧に Phase 5・6 の受入 ID と未採番の条件を載せる）
 
 issue #547 を受け入れて足した §19 の一覧の 3 本目（phase-gates-a 小節の分け方の表）。目標は §19。`slices.toml` の phase-gates-c の見積もりは「大きければ設計で Phase ごとに分ける」とし、
