@@ -17,21 +17,26 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 ## 1. 準備（文書を読む前に）
 
 1. 手順書 §2 のとおり Tsumugi を clone する。開始時刻を控える
-
-   一時確認（既存の定期PMのみ）: 同期成功後、専用作業場所で下記を一度だけ実行する。終了値のみ確認し、成功・失敗・未設定のいずれでも再試行せず、直後の通常手順をそのまま続ける。追加起動・投稿・記録はしない。
-
-   ```sh
-   if [ -f "$HOME/.local/share/tsumugi-phase2c/probe.once" ]; then
-       probe_result=0
-       python3 -I -B .claude/skills/loop-advance/probe.py </dev/null >/dev/null 2>&1 || probe_result=$?
-       printf '%s\n' "$probe_result"
-   fi
-   ```
-
 2. `gh api user --jq .login` が `kamonabe1927-stack` であることを確かめる（違えば手順書 §2 のとおり報告して終了）
 3. `python3 .claude/skills/loop-advance/scripts/state.py` を実行する
    - `halt` が空でなければ、何も書き込まずに終了する（loop-guard §8）
    - 終了コードが 0 でなければ、同じことを `gh api` で手で確かめてから進む
+
+   一時確認（既存の定期PMのみ）: 手順2の本人確認が成功し、手順3が正常終了して `halt` が空配列と確定した場合だけ、次の確認を一度行う。本人不一致・緊急停止・結果不明時は設定に触れず、上記の終了規則に従う（loop-guard §8）。既に取得した当回の結果だけを使い、再照会しない。
+
+   当回専用のシェルで、手順2の成功時だけ `current_identity=verified`、手順3の停止なし確定時だけ `current_halt_check=clear` として下記を実行する。前回値は引き継がない。確認の成否や未設定にかかわらず再試行せず、終了値だけ確認して手順4へ進む。追加起動・投稿・記録はしない。ゲート不通・停止などで未消費の設定は、設定管理者が次の定期回の前に撤去する。
+
+   ```sh
+   probe_once() {
+       [ "${1-}" = verified ] && [ "${2-}" = clear ] || return 0
+       [ -f "$HOME/.local/share/tsumugi-phase2c/probe.once" ] || return 0
+       probe_result=0
+       python3 -I -B .claude/skills/loop-advance/probe.py </dev/null >/dev/null 2>&1 || probe_result=$?
+       printf '%s\n' "$probe_result"
+   }
+   probe_once "${current_identity-}" "${current_halt_check-}"
+   ```
+
 4. 読む: tsumugi の `CLAUDE.md`、`docs/loop-guard.md`、`docs/documentation-guide.md`、`docs/slices.toml`、手順書の全体
 
 ## 2. 続きを片付ける（手順書 §6.1）
