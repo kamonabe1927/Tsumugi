@@ -4304,7 +4304,8 @@ order      = 189
 
 # fix-fs-handle-bind-toctou の設計で分けた残り（2）。Windows の OS adapter（os_secure の経路）は path 文字列で確認してから開くので、同じ形の race が残る（コードを読んだだけで、
 #   Windows での再現は確かめていない）。設計で決めること: handle へ bind する方法（std の OpenOptionsExt の custom_flags・share_mode で足りるか、外部 crate に頼るか）、
-#   reparse の拒否（§8.3 契約3）を handle の上で行う形、確かめ方（手元に Windows が無いので CI）。fix-remove-junction-contract3 と同じ削除の経路に触れるので、設計で順序を決める。
+#   reparse の拒否（§8.3 契約3）を handle の上で行う形、確かめ方（手元に Windows が無いので CI）、DenyAll の metadata（follow_final=true）が root 内を指す final symlink を追従する差
+#   （契約4。Unix は元のスライスの Q2=A で拒否にする）の直し方、root 自身への remove・rename を Unix（元のスライスの Q5=A。host error で何も変えない）に揃えるか。fix-remove-junction-contract3 と同じ削除の経路に触れるので、設計で順序を決める。
 # 見積もり: src/capability.rs 250〜500 行。触る仕組みは OS の filesystem adapter 1 つ、受入基準は設計で決める（5 以内）。order は上のスライスの次。
 [[slice]]
 id         = "fix-fs-handle-bind-windows"

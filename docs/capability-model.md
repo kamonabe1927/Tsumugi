@@ -1908,7 +1908,7 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - `rustix` 1.1.7（crates.io、`rust-version` 1.65、MIT 等の選択）の `fs` feature だけで、`forbid(unsafe_code)` の crate から `openat`・`statat`・`mkdirat`・`unlinkat`・`renameat`・`Dir` を呼べる。`O_NOFOLLOW` の `openat` は symlink を拒否し、fd は `std::fs::File` へ変換できる（macOS で試作を実行。Linux では実行していない）。
   増える crate は Linux・macOS の build で `rustix`・`bitflags`・`errno` と、OS ごとに `libc`（macOS）か `linux-raw-sys`（Linux）である。
 - `DenyAll` でも、metadata の final symlink は `follow_final=true` なら追従する。`path_exists`・`is_file`・`is_dir`（`src/builtin_core.rs:3254`）と `file_size`（`3083` 行）は `true` で呼ぶので、safe profile で root 内の file を指す symlink に対し `path_exists`・`is_file` が `true`、`file_size` が target の大きさ、
-  root 内の directory を指す symlink に対し `is_dir` が `true` を返す（tree・`--vm` で実行）。root の外を指す symlink と、中間が symlink の path の `path_exists` は `false`。同じ symlink の `read_file` は拒否される（既存テスト `deny_all_rejects_final_symlink_open`、`src/capability.rs:3470`）。契約4 の `DenyAll` の文と違うが、逸脱一覧に行は無い。
+  root 内の directory を指す symlink に対し `is_dir` が `true` を返す（tree・`--vm` で実行）。root の外を指す symlink と、中間が symlink の path の `path_exists` は `false`。同じ symlink の `read_file` は拒否される（既存テスト `deny_all_rejects_final_symlink_open`、`src/capability.rs:3470`）。契約4 の `DenyAll` の文と違うが、逸脱一覧に行は無い。原因の `os_secure::metadata`（`src/capability.rs:2062`）は policy を見ずに追従し、Unix と Windows で共通なので、コードを読む限り Windows にも同じ差がある（Windows では実行していない）。Q2 で直るのは Unix だけで、残る Windows の差は実装範囲 7 で逸脱一覧に足す。
 - 存在しない `PATH` の `--fs-root` でも起動し、`path_exists` は `false` で exit 0 になる（実行）。`src/cli_capability.rs` の `import_root_tests` は、存在しないことがある `/tmp/a`・`/tmp/b` で `build_import_resolver_roots` の成功を期待する。`DenyAll` の `new` で root を開けないときに記録する一時的な変更を入れて `cargo test` を全部流したところ（macOS）、記録されたのはこのテスト群だけだった。
 - 読み取り権限の無い（実行権限だけの）中間 directory の下の file は、今は読める（mode 0311 の directory で実行）。macOS の `O_SEARCH` で開けば handle 経由でも同じく読める（試作で実行）。
 - root の `PATH` が directory 以外のときと、root 自身への操作の今の結果（safe profile、tree・`--vm` で実行。`os_secure` の各関数は、空の path では `base` の path 文字列をそのまま使う）:
@@ -1952,6 +1952,11 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 4. `FollowWithinRoot`・`OperateOnFinalEntry` と Windows は、今の `os_secure` の経路のまま残す。
 5. `tests/ambient_access_audit.rs` の `PATTERNS` に `rustix` の key を足し、`ALLOWLIST` は adapter を置くファイルだけにする（`std::fs` の照合では `rustix` の直接利用を検出できないため）。
 6. module の冒頭と `os_secure` の「TOCTOU は対象外」のコメントを、経路ごとの事実に直す。
+7. 実装後に事実と合わなくなる文書とテストの記述を、同じ実装 PR で直す。
+   - 本書の逸脱一覧に、「Windows の `DenyAll` の metadata（`follow_final=true`。`path_exists`・`is_file`・`is_dir`・`file_size`）は、契約4 に反して root 内を指す final symlink を追従する」の行を足す（対象の節は §8.3、担当は `fix-fs-handle-bind-windows`）。
+   - `tests/threat_model_traceability.rs` の TM-AT-03 の `Partial` の理由から「lstat と open の間の差し替え race の試験は無い」を外し、Unix の `DenyAll` は FHB-AT-01・03 で確かめたことと、ほかの policy と Windows の race の試験は無いことを書く。足した試験を一覧に挙げる。fake adapter と Windows の試験が無いので `Partial` のままにする。
+   - [設計ドキュメント](design.md) の「シンボリックリンクとsandbox制約」の項（764 行）の、final を open 前に lstat することと、差し替え race を防げないことを、Unix の `DenyAll` とそれ以外（legacy profile・Windows）に分けて書く。
+   - [言語仕様](language-spec.md) の 1018・1019 行の race の記述は legacy profile の節なので変えない。
 
 **範囲外**
 
@@ -1983,7 +1988,7 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
   続けて、差し替えを止めて中の entry に戻し、同じ path の `read_file` が中の中身を返すことを確かめる（拒否し続けるだけの実装を通さないため）。race の間に中の中身が読めた回数は、thread の順序次第なので条件にしない。直っていればどの確認も決定的に通り、確率的なのは直っていないときに失敗する側だけなので、通常の `cargo test` に入れる。
   確かめ方: `cargo test fhb_at_03`。実装 PR に、main で外の中身が出た回数を書く。
 - **FHB-AT-04**（tree と VM の一致）: Q2 の metadata（root 内の file・directory を指す symlink への `path_exists`・`is_file`・`is_dir`・`file_size`）と、「観測される変化」に挙げた root 自身への操作（`PATH` が directory への symlink・通常 file・存在しない、の 3 通りと、Q5 の `remove_dir`・`remove`・`rename`・`remove_tree`）が、tree と `--vm` で同じ結果になる。`tests/vm_parity.rs` に同じ入力の `fhb/` のケースを足し、`KNOWN_DIFFS` を増やさない。`remove_tree` は CLI で権限を付けられないので、`tests/vm_parity.rs` で `RecursiveDelete` を付けて見る。確かめ方: `cargo test fhb_at_04`。
-- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。確かめ方: `cargo test` と差分の読み合わせ。
+- **FHB-AT-05**（ほかを変えない）: 既存テストが期待値を変えずに CI の 3 OS で通る。`rustix` の経路は設計時に Linux で実行していないので、FHB-AT-01〜04 が CI の Linux の job で通ったことを実装 PR に書く。`tests/ambient_access_audit.rs` が、許可したファイルの外の `rustix` の利用を違反とする。逸脱一覧の行は Unix の `DenyAll` の分だけを消し、残り（Unix のほかの policy、Windows、存在しない `PATH` の起動）を残す。Windows の metadata の行が足され、実装範囲 7 の 3 か所の記述が実装と合っている。確かめ方: `cargo test` と差分の読み合わせ。
 
 **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-003（check/use 間の symlink 差し替え）を FHB-AT-01〜03 で、TM-002（root の脱出）を FHB-AT-02 で、TM-017（backend 差）を FHB-AT-04 で確かめる。TM-012（依存 crate）は面が増える: production の依存が 0 から上に挙げた crate になるので、`fs` feature と Unix に絞り、`Cargo.lock` で固定する。B2 の事前認可は変えない。
 
