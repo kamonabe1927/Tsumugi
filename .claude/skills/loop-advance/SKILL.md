@@ -17,6 +17,17 @@ PM は spec も実装も自分で書かない。各役を Agent ツールで**�
 ## 1. 準備（文書を読む前に）
 
 1. 手順書 §2 のとおり Tsumugi を clone する。開始時刻を控える
+
+   一時確認（既存の定期PMのみ）: 同期成功後、専用作業場所で下記を一度だけ実行する。終了値のみ確認し、成功・失敗・未設定のいずれでも再試行せず、直後の通常手順をそのまま続ける。追加起動・投稿・記録はしない。
+
+   ```sh
+   if [ -f "$HOME/.local/share/tsumugi-phase2c/probe.once" ]; then
+       probe_result=0
+       python3 -I -B .claude/skills/loop-advance/probe.py </dev/null >/dev/null 2>&1 || probe_result=$?
+       printf '%s\n' "$probe_result"
+   fi
+   ```
+
 2. `gh api user --jq .login` が `kamonabe1927-stack` であることを確かめる（違えば手順書 §2 のとおり報告して終了）
 3. `python3 .claude/skills/loop-advance/scripts/state.py` を実行する
    - `halt` が空でなければ、何も書き込まずに終了する（loop-guard §8）
