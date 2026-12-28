@@ -71,7 +71,7 @@ def complete(data, key):
     return rows
 
 
-def check(scheduler: Scheduler, target_ms: int, db: sqlite3.Connection, kind: str, sha: str):
+def check(scheduler: Scheduler, target_ms: int, db: sqlite3.Connection, kind: str, sha: str, *, required=None):
     """target_ms must be pinned by the reviewed caller, never by a local file.
 
     Schema: ci_claim(slot INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(slot,kind)).
@@ -104,6 +104,14 @@ def check(scheduler: Scheduler, target_ms: int, db: sqlite3.Connection, kind: st
             return Decision.HOLD
         results = {r["conclusion"] for r in runs}
         if results == {"success"}:
+            if required is not None:
+                for name, issuer in required:
+                    matches = [r for r in runs if r["name"] == name]
+                    if len(matches) != 1:
+                        return Decision.HOLD
+                    actual = matches[0]["app"]["id"]
+                    if type(actual) is not int or actual != issuer:
+                        return Decision.HOLD
             return Decision.GREEN
         if results <= {"success", "cancelled"}:
             return Decision.CANCELLED
