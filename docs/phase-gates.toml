@@ -314,7 +314,7 @@ phase  = 2
 id     = "CAP-AT-13"
 source = { doc = "docs/capability-model.md", section = "19. 受入基準" }
 tests  = []
-note   = "確かめた部分: authority 欠落ごとの事前 denial を adapter 呼び出し 0 回で数えるのは list_dir の Metadata・List（tests/list_dir_metadata_grant.rs の lmg_at_01）と rename の Delete・Create（tests/rename_destination_delete.rs の rdd_at_01_*）で、どちらも catch 可能な sandbox error（tree と VM）。VM の write_file・remove・remove_dir・remove_tree・未登録 mount の sandbox error は src/vm.rs の fs_capability の各テストが見る（adapter の呼び出し回数は数えない）。確かめていない部分: 14 個の filesystem builtin × operation の全組合せで 1 authority 欠落ごとの I/O 前の denial と catch・未捕捉時 RuntimeError を見るテストが無い（fs_builtin_host_call_charge の fhc_at_02 は host call の回数だけ）。逸脱一覧に直接当たる行は無い"
+note   = "確かめた部分: authority 欠落ごとの事前 denial を adapter 呼び出し 0 回で数えるのは list_dir の Metadata・List（tests/list_dir_metadata_grant.rs の lmg_at_01）と rename の Delete・Create（tests/rename_destination_delete.rs の rdd_at_01_*）で、どちらも catch 可能な sandbox error（tree と VM）。VM の write_file・remove・remove_dir・remove_tree・未登録 mount の sandbox error は src/vm.rs の fs_capability の各テストが見る（adapter の呼び出し回数は数えない）。確かめていない部分: 14 個の filesystem builtin × operation の全組合せで 1 authority 欠落ごとの I/O 前の denial と catch・未捕捉時 RuntimeError を見るテストが無い（fs_builtin_host_call_charge の fhc_at_02 は host call の回数だけ）。verification-release-operations の逸脱一覧の、VM の fs_capability の module が #[cfg(unix)] で Windows の CI では走らない行（§4.1.1。Phase 7 で解除する）が上の VM のテストに当たる（直すスライスは無い）"
 
 [[gate]]
 phase  = 2
