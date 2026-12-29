@@ -4282,7 +4282,8 @@ order      = 187
 [[slice]]
 id         = "fix-fs-handle-bind-toctou"
 title      = "Unix の DenyAll の OS filesystem adapter を root の directory handle からの相対の操作にし、確認と利用の間の symlink の差し替え（TOCTOU）で --fs-root の外へ届かないようにする（capability-model §8.3 契約1・契約4・§14.1、loop:drift #755 D-200）"
-status     = "ready"
+status     = "done"
+impl_pr    = 873
 parent     = "AUD-020"
 spec       = { doc = "docs/capability-model.md", section = "fix-fs-handle-bind-toctou 実装スライス（Unix の `DenyAll` の OS adapter を、root の directory handle からの相対の操作にする）" }
 acceptance = ["FHB-AT-01..05"]
