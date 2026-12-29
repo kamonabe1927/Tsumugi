@@ -106,8 +106,10 @@ impl Root {
             let name = name
                 .into_string()
                 .map_err(|_| AdapterError::NonUtf8EntryName)?;
-            let stat =
-                stat_at(&dir.fd, name.as_str()).map_err(|_| AdapterError::DirectoryReadFailed)?;
+            let stat = dir
+                .fd()
+                .and_then(|fd| stat_at(fd, name.as_str()))
+                .map_err(|_| AdapterError::DirectoryReadFailed)?;
             out.push(DirectoryEntry {
                 name,
                 kind: kind(&stat),
@@ -213,20 +215,21 @@ fn unlink(
     retry(|| fs::unlinkat(&fd, name, flags)).map_err(failed)
 }
 
-struct Listing {
-    fd: OwnedFd,
-    entries: Dir,
-}
+// `Dir` owns the fd used for both enumeration and relative operations.
+// `Dir::read_from` would reopen `.`, which needs search permission and a second fd.
+struct Listing(Dir);
 impl Listing {
     fn open(fd: impl AsFd, name: impl rustix::path::Arg + Copy) -> Result<Self, AdapterError> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = retry(|| fs::openat(&fd, name, flags, Mode::empty())).map_err(failed)?;
-        let entries = retry(|| Dir::read_from(&fd)).map_err(failed)?;
-        Ok(Self { fd, entries })
+        Dir::new(fd).map(Self).map_err(failed)
+    }
+    fn fd(&self) -> rustix::io::Result<BorrowedFd<'_>> {
+        self.0.fd()
     }
     fn next(&mut self) -> rustix::io::Result<Option<CString>> {
         loop {
-            let Some(entry) = retry(|| self.entries.read().transpose())? else {
+            let Some(entry) = retry(|| self.0.read().transpose())? else {
                 return Ok(None);
             };
             let name = entry.file_name();
@@ -247,19 +250,21 @@ fn remove_tree(parent: &Parent<'_>, name: &str) -> Result<(), AdapterError> {
     while let Some((dir, _)) = stack.last_mut() {
         if let Some(child) = dir.next().map_err(failed)? {
             let entry: &CStr = &child;
-            if kind(&stat_at(&dir.fd, entry).map_err(failed)?) == EntryKind::Directory {
-                let sub = Listing::open(&dir.fd, entry)?;
+            let fd = dir.fd().map_err(failed)?;
+            if kind(&stat_at(fd, entry).map_err(failed)?) == EntryKind::Directory {
+                let sub = Listing::open(fd, entry)?;
                 stack.push((sub, child));
             } else {
-                unlink(&dir.fd, entry, AtFlags::empty())?;
+                unlink(fd, entry, AtFlags::empty())?;
             }
         } else {
             let (_, finished) = stack
                 .pop()
                 .ok_or_else(|| host_err("missing directory frame"))?;
-            let fd = stack
-                .last()
-                .map_or_else(|| parent.as_fd(), |(dir, _)| dir.fd.as_fd());
+            let fd = match stack.last() {
+                Some((dir, _)) => dir.fd().map_err(failed)?,
+                None => parent.as_fd(),
+            };
             unlink(fd, finished.as_c_str(), AtFlags::REMOVEDIR)?;
         }
     }

@@ -6624,12 +6624,22 @@ fn fhb_at_04_safe_cli() {
             } else {
                 "false"
             };
+            let size = fs::metadata(&root).unwrap().len().to_string();
             check(
                 "no_search",
                 &root,
                 &[
                     (r#"path_exists("@r")"#, exists),
                     (r#"is_dir("@r")"#, exists),
+                    (
+                        r#"file_size("@r")"#,
+                        if cfg!(target_os = "linux") {
+                            &size
+                        } else {
+                            "host"
+                        },
+                    ),
+                    (r#"list_dir("@r")"#, "host"),
                 ],
             );
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();

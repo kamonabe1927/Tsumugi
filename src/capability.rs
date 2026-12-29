@@ -3534,6 +3534,57 @@ mod tests {
             assert_eq!(b.unwrap(), b"ok");
         }
 
+        // FHB-AT-02: 検索権限の無い空の directory は、列挙と削除に読み取り権限だけを使う。
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_02_read_only_empty_directory() {
+            use std::{fs, os::unix::fs::PermissionsExt};
+            let dir = TempRoot::new();
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            let make = |p: &str| {
+                let p = dir.path.join(p);
+                fs::create_dir_all(&p).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+            };
+            make("d");
+            assert!(h.list(&rel(&["d"]), None).unwrap().is_empty());
+            h.remove(&rel(&["d"]), RemoveKind::Tree).unwrap();
+            assert!(!dir.path.join("d").exists());
+            make("parent/d");
+            h.remove(&rel(&["parent"]), RemoveKind::Tree).unwrap();
+            assert!(!dir.path.join("parent").exists());
+        }
+
+        // FHB-AT-02: tree の削除が 1 段ごとに持つ fd は 1 つ。上限を下げた子 process で確かめる。
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_02_deep_tree_fd_usage() {
+            const CHILD: &str = "TSUMUGI_FHB_DEEP_TREE_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let test = std::thread::current().name().unwrap().to_owned();
+                let output = std::process::Command::new("sh")
+                    .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", &test])
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{stdout}");
+                assert!(stdout.contains("1 passed"), "{stdout}");
+                return;
+            }
+            let dir = TempRoot::new();
+            let mut deep = dir.path.join("deep");
+            for _ in 0..200 {
+                deep.push("d");
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            h.remove(&rel(&["deep"]), RemoveKind::Tree).unwrap();
+            assert!(!dir.path.join("deep").exists());
+        }
+
         // FHB-AT-01(a)
         #[cfg(unix)]
         #[test]
@@ -3661,7 +3712,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn deny_all_rejects_final_symlink_open() {
-            // 契約4: DenyAll は final symlink の read を拒否する（open 前の lstat で検出）。
+            // 契約4: DenyAll は final symlink の read を拒否する（Unix は `O_NOFOLLOW` の `openat`）。
             let root = TempRoot::new();
             // root 内に実体 file と、それを指す symlink を作る。
             fs::write(root.path.join("real.txt"), b"data").expect("write real");
@@ -3673,7 +3724,7 @@ mod tests {
                 .open_file(&rel(&["real.txt"]), OpenFileRequest::ReadExisting)
                 .expect("open real");
             assert_eq!(f.read_to_end(None).expect("read"), b"data");
-            // symlink 経由の open は、open 前の lstat で検出して拒否する（host error）。
+            // symlink 経由の open は、`O_NOFOLLOW` の `openat` が失敗する（host error）。
             let res = h.open_file(&rel(&["link.txt"]), OpenFileRequest::ReadExisting);
             assert!(
                 matches!(res, Err(AdapterError::Host(_))),

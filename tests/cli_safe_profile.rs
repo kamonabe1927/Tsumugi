@@ -900,6 +900,19 @@ fn fhb_at_03_safe_read() {
                     _ => panic!("unexpected result"),
                 }
             }
+            // 差し替えを止めた後は、同じ path から中の中身を読める（拒否し続ける実装を通さない）。
+            let r = run_safe(
+                vm,
+                &[
+                    "--fs-root",
+                    &format!("data={}", root.as_str()),
+                    "--fs-op",
+                    "data=read",
+                ],
+                &format!("print(read_file(\"@data/entry{suffix}\"))\n"),
+            );
+            assert!(r.status_ok);
+            assert_eq!(r.stdout.trim_end(), "inside", "middle={middle} vm={vm}");
         }
     }
     assert_eq!(leaks, 0);
