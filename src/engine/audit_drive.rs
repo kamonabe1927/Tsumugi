@@ -131,8 +131,10 @@ pub(super) struct HandleAudit {
     can_submit: bool,
     /// ack を待たない配送（drop と監査の失敗の後）。`Ack` 以外が返ったら submit だけを止める。
     detached: bool,
-    /// journal に `HostCallStarted` があり `HostCallFinished` がまだの call の operation ID。
-    open_call: Option<u64>,
+    /// journal に `HostCallStarted` があり `HostCallFinished` がまだの call の operation ID（開いた順）。
+    /// 高々 2 つ: `Pending` を待つ外側の call と、再開で文を評価し直す間に 3 event を続けて積む内側の
+    /// call（audit-handle-close-reserve Q2=A）。
+    open_calls: Vec<u64>,
     /// graph の hash。link が成功した execution だけ `Some`（`ExecutionOutcome` へ写す前の段で決める）。
     import_graph_hash: Option<[u8; 32]>,
     /// この `poll` で slice を進めたか。
@@ -173,7 +175,7 @@ impl HandleAudit {
             pair_available: true,
             can_submit: true,
             detached: false,
-            open_call: None,
+            open_calls: Vec::new(),
             import_graph_hash: None,
             slice_ran: false,
             committed: false,
@@ -405,9 +407,11 @@ impl HandleAudit {
         self.log(&envelope);
         match &envelope.event {
             AuditEvent::HostCallStarted { operation_id, .. } => {
-                self.open_call = Some(*operation_id);
+                self.open_calls.push(*operation_id);
             }
-            AuditEvent::HostCallFinished { .. } => self.open_call = None,
+            AuditEvent::HostCallFinished { operation_id, .. } => {
+                self.open_calls.retain(|open| open != operation_id);
+            }
             _ => {}
         }
         self.submit(evaluator, envelope)
@@ -532,7 +536,7 @@ impl HandleAudit {
 
     /// 監査の失敗の後始末（§10.1。session の rollback は呼び出し側が済ませる）。
     ///
-    /// append 済みの `HostCallStarted` を持つ call だけを残りの event で閉じ、予約 slot に
+    /// append 済みの `HostCallStarted` を持つ call だけを残りの event で（積まれた順に）閉じ、予約 slot に
     /// `Terminal(AuditFailure)` を置く。sink へは、submit した batch がすべて ack 済みのときだけ
     /// 1 回ずつ submit する。
     fn close_failed(&mut self, evaluator: &mut Evaluator) {
@@ -544,16 +548,19 @@ impl HandleAudit {
         if self.journal.is_terminated() {
             return;
         }
-        if let Some(open) = self.open_call {
+        if !self.open_calls.is_empty() {
             let mut rest = std::mem::take(&mut self.queue);
             rest.extend(evaluator.drain_audit_events());
-            let closing = rest.into_iter().filter(|event| {
-                matches!(event,
+            for event in rest {
+                let closes = matches!(&event,
                     AuditEvent::CapabilityDecision { operation_id, .. }
-                    | AuditEvent::HostCallFinished { operation_id, .. } if *operation_id == open)
-            });
-            for event in closing {
-                // 監査の予算が足りなければ閉じないまま Terminal を置く（逸脱一覧）。
+                    | AuditEvent::HostCallFinished { operation_id, .. }
+                        if self.open_calls.contains(operation_id));
+                if !closes {
+                    continue;
+                }
+                // 閉じる event の分は journal が予約しているので、監査の予算では失敗しない（§11）。
+                // 失敗するのは sequence の枯渇（通常到達不能）だけである。
                 if self.append(evaluator, event).is_err() {
                     break;
                 }

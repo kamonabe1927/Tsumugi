@@ -4353,7 +4353,8 @@ order      = 44
 [[slice]]
 id         = "audit-handle-close-reserve"
 title      = "scheduler の handle の経路で、開いた host call を閉じる event の予約（active_close_reserve）を持ち、監査の予算が尽きても HostCallFinished で閉じてから Terminal を置く（determinism-and-audit §8 規則3・§10.1・§11、週次計画 #857 P-4）"
-status     = "ready"
+status     = "done"
+impl_pr    = 877
 parent     = "Phase 6 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-handle-close-reserve 実装スライス（開いた host call を閉じる event の予約を journal が持ち、scheduler の handle の経路で監査の予算が尽きても `HostCallFinished` で閉じてから Terminal を置く）" }
 acceptance = ["HCR-AT-01..04"]

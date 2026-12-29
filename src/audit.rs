@@ -1353,9 +1353,10 @@ pub struct AuditBudget {
     pub terminal_reserve_events: u64,
     /// Terminal 専用に予約する byte 数（fixed 64 KiB）。
     pub terminal_reserve_bytes: u64,
-    /// host-call close 予約 event 数（fixed 2、A-1 では消費しない）。
+    /// 開いた host call を閉じる `CapabilityDecision` + `HostCallFinished` の予約 event 数（fixed 2）。
+    /// `HostCallStarted` を journal へ置くときに予約し、閉じる event が使う（§11）。
     pub host_call_close_reserve_events: u64,
-    /// host-call close 予約 byte 数（fixed 128 KiB、A-1 では消費しない）。
+    /// 同じ予約の byte 数（fixed 128 KiB）。
     pub host_call_close_reserve_bytes: u64,
 }
 
@@ -1421,7 +1422,7 @@ impl AuditBudget {
                 terminal_reserve_bytes: self.terminal_reserve_bytes,
             });
         }
-        // host-call reserve は A-1 で消費しないが、型の自己整合性のため §11 の固定値を検証する。
+        // host-call の閉じる event の予約は journal が使うので、§11 の固定値を検証する。
         if self.host_call_close_reserve_events != 2 {
             return Err(AuditConfigError::HostCallCloseReserveEventsNotTwo {
                 host_call_close_reserve_events: self.host_call_close_reserve_events,
@@ -1824,11 +1825,27 @@ pub enum AuditFailure {
     BackpressureDeadline,
 }
 
+/// 開いた host call を閉じる event（`CapabilityDecision`・`HostCallFinished`）のために journal が
+/// 取り置く残りの予約（§11 の `active_close_reserve`）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CloseReserve {
+    /// 予約を持つ call の operation ID。
+    operation_id: u64,
+    /// 残りの予約 event 数。
+    events: u64,
+    /// 残りの予約 byte 数。
+    bytes: u64,
+}
+
 /// per-execution の bounded logical journal（§8/§10.1/§11）。
 ///
 /// `sequence` は 0 から始まり checked increment する。Started を append すると Terminal 専用の
 /// event slot(1) と byte slot(64 KiB) を予約し、通常 event はこれを使えない。Terminal は予約
 /// slot を使うため通常上限を使い切っても必ず append できる（§11）。
+///
+/// `HostCallStarted` を append すると、その call を閉じる event の予約（2 event・128 KiB）を立てる。
+/// 予約は高々 1 組で、開いた call の間に別の call の triple が入るときも外側の call の組のままにする
+/// （audit-handle-close-reserve Q2=A）。
 pub struct AuditJournal {
     budget: AuditBudget,
     /// 次に割り当てる sequence（Started で 0）。
@@ -1840,6 +1857,8 @@ pub struct AuditJournal {
     /// append 済み Terminal の実 encode 長（未 append は 0）。上限とは比べず、`committed_bytes` とは
     /// 別に持つ（Terminal は専用 reserve 側、§11）。
     terminal_bytes: u64,
+    /// 開いた host call（2 つ開いていれば外側）を閉じる event の残りの予約。
+    close_reserve: Option<CloseReserve>,
     /// Started を append したか（Terminal 予約が有効か）。
     started: bool,
     /// Terminal を append したか（以後 append 禁止、§8 規則9）。
@@ -1857,6 +1876,7 @@ impl AuditJournal {
             committed_events: 0,
             committed_bytes: 0,
             terminal_bytes: 0,
+            close_reserve: None,
             started: false,
             terminated: false,
         }
@@ -1877,6 +1897,56 @@ impl AuditJournal {
         self.terminated
     }
 
+    /// 残りの予約の event 数と byte 数（予約が無ければ 0）。
+    fn reserved(&self) -> (u64, u64) {
+        self.close_reserve
+            .map_or((0, 0), |reserve| (reserve.events, reserve.bytes))
+    }
+
+    /// `event`（encode 長 `event_bytes`）を append した後の予約と、append の時点で event の分とは別に
+    /// 残量に要る event 数・byte 数（§11）を求める。journal は変えない。
+    fn close_reserve_after(
+        &self,
+        event: &AuditEvent,
+        event_bytes: u64,
+    ) -> (Option<CloseReserve>, u64, u64) {
+        let (held_events, held_bytes) = self.reserved();
+        let after = match (event, self.close_reserve) {
+            (AuditEvent::HostCallStarted { operation_id, .. }, None) => Some(CloseReserve {
+                operation_id: *operation_id,
+                events: self.budget.host_call_close_reserve_events,
+                bytes: self.budget.host_call_close_reserve_bytes,
+            }),
+            // 内側の call: 予約は外側のままにし、内側を閉じる分は残量に入ることだけを確かめる。
+            // 内側の 3 event は続けて積まれるので、ここで入れば足りなくならない。
+            (AuditEvent::HostCallStarted { .. }, outer @ Some(_)) => {
+                return (
+                    outer,
+                    held_events.saturating_add(self.budget.host_call_close_reserve_events),
+                    held_bytes.saturating_add(self.budget.host_call_close_reserve_bytes),
+                );
+            }
+            (AuditEvent::CapabilityDecision { operation_id, .. }, Some(reserve))
+                if *operation_id == reserve.operation_id =>
+            {
+                Some(CloseReserve {
+                    events: reserve.events.saturating_sub(1),
+                    bytes: reserve.bytes.saturating_sub(event_bytes),
+                    ..reserve
+                })
+            }
+            // 使わなかった分は通常枠へ戻る。
+            (AuditEvent::HostCallFinished { operation_id, .. }, Some(reserve))
+                if *operation_id == reserve.operation_id =>
+            {
+                None
+            }
+            (_, reserve) => reserve,
+        };
+        let (events, bytes) = after.map_or((0, 0), |reserve| (reserve.events, reserve.bytes));
+        (after, events, bytes)
+    }
+
     /// checked increment で次の sequence を払い出す（overflow は fail-closed、§7.1）。
     fn take_sequence(&mut self) -> Result<u64, AuditFailure> {
         let seq = self.next_sequence;
@@ -1894,7 +1964,10 @@ impl AuditJournal {
     /// - 単一 event の encoded 長が通常上限（`terminal_reserve_bytes` を除いた分）を超えると
     ///   `EventTooLarge`。
     /// - event 数が `max_events - terminal_reserve_events` を超える、または累積 byte が通常
-    ///   上限を超えると `BudgetExceeded`。
+    ///   上限を超えると `BudgetExceeded`。開いた host call があれば、それを閉じる event の残りの
+    ///   予約も上限から引く。予約を使えるのは、その call の `CapabilityDecision`・
+    ///   `HostCallFinished` だけである。
+    /// - `HostCallStarted` は、自分を閉じる event の予約ごと入るときだけ受ける。
     ///
     /// `ExecutionStarted` を初回に append すると Started フラグを立て、以後 Terminal 予約が
     /// 有効になる（§8 規則1: Started は sequence 0 に 1 件）。
@@ -1950,18 +2023,20 @@ impl AuditJournal {
             return Err(AuditFailure::EventTooLarge);
         }
 
+        let (close_reserve, reserved_events, reserved_bytes) =
+            self.close_reserve_after(&envelope.event, event_bytes);
         let projected_events = self
             .committed_events
             .checked_add(1)
             .ok_or(AuditFailure::BudgetExceeded)?;
-        if projected_events > normal_event_limit {
+        if projected_events.saturating_add(reserved_events) > normal_event_limit {
             return Err(AuditFailure::BudgetExceeded);
         }
         let projected_bytes = self
             .committed_bytes
             .checked_add(event_bytes)
             .ok_or(AuditFailure::BudgetExceeded)?;
-        if projected_bytes > normal_byte_limit {
+        if projected_bytes.saturating_add(reserved_bytes) > normal_byte_limit {
             return Err(AuditFailure::BudgetExceeded);
         }
 
@@ -1969,6 +2044,7 @@ impl AuditJournal {
         let seq = self.take_sequence()?;
         self.committed_events = projected_events;
         self.committed_bytes = projected_bytes;
+        self.close_reserve = close_reserve;
         if is_started_event {
             self.started = true;
         }
@@ -1979,13 +2055,14 @@ impl AuditJournal {
     ///
     /// §11 は host call 開始前に、`HostCallStarted`（通常 1 event / 最大 60 KiB）と、後続
     /// `CapabilityDecision` + `HostCallFinished` の close reserve（2 events / 128 KiB）を atomic に
-    /// reserve することを要求する。A-1 は triple を post-run に drain する（§14）ため、ここでは
-    /// 「あと `host_call_close_reserve_events + 1` 件・`host_call_close_reserve_bytes + 60 KiB`
-    /// 相当を通常枠（Terminal 予約を除いた分）へ収められるか」の容量チェックとして実装する。
+    /// reserve することを要求する。ここでは「あと `host_call_close_reserve_events + 1` 件・
+    /// `host_call_close_reserve_bytes + 60 KiB` を、通常枠（Terminal 予約と、開いている外側の call の
+    /// 残りの予約を除いた分）へ収められるか」を確かめる。予約そのものは [`Self::append_normal`] が
+    /// `HostCallStarted` を受けるときに立てる。
     ///
-    /// A-1 では faithful な pre-effect reservation（reserve 失敗時に外部効果自体を拒否する）は
-    /// retry/backpressure スライスへ延期し、ここは drain 時の容量チェックとして機能する。収まら
-    /// なければ監査付きの経路は triple を 1 件も出さず `AuditFailure::BudgetExceeded` へ落ちる。
+    /// 呼ぶのは event を journal へ置くときで、外部効果の前ではない（reserve できなければ効果自体を
+    /// 止める形は未実装）。収まらなければ監査付きの経路は triple を 1 件も出さず
+    /// `AuditFailure::BudgetExceeded` へ落ちる。
     pub fn can_reserve_host_call(&self) -> bool {
         if self.terminated {
             return false;
@@ -1996,7 +2073,13 @@ impl AuditJournal {
             .max_events
             .saturating_sub(self.budget.terminal_reserve_events);
         // triple は Started 1 件 + close reserve 分（Decision + Finished）。
-        let needed_events = self.budget.host_call_close_reserve_events.saturating_add(1);
+        // 開いた call があれば、その残りの予約も要る。
+        let (reserved_events, reserved_bytes) = self.reserved();
+        let needed_events = self
+            .budget
+            .host_call_close_reserve_events
+            .saturating_add(1)
+            .saturating_add(reserved_events);
         let projected_events = self.committed_events.saturating_add(needed_events);
         if projected_events > normal_event_limit {
             return false;
@@ -2012,7 +2095,8 @@ impl AuditJournal {
         let needed_bytes = self
             .budget
             .host_call_close_reserve_bytes
-            .saturating_add(HOST_CALL_STARTED_MAX_BYTES);
+            .saturating_add(HOST_CALL_STARTED_MAX_BYTES)
+            .saturating_add(reserved_bytes);
         let projected_bytes = self.committed_bytes.saturating_add(needed_bytes);
         projected_bytes <= normal_byte_limit
     }
@@ -4239,6 +4323,193 @@ mod tests {
             .append_terminal(&terminal_envelope(id, 1, TerminalOutcome::Completed))
             .unwrap();
         assert!(!journal.can_reserve_host_call());
+    }
+
+    // --- §11 active_close_reserve（audit-handle-close-reserve、HCR-AT-01） ---
+
+    /// `lifecycle_events` の host call の 3 event（0: Started、1: Decision、2: Finished）を `id` の call にする。
+    fn hcr_call(id: u64, kind: usize) -> AuditEvent {
+        let mut event = lifecycle_events().remove([0, 3, 4][kind]);
+        match &mut event {
+            AuditEvent::HostCallStarted {
+                operation_id,
+                call_id,
+                ..
+            }
+            | AuditEvent::HostCallFinished {
+                operation_id,
+                call_id,
+                ..
+            } => (*operation_id, *call_id) = (id, id),
+            AuditEvent::CapabilityDecision {
+                operation_id,
+                call_id,
+                ..
+            } => (*operation_id, *call_id) = (id, Some(id)),
+            other => panic!("{other:?}"),
+        }
+        event
+    }
+
+    fn hcr_filler() -> AuditEvent {
+        lifecycle_events().remove(1)
+    }
+
+    fn hcr_envelope(journal: &AuditJournal, event: AuditEvent) -> AuditEnvelope {
+        AuditEnvelope {
+            event,
+            ..started_envelope(exec_id(1), journal.next_sequence())
+        }
+    }
+
+    fn hcr_append(journal: &mut AuditJournal, event: AuditEvent) -> Result<u64, AuditFailure> {
+        let envelope = hcr_envelope(journal, event);
+        journal.append_normal(&envelope)
+    }
+
+    /// 拒まれた append が journal を変えない（sequence・残量・予約）。
+    fn hcr_assert_rejected(journal: &mut AuditJournal, event: AuditEvent) {
+        let state = |j: &AuditJournal| {
+            (
+                j.next_sequence,
+                j.committed_events,
+                j.committed_bytes,
+                j.close_reserve,
+            )
+        };
+        let before = state(journal);
+        assert_eq!(
+            hcr_append(journal, event),
+            Err(AuditFailure::BudgetExceeded)
+        );
+        assert_eq!(state(journal), before);
+    }
+
+    fn hcr_terminal(journal: &mut AuditJournal) {
+        let sequence = journal.next_sequence();
+        let terminal = terminal_envelope(exec_id(1), sequence, TerminalOutcome::AuditFailure);
+        assert_eq!(journal.append_terminal(&terminal), Ok(sequence));
+    }
+
+    /// `budget` の journal に ExecutionStarted と `events` を置いた状態。
+    fn hcr_journal(budget: AuditBudget, events: &[AuditEvent]) -> AuditJournal {
+        let mut journal = AuditJournal::open(budget);
+        hcr_append(&mut journal, started_envelope(exec_id(1), 0).event).unwrap();
+        for event in events {
+            hcr_append(&mut journal, event.clone()).unwrap();
+        }
+        journal
+    }
+
+    /// 通常枠が `events` 件・`bytes` byte の予算（`None` は既定）。
+    fn hcr_budget(events: Option<u64>, bytes: Option<u64>) -> AuditBudget {
+        let default = AuditBudget::default();
+        AuditBudget {
+            max_events: events.map_or(default.max_events, |events| events + 1),
+            max_encoded_bytes: bytes.map_or(default.max_encoded_bytes, |bytes| bytes + 64 * KIB),
+            ..default
+        }
+    }
+
+    #[test]
+    fn hcr_at_01_close_reserve_holds_back_other_events() {
+        let prefix = [hcr_call(0, 0), hcr_filler()];
+        let used = hcr_journal(AuditBudget::default(), &prefix);
+        let (events, bytes) = (used.committed_events, used.committed_bytes);
+        for budget in [
+            hcr_budget(Some(events + 2), None),
+            hcr_budget(None, Some(bytes + 128 * KIB)),
+        ] {
+            // 予約ちょうどが残るまで通常 event が入り、次の 1 件と、違う call の Decision・Finished は入らない。
+            let mut journal = hcr_journal(budget, &prefix);
+            for event in [hcr_filler(), hcr_call(9, 1), hcr_call(9, 2)] {
+                hcr_assert_rejected(&mut journal, event);
+            }
+            hcr_append(&mut journal, hcr_call(0, 1)).unwrap();
+            hcr_assert_rejected(&mut journal, hcr_filler());
+            hcr_append(&mut journal, hcr_call(0, 2)).unwrap();
+            assert_eq!(journal.close_reserve, None);
+            hcr_terminal(&mut journal);
+
+            // Decision 無しで閉じると、使わなかった 1 event（byte は残りの全部）が通常 event へ戻る。
+            let mut journal = hcr_journal(budget, &prefix);
+            hcr_append(&mut journal, hcr_call(0, 2)).unwrap();
+            hcr_append(&mut journal, hcr_filler()).unwrap();
+            hcr_terminal(&mut journal);
+        }
+
+        // Started が予約ごと入る値ちょうどでは入り、1 event・1 byte でも足りなければ予約も立たない。
+        let used = hcr_journal(AuditBudget::default(), &prefix[..1]);
+        let (events, bytes) = (used.committed_events, used.committed_bytes);
+        for (budget, fits) in [
+            (hcr_budget(Some(events + 2), None), true),
+            (hcr_budget(Some(events + 1), None), false),
+            (hcr_budget(None, Some(bytes + 128 * KIB)), true),
+            (hcr_budget(None, Some(bytes + 128 * KIB - 1)), false),
+        ] {
+            let mut journal = hcr_journal(budget, &[]);
+            if fits {
+                hcr_append(&mut journal, hcr_call(0, 0)).unwrap();
+                assert!(journal.close_reserve.is_some());
+            } else {
+                hcr_assert_rejected(&mut journal, hcr_call(0, 0));
+                assert_eq!(journal.close_reserve, None);
+                hcr_append(&mut journal, hcr_filler()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hcr_at_01_inner_call_must_fit_with_outer_reserve() {
+        // 外側の Decision がまだの場合と、済んだ場合。
+        for decided in [false, true] {
+            let outer: Vec<_> = (0..=usize::from(decided)).map(|k| hcr_call(0, k)).collect();
+            let used = hcr_journal(AuditBudget::default(), &outer);
+            let held = used.close_reserve.expect("外側の予約");
+            assert_eq!(held.events, if decided { 1 } else { 2 });
+            let started = hcr_envelope(&used, hcr_call(1, 0));
+            let started_len = cbor::encoded_len(&started).unwrap();
+            let events = used.committed_events + 3 + held.events;
+            let checked = used.committed_bytes + 188 * KIB + held.bytes;
+            let appended = used.committed_bytes + started_len + 128 * KIB + held.bytes;
+            let close_outer = |journal: &mut AuditJournal| {
+                if !decided {
+                    hcr_append(journal, hcr_call(0, 1)).unwrap();
+                }
+                hcr_append(journal, hcr_call(0, 2)).unwrap();
+                assert_eq!(journal.close_reserve, None);
+                hcr_terminal(journal);
+            };
+
+            // (i) ちょうど入る残量: 内側の 3 event の後も外側を閉じられる。
+            for (budget, reservable) in [
+                (hcr_budget(Some(events), None), true),
+                (hcr_budget(None, Some(checked)), true),
+                // 実 byte ではここまで入る（事前の確認は Started を最大の 60 KiB と見る）。
+                (hcr_budget(None, Some(appended)), false),
+            ] {
+                let mut journal = hcr_journal(budget, &outer);
+                assert_eq!(journal.can_reserve_host_call(), reservable);
+                for kind in 0..3 {
+                    hcr_append(&mut journal, hcr_call(1, kind)).unwrap();
+                    assert_eq!(journal.close_reserve, Some(held), "予約は外側のまま");
+                }
+                close_outer(&mut journal);
+            }
+
+            // (ii) 1 event・1 byte 足りない残量: 内側は 1 件も入らず、外側は閉じられる。
+            for budget in [
+                hcr_budget(Some(events - 1), None),
+                hcr_budget(None, Some(appended - 1)),
+            ] {
+                let mut journal = hcr_journal(budget, &outer);
+                assert!(!journal.can_reserve_host_call());
+                hcr_assert_rejected(&mut journal, hcr_call(1, 0));
+                close_outer(&mut journal);
+            }
+            let journal = hcr_journal(hcr_budget(None, Some(checked - 1)), &outer);
+            assert!(!journal.can_reserve_host_call());
+        }
     }
 
     // --- §7.3 BudgetChargeAccumulator ---
