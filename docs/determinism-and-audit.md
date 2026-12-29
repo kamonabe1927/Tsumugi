@@ -3459,7 +3459,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-handle-close-reserve 実装スライス（開いた host call を閉じる event の予約を journal が持ち、scheduler の handle の経路で監査の予算が尽きても `HostCallFinished` で閉じてから Terminal を置く）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8 規則3・§10.1・§11 の `active_close_reserve` を入れ、冒頭の逸脱一覧の「scheduler の handle の経路の監査の失敗で、監査の予算が足りず、開いた host call を閉じないまま `Terminal(AuditFailure)` を置く」行を解消する（週次計画 #857 の P-4）。目標の章は変えない。予約の会計をどこに置くか（Q1）は判断の候補で、本小節は推奨案の A で書いてある。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8 規則3・§10.1・§11 の `active_close_reserve` を入れ、冒頭の逸脱一覧の「scheduler の handle の経路の監査の失敗で、監査の予算が足りず、開いた host call を閉じないまま `Terminal(AuditFailure)` を置く」行を解消する（週次計画 #857 の P-4）。目標の章は変えない。予約の会計をどこに置くか（判断の候補 Q1）は、判断役が A（共有の `AuditJournal`）を選んだ（判断役が選択（PR #874）。下の「決定記録」）。実装範囲・受入基準はその形で書いてある。
 
 設計時点（main `ce6887a`）の事実（探し方: `src/engine/audit_drive.rs` を通して読み、`src/`・`tests/` を `can_reserve_host_call`・`append_normal`・`append_terminal`・`close_reserve`・`close_failed`・`push_host_call_events`・`max_events`・`max_encoded_bytes` の語で grep した。別の名前で journal の残量に触れる箇所は残りうる。挙動は、作業用の worktree に一時のテストと予約の試作を入れて流し、どちらも commit していない）:
 
@@ -3470,7 +3470,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 - **閉じる event は予約に収まる**: 評価器は積む前に event を 60 KiB 以下に縮退させる（`push_audit_event` の `shrink_to_fit`、`src/eval.rs:1436-1450`）。Decision と Finished の 2 件で 120 KiB 以下なので、128 KiB の予約に収まる。
 
 - **実装範囲**:
-  1. **予約の会計（Q1 の推奨案 A。`src/audit.rs` の `AuditJournal`）**: journal が、開いた host call の operation ID と、残りの予約（event 数・byte 数）を高々 1 組持つ。
+  1. **予約の会計（Q1=A。`src/audit.rs` の `AuditJournal`）**: journal が、開いた host call の operation ID と、残りの予約（event 数・byte 数）を高々 1 組持つ。
      - `HostCallStarted` の `append_normal` は、自分の 1 event と実 byte に加えて `host_call_close_reserve_events`・`host_call_close_reserve_bytes` が残量に入るときだけ受け、受けたら予約を立てる。入らなければ `BudgetExceeded` で、journal は変えない。
      - 予約が立っている間、その call の Decision・Finished でない通常 event は、残量から残りの予約を引いた範囲（§11 の式）でだけ受ける。byte も同じ形で引く。超えれば `BudgetExceeded`。
      - その call（operation ID が同じ）の `CapabilityDecision` は、予約から 1 event と実 byte を使う。`HostCallFinished` は予約から使い、残りの予約を 0 に戻す（未使用分の返却）。
@@ -3491,12 +3491,16 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **HCR-AT-01**（journal の予約の境界。`src/audit.rs` の `#[cfg(test)]`）: event 数と byte 数のそれぞれで、Started の後、残量が予約ちょうどになるまで通常 event が入り、次の 1 件は `BudgetExceeded` になって journal の sequence と残量が変わらない。その後も同じ call の Decision・Finished と、続く Terminal は入る。Finished の後は、返却された分に通常 event が入る。operation ID の違う Decision・Finished は予約を使えない。Started が予約ごと入らないときは `BudgetExceeded` で、予約は立たない。
   - **HCR-AT-02**（handle の経路。`src/engine.rs` の `#[cfg(test)]`、`hps_engine` で予算を差し替える）: 上の script を、host call を完了させる・待ちの間に cancel する・待ちの間に drop するの 3 通りと、Started も出ない値から正常に終わる値までの連続する `max_events` で流す。どの値でも、`HostCallStarted` が journal にあれば同じ `call_id` の `CapabilityDecision`・`HostCallFinished` が 1 件ずつこの順で Terminal より前にあり、`assert_stream` が通る。閉じずに終わっていた値（設計時点で 8〜12 と 8〜11）を含むこと、その値の Terminal が `AuditFailure` であること、すぐ `Ack` する sink の受け取った列が journal と同じことを確かめる。
   - **HCR-AT-03**（ack 待ちの失敗。同上）: `Yielded(HostCallPending)` の配送が `Pending` のまま cancel して監査が失敗する run を、その `Yielded` が入る最小の `max_events` で流しても、journal は `HostCallFinished(Detached)`、`Terminal(AuditFailure)` の順で終わる。
-  - **HCR-AT-04**（3 event を続けて積む経路は変わらない。`tests/vm_parity.rs`）: 監査付きの facade の tree と VM に同じ fs の script を、連続する `max_events` で流し、event の種類の列と outcome の種別が一致し、どの列でも `HostCallStarted` の直後に Decision・Finished が続く。
+  - **HCR-AT-04**（3 event を続けて積む経路の境界は変わらない。監査付きの facade）: 次の 4 つを、最初の triple が入らない値から正常に終わる値までの連続する `max_events` で流す。(a) fs の script と (b) context（`print`・`input`・`env`・`now`）の script を tree と VM（`tests/vm_parity.rs`）、(c) 同期の登録 host function の script を tree（`tests/audit_hostcall.rs`。VM は登録 host function を持てない）、(d) import のある link の stream（`tests/audit_link_resolver.rs`）。どの値でも、event の種類の列は、既定の予算で流した列を、Terminal の予約を除いた `max_events - 1` 件に収まるところで切った先頭部分で、triple が 3 件とも収まらなければその triple の前で切れる（予算が尽きた link は、その後に `Terminal(AuditFailure)` が付く）。`HostCallStarted` の直後には必ず Decision・Finished が続く。(a)・(b) は tree と VM で列と outcome の種別が一致する。
 - **既存テスト**: 期待値を変えるものは無い。予約の試作を入れた `cargo test` は全件成功した（74 の test binary、macOS）。境界に近いのは、`hps_at_04_audit_budget_overflow_submits_failure_terminal_once`（`src/engine.rs`、`max_events` 8 と 3。host call なし）、`hps_at_04_journal_has_one_terminal_after_failure`（既定の予算で Finished を確かめる）、`can_reserve_host_call_*`（`src/audit.rs`。判定を変えない）、`max_events: 2` の link のテスト（`src/embedding.rs`・`src/main.rs`・`tests/audit_link_resolver.rs`。triple の前で失敗する）、`hps_at_02_stream_matches_facade`（既定の予算で handle と facade の列を比べる）。HCR-AT-01〜04 はどれもこれらの期待値と両立する。
 - **tree と VM**: 予約は tree と VM が共有する journal に入る。handle の経路に VM は無く、VM は開いたままの host call を持てないので、VM の側は HCR-AT-04 で変わらないことを確かめる。
-- **done PR で行う文書の更新**: 逸脱一覧の該当行を削除する。`docs/phase-gates.toml` の EMB-AT-23・CAP-AT-30 の `open` から `audit-handle-close-reserve` を外し、`tests` に満たすテストを足し、`note` の未確認の記述から handle の経路の分を消す。
+- **done PR で行う文書の更新**: 逸脱一覧の該当行を削除する。facade の境界の変化を書く: 逸脱一覧の「§11 の host call 開始前 atomic reserve を…drain 時の容量チェックで代用」の行（A-1）を、閉じる event の予約は `HostCallStarted` を journal に置くときに 3 つの経路とも取り、外部効果の前に取らない点だけが残る形に直す。done PR の本文には、上の「観測できる変化」の facade の分（tree の cooperative の `Pending` の間に予算が尽きる run と、byte の残りが約 128 KiB を切る run）を書く。`docs/phase-gates.toml` の EMB-AT-23・CAP-AT-30 の `open` から `audit-handle-close-reserve` を外し、`tests` に満たすテストを足し、`note` の未確認の記述から handle の経路の分を消す。
 - **想定の変更規模**: `src/` の production で 60〜150 行（試作の会計は 24 行。残りはコメントと形の整理）。触る仕組みは監査の journal の予約の会計 1 つ。受入基準 4 項目。
 - **触る trust boundary と脅威**: B5（監査の backend との境界）。TM-011（host call を監査から隠す）に当たり、閉じない host call の記録を無くす側の変更である。HCR-AT-02・HCR-AT-03 と、既存の HPS-AT-04 で確かめる。event の中身・redaction は変えないので TM-010 には触れない。
+- **決定記録（判断役が選択（PR #874）Q1=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/874#issuecomment-8178300033 、判断 https://github.com/kamonabe1927/Tsumugi/pull/874#issuecomment-8178338474 。
+  - **Q1（開いた host call を閉じる event の予約の会計を、どこに置くか）= A**: `AuditJournal` に置き、handle・facade・link の stream が同じ境界になる。理由: §11 は通常 event を受ける条件と予約の消費・返却を、経路を分けずに journal の残量の式で定めており、3 つの経路は今も同じ journal の `can_reserve_host_call`・`append_normal` を呼ぶ。1 か所に置けば、同じ script・同じ監査の予算で、どの event で予算が尽きるかが経路で変わらず（原則 5）、閉じる記録の裏付けが 1 つの仕組みで済む（原則 7・8）。facade で変わる分は §11 の式どおりの fail-closed で、目標の章に近づく。audit-handle-path-sink の Q8 が予約の実装（C）を採らなかったのは、そのスライスの仕組みが 2 つになるためで、予約だけを扱う本スライスには当たらない。
+  - 設計で守ること: (1) 3 event を続けて積む経路（fs・context・同期の host function・link の resolver・VM）の境界が変わらないことを HCR-AT-04 で確かめる。(2) facade の境界の変化を done PR の文書に書く（上の「done PR で行う文書の更新」）。(3) facade・link の「閉じる処理」はこのスライスに入れない（上の「範囲外」）。
+  - 採らなかった案 B（handle の経路だけに置く）: 同じ script・同じ予算の実行の終わり方が handle と facade で変わり、原則 5 に反しうる。facade の §11 との差が新しい逸脱として残り、`audit-facade-flush-failure-close` で同じ会計をもう一度入れることになる（原則 8）。facade の今の境界を変えない利点は、alpha 段階の後方互換を目指さないことに照らして、この差を残す理由にならない。
 
 ### Slice 6: VM conformance
 
