@@ -6680,6 +6680,12 @@ fn fhb_at_04_recursive_delete() {
         let tree = run_audited_case(&case, tsumugi::Backend::TreeWalk, "tree", &clock);
         let vm = run_audited_case(&case, tsumugi::Backend::VmExperimental, "vm", &clock);
         assert!(compare_audit(&case.name, &tree, &vm).is_empty());
-        assert!(tree.outcome.to_lowercase().contains("host"));
+        // Debug 文字列は `host_calls` などの field 名を含むので、error の code まで照合する。
+        assert!(
+            tree.outcome
+                .starts_with("Outcome(RuntimeError { error: ExecutionError { code: Host,"),
+            "{}",
+            tree.outcome
+        );
     });
 }
