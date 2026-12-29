@@ -4391,12 +4391,17 @@ impl_pr    = 879
 #   §14.1 の大きさに収まるように設計で決め、収まらなければ分割案を出す。
 # この分割の PR では (5)〔CAP-AT-22 の、結果の policy が Omit・TypeOnly のとき fake secret が sink の event に 0 であることを確かめるテスト〕は切っていない
 #   （loop-runbook §10 の 1 回 1〜4 本。次の分割の回で切る）。
+# 設計で確かめた範囲: Started の Pending の待ちと、待ちの順の違いも入れる（1 つの待ちのループを共有し、src/ 200〜350 行に収まる）。待ちの間の再送は変えない（逸脱一覧に残し、解消先は E10 統合）。
+#   待ちの間は届いている ack を先に見て、無ければ cancel・deadline で必ず終える（Q1=A）。queue 上限の yield の内側に組が入ることを確かめる既存テスト B2-AT-04 は §10 に合わせて直す（Q2=A。どちらも判断役が選択（PR #878）。spec の小節の決定記録）。
 [[slice]]
 id         = "audit-facade-backpressure-pair"
 title      = "facade の監査の配送で、Pending の backpressure の組を 1 回の配送につき高々 1 組にする（determinism-and-audit §10、週次計画 #857 P-4）"
-status     = "todo"
+status     = "ready"
 parent     = "Phase 6 残"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-facade-backpressure-pair 実装スライス（facade の監査の配送で、sink の `Pending` の組を 1 回の配送につき高々 1 組にし、Started の `Pending` も待つ）" }
+acceptance = ["FBP-AT-01..05"]
 order      = 47
+design_pr  = 878
 
 # 週次計画 #857 の P-4 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の (5)〔CAP-AT-22 の、結果の policy が Omit・TypeOnly のとき
 #   fake secret が sink の event に 0 であることを確かめるテスト。phase-gates.toml の CAP-AT-22（Phase 6）の note の「確かめていない部分」〕。これで P-4 の (1)〜(5) を切り終えた。
