@@ -1736,26 +1736,10 @@ fn encode_filesystem(buf: &mut Vec<u8>, fs: &FilesystemCapability) {
 // C5-b: secure OS adapter（仕様第8.3節 契約1〜7）
 // ---------------------------------------------------------------------------
 //
-// OS filesystem を backing にする [`DirectoryHandle`] / [`FileHandle`] 実装。root
-// directory を 1 つの base path へ bind し、script が指定する mount 相対 [`RelativePath`]
-// を **component ごとに** 解決する。各中間 component は `symlink_metadata`（lstat 相当）で
-// 種別を確認してから降り、[`SymlinkPolicy`] に従って symlink を拒否/拘束する。final entry は
-// open の前に lstat し、symlink（dangling を含む）なら追従せず拒否する（契約4・5）。
-//
-// # platform サポート（契約2・3）
-//
-// secure な component 解決は Unix でだけ提供する。lstat による symlink 検出は
-// Unix `std::os::unix` surface（外部 crate 非依存）で表現できる。root 拘束・symlink policy を
-// 同じ保証で満たせない platform（非 Unix）では、文字列 prefix check へ fallback せず
-// [`AdapterError::SecureResolutionUnsupported`] を返して fail closed する（契約3）。これは
-// script filesystem 操作では code `secure_resolution_unsupported` の canonical `host` error
-// （catch 可能）へ写る（C5-c で配線）。
-//
-// # 本スライスの範囲
-//
-// TOCTOU race（component 解決中に symlink が差し替わる）は本 slice の対象外で、AUD-020
-// （path-handle TOCTOU、P2）と CAP-AT-11 の stress gate で扱う。ここでは lstat→種別判定→
-// open（final entry は open 前の lstat で symlink を拒否）という契約1（canonicalize せず handle/path を bind）の形を確立する。
+// Unix DenyAll は root fd に束縛し、各段を NOFOLLOW で開く。
+// ほかの Unix policy と Windows は os_secure の path 検査を使う。
+#[cfg(unix)]
+mod unix_fd;
 
 /// OS filesystem を backing にする secure な [`DirectoryHandle`]（仕様第8.3節）。
 ///
@@ -1763,6 +1747,8 @@ fn encode_filesystem(buf: &mut Vec<u8>, fs: &FilesystemCapability) {
 /// 以降の操作は root 相対 [`RelativePath`] だけを受け取る。base path 自体の外へ出る解決は
 /// symlink policy と component 検証で防ぐ。
 pub struct OsDirectoryHandle {
+    #[cfg(unix)]
+    bound: Option<unix_fd::Root>,
     /// root directory の絶対 path（host が open 前に確定する）。
     base: std::path::PathBuf,
     policy_id: NonZeroU128,
@@ -1779,8 +1765,11 @@ impl OsDirectoryHandle {
         policy_id: NonZeroU128,
         symlink_policy: SymlinkPolicy,
     ) -> Self {
+        let base = base.into();
         Self {
-            base: base.into(),
+            #[cfg(unix)]
+            bound: (symlink_policy == SymlinkPolicy::DenyAll).then(|| unix_fd::Root::new(&base)),
+            base,
             policy_id,
             symlink_policy,
         }
@@ -1836,14 +1825,8 @@ fn host_err(context: &str) -> AdapterError {
 
 #[cfg(any(unix, windows))]
 mod os_secure {
-    //! Unix / Windows 共通の secure component 解決（契約1〜7）。
-    //!
-    //! `symlink_metadata`（lstat）で各 component の種別を確認し、[`SymlinkPolicy`] に従って
-    //! 中間/final symlink を拒否または拘束する。final entry は open 前に lstat して policy を
-    //! 適用する（`O_NOFOLLOW` の flag 値は Linux で arch 依存＝libc 非依存では確定できないため、
-    //! flag ではなく明示 lstat で symlink を検出する。TOCTOU race は AUD-020 / CAP-AT-11 stress
-    //! gate で扱う）。
-    //!
+    //! Unix の DenyAll 以外と Windows 用。中間と final を lstat で調べるため、
+    //! 検査後の差し替え race は残る。
     //! 使用する `std::fs` API（`symlink_metadata` / `canonicalize` / `OpenOptions` /
     //! `read_dir` / `create_dir` / `remove_*` / `rename`）はすべて cross-platform なので
     //! 解決ロジックは両 OS で共有する。Windows 固有の reparse point（junction / mount point）
@@ -2281,12 +2264,22 @@ impl DirectoryHandle for OsDirectoryHandle {
         path: &RelativePath,
         request: OpenFileRequest,
     ) -> Result<Box<dyn FileHandle>, AdapterError> {
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return Ok(Box::new(OsFileHandle {
+                file: root.open_file(path, request)?,
+            }));
+        }
         let file = os_secure::open_file(self, path, request)?;
         Ok(Box::new(OsFileHandle { file }))
     }
 
     #[cfg(any(unix, windows))]
     fn create_dir(&self, path: &RelativePath) -> Result<(), AdapterError> {
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return root.create_dir(path);
+        }
         os_secure::create_dir(self, path)
     }
 
@@ -2296,6 +2289,10 @@ impl DirectoryHandle for OsDirectoryHandle {
         path: &RelativePath,
         follow_final: bool,
     ) -> Result<PublicMetadata, AdapterError> {
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return root.metadata(path, follow_final);
+        }
         os_secure::metadata(self, path, follow_final)
     }
 
@@ -2305,11 +2302,19 @@ impl DirectoryHandle for OsDirectoryHandle {
         path: &RelativePath,
         max_entries: Option<NonZeroU64>,
     ) -> Result<Vec<DirectoryEntry>, AdapterError> {
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return root.list(path, max_entries);
+        }
         os_secure::list(self, path, max_entries)
     }
 
     #[cfg(any(unix, windows))]
     fn remove(&self, path: &RelativePath, kind: RemoveKind) -> Result<(), AdapterError> {
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return root.remove(path, kind);
+        }
         os_secure::remove(self, path, kind)
     }
 
@@ -2327,6 +2332,10 @@ impl DirectoryHandle for OsDirectoryHandle {
         // は C5-c で mount routing を配線する際に拡張する。それまでは fail closed（契約6）。
         if to_directory.policy_id() != self.policy_id {
             return Err(AdapterError::SecureResolutionUnsupported);
+        }
+        #[cfg(unix)]
+        if let Some(root) = &self.bound {
+            return root.rename(from, to, replace);
         }
         os_secure::rename(self, from, self, to, replace)
     }
@@ -3374,6 +3383,190 @@ mod tests {
 
         fn handle(root: &TempRoot, policy: SymlinkPolicy) -> OsDirectoryHandle {
             OsDirectoryHandle::new(root.path.clone(), pid(100), policy)
+        }
+
+        #[cfg(unix)]
+        fn host<T>(result: Result<T, AdapterError>) {
+            assert!(matches!(result, Err(AdapterError::Host(_))));
+        }
+
+        #[cfg(unix)]
+        fn all_denied(h: &OsDirectoryHandle, p: &RelativePath) {
+            let other = rel(&["other"]);
+            host(h.open_file(p, OpenFileRequest::ReadExisting));
+            host(h.open_file(
+                p,
+                OpenFileRequest::Upsert {
+                    mode: WriteMode::Truncate,
+                },
+            ));
+            host(h.create_dir(p));
+            host(h.metadata(p, true));
+            host(h.metadata(p, false));
+            host(h.list(p, None));
+            for how in [
+                RemoveKind::Tree,
+                RemoveKind::EmptyDirectory,
+                RemoveKind::FileOrSymlink,
+            ] {
+                host(h.remove(p, how));
+            }
+            host(h.rename(p, h, &other, true));
+            host(h.rename(&other, h, p, true));
+        }
+
+        // FHB-AT-01(b,c,d)
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_01_components() {
+            use std::{fs, os::unix::fs::symlink};
+            let dir = TempRoot::new();
+            let outside = TempRoot::new();
+            let sub = dir.path.join("sub");
+            let unavailable = OsDirectoryHandle::new(&sub, pid(100), SymlinkPolicy::DenyAll);
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("f"), "in").unwrap();
+            fs::write(sub.join("other"), "keep").unwrap();
+            all_denied(&unavailable, &rel(&["f"]));
+            all_denied(&unavailable, &rel(&["new"]));
+            assert_eq!(fs::read(sub.join("other")).unwrap(), b"keep");
+            assert_eq!(fs::read_dir(&sub).unwrap().count(), 2);
+            fs::write(outside.path.join("f"), "out").unwrap();
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            let p = rel(&["sub", "f"]);
+            let (parent, name) = h.bound.as_ref().unwrap().parent(&p).unwrap();
+            let moved = dir.path.join("moved");
+            fs::rename(&sub, &moved).unwrap();
+            symlink(&outside.path, &sub).unwrap();
+            let mut f = parent.open(name, OpenFileRequest::ReadExisting).unwrap();
+            assert_eq!(std::io::read_to_string(&mut f).unwrap(), "in");
+            fs::remove_file(moved.join("f")).unwrap();
+            symlink(outside.path.join("f"), moved.join("f")).unwrap();
+            host(parent.open(name, OpenFileRequest::ReadExisting));
+            host(parent.open(
+                name,
+                OpenFileRequest::Upsert {
+                    mode: WriteMode::Truncate,
+                },
+            ));
+            assert_eq!(fs::read(outside.path.join("f")).unwrap(), b"out");
+        }
+
+        // FHB-AT-02
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_02_operations() {
+            use std::{
+                fs,
+                os::unix::fs::{PermissionsExt, symlink},
+            };
+            let dir = TempRoot::new();
+            let outside = TempRoot::new();
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            let empty = rel(&[]);
+            host(h.remove(&empty, RemoveKind::EmptyDirectory));
+            assert!(dir.path.is_dir());
+            fs::write(dir.path.join("other"), "keep").unwrap();
+            fs::write(outside.path.join("f"), "out").unwrap();
+            fs::create_dir(outside.path.join("d")).unwrap();
+            symlink(&outside.path, dir.path.join("link")).unwrap();
+            for n in ["f", "d", "new"] {
+                all_denied(&h, &rel(&["link", n]));
+            }
+            assert_eq!(fs::read(outside.path.join("f")).unwrap(), b"out");
+            assert!(outside.path.join("d").is_dir());
+            assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 2);
+            host(h.remove(&empty, RemoveKind::Tree));
+            host(h.remove(&empty, RemoveKind::FileOrSymlink));
+            let other = rel(&["other"]);
+            for (a, b) in [(&empty, &other), (&other, &empty), (&empty, &empty)] {
+                host(h.rename(a, &h, b, true));
+            }
+            assert_eq!(fs::read(dir.path.join("other")).unwrap(), b"keep");
+            let d = rel(&["d"]);
+            h.create_dir(&d).unwrap();
+            let mode = |p| fs::metadata(p).unwrap().permissions().mode();
+            fs::create_dir(dir.path.join("control")).unwrap();
+            assert_eq!(mode(dir.path.join("control")), mode(dir.path.join("d")));
+            h.remove(&d, RemoveKind::EmptyDirectory).unwrap();
+            h.create_dir(&d).unwrap();
+            let f = rel(&["d", "f"]);
+            h.rename(&other, &h, &f, false).unwrap();
+            assert_eq!(h.metadata(&f, true).unwrap().size_bytes, 4);
+            assert_eq!(h.list(&d, None).unwrap().len(), 1);
+            assert_eq!(
+                h.open_file(&f, OpenFileRequest::ReadExisting)
+                    .unwrap()
+                    .read_to_end(None)
+                    .unwrap(),
+                b"keep"
+            );
+            h.remove(&f, RemoveKind::FileOrSymlink).unwrap();
+            fs::create_dir(dir.path.join("d/nested")).unwrap();
+            symlink(&outside.path, dir.path.join("d/nested/link")).unwrap();
+            h.remove(&d, RemoveKind::Tree).unwrap();
+            assert!(!dir.path.join("d").exists());
+            assert_eq!(fs::read(outside.path.join("f")).unwrap(), b"out");
+            let via =
+                OsDirectoryHandle::new(dir.path.join("link/d"), pid(100), SymlinkPolicy::DenyAll);
+            assert!(via.list(&empty, None).unwrap().is_empty());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn fhb_at_02_search_only() {
+            use std::{fs, os::unix::fs::PermissionsExt};
+            let dir = TempRoot::new();
+            let sub = dir.path.join("sub");
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("f"), "ok").unwrap();
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o111)).unwrap();
+            let root = OsDirectoryHandle::new(&sub, pid(100), SymlinkPolicy::DenyAll);
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            let read = |h: &OsDirectoryHandle, p| {
+                h.open_file(&p, OpenFileRequest::ReadExisting)
+                    .and_then(|mut f| f.read_to_end(None))
+            };
+            let a = read(&root, rel(&["f"]));
+            let b = read(&h, rel(&["sub", "f"]));
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(a.unwrap(), b"ok");
+            assert_eq!(b.unwrap(), b"ok");
+        }
+
+        // FHB-AT-01(a)
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_01_root() {
+            let dir = TempRoot::new();
+            let outside = TempRoot::new();
+            let root = dir.path.join("root");
+            let moved = dir.path.join("moved");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("f"), b"in").unwrap();
+            std::fs::write(outside.path.join("f"), b"out").unwrap();
+            let h = OsDirectoryHandle::new(&root, pid(100), SymlinkPolicy::DenyAll);
+            std::fs::rename(&root, &moved).unwrap();
+            std::os::unix::fs::symlink(&outside.path, &root).unwrap();
+            let p = rel(&["f"]);
+            assert_eq!(
+                h.open_file(&p, OpenFileRequest::ReadExisting)
+                    .unwrap()
+                    .read_to_end(None)
+                    .unwrap(),
+                b"in"
+            );
+            h.open_file(
+                &p,
+                OpenFileRequest::WriteExisting {
+                    mode: WriteMode::Truncate,
+                },
+            )
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+            assert_eq!(std::fs::read(moved.join("f")).unwrap(), b"changed");
+            assert_eq!(std::fs::read(outside.path.join("f")).unwrap(), b"out");
         }
 
         #[test]

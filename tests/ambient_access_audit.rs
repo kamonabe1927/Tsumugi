@@ -50,6 +50,12 @@ fn src_dir() -> PathBuf {
 
 const PATTERNS: &[Pattern] = &[
     Pattern {
+        key: "rustix",
+        texts: &["rustix::"],
+        use_paths: &["rustix"],
+        use_modules: &[],
+    },
+    Pattern {
         key: "env",
         texts: &["std::env::"],
         use_paths: &["std::env"],
@@ -148,6 +154,18 @@ struct Allow {
 }
 
 const ALLOWLIST: &[Allow] = &[
+    Allow {
+        file: "capability/unix_fd.rs",
+        key: "rustix",
+        reason: "Unix DenyAll の fd 相対の OS 操作",
+        principle: "2・8",
+    },
+    Allow {
+        file: "capability/unix_fd.rs",
+        key: "fs",
+        reason: "開いた fd を OS adapter の File に変換する",
+        principle: "2・8",
+    },
     // CLI adapter。profile から frozen set を組む境界と、プロセスの入口で OS を触る。
     Allow {
         file: "main.rs",
@@ -538,5 +556,17 @@ fn safe_default_denies_all_ambient_operations() {
                 "safe 既定で未 grant 操作は Denial になる [vm={use_vm}] script={script}"
             );
         }
+    }
+}
+
+// FHB-AT-05
+#[test]
+fn fhb_at_05_rustix_outside_adapter() {
+    for code in ["use rustix::fs;", "fn f(){rustix::fs::open();}"] {
+        let found = scan_source("other.rs", code);
+        assert!(
+            found.iter().any(|v| v.key == "rustix"
+                && !ALLOWLIST.iter().any(|a| a.key == v.key && a.file == v.file))
+        );
     }
 }
