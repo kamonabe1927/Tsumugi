@@ -6,6 +6,9 @@
 #[path = "support/audit_resolver.rs"]
 mod audit_resolver;
 
+#[path = "support/audit_prefix.rs"]
+mod audit_prefix;
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -1385,6 +1388,15 @@ fn aid_at_04_audit_failures_on_denial() {
 
 /// `max_events: 2` の Engine（Started は入るが、triple の reserve が通らない。audit-link-failed-terminal）。
 fn small_budget_engine(backend: Backend, sink: Arc<dyn AuditSink>) -> EmbeddingEngine {
+    engine_with_max_events(backend, sink, 2)
+}
+
+/// 監査の event 数の上限だけを差し替えた Engine。
+fn engine_with_max_events(
+    backend: Backend,
+    sink: Arc<dyn AuditSink>,
+    max_events: u64,
+) -> EmbeddingEngine {
     EmbeddingEngine::builder()
         .config(EngineConfig {
             backend,
@@ -1395,7 +1407,7 @@ fn small_budget_engine(backend: Backend, sink: Arc<dyn AuditSink>) -> EmbeddingE
         .allow_experimental_backend(true)
         .audit_sink(sink)
         .audit_budget_for_test(tsumugi::audit::AuditBudget {
-            max_events: 2,
+            max_events,
             ..tsumugi::audit::AuditBudget::default()
         })
         .build()
@@ -1473,4 +1485,48 @@ fn lft_at_01_non_sink_failure_sends_audit_failure_terminal() {
         observed.push((normalized_backend(stream), panic_sink.snapshot().len()));
     }
     assert_eq!(observed[0], observed[1], "tree と VM で一致");
+}
+
+/// HCR-AT-04 (d)（audit-handle-close-reserve）: import のある link の stream の triple（開いた call が無い）は、
+/// 閉じる event の予約を journal に置いても、監査の event 数が尽きる境界が変わらない。予算が尽きた link は
+/// 残った列の後に `Terminal(AuditFailure)` が付く。
+#[test]
+fn hcr_at_04_link_triples_keep_budget_boundary() {
+    use audit_prefix::{assert_triples_contiguous, cut_prefix, kinds};
+    for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+        let full = kinds(&link_success_stream(backend));
+        let first = full.iter().position(|k| *k == "HostCallStarted").unwrap();
+        let mut completed = 0;
+        for max_events in (first as u64 + 1)..=(full.len() as u64 + 1) {
+            let sink = Arc::new(InMemoryAuditSink::new());
+            let engine =
+                engine_with_max_events(backend, sink.clone() as Arc<dyn AuditSink>, max_events);
+            let script = compile(&engine, ROOT);
+            let (resolver, _calls) = resolver_ab();
+            let result = engine.link(&script, request(9201, resolver.capabilities()));
+            let envelopes = sink.snapshot();
+            let got = kinds(&envelopes);
+            assert_triples_contiguous(&got);
+            match cut_prefix(&full, max_events) {
+                Some(mut expected) => {
+                    assert_eq!(audit_failed(result), AuditFailure::BudgetExceeded);
+                    expected.push("Terminal");
+                    assert_eq!(got, expected, "max_events {max_events}");
+                    assert!(matches!(
+                        envelopes.last().unwrap().event,
+                        AuditEvent::Terminal {
+                            outcome: TerminalOutcome::AuditFailure,
+                            ..
+                        }
+                    ));
+                }
+                None => {
+                    assert!(result.is_ok());
+                    assert_eq!(got, full, "max_events {max_events}");
+                    completed += 1;
+                }
+            }
+        }
+        assert_eq!(completed, 2, "正常に終わる値まで流した");
+    }
 }

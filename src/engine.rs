@@ -3248,6 +3248,220 @@ mod tests {
         ));
     }
 
+    // audit-handle-close-reserve（HCR-AT-02・03）: 開いた host call を閉じる event の予約。
+
+    /// 待ちの間にすること。
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum HcrEnd {
+        Complete,
+        Cancel,
+        Drop,
+    }
+
+    /// `h()` と clock を grant した context。
+    fn hcr_context() -> ExecutionContext {
+        let mut context = host_context();
+        let policy = std::num::NonZeroU128::new(5).unwrap();
+        let clock = crate::capability::FixedClock::new(policy, std::time::SystemTime::UNIX_EPOCH);
+        context.set_capabilities(
+            crate::capability::CapabilitySet::builder()
+                .grant_host_function(crate::HostFunctionId::new(
+                    std::num::NonZeroU128::new(1).unwrap(),
+                ))
+                .unwrap()
+                .clock(Arc::new(clock))
+                .unwrap()
+                .build(),
+        );
+        context
+    }
+
+    /// `text` を最後まで流す。`h()` の待ちに入ったら `end` のとおりにする。drop なら結果は `None`。
+    fn hcr_run(engine: &Engine, text: &str, end: HcrEnd) -> Option<ExecutionOutcome> {
+        COMPLETERS.with(|c| c.borrow_mut().clear());
+        let mut context = hcr_context();
+        let script = engine.compile(text).unwrap();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        for _ in 0..100 {
+            match handle.poll(PollSlice::default()).unwrap() {
+                PollResult::Terminal { outcome, .. } => return Some(outcome),
+                PollResult::Yielded {
+                    reason: YieldReason::HostCallPending { .. },
+                    ..
+                } => match end {
+                    HcrEnd::Complete => {
+                        if let Some(completer) = COMPLETERS.with(|c| c.borrow_mut().pop()) {
+                            completer.complete(Ok(Value::Int(1)));
+                        }
+                    }
+                    HcrEnd::Cancel => {
+                        handle.cancellation_token().cancel();
+                    }
+                    HcrEnd::Drop => return None,
+                },
+                _ => {}
+            }
+        }
+        panic!("終わらない: {text:?} {end:?}");
+    }
+
+    /// 入ったすべての `HostCallStarted` に、同じ `call_id` の Decision・Finished が 1 件ずつこの順で
+    /// Terminal より前にある。入った call の数を返す。
+    fn hcr_assert_closed(envelopes: &[AuditEnvelope]) -> usize {
+        assert_stream(envelopes);
+        let kinds: Vec<(u64, u8)> = envelopes
+            .iter()
+            .filter_map(|e| match &e.event {
+                AuditEvent::HostCallStarted { call_id, .. } => Some((*call_id, 0)),
+                AuditEvent::CapabilityDecision { call_id, .. } => Some((call_id.unwrap(), 1)),
+                AuditEvent::HostCallFinished { call_id, .. } => Some((*call_id, 2)),
+                _ => None,
+            })
+            .collect();
+        let calls: std::collections::BTreeSet<u64> = kinds.iter().map(|(id, _)| *id).collect();
+        for call in &calls {
+            let own: Vec<u8> = kinds
+                .iter()
+                .filter(|(id, _)| id == call)
+                .map(|(_, kind)| *kind)
+                .collect();
+            assert_eq!(own, [0, 1, 2], "call {call}: {kinds:?}");
+        }
+        calls.len()
+    }
+
+    #[test]
+    fn hcr_at_02_open_host_calls_close_before_audit_failure_terminal() {
+        const SINGLE: &str = "let r = h()\nlet s = 1\n";
+        // 再開で文を評価し直すので、`h()` の待ちの間に `now()` の triple がもう一度入る。
+        const NESTED: &str = "let r = [now(), h()]\n";
+        // (script, 待ちの間にすること, 予約が無いと閉じずに終わっていた値, 本来の結果になる最小の値)
+        let cases: [(&str, HcrEnd, &[u64], u64); 4] = [
+            (SINGLE, HcrEnd::Complete, &[8, 9, 10, 11, 12], 15),
+            (SINGLE, HcrEnd::Cancel, &[8, 9, 10, 11], 12),
+            (SINGLE, HcrEnd::Drop, &[8, 9, 10, 11], 12),
+            (NESTED, HcrEnd::Complete, &[13, 14, 15, 16, 17, 18, 21], 25),
+        ];
+        for (text, end, unclosed, normal_from) in cases {
+            for max_events in 4..=normal_from + 2 {
+                let what = format!("{text:?} {end:?} max_events {max_events}");
+                let sink = HandleSink::acking();
+                let engine = hps_engine(&sink, |budget| budget.max_events = max_events);
+                let outcome = hcr_run(&engine, text, end);
+                let journal = journal(&engine);
+                let calls = hcr_assert_closed(&journal);
+                assert_eq!(sink.log(), journal, "{what}");
+                let terminal = outcome_of(&journal);
+                if max_events < normal_from {
+                    assert_eq!(terminal, TerminalOutcome::AuditFailure, "{what}");
+                    if let Some(outcome) = outcome {
+                        let error = AuditFailure::BudgetExceeded;
+                        assert_eq!(outcome, ExecutionOutcome::AuditFailure { error }, "{what}");
+                    }
+                } else {
+                    let expected = match end {
+                        HcrEnd::Complete => TerminalOutcome::Completed,
+                        HcrEnd::Cancel | HcrEnd::Drop => TerminalOutcome::Cancelled,
+                    };
+                    assert_eq!(terminal, expected, "{what}");
+                }
+                if max_events == 4 {
+                    assert_eq!(calls, 0, "最初の triple も入らない値から: {what}");
+                }
+                if unclosed.contains(&max_events) {
+                    assert!(calls > 0, "{what}");
+                }
+            }
+        }
+
+        // 既定の予算で、内側の call（2 回目の `now()`、operation ID 2）の 3 event のそれぞれに sink が
+        // `Failed` を返す。
+        for failing in 0..3 {
+            let sink = HandleSink::new(move |e| {
+                let kind = match &e.event {
+                    AuditEvent::HostCallStarted {
+                        operation_id: 2, ..
+                    } => 0,
+                    AuditEvent::CapabilityDecision {
+                        operation_id: 2, ..
+                    } => 1,
+                    AuditEvent::HostCallFinished {
+                        operation_id: 2, ..
+                    } => 2,
+                    _ => return Reply::Ack,
+                };
+                if kind == failing {
+                    Reply::Fail
+                } else {
+                    Reply::Ack
+                }
+            });
+            let engine = hps_engine(&sink, |_| {});
+            let error = AuditFailure::Sink;
+            assert_eq!(
+                hcr_run(&engine, NESTED, HcrEnd::Complete),
+                Some(ExecutionOutcome::AuditFailure { error })
+            );
+            let journal = journal(&engine);
+            assert_eq!(hcr_assert_closed(&journal), 3, "failing {failing}");
+            assert_eq!(outcome_of(&journal), TerminalOutcome::AuditFailure);
+            // 失敗した sink へは以後 submit しない。
+            assert_eq!(sink.log(), journal[..sink.submits()]);
+            assert!(sink.submits() < journal.len());
+        }
+    }
+
+    #[test]
+    fn hcr_at_03_unacked_yield_failure_closes_host_call_at_minimum_budget() {
+        let is_host_yield = |e: &AuditEnvelope| {
+            matches!(
+                e.event,
+                AuditEvent::Yielded {
+                    reason: AuditYieldReason::HostCallPending { .. },
+                    ..
+                }
+            )
+        };
+        // `Yielded(HostCallPending)` が journal に入る最小の `max_events` で止まる。
+        let found = (4..=20).find(|&max_events| {
+            let sink = HandleSink::new(move |e| {
+                if is_host_yield(e) {
+                    Reply::Pend
+                } else {
+                    Reply::Ack
+                }
+            });
+            let engine = hps_engine(&sink, |budget| budget.max_events = max_events);
+            let mut context = host_context();
+            let script = engine.compile("let r = h()\n").unwrap();
+            let mut handle = engine
+                .create_execution(&script, &mut context, hps_request())
+                .unwrap();
+            let result = handle.poll(PollSlice::default()).unwrap();
+            if !journal(&engine).iter().any(is_host_yield) {
+                return false;
+            }
+            assert!(hps_waiting(&result), "{result:?}");
+            handle.cancellation_token().cancel();
+            assert_eq!(poll_to_terminal(&mut handle), BACKPRESSURE_DEADLINE);
+            let journal = journal(&engine);
+            assert_eq!(hcr_assert_closed(&journal), 1);
+            assert_eq!(outcome_of(&journal), TerminalOutcome::AuditFailure);
+            assert!(matches!(
+                journal[journal.len() - 2].event,
+                AuditEvent::HostCallFinished {
+                    outcome: HostCallOutcome::Detached,
+                    ..
+                }
+            ));
+            assert_eq!(journal.len() as u64, max_events, "予約ちょうどまで使う");
+            true
+        });
+        assert!(found.is_some(), "Yielded が入る値まで流した");
+    }
+
     #[test]
     fn hps_at_04_audit_budget_overflow_submits_failure_terminal_once() {
         for reply in [Reply::Ack, Reply::Pend] {

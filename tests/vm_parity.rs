@@ -4542,6 +4542,8 @@ struct AuditCase {
     /// `input`・`env`・`now`・`exit` の authority（stdout を含む）を grant するか
     /// （audit-host-boundary-scope の AHB-AT-05）。
     context: bool,
+    /// 監査の event 数の上限（`max_events`。audit-handle-close-reserve の HCR-AT-04）。`None` は既定。
+    max_events: Option<u64>,
 }
 
 /// 1 回の監査付き run の観測（比較の対象にした envelope 列と outcome）。
@@ -4656,10 +4658,12 @@ fn run_audited_case(
         })
         .allow_experimental_backend(true)
         .audit_sink(Arc::clone(&sink) as Arc<dyn AuditSink>);
-    if let Some(limit) = case.limit {
+    if case.limit.is_some() || case.max_events.is_some() {
+        let default = AuditBudget::default();
         builder = builder.audit_budget_for_test(AuditBudget {
-            max_pending_bytes: limit,
-            ..AuditBudget::default()
+            max_pending_bytes: case.limit.unwrap_or(default.max_pending_bytes),
+            max_events: case.max_events.unwrap_or(default.max_events),
+            ..default
         });
     }
     if let Some(slice_fuel) = case.slice_fuel {
@@ -4994,6 +4998,7 @@ fn audit_case(
         redaction: None,
         stdout: false,
         context: false,
+        max_events: None,
     }
 }
 
@@ -6687,5 +6692,64 @@ fn fhb_at_04_recursive_delete() {
             "{}",
             tree.outcome
         );
+    });
+}
+
+#[path = "support/audit_prefix.rs"]
+mod audit_prefix;
+
+/// HCR-AT-04 (a)(b)（audit-handle-close-reserve）: 開いた call が無いまま 3 event を続けて積む fs・context の
+/// 経路は、閉じる event の予約を journal に置いても、監査の event 数が尽きる境界が変わらない。
+/// tree と VM で列と outcome が一致する。
+#[test]
+fn hcr_at_04_contiguous_fs_and_context_triples_keep_budget_boundary() {
+    use audit_prefix::{assert_triples_contiguous, cut_prefix, kinds};
+    with_stack(|| {
+        let case = |max_events: Option<u64>, context: bool| {
+            let (name, source, grant) = if context {
+                ("hcr_ctx", AUDIT_CTX_ALLOW_SOURCE, AuditGrant::None)
+            } else {
+                ("hcr_fs", AUDIT_FS_SOURCE, AuditGrant::ReadWrite)
+            };
+            AuditCase {
+                context,
+                max_events,
+                ..audit_case(name, source, grant, Vec::new(), None)
+            }
+        };
+        for context in [false, true] {
+            let clock = fake_clock();
+            let run = |max_events, backend, tag| {
+                run_audited_case(&case(max_events, context), backend, tag, &clock)
+            };
+            let full = kinds(&run(None, tsumugi::Backend::TreeWalk, "tree").raw);
+            assert_eq!(full.last(), Some(&"Terminal"));
+            let first = full
+                .iter()
+                .position(|kind| *kind == "HostCallStarted")
+                .expect("triple がある");
+            let mut completed = 0;
+            // 最初の triple が 3 件とも入る最小の値は first + 4（Terminal の予約を含む）。
+            for max_events in (first as u64 + 1)..=(full.len() as u64 + 1) {
+                let tree = run(Some(max_events), tsumugi::Backend::TreeWalk, "tree");
+                let vm = run(Some(max_events), tsumugi::Backend::VmExperimental, "vm");
+                let got = kinds(&tree.raw);
+                assert_triples_contiguous(&got);
+                assert_eq!(got, kinds(&vm.raw), "max_events {max_events}");
+                assert_eq!(tree.outcome, vm.outcome, "max_events {max_events}");
+                match cut_prefix(&full, max_events) {
+                    Some(expected) => {
+                        assert_eq!(got, expected, "max_events {max_events}");
+                        assert!(tree.outcome.contains("BudgetExceeded"), "{}", tree.outcome);
+                    }
+                    None => {
+                        assert_eq!(got, full, "max_events {max_events}");
+                        assert!(tree.outcome.starts_with("Outcome(Completed"));
+                        completed += 1;
+                    }
+                }
+            }
+            assert_eq!(completed, 2, "正常に終わる値まで流した");
+        }
     });
 }

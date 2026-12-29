@@ -2051,12 +2051,32 @@ mod ahf {
         policy: Option<RedactionPolicy>,
         tweak: impl FnOnce(&mut BudgetConfig),
     ) -> Ran {
+        let (audited, envelopes) =
+            run_with_audit_budget(registry, capabilities, text, policy, tweak, None);
+        Ran {
+            outcome: audited.outcome().cloned().expect("監査は成立する"),
+            envelopes,
+        }
+    }
+
+    /// [`run`] に監査の予算の差し替えを足した形。監査の失敗も返す（HCR-AT-04）。
+    pub(super) fn run_with_audit_budget(
+        registry: HostFunctionRegistry,
+        capabilities: CapabilitySet,
+        text: &str,
+        policy: Option<RedactionPolicy>,
+        tweak: impl FnOnce(&mut BudgetConfig),
+        audit_budget: Option<tsumugi::AuditBudget>,
+    ) -> (tsumugi::AuditedOutcome, Vec<AuditEnvelope>) {
         let sink = Arc::new(InMemoryAuditSink::new());
         let mut builder = EmbeddingEngine::builder()
             .host_functions(registry)
             .audit_sink(sink.clone() as Arc<dyn AuditSink>);
         if let Some(policy) = policy {
             builder = builder.audit_redaction_policy_for_test(policy);
+        }
+        if let Some(audit_budget) = audit_budget {
+            builder = builder.audit_budget_for_test(audit_budget);
         }
         let engine = builder.build().expect("build");
         let script = engine
@@ -2089,10 +2109,7 @@ mod ahf {
             .with_capabilities(capabilities);
         let mut ctx = EmbeddingContext::new(&engine);
         let audited = engine.run_audited(&linked, &mut ctx, request);
-        Ran {
-            outcome: audited.outcome().cloned().expect("監査は成立する"),
-            envelopes: sink.snapshot(),
-        }
+        (audited, sink.snapshot())
     }
 
     pub(super) fn triples(envelopes: &[AuditEnvelope]) -> Vec<[&AuditEvent; 3]> {
@@ -2899,4 +2916,70 @@ fn ahf_at_02_many_arguments_deny_stays_small() {
         "縮退していない: {:?}",
         request.fields.get("function")
     );
+}
+
+#[path = "support/audit_prefix.rs"]
+mod audit_prefix;
+
+/// HCR-AT-04 (c)（audit-handle-close-reserve）: 同期の登録 host function の triple（開いた call が無い）は、
+/// 閉じる event の予約を journal に置いても、監査の event 数が尽きる境界が変わらない（VM は登録 host
+/// function を持てないので tree だけ）。
+#[test]
+fn hcr_at_04_sync_host_function_triples_keep_budget_boundary() {
+    use ahf::*;
+    use audit_prefix::{assert_triples_contiguous, cut_prefix, kinds};
+    use tsumugi::{AuditBudget, AuditFailure, AuditedOutcome, HostFunctionRegistry};
+
+    let run_at = |max_events: Option<u64>| {
+        let registry = HostFunctionRegistry::builder()
+            .register(Arc::new(Scripted {
+                descriptor: desc(1, "inc", 1, vec![], tsumugi::AuditValuePolicy::Omit, None),
+                calls: shared(0),
+                results: vec![Out::Int(1)],
+            }))
+            .unwrap()
+            .build()
+            .unwrap();
+        let budget = max_events.map(|max_events| AuditBudget {
+            max_events,
+            ..AuditBudget::default()
+        });
+        let text = "let a = inc(1)\nlet b = inc(inc(2))\nlet c = a + b\n";
+        run_with_audit_budget(registry, caps(&[1], false), text, None, |_| {}, budget)
+    };
+    let full = kinds(&run_at(None).1);
+    assert_eq!(full.last(), Some(&"Terminal"));
+    let count = full.iter().filter(|k| **k == "HostCallStarted").count();
+    assert_eq!(count, 3, "{full:?}");
+    let first = full.iter().position(|k| *k == "HostCallStarted").unwrap();
+    let mut completed = 0;
+    for max_events in (first as u64 + 1)..=(full.len() as u64 + 1) {
+        let (audited, envelopes) = run_at(Some(max_events));
+        let got = kinds(&envelopes);
+        assert_triples_contiguous(&got);
+        match cut_prefix(&full, max_events) {
+            Some(expected) => {
+                assert_eq!(got, expected, "max_events {max_events}");
+                assert!(
+                    matches!(
+                        audited,
+                        AuditedOutcome::AuditFailed {
+                            failure: AuditFailure::BudgetExceeded,
+                            ..
+                        }
+                    ),
+                    "{audited:?}"
+                );
+            }
+            None => {
+                assert_eq!(got, full, "max_events {max_events}");
+                assert!(matches!(
+                    audited.outcome(),
+                    Some(EmbeddingOutcome::Completed { .. })
+                ));
+                completed += 1;
+            }
+        }
+    }
+    assert_eq!(completed, 2, "正常に終わる値まで流した");
 }
