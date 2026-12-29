@@ -155,9 +155,12 @@ const TABLE: &[Row] = &[
     (
         "TM-AT-03",
         Coverage::Partial(
-            "root 外を指す dangling final symlink と write / append は、Unix の OS adapter と builtin（safe・legacy、tree・VM）で拒否と root 外の target 無しを確かめた（DSW-AT-01〜03）。deterministic fake adapter での試験（TM-AT-03 の基準）と、Windows での試験と、lstat と open の間の差し替え race の試験は無い",
+            "root 外を指す dangling final symlink と write / append は、Unix の OS adapter と builtin（safe・legacy、tree・VM）で拒否と root 外の target 無しを確かめた（DSW-AT-01〜03）。Unix の DenyAll の差し替え race は FHB-AT-01・03 で検査した。ほかの policy と Windows の race、deterministic fake adapter（TM-AT-03 の基準）と Windows での試験は未実施",
         ),
         &[
+            "src/capability.rs::fhb_at_01_root",
+            "src/capability.rs::fhb_at_01_components",
+            "tests/cli_safe_profile.rs::fhb_at_03_safe_read",
             "src/capability.rs::intermediate_symlink_escaping_root_denied",
             "src/capability.rs::intermediate_symlink_denied_under_deny_all",
             "src/capability.rs::deny_all_rejects_final_symlink_open",

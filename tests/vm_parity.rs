@@ -6521,3 +6521,171 @@ fn cpb_at_05_compile_budget_matches_on_both_backends() {
         assert_eq!(t, v, "[{label}] code と safe_message が tree と VM で違う");
     }
 }
+
+// FHB-AT-04: same safe CLI inputs, including operations on the mount itself.
+#[cfg(unix)]
+#[test]
+fn fhb_at_04_safe_cli() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+    let dir = fresh_dir("fhb_safe");
+    let script = dir.join("case.tsg");
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    let check = |case: &str, path: &std::path::Path, ops: &[(&str, &str)]| {
+        let mut source = String::new();
+        let mut expected = String::new();
+        for (expr, want) in ops {
+            source.push_str(&format!(
+                "try\n print({expr})\ncatch e\n print(e[\"type\"])\nend\n"
+            ));
+            expected.push_str(want);
+            expected.push('\n');
+        }
+        fs::write(&script, source).unwrap();
+        for vm in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_tsumugi"));
+            if vm {
+                cmd.arg("--vm");
+            }
+            let out = cmd
+                .args([
+                    "--fs-root",
+                    &format!("r={}", path.display()),
+                    "--fs-op",
+                    "r=read,write,create,delete,metadata,list",
+                ])
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "fhb/{case} vm={vm}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                expected,
+                "fhb/{case} vm={vm}"
+            );
+        }
+    };
+    let alias = dir.join("alias");
+    symlink(&root, &alias).unwrap();
+    check(
+        "alias",
+        &alias,
+        &[(r#"list_dir("@r")"#, "[]"), (r#"remove("@r")"#, "host")],
+    );
+    check(
+        "empty",
+        &root,
+        &[
+            (r#"remove_dir("@r")"#, "host"),
+            (r#"rename("@r", "@r")"#, "host"),
+        ],
+    );
+    assert!(alias.is_symlink() && root.is_dir());
+    let file = dir.join("file");
+    fs::write(&file, "keep").unwrap();
+    check(
+        "file",
+        &file,
+        &[
+            (r#"path_exists("@r")"#, "false"),
+            (r#"is_file("@r")"#, "false"),
+            (r#"file_size("@r")"#, "host"),
+            (r#"read_file("@r")"#, "host"),
+            (r#"read_lines("@r")"#, "host"),
+            (r#"write_file("@r", "x")"#, "host"),
+            (r#"append_file("@r", "x")"#, "host"),
+            (r#"remove("@r")"#, "host"),
+        ],
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"keep");
+    let missing = dir.join("missing");
+    check(
+        "missing",
+        &missing,
+        &[
+            (r#"path_exists("@r")"#, "false"),
+            (r#"mkdir("@r")"#, "host"),
+            (r#"write_file("@r", "x")"#, "host"),
+            (r#"append_file("@r", "x")"#, "host"),
+        ],
+    );
+    assert!(!missing.exists());
+    if cfg!(any(target_os = "linux", target_os = "macos"))
+        && std::env::var_os("USER").as_deref() != Some(std::ffi::OsStr::new("root"))
+    {
+        for mode in [0o444, 0o000] {
+            fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            let exists = if cfg!(target_os = "linux") {
+                "true"
+            } else {
+                "false"
+            };
+            let size = fs::metadata(&root).unwrap().len().to_string();
+            check(
+                "no_search",
+                &root,
+                &[
+                    (r#"path_exists("@r")"#, exists),
+                    (r#"is_dir("@r")"#, exists),
+                    (
+                        r#"file_size("@r")"#,
+                        if cfg!(target_os = "linux") {
+                            &size
+                        } else {
+                            "host"
+                        },
+                    ),
+                    (r#"list_dir("@r")"#, "host"),
+                ],
+            );
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    fs::write(root.join("f"), "inside").unwrap();
+    fs::create_dir(root.join("d")).unwrap();
+    for name in ["f", "d"] {
+        let link = root.join("link");
+        symlink(root.join(name), &link).unwrap();
+        check(
+            "metadata",
+            &root,
+            &[
+                (r#"path_exists("@r/link")"#, "false"),
+                (r#"is_file("@r/link")"#, "false"),
+                (r#"is_dir("@r/link")"#, "false"),
+                (r#"file_size("@r/link")"#, "host"),
+            ],
+        );
+        fs::remove_file(link).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fhb_at_04_recursive_delete() {
+    with_stack(|| {
+        let mut case = audit_case(
+            "root_delete",
+            "write_file(\"@data/keep\", \"ok\")\nremove_tree(\"@data\")\n",
+            AuditGrant::Full,
+            vec![],
+            None,
+        );
+        case.name = "fhb/root_delete".into();
+        let clock = fake_clock();
+        let tree = run_audited_case(&case, tsumugi::Backend::TreeWalk, "tree", &clock);
+        let vm = run_audited_case(&case, tsumugi::Backend::VmExperimental, "vm", &clock);
+        assert!(compare_audit(&case.name, &tree, &vm).is_empty());
+        // Debug 文字列は `host_calls` などの field 名を含むので、error の code まで照合する。
+        assert!(
+            tree.outcome
+                .starts_with("Outcome(RuntimeError { error: ExecutionError { code: Host,"),
+            "{}",
+            tree.outcome
+        );
+    });
+}

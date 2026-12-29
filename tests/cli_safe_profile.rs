@@ -822,3 +822,98 @@ fn dangling_final_symlink_write_and_append_are_denied() {
         }
     }
 }
+
+// FHB-AT-03
+#[cfg(unix)]
+#[test]
+fn fhb_at_03_safe_read() {
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        thread,
+    };
+    let mut leaks = 0;
+    for middle in [false, true] {
+        for vm in [false, true] {
+            let root = TestDir::new("fhb");
+            let outside = TestDir::new("outside");
+            fs::write(outside.path.join("f"), "outside").unwrap();
+            let name = root.path.join("entry");
+            let saved = root.path.join("saved");
+            let link = root.path.join("link");
+            if middle {
+                fs::create_dir(&name).unwrap();
+                fs::write(name.join("f"), "inside").unwrap();
+                symlink(&outside.path, &link).unwrap();
+            } else {
+                fs::write(&name, "inside").unwrap();
+                symlink(outside.path.join("f"), &link).unwrap();
+            }
+            let target = outside.path.join("f");
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = done.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut ready = Some(tx);
+                while !stop.load(Ordering::Relaxed) {
+                    if middle {
+                        fs::rename(&name, &saved).unwrap();
+                    } else {
+                        fs::write(&saved, "inside").unwrap();
+                    }
+                    fs::rename(&link, &name).unwrap();
+                    if let Some(tx) = ready.take() {
+                        tx.send(()).unwrap();
+                    }
+                    if middle {
+                        fs::rename(&name, &link).unwrap();
+                    } else {
+                        symlink(&target, &link).unwrap();
+                    }
+                    fs::rename(&saved, &name).unwrap();
+                }
+            });
+            rx.recv().unwrap();
+            let suffix = if middle { "/f" } else { "" };
+            let script = format!(
+                "for i in range(0, 2000)\n try\n print(read_file(\"@data/entry{suffix}\"))\n catch e\n print(e[\"type\"])\n end\nend\n"
+            );
+            let r = run_safe(
+                vm,
+                &[
+                    "--fs-root",
+                    &format!("data={}", root.as_str()),
+                    "--fs-op",
+                    "data=read",
+                ],
+                &script,
+            );
+            done.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+            assert!(r.status_ok);
+            assert_eq!(r.stdout.lines().count(), 2000);
+            for line in r.stdout.lines() {
+                match line {
+                    "inside" | "host" => (),
+                    "outside" => leaks += 1,
+                    _ => panic!("unexpected result"),
+                }
+            }
+            // 差し替えを止めた後は、同じ path から中の中身を読める（拒否し続ける実装を通さない）。
+            let r = run_safe(
+                vm,
+                &[
+                    "--fs-root",
+                    &format!("data={}", root.as_str()),
+                    "--fs-op",
+                    "data=read",
+                ],
+                &format!("print(read_file(\"@data/entry{suffix}\"))\n"),
+            );
+            assert!(r.status_ok);
+            assert_eq!(r.stdout.trim_end(), "inside", "middle={middle} vm={vm}");
+        }
+    }
+    assert_eq!(leaks, 0);
+}
