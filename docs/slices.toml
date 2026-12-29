@@ -4390,7 +4390,7 @@ design_pr  = 876
 # この分割の PR では (5)〔CAP-AT-22 の、結果の policy が Omit・TypeOnly のとき fake secret が sink の event に 0 であることを確かめるテスト〕は切っていない
 #   （loop-runbook §10 の 1 回 1〜4 本。次の分割の回で切る）。
 # 設計で確かめた範囲: Started の Pending の待ちと、待ちの順の違いも入れる（1 つの待ちのループを共有し、src/ 200〜350 行に収まる）。待ちの間の再送は変えない（逸脱一覧に残し、解消先は E10 統合）。
-#   判断の候補は Q1（待ちの間に先に見るもの）と Q2（queue 上限の yield の内側に組が入ることを確かめる既存テスト B2-AT-04 の期待値）。
+#   待ちの間は届いている ack を先に見て、無ければ cancel・deadline で必ず終える（Q1=A）。queue 上限の yield の内側に組が入ることを確かめる既存テスト B2-AT-04 は §10 に合わせて直す（Q2=A。どちらも判断役が選択（PR #878）。spec の小節の決定記録）。
 [[slice]]
 id         = "audit-facade-backpressure-pair"
 title      = "facade の監査の配送で、Pending の backpressure の組を 1 回の配送につき高々 1 組にする（determinism-and-audit §10、週次計画 #857 P-4）"
