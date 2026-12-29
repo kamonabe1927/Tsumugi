@@ -3514,7 +3514,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-link-triple-close 実装スライス（link の stream で host-call triple の途中に監査が失敗しても、残りの event を journal に append して閉じてから `Terminal(AuditFailure)` を置く）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8 規則3 と §10.1 を `Engine::link` の stream に当て、冒頭の逸脱一覧の「link の stream で、host-call triple の途中に監査が失敗した link は、その triple を `HostCallFinished` で閉じずに `Terminal(AuditFailure)` を置いて返す」の行を解消する（週次計画 #857 の P-4）。目標の章は変えない。閉じる `HostCallFinished` に何を書くか（判断の候補 Q1）は、推奨案 A の形で書いてある。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8 規則3 と §10.1 を `Engine::link` の stream に当て、冒頭の逸脱一覧の「link の stream で、host-call triple の途中に監査が失敗した link は、その triple を `HostCallFinished` で閉じずに `Terminal(AuditFailure)` を置いて返す」の行を解消する（週次計画 #857 の P-4）。目標の章は変えない。閉じる `HostCallFinished` に何を書くか（判断の候補 Q1）は A（その呼び出しの実際の結果）を、判断役が選んだ（判断役が選択（PR #876）。下の「決定記録」）。実装範囲・受入基準はその形で書いてある。
 
 設計時点（main `d0c5e84`）の事実（探し方: `src/embedding.rs` の `link_with_audit` から `impl LinkAudit` までを呼ばれる順に読み、`emit_triple`・`append_and_submit`・`can_reserve_host_call` の語で `src/` を grep した。挙動は、作業用の clone に一時のテストと実装の試作を入れて流した。どちらも commit していない）:
 
@@ -3546,6 +3546,9 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 - **done PR で行う文書の更新**: 逸脱一覧の該当行（§8/§10.1、audit-link-failed-terminal）を削除する。§10.1/§10.2 の行の、link の Terminal を sink へ送らず再送もできないという文に、triple を閉じる `CapabilityDecision`・`HostCallFinished` も同じであることを書き足す（sink の側の列では triple が閉じないことを、行の削除で見えなくしないため）。`docs/phase-gates.toml` の CAP-AT-30 の `open` から `audit-link-triple-close` を外し、`tests` に満たすテストを足し、`note` の未確認の記述から link の分を消す。
 - **想定の変更規模**: `src/` の production で 20〜60 行（試作は約 20 行）。テストは 150〜300 行。触る仕組みは link の stream の監査の失敗の経路 1 つ。受入基準 4 項目。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B5（audit sink）。§10 の TM-011（host call を監査から隠す）に当たり、journal に閉じない host call を残さない側の変更である。LTC-AT-01・02 で確かめる。sink へ送る event は増えず、event の中身と redaction も変えないので、TM-010 には触れない。
+- **決定記録（判断役が選択（PR #876）Q1=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/876#issuecomment-8191036010 、判断 https://github.com/kamonabe1927/Tsumugi/pull/876#issuecomment-8191096439 。
+  - **Q1（途中で止まった triple を閉じる `HostCallFinished` に、何を書くか）= A**: その呼び出しの実際の結果（`Success`・`Denied`・`HostError` と code、読み込み中の cancel は `Cancelled`）を書く。理由: (1) 原則 7 は、どの外部操作を行い、どのように終了したかを記録できることを求める。link は呼び出しが終わってから 3 event を組むので、sink が失敗した時点で結果は分かっている。(2) §8 規則4 は、拒否の Finished を `Denied`・effect `None` と定める。A はこれを保つ。(3) §10.1 の「pending host call を `Cancelled` または `Detached` の HostCallFinished で論理的に閉じる」は pending の呼び出しの文で、終わっている呼び出しを `Detached` にすることは求めていない。(4) scheduler の handle の経路が、列に残った event をそのまま append して閉じる形（audit-handle-path-sink の Q8=A）と揃い、監査の失敗のための値を新しく作らずに済む（原則 8）。監査が途中で壊れたことは、続く `Terminal(AuditFailure)` から読める。
+  - Q1 で採らなかった案 B（どの場合も `Detached`・`effect_status = Unknown` で閉じる）: 成功・拒否と分かっている呼び出しを完了不明と記録し、実際の終わり方と違う記録を残す（原則 7 に反しうる）。拒否では §8 規則4 と食い違い、同じ結果の呼び出しが、監査の失敗の有無で別の outcome になる。
 
 ### Slice 6: VM conformance
 

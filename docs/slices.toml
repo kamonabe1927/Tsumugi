@@ -4367,7 +4367,7 @@ design_pr  = 874
 # link の stream は Pending を受けたら ticket を取り消して fail-closed にする（§10）ので、閉じる event をどこへ置くか（emergency slot と予約）は設計で確かめ、
 #   spec に無い判断なら選択肢と推奨案を出す。
 # 設計で確かめた範囲: 途中で止まる原因は sink の失敗だけで（triple の初めに 3 event 分の容量を確かめている）、残りの event を journal にだけ append する。sink へは送らない
-#   （audit-link-failed-terminal の Q1=A と同じ）。閉じる HostCallFinished の中身は判断の候補 Q1。見積もりは src/ 20〜60 行にした。
+#   （audit-link-failed-terminal の Q1=A と同じ）。閉じる HostCallFinished には、その呼び出しの実際の結果を書く（判断の候補 Q1 は判断役が Q1=A を選んだ（PR #876）。spec の小節の決定記録）。見積もりは src/ 20〜60 行にした。
 [[slice]]
 id         = "audit-link-triple-close"
 title      = "link の stream で host-call triple の途中に監査が失敗しても、その triple を HostCallFinished で閉じてから Terminal(AuditFailure) を置く（determinism-and-audit §8 規則3・§10.1、週次計画 #857 P-4）"
