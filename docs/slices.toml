@@ -4355,6 +4355,7 @@ parent     = "Phase 6 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-handle-close-reserve 実装スライス（開いた host call を閉じる event の予約を journal が持ち、scheduler の handle の経路で監査の予算が尽きても `HostCallFinished` で閉じてから Terminal を置く）" }
 acceptance = ["HCR-AT-01..04"]
 order      = 45
+design_pr  = 874
 
 # 週次計画 #857 の P-4 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の (3)〔link の stream（Engine::link）で、
 #   host-call triple の途中（HostCallStarted か CapabilityDecision まで append した後）に監査が失敗した link が、その triple を HostCallFinished で閉じずに
