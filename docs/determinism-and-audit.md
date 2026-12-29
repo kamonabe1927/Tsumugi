@@ -1,6 +1,6 @@
 # Tsumugi 決定性・実行時監査仕様
 
-最終更新: 2026-12-29
+最終更新: 2026-12-30
 
 設計ステータス: **到達目標の確定仕様（§1〜§13）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -3511,6 +3511,44 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **Q2（開いた host call の間に別の host call の triple が入る場合、予約と `open_call` をどう持つか）= A**: 予約は外側の 1 組のままにし、内側の triple は、始める前に外側の予約の残りと 3 event・188 KiB が残量に入るかを確かめる。`HandleAudit` は開いた call を 2 つまで覚え、`close_failed` で両方を閉じる。理由: §8 規則3・§10.1 の「閉じてから Terminal を置く」を、予算の失敗でも sink の失敗でも満たし、逸脱一覧の行を残る経路なしで消せる（原則 7、TM-011）。§11 の「close reserve も最大 1 組」と通常 event の式は変えずに済み、食い違うのは「未完了 host call は 1 個だけ」という、main で既に成り立っていない前提だけなので、逸脱一覧の 1 行で足りる。会計は `AuditJournal` の 1 か所のままである（原則 8）。予算が足りなければ内側の call の event を置く前に止まる（優先順位の表の「構造化された停止・失敗」）。4 案のうち、試作で確かめてあるのはこの形だけである（原則 9）。
   - Q2 の設計で守ること: (1) 内側の確認は journal の側に置き、handle・facade・link が同じ境界になる形を保つ。(2) 「内側の 3 event は続けて積まれる」という前提を設計時点の事実に書く。(3) HCR-AT-01 に、予約が立っている間に別の operation ID の Started が来た場合（入る・入らない）を、HCR-AT-02 に `let r = [now(), h()]` と sink の失敗を入れる。(4) Q1 の (1) と HCR-AT-04 は、開いた call が無いときに限る。(5) 外側の call が開いている間に境界が手前になることを、「観測できる変化」と done PR の文書に書く。
   - Q2 で採らなかった案: B（予約を 2 組持つ）は §11 の「最大 1 組」に反し、目標の章を直すか新しい逸脱を残す。内側の 3 event は続けて積まれるので、2 組目を持つ利点が今の実装には無い（原則 8）。C（1 組・`open_call` 1 つのままにして後続のスライスに回す）は、`print(now(), h())` のようなよくある書き方に、閉じない経路を分かったまま残す（原則 7 に反しうる）。外側を残して内側の確認を変えない試作では、`max_events = 21` で内側の call まで閉じず、main より悪くなった。D（評価器が再評価の前に外側の Finished を積む）は、課金と event の順を変えて仕組みが 2 つになり、audit-host-function-scope の Q5=A・Q8=A・Q21=A の見直しも要る（原則 8・9）。
+
+#### audit-link-triple-close 実装スライス（link の stream で host-call triple の途中に監査が失敗しても、残りの event を journal に append して閉じてから `Terminal(AuditFailure)` を置く）
+
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。§8 規則3 と §10.1 を `Engine::link` の stream に当て、冒頭の逸脱一覧の「link の stream で、host-call triple の途中に監査が失敗した link は、その triple を `HostCallFinished` で閉じずに `Terminal(AuditFailure)` を置いて返す」の行を解消する（週次計画 #857 の P-4）。目標の章は変えない。閉じる `HostCallFinished` に何を書くか（判断の候補 Q1）は A（その呼び出しの実際の結果）を、判断役が選んだ（判断役が選択（PR #876）。下の「決定記録」）。実装範囲・受入基準はその形で書いてある。
+
+設計時点（main `d0c5e84`）の事実（探し方: `src/embedding.rs` の `link_with_audit` から `impl LinkAudit` までを呼ばれる順に読み、`emit_triple`・`append_and_submit`・`can_reserve_host_call` の語で `src/` を grep した。挙動は、作業用の clone に一時のテストと実装の試作を入れて流した。どちらも commit していない）:
+
+- **triple は呼び出しが終わってから積む**: `resolve_module_imports` は、`resolve_and_read` が返った（panic は `InternalFailure` に写した）後に、結果の要約を作って `emit_triple` を呼ぶ。拒否は `emit_denied_import`（`src/embedding.rs:1972-1988`）が同じ `emit_triple` を呼ぶ。`emit_triple`（`:2316-2341`）は 3 event をまとめて組んでから 1 件ずつ `append_and_submit` に渡すので、途中で失敗した時点で、残りの event の中身はすでに決まっている。
+- **途中で止まる位置**: `append_and_submit`（`:2230-2250`）は、journal へ append してから submit する。submit が失敗すると `emit_triple` は `?` で戻り、残りの event を捨てる。import 2 件の link で、submit の 2〜7 回目（2 組の triple の 6 event）を 1 つずつ `Failed`・不正 ack・`Pending`・panic にすると、`HostCallStarted` の失敗では Started だけ、`CapabilityDecision` の失敗では Started と Decision だけが journal に入り、その次が `Terminal(AuditFailure)` だった。`HostCallFinished` の失敗では、3 件とも journal に入っていた。resolver の panic の link と、resolver 未 grant の拒否の link でも同じだった。
+- **途中の失敗の原因は sink だけ**: `emit_triple` は初めに `can_reserve_host_call`（`src/audit.rs:1989-2017`。3 event・188 KiB）を確かめ、3 件の間に別の event は入らない。各 event は `shrink_event_to_fit` で 60 KiB 以下にしてから append する。このため、確認を通った triple の append が監査の予算で拒まれることは無い。残る失敗は sequence の枯渇（通常到達不能）だけである。予算が足りない link は、triple を 1 件も置かずに `BudgetExceeded` になる。
+- **sink へは送らない**: `submit`（`src/embedding.rs:2186-2226`）は、`Ack` 以外と panic のすべてで `sink_not_acked` を立てる。`close_unterminated`（`:2422-2448`）は、この印のある stream の Terminal を journal にだけ置く（audit-link-failed-terminal の Q1=A）。
+- **journal は外から見えない**: `AuditJournal` は envelope を持たず、sequence・event 数・byte 数だけを持つ。`LinkAudit` の `journal_terminal`（`:2134-2135`）は、テストが Terminal の outcome を読むための `#[cfg(test)]` の field である。triple の event を読む口は無い。
+
+- **実装範囲**（tree と VM は同じ `Engine::link` を通る）:
+  1. **閉じる処理（`LinkAudit::emit_triple`）**: 3 event のどれかの `append_and_submit` が失敗し、その event が journal に入っていたら、同じ triple の残りの event（`CapabilityDecision`・`HostCallFinished` か、`HostCallFinished`）を、組んだときの中身のまま順に journal へ append する。submit はしない。その後、もとの失敗を返す。`Terminal(AuditFailure)` は、今と同じく `close_unterminated` が後から置く。
+     - 失敗した event が journal に入っていなければ（append の失敗。通常到達不能）、何も足さない。Started の無い Decision・Finished や、Decision を飛ばした Finished を作らないためである。入ったかどうかは、append の前後で journal の `next_sequence` が進んだかで分かる。
+     - 残りの event も、通常の経路と同じ縮退（`shrink_event_to_fit`）を通してから `append_normal` に渡す。append が失敗したら、そこでやめる。戻り値はもとの失敗のままにする。
+  2. **閉じる event の中身（Q1=A）**: `HostCallFinished` は、その呼び出しの実際の結果を持つ。成功なら `Success` と `response_bytes`、拒否なら `Denied`、読み込み中の cancel なら `Cancelled`、resolver の失敗と panic なら `HostError` と code になる。監査の失敗のための値は作らない。
+  3. **テストの口**: `LinkAudit` に、journal へ append した event と sequence の列を持つ `#[cfg(test)]` の field を足す。公開 API は足さない。
+- **観測できる変化**: 公開 API から見える変化は無い。試作では、上の全ケースで、戻り値・submit の回数・ack された件数・Terminal の outcome が変更の前後で同じだった。変わるのは journal の中だけで、閉じた event の分だけ sequence・event 数・byte 数が進む。sink が受け取った列は、これまでどおり失敗した event の手前で終わる。
+- **範囲外**:
+  - 閉じる event と Terminal を、`Ack` 以外を返した sink へ送ること・sink の回復後に再送すること（逸脱一覧の §10.1 の行。journal が envelope を持たないため）。
+  - `HostCallStarted` と `CapabilityDecision` を resolver の呼び出しの前に置くこと（逸脱一覧の §8 規則5/6 と §11 の A-1 の行）。
+  - facade の driver（`audit-failed-terminal`・`audit-facade-flush-failure-close`）、scheduler の handle の経路の予約（`audit-handle-close-reserve`）、handle の経路の link（`audit-handle-link-resolver`）。
+  - `emit_triple` の中の engine 自身の panic。外側の `catch_host_unwind` が受け、`Terminal(InternalFailure)` だけを置く（今と同じ）。
+- **受入基準**（LTC-AT-01〜04 は `src/embedding.rs` の `#[cfg(test)]`。`link_with_audit` で journal の列を読む）:
+  - **LTC-AT-01（途中の失敗で閉じる）**: import 2 件の link で、submit の 2〜7 回目のそれぞれを `Failed`・不正 ack・`Pending`・panic にする。どの組でも、journal に入った `HostCallStarted` には同じ `call_id` の `CapabilityDecision`・`HostCallFinished` が 1 件ずつこの順で続き、最後が `Terminal(AuditFailure)` の 1 件で、sequence に欠番が無い。戻り値は `AuditFailed { failure: Sink }`（panic は `InternalFailure`）、submit は失敗した回で止まる。閉じずに終わっていた 2・3・5・6 回目を含む。
+  - **LTC-AT-02（閉じる event の中身）**: 成功・resolver の `Err`・resolver の panic・resolver 未 grant の拒否の 4 つの link で、最初の triple の Started か Decision の submit を `Failed` にする。journal の triple の 3 event は、すべて `Ack` する sink で流した同じ link の triple と等しい。
+  - **LTC-AT-03（監査の予算の境界）**: import 2 件の link を `max_events` 2〜9 で流す。すべて `Ack` する sink では、結果と sink に届く列は今と同じで、triple は 3 件とも入るか 1 件も入らないかのどちらかになる（4 以下は 0 組、5〜7 は 1 組で `BudgetExceeded`、8 以上は 2 組で成功）。それぞれの triple がちょうど入る最小の値（5 と 8）で、その triple の Started か Decision の submit を `Failed` にしても、triple が閉じ、Terminal が入る。
+  - **LTC-AT-04（tree と VM の差分）**: LTC-AT-01〜03 の link を tree と VM に流し、戻り値・submit の回数・ack された列・journal の列が一致する（Started の `backend` を除く。[開発ループ手順書](loop-runbook.md) §14.1 の差分テストへの追加）。
+- **既存テスト**: 期待値を変えるものは無い。試作を入れた `cargo test` は全件成功した（74 の test binary、macOS）。同じ経路を通るのは、`src/embedding.rs` の `lft_at_02_non_ack_stream_terminal_only_in_journal`・`lpt_at_03_panic_with_audit_failure`・`brs_at_04_link_audit_failure_stays_audit_failed` と、`tests/audit_link_resolver.rs` の `air_at_03_audit_failures`・`aid_at_04_audit_failures_on_denial`・`lsp_at_02_started_and_triple_submit_panic` である。どれも戻り値・submit の回数・ack された列・Terminal の outcome を見ていて、LTC-AT-01〜04 と両立する。
+- **`audit-handle-close-reserve` との順序**: どちらが先に入っても成り立つので、`depends_on` は置かない。予約が入る前は、triple の初めの `can_reserve_host_call` が閉じる 2 件の分まで確かめている。入った後は、閉じる 2 件が同じ call の予約を使う。
+- **done PR で行う文書の更新**: 逸脱一覧の該当行（§8/§10.1、audit-link-failed-terminal）を削除する。§10.1/§10.2 の行の、link の Terminal を sink へ送らず再送もできないという文に、triple を閉じる `CapabilityDecision`・`HostCallFinished` も同じであることを書き足す（sink の側の列では triple が閉じないことを、行の削除で見えなくしないため）。`docs/phase-gates.toml` の CAP-AT-30 の `open` から `audit-link-triple-close` を外し、`tests` に満たすテストを足し、`note` の未確認の記述から link の分を消す。
+- **想定の変更規模**: `src/` の production で 20〜60 行（試作は約 20 行）。テストは 150〜300 行。触る仕組みは link の stream の監査の失敗の経路 1 つ。受入基準 4 項目。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B5（audit sink）。§10 の TM-011（host call を監査から隠す）に当たり、journal に閉じない host call を残さない側の変更である。LTC-AT-01・02 で確かめる。sink へ送る event は増えず、event の中身と redaction も変えないので、TM-010 には触れない。
+- **決定記録（判断役が選択（PR #876）Q1=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/876#issuecomment-8191036010 、判断 https://github.com/kamonabe1927/Tsumugi/pull/876#issuecomment-8191096439 。
+  - **Q1（途中で止まった triple を閉じる `HostCallFinished` に、何を書くか）= A**: その呼び出しの実際の結果（`Success`・`Denied`・`HostError` と code、読み込み中の cancel は `Cancelled`）を書く。理由: (1) 原則 7 は、どの外部操作を行い、どのように終了したかを記録できることを求める。link は呼び出しが終わってから 3 event を組むので、sink が失敗した時点で結果は分かっている。(2) §8 規則4 は、拒否の Finished を `Denied`・effect `None` と定める。A はこれを保つ。(3) §10.1 の「pending host call を `Cancelled` または `Detached` の HostCallFinished で論理的に閉じる」は pending の呼び出しの文で、終わっている呼び出しを `Detached` にすることは求めていない。(4) scheduler の handle の経路が、列に残った event をそのまま append して閉じる形（audit-handle-path-sink の Q8=A）と揃い、監査の失敗のための値を新しく作らずに済む（原則 8）。監査が途中で壊れたことは、続く `Terminal(AuditFailure)` から読める。
+  - Q1 で採らなかった案 B（どの場合も `Detached`・`effect_status = Unknown` で閉じる）: 成功・拒否と分かっている呼び出しを完了不明と記録し、実際の終わり方と違う記録を残す（原則 7 に反しうる）。拒否では §8 規則4 と食い違い、同じ結果の呼び出しが、監査の失敗の有無で別の outcome になる。
 
 ### Slice 6: VM conformance
 
