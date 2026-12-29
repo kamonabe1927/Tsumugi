@@ -4346,7 +4346,9 @@ order      = 44
 # facade の driver（src/embedding.rs）にも同じ予約を入れるかは、このスライスの設計で範囲を確かめる（入れるなら触る仕組みが 2 つになるので分けるかを判断の候補にする）。
 # parent・order の置き方は上の audit-facade-flush-failure-close と同じ（P-4 の (1)〜(4) を挙がった順に 44〜47 に置いた）。
 # 設計で確かめた範囲: 予約の会計は facade・link と共有する AuditJournal に置く（判断の候補 Q1 は判断役が Q1=A を選んだ（PR #874）。spec の小節の決定記録）。触る仕組みは journal の会計 1 つに収まる。
-#   facade・link の失敗の経路で閉じる処理は足さない（上の (1) と下の (3) のスライス）。見積もりは src/ 60〜150 行に下げた。
+#   文の再評価で、開いた host call の間に別の host call の triple が入る場合は、予約を外側の 1 組のままにし、内側は始める前に外側の予約の残りも含めて確かめ、
+#   HandleAudit は開いた call を 2 つまで持って両方を閉じる（判断の候補 Q2 は判断役が Q2=A を選んだ（PR #874））。
+#   facade・link の失敗の経路で閉じる処理は足さない（上の (1) と下の (3) のスライス）。見積もりは src/ 80〜200 行にした。
 [[slice]]
 id         = "audit-handle-close-reserve"
 title      = "scheduler の handle の経路で、開いた host call を閉じる event の予約（active_close_reserve）を持ち、監査の予算が尽きても HostCallFinished で閉じてから Terminal を置く（determinism-and-audit §8 規則3・§10.1・§11、週次計画 #857 P-4）"
