@@ -1,6 +1,6 @@
 # Tsumugi — 次期意味論・実装決定
 
-最終更新: 2026-12-18
+最終更新: 2026-12-29
 
 設計ステータス: **次期仕様確定（本文）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -241,7 +241,7 @@ deadline超過とcancellationは canonical error ではなく script から見�
 | class construction | class/`init` arity → 引数を左から右 → Instance生成 → `init` user frame → Instance返却 |
 | callback builtin | outer引数を左から右 → collection型 → 要素ごとにcallback callable/arity → callback body |
 
-context builtin の行の `env`・`now` は issue #730 の判断（Q1=B。判断役が選択、https://github.com/kamonabe1927/Tsumugi/issues/730#issuecomment-7608753504 ）で足した。`env`・`now` は registry で `Context`（capability を引く host call）に分類され pure/core builtin ではないので、`print`（可変長）を除く context builtin を「arity → 引数を左から右」の 1 つの規則にそろえる。言語仕様「コンテキスト依存組み込み関数の呼び出し順序」の一覧も同じ。実装の差の解消は fix-env-now-arity-precheck（[Capability Model仕様](capability-model.md) §18）。
+context builtin の行の `env`・`now` は issue #730 の判断（Q1=B。判断役が選択、https://github.com/kamonabe1927/Tsumugi/issues/730#issuecomment-7608753504 ）で足した。`env`・`now` は registry で `Context`（capability を引く host call）に分類され pure/core builtin ではないので、`print`（可変長）を除く context builtin を「arity → 引数を左から右」の 1 つの規則にそろえる。言語仕様「コンテキスト依存組み込み関数の呼び出し順序」の一覧も同じ。実装の差は fix-env-now-arity-precheck（[Capability Model仕様](capability-model.md) §18）で解消した。
 
 ### 3.8 tree / VM変更箇所
 
