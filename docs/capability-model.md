@@ -1952,7 +1952,7 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
    - `list`: 対象の directory を親の fd から読み取りで開き（`O_DIRECTORY`・`O_NOFOLLOW`。空の path は root の fd からの `.`）、その fd から列挙し、entry の種別も同じ fd からの `statat` で決める。`.` と `..` は除く。列挙中の失敗・非 UTF-8 名の `AdapterError` は今と同じ variant にする。
    - `remove`: `unlinkat`。`FileOrSymlink` は通常の directory を拒否し、symlink は link 自体を消す。`Tree` は、各 directory を親の fd から読み取りで（`O_DIRECTORY`・`O_NOFOLLOW`）開いて降りる走査で消し、symlink は link だけを消す。走査は Rust の再帰でなく明示の stack で書く。空の path は 3 つの `RemoveKind` とも、何も消す前に拒否する（Q5）。
    - `rename`: 移動元と移動先の親の fd による 1 回の `renameat`。src・既存 dst の symlink の拒否、`replace=false` の存在検査、policy ID が違う handle の拒否は今と同じにする。移動元か移動先が空の path なら、`renameat` を呼ばずに拒否する（Q5）。
-   - `EINTR` は再試行する。失敗はすべて今と同じく、OS の message や path を含まない固定文字列の `AdapterError::Host` にする。
+   - `EINTR` は再試行する。ただし列挙中の `Dir::read` は、エラー後の再呼び出しが終端を返し、途中までの一覧を成功として返すおそれがあるため再試行しない。`list` はこの中断を `AdapterError::DirectoryReadFailed` として返す。列挙中の失敗と非 UTF-8 名について上で定めた場合を除き、失敗はすべて今と同じく、OS の message や path を含まない固定文字列の `AdapterError::Host` にする。
 4. `FollowWithinRoot`・`OperateOnFinalEntry` と Windows は、今の `os_secure` の経路のまま残す。
 5. `tests/ambient_access_audit.rs` の `PATTERNS` に `rustix` の key を足し、`ALLOWLIST` は adapter を置くファイルだけにする（`std::fs` の照合では `rustix` の直接利用を検出できないため）。
 6. `src/capability.rs` の module の冒頭（1736 行〜）と `os_secure`（1838 行〜）のコメントを、経路ごとの事実に直す。直すのは、「TOCTOU は対象外」のほか、lstat による検出を「外部 crate 非依存」（1748 行）とする文、`O_NOFOLLOW` を「libc 非依存では確定できない」ので使わないとする理由（1843 行）、final を open 前に lstat するという説明である。
@@ -1984,7 +1984,7 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 - `PATH` が通常 file のとき、`path_exists("@r")`・`is_file("@r")` が `true` から `false` に、`file_size("@r")`・`read_file("@r")`・`read_lines("@r")`・`write_file("@r", ..)`・`append_file("@r", ..)` が成功から `host` error に変わる。`--allow-import-root` に通常 file を渡したときの `import "@m"` も、link の解決の失敗に変わる。
   `PATH` の final が通常 file への symlink のときは、このうち `path_exists`・`is_file`・`file_size` が同じく変わる。
 - `PATH` が検索権限の無い directory（mode 0444・0000 など）のとき、macOS では root を開けないので、`path_exists("@r")`・`is_dir("@r")` が `true` から `false` に、`file_size("@r")` が値から `host` error に、0444 の空の root の `list_dir("@r")` が `[]` から `host` error に変わる。
-  Linux は root を開けるので metadata の結果は変わらない見込みで、この場合だけ OS で結果が分かれる（Linux では実行していない。実装 PR で確かめて書く）。
+  Linux は root を開けるので metadata の結果は変わらない見込みで、この場合だけ OS で結果が分かれる（Linux では実行していない。実装 PR で確かめて書く）。 Linux では、検索権限のない空の root（mode 0444）の metadata は `O_PATH` で開いた fd から取得できるが、`list_dir("@r")` はその fd から `.` を開く際に検索権限が必要なため `host` error になる。一方、検索できる親の直下にある同じ mode の空の子 directory は、親から読み取り用に直接開いて列挙でき、結果は `[]` になる（権限を迂回できない一般ユーザーの場合）。
 - `PATH` が存在しないとき、`mkdir("@r")`・`write_file("@r", ..)`・`append_file("@r", ..)` が、root を作って成功していたのが `host` error に変わる。
 - root 自身への削除と改名が、すべて何も変えない `host` error になる（Q5）。成功から変わるのは、空の root への `remove_dir("@r")`、`PATH` が symlink・通常 file のときの `remove("@r")`、`rename("@r", "@r")` と、`RecursiveDelete` を付けた埋め込み host の `remove_tree("@r")` である。
 - root ごとに fd を 1 つ持つ。

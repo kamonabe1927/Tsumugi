@@ -3585,6 +3585,24 @@ mod tests {
             assert!(!dir.path.join("deep").exists());
         }
 
+        // FHB-AT-02: an interrupted enumeration must not return a partial list.
+        #[cfg(unix)]
+        #[test]
+        fn fhb_at_02_eintr_partial() {
+            let dir = TempRoot::new();
+            for name in ["first", "second"] {
+                std::fs::write(dir.path.join(name), b"").unwrap();
+            }
+            let h = handle(&dir, SymlinkPolicy::DenyAll);
+            let list = || h.list(&rel(&[]), None);
+            assert_eq!(list().unwrap().len(), 2);
+            match unix_fd::read_fault::after_first(list) {
+                Err(AdapterError::DirectoryReadFailed) => (),
+                Ok(entries) => panic!("partial count {}", entries.len()),
+                _ => panic!("expected DirectoryReadFailed"),
+            }
+        }
+
         // FHB-AT-01(a)
         #[cfg(unix)]
         #[test]

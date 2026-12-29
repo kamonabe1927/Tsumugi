@@ -227,13 +227,25 @@ impl Listing {
     fn fd(&self) -> rustix::io::Result<BorrowedFd<'_>> {
         self.0.fd()
     }
+    fn read_entry(&mut self) -> Option<rustix::io::Result<fs::DirEntry>> {
+        #[cfg(test)]
+        {
+            read_fault::read(&mut self.0)
+        }
+        #[cfg(not(test))]
+        self.0.read()
+    }
     fn next(&mut self) -> rustix::io::Result<Option<CString>> {
         loop {
-            let Some(entry) = retry(|| self.0.read().transpose())? else {
+            // rustix Dir reports EOF after a read error. Retrying EINTR here
+            // would silently accept a partial listing.
+            let Some(entry) = self.read_entry().transpose()? else {
                 return Ok(None);
             };
             let name = entry.file_name();
             if name != c"." && name != c".." {
+                #[cfg(test)]
+                read_fault::entry_seen();
                 return Ok(Some(name.to_owned()));
             }
         }
@@ -269,4 +281,43 @@ fn remove_tree(parent: &Parent<'_>, name: &str) -> Result<(), AdapterError> {
         }
     }
     Ok(())
+}
+
+// Model rustix Dir: after a read error, the next read reports EOF.
+#[cfg(test)]
+pub(super) mod read_fault {
+    use super::*;
+    use std::cell::Cell;
+    #[derive(Clone, Copy)]
+    enum State {
+        Off,
+        First,
+        Interrupt,
+        Eof,
+    }
+    thread_local! { static STATE: Cell<State> = const { Cell::new(State::Off) }; }
+
+    pub(in crate::capability) fn after_first<T>(list: impl FnOnce() -> T) -> T {
+        STATE.set(State::First);
+        let result = list();
+        assert!(matches!(STATE.replace(State::Off), State::Eof));
+        result
+    }
+
+    pub(super) fn entry_seen() {
+        if matches!(STATE.get(), State::First) {
+            STATE.set(State::Interrupt);
+        }
+    }
+
+    pub(super) fn read(dir: &mut Dir) -> Option<rustix::io::Result<fs::DirEntry>> {
+        match STATE.get() {
+            State::Interrupt => {
+                STATE.set(State::Eof);
+                Some(Err(Errno::INTR))
+            }
+            State::Eof => None,
+            _ => dir.read(),
+        }
+    }
 }
