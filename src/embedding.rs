@@ -2133,6 +2133,9 @@ pub(crate) struct LinkAudit {
     /// journal へ append した Terminal の outcome（テストが journal を読むための口）。
     #[cfg(test)]
     journal_terminal: Option<crate::audit::TerminalOutcome>,
+    /// journal へ append した sequence と event の列（テストが journal を読むための口）。
+    #[cfg(test)]
+    journal_events: Vec<(u64, crate::audit::AuditEvent)>,
 }
 
 impl Engine {
@@ -2158,6 +2161,8 @@ impl Engine {
             next_call: 0,
             #[cfg(test)]
             journal_terminal: None,
+            #[cfg(test)]
+            journal_events: Vec::new(),
         })
     }
 }
@@ -2241,6 +2246,7 @@ impl LinkAudit {
             let appended = self
                 .journal
                 .append_normal(&self.envelope(sequence, event.clone()))?;
+            self.record_journaled(appended, &event);
             self.submit(self.envelope(appended, event), appended)
         })();
         if result.is_err() {
@@ -2274,6 +2280,7 @@ impl LinkAudit {
                 return Err(failure);
             }
         };
+        self.record_journaled(appended, &event);
         match self.submit(self.envelope(appended, event), appended) {
             Ok(()) => {
                 self.started = true;
@@ -2297,7 +2304,7 @@ impl LinkAudit {
                     .append_terminal(&self.envelope(sequence, terminal.clone()))
                 {
                     Ok(terminal_sequence) => {
-                        self.record_journal_terminal(&terminal);
+                        self.record_journaled(terminal_sequence, &terminal);
                         if !self.pending_seen {
                             let _ = self.submit(
                                 self.envelope(terminal_sequence, terminal),
@@ -2333,10 +2340,37 @@ impl LinkAudit {
             summary,
             &self.redaction_policy,
         );
-        for event in events {
-            self.append_and_submit(event)?;
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
+            let before = self.journal.next_sequence();
+            if let Err(failure) = self.append_and_submit(event) {
+                // journal に入った event の後だけ、残りを足して triple を閉じる（§8 規則3・§10.1）。
+                if self.journal.next_sequence() > before {
+                    self.append_unsubmitted(events);
+                }
+                return Err(failure);
+            }
         }
         Ok(())
+    }
+
+    /// 監査が失敗した triple の残りの event を、sink へ送らず journal にだけ append する。
+    /// append が失敗したらそこでやめる（呼び出し側はもとの失敗を返す）。
+    fn append_unsubmitted(&mut self, events: impl Iterator<Item = crate::audit::AuditEvent>) {
+        for mut event in events {
+            crate::audit::shrink_event_to_fit(
+                &mut event,
+                crate::audit::queue_envelope_overhead_bytes(&self.language_revision),
+            );
+            let sequence = self.journal.next_sequence();
+            let Ok(appended) = self
+                .journal
+                .append_normal(&self.envelope(sequence, event.clone()))
+            else {
+                return;
+            };
+            self.record_journaled(appended, &event);
+        }
     }
 
     /// link の結果を `Terminal` として append・submit する。
@@ -2408,7 +2442,7 @@ impl LinkAudit {
                 return Err(failure);
             }
         };
-        self.record_journal_terminal(&envelope.event);
+        self.record_journaled(terminal_sequence, &envelope.event);
         self.submit(envelope, terminal_sequence).inspect_err(|_| {
             self.broken = true;
         })
@@ -2437,7 +2471,7 @@ impl LinkAudit {
         let terminal_sequence = self
             .journal
             .append_terminal(&self.envelope(sequence, terminal.clone()))?;
-        self.record_journal_terminal(&terminal);
+        self.record_journaled(terminal_sequence, &terminal);
         if !self.sink_not_acked {
             let _ = self.submit(
                 self.envelope(terminal_sequence, terminal),
@@ -2447,11 +2481,14 @@ impl LinkAudit {
         Ok(())
     }
 
-    /// journal へ append した Terminal の outcome を控える（`#[cfg(test)]` だけ）。
-    fn record_journal_terminal(&mut self, _event: &crate::audit::AuditEvent) {
+    /// journal へ append した event（と Terminal の outcome）を控える（`#[cfg(test)]` だけ）。
+    fn record_journaled(&mut self, _sequence: u64, _event: &crate::audit::AuditEvent) {
         #[cfg(test)]
-        if let crate::audit::AuditEvent::Terminal { outcome, .. } = _event {
-            self.journal_terminal = Some(outcome.clone());
+        {
+            self.journal_events.push((_sequence, _event.clone()));
+            if let crate::audit::AuditEvent::Terminal { outcome, .. } = _event {
+                self.journal_terminal = Some(outcome.clone());
+            }
         }
     }
 }
@@ -14385,6 +14422,18 @@ mod lft_tests {
         source: &'static str,
         resolver: Option<Resolver>,
     ) -> (Result<LinkedScript, LinkError>, Arc<PlanSink>, LinkAudit) {
+        let max_events = crate::audit::AuditBudget::default().max_events;
+        link_with_max_events(backend, plan, source, resolver, max_events)
+    }
+
+    /// [`link`] の監査の event 数の上限を差し替える形。
+    fn link_with_max_events(
+        backend: Backend,
+        plan: Vec<Reply>,
+        source: &'static str,
+        resolver: Option<Resolver>,
+        max_events: u64,
+    ) -> (Result<LinkedScript, LinkError>, Arc<PlanSink>, LinkAudit) {
         let sink = PlanSink::new(plan);
         let engine = Engine::builder()
             .config(EngineConfig {
@@ -14395,6 +14444,10 @@ mod lft_tests {
             })
             .allow_experimental_backend(true)
             .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+            .audit_budget_for_test(crate::audit::AuditBudget {
+                max_events,
+                ..crate::audit::AuditBudget::default()
+            })
             .build()
             .expect("build");
         let script = engine
@@ -14886,5 +14939,213 @@ mod lft_tests {
             observed.push(per_backend);
         }
         assert_eq!(observed[0], observed[1], "tree と VM で一致");
+    }
+
+    /// LTC の link 1 つの入力（audit-link-triple-close）。`resolver_panic` が `None` なら grant しない。
+    #[derive(Clone, Debug)]
+    struct LtcCase {
+        plan: Vec<Reply>,
+        source: &'static str,
+        resolver_panic: Option<bool>,
+        max_events: u64,
+    }
+
+    impl LtcCase {
+        /// `fail_at` 番目（1 始まり）の submit を `reply` にする。`None` はすべて `Ack`。
+        fn new(
+            source: &'static str,
+            resolver_panic: Option<bool>,
+            fail_at: Option<(usize, Reply)>,
+        ) -> Self {
+            let plan = fail_at.map_or_else(Vec::new, |(at, reply)| {
+                let mut plan = vec![Reply::Ack; at - 1];
+                plan.push(reply);
+                plan
+            });
+            Self {
+                plan,
+                source,
+                resolver_panic,
+                max_events: crate::audit::AuditBudget::default().max_events,
+            }
+        }
+
+        fn max_events(mut self, max_events: u64) -> Self {
+            self.max_events = max_events;
+            self
+        }
+    }
+
+    /// LTC の観測値（戻り値・submit の回数・ack された列などと、journal の列）。
+    fn ltc_run(backend: Backend, case: &LtcCase) -> (Observed, Vec<(u64, AuditEvent)>) {
+        let (result, sink, audit) = link_with_max_events(
+            backend,
+            case.plan.clone(),
+            case.source,
+            case.resolver_panic.map(|panic| Resolver { panic }),
+            case.max_events,
+        );
+        let seen = observe(&result, &sink, &audit);
+        let mut journal = audit.journal_events.clone();
+        if let Some((_, AuditEvent::ExecutionStarted { backend, .. })) = journal.first_mut() {
+            *backend = Backend::TreeWalk;
+        }
+        (seen, journal)
+    }
+
+    /// journal の sequence に欠番が無く、すべての triple が閉じ、最後の 1 件だけが Terminal。
+    /// 戻り値は triple の数。
+    fn ltc_closed_triples(journal: &[(u64, AuditEvent)]) -> usize {
+        for (index, (sequence, _)) in journal.iter().enumerate() {
+            assert_eq!(*sequence, index as u64);
+        }
+        assert!(matches!(journal[0].1, AuditEvent::ExecutionStarted { .. }));
+        assert!(matches!(
+            journal[journal.len() - 1].1,
+            AuditEvent::Terminal { .. }
+        ));
+        let body = &journal[1..journal.len() - 1];
+        assert_eq!(body.len() % 3, 0, "{body:?}");
+        for triple in body.chunks(3) {
+            let AuditEvent::HostCallStarted { call_id, .. } = &triple[0].1 else {
+                panic!("HostCallStarted のはず: {triple:?}");
+            };
+            assert!(matches!(
+                &triple[1].1,
+                AuditEvent::CapabilityDecision { call_id: Some(id), .. } if id == call_id
+            ));
+            assert!(matches!(
+                &triple[2].1,
+                AuditEvent::HostCallFinished { call_id: id, .. } if id == call_id
+            ));
+        }
+        body.len() / 3
+    }
+
+    fn ltc_at_01_cases() -> Vec<LtcCase> {
+        let mut cases = Vec::new();
+        for at in 2..=7 {
+            for reply in [Reply::Fail, Reply::BadAck, Reply::Pending, Reply::Panic] {
+                cases.push(LtcCase::new(TWO_IMPORTS, Some(false), Some((at, reply))));
+            }
+        }
+        cases
+    }
+
+    /// LTC-AT-01: triple の途中の submit が失敗しても、journal の triple は閉じてから Terminal が入る。
+    #[test]
+    fn ltc_at_01_partial_triple_is_closed_in_journal() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for case in ltc_at_01_cases() {
+                let ((result, submits, acked, terminated, outcome), journal) =
+                    ltc_run(backend, &case);
+                let at = case.plan.len();
+                match case.plan[at - 1] {
+                    Reply::Panic => assert_eq!(result, Err("InternalFailure".to_string())),
+                    _ => assert_eq!(result, sink_failed(), "{case:?}"),
+                }
+                assert_eq!(submits, at, "{case:?}: 失敗した回で止まる");
+                assert_eq!(acked.len(), at - 1, "{case:?}");
+                assert!(terminated);
+                assert_eq!(outcome, Some(TerminalOutcome::AuditFailure), "{case:?}");
+                let triples = if at <= 4 { 1 } else { 2 };
+                assert_eq!(ltc_closed_triples(&journal), triples, "{case:?}");
+            }
+        }
+    }
+
+    /// (source, resolver) の組: 成功・resolver の `Err`・resolver の panic・resolver 未 grant の拒否。
+    const LTC_LINKS: [(&str, Option<bool>); 4] = [
+        ("import \"a.tsg\"\n", Some(false)),
+        ("import \"c.tsg\"\n", Some(false)),
+        ("import \"a.tsg\"\n", Some(true)),
+        ("import \"a.tsg\"\n", None),
+    ];
+
+    fn ltc_at_02_cases() -> Vec<LtcCase> {
+        let mut cases = Vec::new();
+        for (source, resolver) in LTC_LINKS {
+            cases.push(LtcCase::new(source, resolver, None));
+            for at in [2, 3] {
+                cases.push(LtcCase::new(source, resolver, Some((at, Reply::Fail))));
+            }
+        }
+        cases
+    }
+
+    /// LTC-AT-02: 閉じた triple は、すべて `Ack` する sink の triple と等しい。
+    #[test]
+    fn ltc_at_02_closing_events_match_acked_link() {
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for links in ltc_at_02_cases().chunks(3) {
+                let (_, expected) = ltc_run(backend, &links[0]);
+                assert_eq!(ltc_closed_triples(&expected), 1);
+                for case in &links[1..] {
+                    let (seen, journal) = ltc_run(backend, case);
+                    assert_eq!(seen.4, Some(TerminalOutcome::AuditFailure), "{case:?}");
+                    assert_eq!(journal[1..4], expected[1..4], "{case:?}");
+                }
+            }
+        }
+    }
+
+    fn ltc_at_03_cases() -> Vec<LtcCase> {
+        let mut cases: Vec<LtcCase> = (2..=9)
+            .map(|max| LtcCase::new(TWO_IMPORTS, Some(false), None).max_events(max))
+            .collect();
+        for (max, at) in [(5, 2), (5, 3), (8, 5), (8, 6)] {
+            let case = LtcCase::new(TWO_IMPORTS, Some(false), Some((at, Reply::Fail)));
+            cases.push(case.max_events(max));
+        }
+        cases
+    }
+
+    /// LTC-AT-03: 監査の event 数の上限の境界でも、triple は全部入って閉じるか 1 件も入らない。
+    #[test]
+    fn ltc_at_03_event_budget_boundary() {
+        let budget_exceeded = Err(format!(
+            "{:?}",
+            LinkError::AuditFailed {
+                failure: AuditFailure::BudgetExceeded
+            }
+        ));
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for case in ltc_at_03_cases() {
+                let ((result, submits, acked, _, outcome), journal) = ltc_run(backend, &case);
+                let triples = match case.max_events {
+                    ..=4 => 0,
+                    5..=7 => 1,
+                    _ => 2,
+                };
+                assert_eq!(ltc_closed_triples(&journal), triples, "{case:?}");
+                if case.plan.is_empty() {
+                    let expected = if triples == 2 {
+                        Ok(())
+                    } else {
+                        budget_exceeded.clone()
+                    };
+                    assert_eq!(result, expected, "{case:?}");
+                    assert_eq!(acked.len(), 2 + 3 * triples, "{case:?}");
+                    assert_eq!(submits, acked.len(), "{case:?}");
+                } else {
+                    assert_eq!(result, sink_failed(), "{case:?}");
+                    assert_eq!(submits, case.plan.len(), "{case:?}");
+                    assert_eq!(outcome, Some(TerminalOutcome::AuditFailure), "{case:?}");
+                }
+            }
+        }
+    }
+
+    /// LTC-AT-04: LTC-AT-01〜03 の link は tree と VM で戻り値・submit・ack された列・journal が一致する。
+    #[test]
+    fn ltc_at_04_tree_vm_differential() {
+        let cases = [ltc_at_01_cases(), ltc_at_02_cases(), ltc_at_03_cases()].concat();
+        for case in cases {
+            assert_eq!(
+                ltc_run(Backend::TreeWalk, &case),
+                ltc_run(Backend::VmExperimental, &case),
+                "{case:?}"
+            );
+        }
     }
 }

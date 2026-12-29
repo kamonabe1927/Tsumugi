@@ -4373,12 +4373,13 @@ design_pr  = 874
 [[slice]]
 id         = "audit-link-triple-close"
 title      = "link の stream で host-call triple の途中に監査が失敗しても、その triple を HostCallFinished で閉じてから Terminal(AuditFailure) を置く（determinism-and-audit §8 規則3・§10.1、週次計画 #857 P-4）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-link-triple-close 実装スライス（link の stream で host-call triple の途中に監査が失敗しても、残りの event を journal に append して閉じてから `Terminal(AuditFailure)` を置く）" }
 acceptance = ["LTC-AT-01..04"]
 order      = 46
 design_pr  = 876
+impl_pr    = 879
 
 # 週次計画 #857 の P-4 を元にしたスライス（loop-runbook §10、PM が分割）。切った部分: 「まだ無いスライス」の (4)〔facade の AuditDelivery::deliver が、配送の
 #   Pending のたびに Yielded/Resumed(AuditBackpressure) を 1 組積み、短い script でも AuditFailed になりうる。determinism-and-audit の逸脱一覧の §10 の行
