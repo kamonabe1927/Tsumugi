@@ -1880,7 +1880,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
     | 節 | VRO-AT の行の要素にするもの | `[[unnumbered]]` に置くもの |
     |---|---|---|
-    | 6.1 | 表の 14 行と「追加の必須条件」の 5 箇条のすべて（VRO-AT-06 の「Capability matrix」） | なし |
+    | 6.1 | 冒頭の 2 段落（`CapabilitySet::empty()` が既定、各 row は他 authority なしで単独検証、deny 時は adapter・callback・OS call が 0、拒否の結果が catch 可能な error か terminal `Denied` か）・表の 14 行・「追加の必須条件」の 5 箇条のすべて（VRO-AT-06 の「Capability matrix」） | なし |
     | 6.2 | 冒頭の段落（N-1/N/N+1 と `N=0`、対象操作の前の拒否）・表の全 field・overflow の箇条・複合 reservation の箇条（VRO-AT-07）。`BudgetCharged` 合計・`Terminal.usage`・`BudgetPeaks` の一致の箇条（VRO-AT-08 の「budget」。§6.3 の budget の行と同じ条件） | 残りの 3 箇条（cumulative・live・per-item の区別、yield・pause・resume で total usage を補充しない、tree/VM の charge point・N 境界・terminal reason の一致） |
     | 6.3 | lifecycle・host call・budget・cooperation・sink failure・redaction の 6 行（VRO-AT-08） | capability・replay・drop/cancel の 3 行と、表の下の正式な event 名の段落の 4 行 |
     | 6.4 | 冒頭の段落（production backend は tree だけ、全行が 0 差分になるまで experimental、production 選択肢として宣伝しない）（VRO-AT-09） | 表の 9 行 |
@@ -1924,7 +1924,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   §16 の各 Slice の「受入」の箇条、§5 の表、§7〜§14 の目標のうち VRO-AT と §18 の原文に現れないものは、一覧に独立した行として現れない。上の見込みの表の逸脱一覧の行は、本書の逸脱一覧の全行と、他の spec は例として挙げた行だけを確かめたもので、VRO-AT-06〜09 に当たる行の全数ではない。
 - **受入基準（phase-gates-c2）**:
   - **PGC2-AT-01**（行の過不足）: `docs/phase-gates.toml` の Phase 7 の `[[gate]]` の `id` の集合が VRO-AT-01〜15 と一致し、`[[unnumbered]]` が §6.2 の 3 行・§6.3 の 4 行・§6.4 の 9 行・§18 の 4 行・§4.1.1 の 1 行の 21 行である。
-    確かめ方: `cargo test --test phase_gates_contract`（§19.3 の 1〜3）と、PR 本文に §6 の表の行と箇条・§18 の箇条ごとに、置いた行か、要素として持つ VRO-AT の行を書き（どちらも無い表の行・箇条を残さない）、レビュー役が原文と突き合わせる。
+    確かめ方: `cargo test --test phase_gates_contract`（§19.3 の 1〜3）と、PR 本文に §6.1・§6.2・§6.4 の冒頭の段落、§6 の表の行と箇条、§6.3 の表の下の段落、§18 の箇条ごとに、置いた行か、要素として持つ VRO-AT の行を書き（どちらも無い段落・表の行・箇条を残さない）、レビュー役が原文と突き合わせる。
   - **PGC2-AT-02**（tests の基準）: 15 行の対応表（原文の要素、要素ごとに assert で観測するテスト、テストの無い要素、当たる逸脱一覧の行）が PR 本文にある。VRO-AT-06〜09 の要素には、上の開き方の表で「VRO-AT の行の要素にするもの」とした §6 の条件がすべて入る。テストの無い要素か逸脱一覧の行が残る行は `tests = []` で、`note` にその要素がある。
     「満たした」に数える行があれば、全要素にテストの assert がある。VRO-AT-06〜08 の `note` に実装範囲 4 の最後の文がある。確かめ方: レビュー役が対応表を §17・§6 の原文と突き合わせる。
   - **PGC2-AT-03**（数）: `cargo test --test phase_gates_contract -- --nocapture` の Phase 7 の行の `全` が 15、`ID 未採番` が 21 になる。ほかの Phase の行は実装前と同じ。確かめ方: 実装前後の出力を PR 本文に貼る。
@@ -1937,7 +1937,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - `tests/phase_gates_contract.rs` で `docs/phase-gates.toml` を読むのは `phase_gates_follow_field_definitions` だけで、問題の一覧が空かだけを assert し、数では失敗しない。残りの 4 テストは埋め込みの文字列を使う。行を足しても既存テストの期待値は変わらない。
     `open` の id は `slices.toml` にあり `done` でないことが要る（`check`）。placeholder を分割して id が消えるとこのテストが落ち、行の読み直しが起きる。Phase 1 の行も `placeholder-e10-scheduler-facade-unify` を `open` に置いている。
   - 見出し: `### 4.1.1 …`（180 行）・`## 6. Phase 7受入matrix`（382）・`### 6.1`（384）・`### 6.2`（415）・`### 6.3`（453）・`### 6.4`（469）・`## 17. 最終受入基準`（1871）・`## 18. …`（1893）。VRO-AT-01〜15 は §17 の表に 1 行ずつある。
-    数えた行: §6.1 の表 14 行と追加の箇条 5、§6.2 の「全fieldで次も必須」の箇条 6、§6.3 の表 9 行、§6.4 の表 9 行、§18 の箇条 4。
+    数えた行: §6.1 の冒頭の段落 2（386・388 行）と表 14 行と追加の箇条 5、§6.2 の「全fieldで次も必須」の箇条 6、§6.3 の表 9 行、§6.4 の表 9 行、§18 の箇条 4。
   - `tests/*.rs` と `src/` を `rust-version`・`ci.yml`・`.github`・`deploy/`・`Dockerfile` で探すと、当たるのは `tests/slices_contract.rs:303`（Markdown のリンクの検査で `.github` をたどる）だけで、VRO-AT-01・13・15 を確かめるテストは無い。リポジトリに `fuzz/`・`deploy/`・`Dockerfile` は無い。
   - `Cargo.toml:11` は `rust-version = "1.97"`、`ci.yml` は 3 OS の `test` と `msrv`（1.97.0）の job を持つ。GitHub API（`rulesets`、2026-12-30 に読んだ）では main のルールセットの required status check に 3 OS の Test・MSRV・Lint・Coverage がある。これはリポジトリの外の設定で、テストの観測ではない（Q3=A のとおり数えない）。
   - VRO-AT-09 の部分を確かめるテストは、`src/embedding.rs` の `default_config_is_tree_walk_current`・`builder_default_builds_tree_walk_engine`（既定が tree）・`vm_experimental_requires_opt_in`（opt-in 無しの build を拒否）と、`tests/cli_vm_warning.rs` の `cvw_at_01_*`（CLI の警告）である。
