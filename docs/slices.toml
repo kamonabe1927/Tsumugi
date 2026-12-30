@@ -4411,9 +4411,14 @@ impl_pr    = 881
 #   Omit・TypeOnly のどちらでも sink の全 envelope に fake secret が現れず、response の body が宣言どおりの形になることを tree と VM で確かめる、CAP-AT-22 の行の tests が埋まり open が空になる）。
 # テストが漏れを見つけたら実装の変更が要るので、その扱い（同じスライスで直すか分けるか）は設計で決める。
 # parent・order の置き方は上の (1)〜(4) と同じ（order は (4) の 47 の次。空きが無いため旧 48〜190 を 1 つずつ後ろへ付け直した。相対順は変えない。対応は PR 本文）。
+# 設計で確かめた範囲: VM は登録 host function を持てない（空でない registry と VmExperimental の build を拒否する）ので、「tree と VM で確かめる」は tree だけにした（判断役が選択（PR #882）、Q1=A。spec の小節の決定記録）。
+#   main f332408 では漏れは無く、src/ は 0 行。テストが漏れを見つけたら、このスライスでは直さずに止まる。
 [[slice]]
 id         = "audit-result-policy-secret-test"
-title      = "結果の policy が Omit・TypeOnly の登録 host function で、fake secret の本文が sink に届く event に 0 であることを tree と VM のテストで確かめる（capability-model §19 CAP-AT-22 の Phase 6 の部分、週次計画 #857 P-4）"
-status     = "todo"
+title      = "結果の policy が Omit・TypeOnly の登録 host function で、fake secret の本文が sink に届く event に 0 であることをテストで確かめる（VM は登録 host function を持てないので tree だけ。capability-model §19 CAP-AT-22 の Phase 6 の部分、週次計画 #857 P-4）"
+status     = "ready"
 parent     = "Phase 6 残"
+spec       = { doc = "docs/determinism-and-audit.md", section = "audit-result-policy-secret-test 実装スライス（登録 host function の結果の policy が `Omit`・`TypeOnly` のとき、結果の本文が sink の event に出ないことをテストで固定する）" }
+acceptance = ["ARP-AT-01..03"]
 order      = 48
+design_pr  = 882
