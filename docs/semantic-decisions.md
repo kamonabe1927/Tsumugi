@@ -1,6 +1,6 @@
 # Tsumugi — 次期意味論・実装決定
 
-最終更新: 2026-12-29
+最終更新: 2026-12-30
 
 設計ステータス: **次期仕様確定（本文）＋ 実装の現在地（下記の逸脱一覧）**
 
@@ -1744,11 +1744,12 @@ Null フォールバックは持たない
 
 #### 17.4.1 採用判断
 
-`list_dir` は、ディレクトリ列挙開始後の**個別 entry 取得失敗を黙殺しない**。safe profile では entry error が 1 件でもあれば、部分結果を成功 List として返さず、構造化した host error にする。非 UTF-8 の entry 名を lossy 変換して同一視しない。
+`list_dir` は、ディレクトリ列挙開始後の**個別 entry 取得失敗を黙殺しない**。profile によらず、entry error が 1 件でもあれば、部分結果を成功 List として返さず、構造化した host error にする。非 UTF-8 の entry 名を lossy 変換して同一視しない。
 
+- 列挙を始める前の失敗（存在しないパス・通常ファイル・`read_dir` 自体の失敗など）: `host` error（category は既定の `filesystem`）。安全な解決を保証できない拒否（`SecureResolutionUnsupported`）の code だけは [Capability Model仕様](capability-model.md) §8.3 契約3 が定める。
 - 個別 entry 取得失敗: `host` error（category は `directory_read`）。
-- 非 UTF-8 の entry 名: safe profile では entry 名を String として返せないため、`host` error（category は `invalid_encoding`）とする。将来 opaque entry ID / Bytes 型を導入する場合はそちらで表現する。
-- legacy profile では現行互換（失敗時 Null、lossy 名）を adapter 層で提供してよいが、capability denial を Null へ畳まない。
+- 非 UTF-8 の entry 名: entry 名を String として返せないため、`host` error（category は `invalid_encoding`）とする。将来 opaque entry ID / Bytes 型を導入する場合はそちらで表現する。
+- legacy profile でも上の 3 つは safe profile と同じ catch 可能な `host` error にする。失敗を Null・欠けた List・lossy 名にする互換は提供しない。capability denial も Null へ畳まない。
 - 列挙は snapshot とし、ordering・件数・bytes budget を adapter 契約に含める（budget は REV-015 / execution-control 側の実装に接続）。
 
 これは次期 Capability Model の `DirectoryEntry.name`（検証済み String, `capability-model.md`）とも整合させる。
@@ -1764,31 +1765,36 @@ Null フォールバックは持たない
 ```text
 list_dir(path):
   authorize(path)                 # capability 拒否は sandbox/capability error（Null にしない）
-  read_dir 失敗                    -> safe: host(directory_read) / legacy: Null
+  列挙を始める前の失敗             -> host(filesystem)          # read_dir 自体の失敗を含む
   各 entry:
-    取得失敗                       -> safe: host(directory_read) / legacy: skip
-    file_name が非 UTF-8           -> safe: host(invalid_encoding) / legacy: lossy 文字列
+    取得失敗                       -> host(directory_read)
+    file_name が非 UTF-8           -> host(invalid_encoding)
     件数/bytes budget 超過         -> collection_limit / budget（既存契約）
   snapshot を確定し ordering 済み List を返す
 ```
 
+`host(...)` の結果は safe・legacy のどちらの profile でも同じである。
+
+列挙を始める前の失敗を `filesystem` とし、legacy も safe と同じ `host` error にする記述は、loop:drift #755 の D-206 を受けて直した（Q1=A、判断役が選択。https://github.com/kamonabe1927/Tsumugi/issues/755#issuecomment-8203345992 ）。それまでの擬似コードは、`read_dir` の失敗を safe は `directory_read`・legacy は Null、entry の取得失敗を legacy は skip、非 UTF-8 名を legacy は lossy 文字列としており、[言語仕様](language-spec.md)「組み込み関数」の「許可された操作の失敗」と実装に食い違っていた。理由: ホスト機能の失敗も正式な実行結果として扱い、構造化された失敗を best-effort の継続より優先する（[マニフェスト](manifesto.md) 原則 6 と優先順位の表）。§17.4.1 と §17.4.5 が `directory_read` を割り当てるのは個別 entry の取得失敗だけで、§17.4.2 は部分結果を成功 List として返す形を却下している。採らなかった案B（legacy の Null・skip・lossy を目標に残し、実装との差を逸脱一覧に載せる）は、失敗を成功の値に畳むため採らない（原則 6・7）。実装の挙動は変えない。
+
 #### 17.4.4 tree / VM 変更箇所
 
-- `src/builtin_core.rs`: `builtin_list_dir` の `entries.flatten()` を、各 entry の `Result` を検査する形へ変更する。`to_string_lossy` を廃し、非 UTF-8 は profile に応じて error か legacy 変換にする。
-- profile 判定は capability / ExecutionContext 側の safe/legacy に接続する（REV-014 の request 化と同一基盤）。
+- `src/builtin_core.rs`: `builtin_list_dir` の `entries.flatten()` を、各 entry の `Result` を検査する形へ変更する。`to_string_lossy` を廃し、非 UTF-8 は profile によらず error にする。
+- `list_dir` の失敗の写像に profile の分岐を置かない。
 - tree / VM は同じ registry / handler（AUD-049）を共有し固有処理を持たない。
 
 #### 17.4.5 error
 
+- 列挙を始める前の失敗: `host` / `host function の実行に失敗しました: list_dir (filesystem)`
 - entry 取得失敗: `host` / `host function の実行に失敗しました: list_dir (directory_read)`
-- 非 UTF-8 名（safe）: `host` / `host function の実行に失敗しました: list_dir (invalid_encoding)`
+- 非 UTF-8 名: `host` / `host function の実行に失敗しました: list_dir (invalid_encoding)`
 - line は `list_dir(...)` call 式。OS の生 message を埋め込まない。
 
 第3.4節の host error inventory へ上記 category を追記する。
 
 #### 17.4.6 移行
 
-「一部 entry が欠けた List が成功で返る」挙動、および非 UTF-8 名が置換文字列で返る挙動に依存した source は変わる。legacy profile で当面の互換を取る。
+「一部 entry が欠けた List が成功で返る」挙動、および非 UTF-8 名が置換文字列で返る挙動に依存した source は変わる。legacy profile でも互換は取らず、safe profile と同じ `host` error にする。
 
 #### 17.4.7 テスト行列
 
@@ -1796,12 +1802,13 @@ list_dir(path):
 - Unix の異なる invalid-byte 名が同じ lossy 文字列になる case
 - partial success を成功 List として返さないこと
 - ordering と budget N / N+1
-- safe / legacy profile 差
+- 列挙を始める前の失敗（存在しないパス・通常ファイル）が `host`（category `filesystem`）になること
+- safe / legacy profile で失敗の kind と category が同じこと
 - tree / VM 一致
 
 #### 17.4.8 受入基準
 
-- entry error が 1 件でもあれば safe profile で成功 List を返さない。
+- entry error が 1 件でもあれば、safe / legacy のどちらの profile でも成功 List を返さない。
 - 非 UTF-8 名を lossy 変換して同一視しない。
 - capability denial を Null へ畳まない。
 - tree / VM の結果・error・ordering が一致する。
