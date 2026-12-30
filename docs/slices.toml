@@ -3776,9 +3776,12 @@ order      = 162
 # order の付け直し: 155 → 156（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-rev-010"
-title      = "placeholder: 32-bit target の i64 as usize の wrap を try_from / checked へ直す（REV-010。分割前）"
-status     = "todo"
+title      = "script の Int から usize への変換を checked にし、slice・range・index が 32-bit target で wrap しないようにする（REV-010）"
+status     = "ready"
 parent     = "REV-010"
+spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-010 実装スライス（script の Int から `usize` への変換を checked にし、List の要素数の検査を確保の前に正しく行う）" }
+acceptance = ["CUC-AT-01..05"]
+design_pr  = 886
 order      = 163
 
 # 見積もり: language revision・engine 差・status の機械可読な単一正本と生成。owning spec が未定（ロードマップの表で —）で、設計の前に置き場所の判断が要る見込み。2〜4 本。
