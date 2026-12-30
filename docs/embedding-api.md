@@ -1955,7 +1955,7 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
 
 ### placeholder-rev-014 実装スライス（同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-014` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-014（sandbox・env・limits・stdio・clock が process-global か first-use global）を扱う。目標は §3・§6・§10 規則 7、[Capability Model仕様](capability-model.md) §15、[次期意味論・実装決定](semantic-decisions.md) §14.3 の「同一processの2 executionが異なるpolicyを持てる」。判断の候補 Q1〜Q3 を設計 PR #888 に出し、下は推奨案（Q1〜Q3 = A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-014` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-014（sandbox・env・limits・stdio・clock が process-global か first-use global）を扱う。目標は §3・§6・§10 規則 7、[Capability Model仕様](capability-model.md) §15、[次期意味論・実装決定](semantic-decisions.md) §14.3 の「同一processの2 executionが異なるpolicyを持てる」。判断の候補 Q1〜Q3 を設計 PR #888 に出し、判断役が Q1〜Q3 = A を選択した（PR #888）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
 
 - **設計時点の事実**（main `c5fc16e`）:
   1. 報告書が挙げた現行箇所は、facade の `Engine`（`src/embedding.rs`）の経路では 1 つを除いて残っていない。残るのは事実 8 の CWD である。
@@ -1977,18 +1977,18 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
   1. `tests/engine_isolation.rs` を足す。tenant A・B の設定の組を 2 つ持ち、同じ script を facade の `Engine` で流す。違えるのは env の値と key の有無、引数、`FixedClock` の時刻、stdin の行、stdout の書き込み先、filesystem の grant の有無、`ProcessExit` の grant の有無、`max_collection_elements`、`total_fuel` とする。
   2. script は各値を `print` し、grant が無い操作は `try/catch` で canonical 種別を `print` する。期待は、tenant ごとの固定の期待値（stdout の全文と outcome の種類）と、単独で実行した結果との一致の 2 つで確かめる。前者が無いと、両方に同じ漏れがあるとき見逃す。
   3. tree（`Backend::TreeWalk`）と VM（`Backend::VmExperimental`）の両方で流し、stdout・outcome・`usage.committed` が tenant ごとに一致することも確かめる。
-  4. 同じテストファイルか `tests/ambient_access_audit.rs` に、production コードの共有の状態を許可リストで固定する静的検査を足す（Q2）。切り出しと `use` の照合は `tests/support/source_scan.rs` を共有し、許可リストは事実 3 の 5 つに理由を付けたものとする。`&'static` の型と `chunk.rs` の `OnceCell` を違反に数えない。
+  4. 同じテストファイルか `tests/ambient_access_audit.rs` に、production コードの共有の状態を許可リストで固定する静的検査を足す（Q2=A）。切り出しと `use` の照合は `tests/support/source_scan.rs` を共有し、許可リストは理由付きにする。事実 3 の 5 つは main `c5fc16e` の値なので、実装時点の main で事実 3 と同じ探し方で探し直し、その結果と突き合わせてから書く。5 つと違えば、増減と理由を実装 PR の本文に書く。policy を持つものが増えていたら許可せず、止まって PM に返す。`&'static` の型と `chunk.rs` の `OnceCell` を違反に数えない。
   5. `src/` は変えない。テストが落ちたら、推測で直さず止まって PM に返す。
 - **範囲外（逸脱）:**
   - scheduler の `Engine` の request に capability・引数・budget を持たせること（事実 7）。後続は `placeholder-e10-scheduler-facade-unify`（`todo`）。
-  - 事実 8 の CWD。後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す（Q3）。本スライスのテストは `FilesystemCapability::new`（mount 相対の path）だけを使う。
+  - 事実 8 の CWD。後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す（Q3=A）。本スライスのテストは `FilesystemCapability::new`（mount 相対の path）だけを使い、`new_legacy` は使わない。CWD の差を期待値に入れない。
   - terminal のあと arguments が context に残ること（本書の逸脱一覧の行。`rev-007-exec-state-tree`・`rev-007-exec-state-vm`）。次の `run` が入れ直すので、本スライスの期待とは食い違わない。
   - 報告書の改善設計の `host_services`・`admission` を `EngineConfig` に置く形。§3 は `EngineConfig` を 2 field と決めている。
   - `EngineLimits` の既定が `available_parallelism` を読むこと（`src/scheduler.rs:142`。実行予算・協調実行仕様 §12 が決めた既定で、host が値を渡せば使わない）。
   - semantic-decisions §14.3 のテスト行列の残り（symlink の policy・rename・mount の全組合せ）。本スライスは `Read` の許可と拒否だけを使う。
   - 静的検査が見ない形の共有の状態（依存 crate の中、macro が作る `static`、OS の資源）。
 - **既存テスト:** 期待値の変わるものは無い（`src/` を変えず、テストを足すだけ）。受入基準どうしは、事実 6 のとおり EIS-AT-02 だけ比べる範囲を `usage.committed` に絞ることで両立する。
-- **done にする実装 PR で直す文書:** ロードマップの REV-014 を 🟡 にし、残りが scheduler の request（E10）と legacy の CWD（`rev-014-legacy-cwd-snapshot`）だと書く（Q1）。本書の逸脱一覧に足す行・消す行は無い。
+- **done にする実装 PR で直す文書:** ロードマップの REV-014 を 🟡 にし、残りが scheduler の request（E10）と legacy の CWD（`rev-014-legacy-cwd-snapshot`）だと書く（Q1=A）。本書の逸脱一覧に足す行・消す行は無い。
 - **想定の変更規模:** `src/` 0 行、テスト 250〜400 行、文書 1〜3 行。触る仕組みは埋め込み API の分離のテスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えない。
 - **触る trust boundary と脅威:** B2（認可境界）と B5（情報流出境界）。実行時の挙動は変えない。[脅威モデル](threat-model.md) の TM-020（context の再利用で前の実行の capability・引数・env が漏れる）を EIS-AT-02、TM-001（ambient な利用）の process 全体の設定の面を EIS-AT-01・05 で確かめる。
 - **受入基準:**
@@ -1996,7 +1996,12 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
   - **EIS-AT-02（1 つの context の再利用）:** 1 つの Engine と 1 つの context で A・B を交互に流しても、outcome の種類・stdout・`usage.committed` が tenant ごとの期待に一致する。B の実行から A の env の key・引数・時刻・file の中身が読めない。A の実行のあとに空の `CapabilitySet` で env・clock・stdin・stdout・filesystem・exit を 1 操作ずつ別の script で流すと、どれも未捕捉の `RuntimeError`（filesystem は `sandbox`、ほかは `capability`）になる。tree と VM。
   - **EIS-AT-03（並列）:** 1 つの Engine を複数の thread で共有し、thread ごとの context と request で A・B を同時に繰り返し流しても、結果が単独の実行と一致する。tree と VM。
   - **EIS-AT-04（import の resolver）:** 同じ specifier に別の source を返す 2 つの resolver と、resolver の無い request で link する。どの順でも、それぞれの source で実行され、resolver の無い link は `LinkError::Denied` になる。tree と VM。
-  - **EIS-AT-05（共有の状態の静的検査）:** production コードの `static`・`thread_local!`・`OnceLock`・`LazyLock` が、理由付きの許可リストのものだけである。許可リストに無い `static` と `OnceLock` を入れた文字列で落ち、使われない許可でも落ちることを同じテストで確かめる。
+  - **EIS-AT-05（共有の状態の静的検査）:** production コードの `static`・`thread_local!`・`OnceLock`・`LazyLock` が、実装時点の main で探し直した結果と突き合わせた、理由付きの許可リストのものだけである。許可リストに無い `static` と `OnceLock` を入れた文字列で落ち、使われない許可でも落ちることを同じテストで確かめる。
+- **決定記録（判断役が選択（PR #888）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/888#issuecomment-8238066434 、決定 https://github.com/kamonabe1927/Tsumugi/pull/888#issuecomment-8238108180 。
+  - **Q1 = A**（範囲）: facade の `Engine` の分離をテストで固定する 1 本にし、done のとき REV-014 は 🟡 にする。理由: facade の移設は済んでいて、残るのは「分かれていること」の裏付けである（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。scheduler の統合は `placeholder-e10-scheduler-facade-unify` の範囲なので、✅ でなく 🟡 が事実に合う。採らなかった案: B（scheduler の request への移設も含める）は、公開 API を変えて E10 の設計を先取りし、[開発ループ手順書](loop-runbook.md) §14.1 の「触る仕組みは 1 つ」と原則 8 に合わない。C（テスト無しで ✅）は、裏付けの無いまま完了とするので原則 9 に反しうる。
+  - **Q2 = A**（静的検査）: 共有の状態を理由付きの許可リストで固定する。理由: 動的なテストは script が触った設定しか見ないので、新しい process 全体の設定が足されても落ちない。静的検査で入口を固定するほうが、原則 2 を保つ検証として原則 9 に合う。`production_lines` を使えるので足すものは小さい。採らなかった案: B（動的なテストだけ）は、REV-014 の指摘そのもの（process-global な設定）の再発を見逃す。
+  - **Q3 = A**（legacy の CWD）: 逸脱一覧に行を足し、後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す。理由: 公開の `new_legacy` が CWD を引数で受けるか構築時に読むかを先に決める必要があり、挙動も変わるので、`src/` 0 行のスライスと分ける（§14.1、原則 8）。行とスライスの両方を残し、直す道筋を記録する（原則 9）。ずれの流入（手順書 §12.3）ではなく、ロードマップの項目の残りとして扱う（先例 `rev-011-backend-deviations`、PR #887）。採らなかった案: B（このスライスで直す）は、公開 API の判断と挙動の変更がテストの追加と同じ PR に入る。C（行だけにする）は、ambient な状態で route 先が変わる差（原則 2・5）に直す予定が残らない。
+  - **設計で守ること**（判断のとおり）: (1) EIS-AT-05 の許可リストは、実装時点の main で探し直した結果と突き合わせる（実装範囲 4）。(2) 本スライスのテストは `new_legacy` を使わず、CWD の差を期待値に入れない（範囲外の CWD の項）。
 
 ## 15. 受入基準
 

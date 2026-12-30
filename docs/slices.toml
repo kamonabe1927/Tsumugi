@@ -3834,7 +3834,7 @@ acceptance = ["EIS-AT-01..05"]
 design_pr  = 888
 order      = 165
 
-# placeholder-rev-014（REV-014）の設計で見つけた残り。legacy の filesystem（FilesystemCapability::new_legacy）が、相対 path を操作のたびに process の CWD で
+# placeholder-rev-014（REV-014）の設計で見つけた残りを分けた（判断役が選択（PR #888）、Q3=A）。legacy の filesystem（FilesystemCapability::new_legacy）が、相対 path を操作のたびに process の CWD で
 #   絶対化する（src/capability.rs の absolutize_lexical）のを、start 時の CWD の snapshot に直す（capability-model §14.3、同仕様の逸脱一覧の行）。
 #   設計で決めること: CWD を公開の new_legacy の引数で受けるか、構築時に 1 回読むか。filesystem を grant しない legacy の set の形式検査（legacy_lexical_check）も同じ関数を使う。
 #   見積もり: src/ 30〜100 行（capability.rs・cli_capability.rs）、テスト 60〜150 行。受入基準 3〜4。tree と VM が共有する経路なので 1 本。
