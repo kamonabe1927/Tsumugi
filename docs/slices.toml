@@ -3793,10 +3793,27 @@ order      = 163
 # order の付け直し: 156 → 157（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-rev-011"
-title      = "placeholder: language revision・engine 差・status を機械可読な単一正本から生成する（REV-011。分割前）"
+title      = "言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる（REV-011）"
+status     = "ready"
+parent     = "REV-011"
+spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-rev-011 実装スライス（言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる）" }
+acceptance = ["VDC-AT-01..05"]
+design_pr  = 887
+order      = 164
+
+# placeholder-rev-011（REV-011）の設計で、engine 差の分を分けた（判断役が選択（PR #887）、Q2=A）。verification-release-operations §4.2 の「language-spec.md が既知 backend 差として
+#   挙げる事項と、各 spec の逸脱一覧にある既知 backend 差の行が一致する」を cargo test で確かめる。先に、逸脱一覧の行のうちどれが backend 差かを
+#   機械で見分ける印と、tests/vm_parity.rs の KNOWN_DIFFS（0 件）との関係を決める（設計の判断）。
+#   見積もり: src/ 0 行、テスト 150〜300 行、文書は逸脱一覧の行の仕分け（8 つの spec）。受入基準 3〜4。1 本。
+#   lineage は付けない（大きさと、決めることの違いで分けたスライスで、前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-007-exec-state-tree）。
+#   order はすべてのスライスより後（165〜191 が埋まっていて、間に入れると todo 26 本の付け直しが要る。急ぐ理由が無い）。
+[[slice]]
+id         = "rev-011-backend-deviations"
+title      = "既知の backend 差を機械で見分けられる形にし、language-spec と各 spec の逸脱一覧の一致を契約テストで確かめる（REV-011 の残り）"
 status     = "todo"
 parent     = "REV-011"
-order      = 164
+depends_on = ["placeholder-rev-011"]
+order      = 192
 
 # 見積もり: sandbox / env / limits / stdio / clock を EngineConfig / ExecutionRequest へ移す。公開 API に触れ、3〜6 本に分かれる見込み。
 # order の付け直し: 137 → 138（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。

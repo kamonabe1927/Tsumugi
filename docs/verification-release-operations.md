@@ -1958,6 +1958,56 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - Q4=A（§4.1.1 の条件）: 「release（Phase 7）での引き上げ」を `[[unnumbered]]` に 1 行置く。理由: 原文が Phase 7 の完了 gate を名指しし、本書の逸脱一覧の 5 行が「Phase 7 で解除する」としてこの条件を待っている。どの VRO-AT の原文にも現れないので、置かなければ残りに数えられない（原則 9）。
     原文が Phase を名指しする点で、列も原文も名指ししないものを足さない PR #831 の Q4=A・PR #852 の Q4=B と分かれる。設計で守ること: 行はこの箇条だけにし、同節の開発フェーズの箇条は行にしない。採らなかった B（「探し方の限界」に書く）は、残りに数えられない。
 
+### placeholder-rev-011 実装スライス（言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-011` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-011（revision・engine 差・実装 status の文書の drift）のうち、版の番号の分を直す。目標は §3.1・§3.2 と §4.2 の「package versionと言語revisionが各正本と一致する」。判断の候補 Q1〜Q3 を設計 PR #887 に出し、判断役が Q1〜Q3 = A を選択した（PR #887）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
+
+- **設計時点の事実**（main `788b4db`。探し方は 3 種類: (1) `git ls-files` の全ファイルから `docs/slices.toml`・`semantic-review/`・`docs/history/` を除き、今の値の `0.21`・`V0_21`・`0_21`・`0.1.0`・`1.97` を文字列で探して 1 件ずつ読んだ。(2) ルートの `*.md`・`docs/`・`.github/` から `0.10`〜`0.29` を探し、revision・version・現行などの語がある行を読んで、古い番号が現在値として残っていないかを見た。(3) (1) と同じ範囲（コード・コメント・テスト・スクリプト・凍結ファイルを含む）を、番号でなく「現行 revision」「既定」と revision の組・「バージョン」・MSRV・`rust-version`・toolchain・package version・`CURRENT`・`V0_`・`CARGO_PKG_VERSION` などの語で探し、当たった行を読んだ。(3) は PR #887 のレビューの指摘 1・2 を受けて足した。これらの語も番号も使わずに版を述べる文は見つからない）:
+  1. 報告書が挙げた番号の食い違い（README 0.14・design 0.11・embedding-api `V0_11`）は、今はどれも直っている。現在値の写しのうち、検査の対象にするものは下の表で、値はすべて一致している。コメントの写しは事実 4、検査に入れない写しは「範囲外」に挙げる。残る問題は、一致を確かめる検査が無く、次に番号を上げたときに同じずれが起きることである。
+
+     | 値 | 正本 | 現在値を写している箇所 |
+     |---|---|---|
+     | 言語 revision `0.21` | `docs/language-spec.md:3`（「バージョン: 0.21」。§3.1 の 2） | `src/embedding.rs:71` の `LanguageRevision::CURRENT`、`docs/embedding-api.md:89-94`（§3 の擬似コード）、`README.ja.md:32`、`docs/design.md:349` |
+     | package version `0.1.0` | `Cargo.toml:3`（§3.1 の 1） | `README.ja.md:32`、`docs/design.md:349`、`docs/language-spec.md:7` |
+     | MSRV `1.97` | `Cargo.toml:11` の `rust-version`（§3.2） | §3.2 の「MSRVは**Rust 1.97**とする」、`docs/design.md:340`・`:345`、`CONTRIBUTING.ja.md:128`、`CONTRIBUTING.md:128`、`docs/roadmap.md:60`（AUD-045 の行の「MSRV 1.97」）、`.github/workflows/ci.yml:90-98` の `msrv` job |
+  2. `README.md`（英語の概要）は package version・言語 revision・MSRV のどれも書いていない。番号があるのは `README.ja.md` だけである。
+  3. 実行時の値はすでに 1 か所から出ている。監査の envelope の `language_revision` は `LanguageRevision::as_str()`（`src/embedding.rs:2151`・`:3422`）、`engine_version` と CLI の `--version`・REPL の起動行は `CARGO_PKG_VERSION`（`src/embedding.rs:2266`・`:3460`、`src/engine/audit_drive.rs:190`、`src/main.rs:102`・`:591`・`:863`）を使う。
+  4. コードのコメントにも現在値の写しがある。`src/vm.rs:250`・`:494`・`:555` と `src/eval.rs:722`・`:819` の「（=0.21）」、`src/embedding.rs:62` の `V0_21` の説明の「（現行）」、`tests/integration.rs:2427` の「default profile（revision 0.21）」、`src/embedding.rs:51-53` の `LanguageRevision` の説明である。最後のものは「仕様文書の擬似コードは `V0_11` を例示する」と古く、参照先の「`docs/roadmap.md`『バージョン番号の扱い』」という節も無い。`V0_11` の記述は [組み込みAPI仕様](embedding-api.md) の逸脱一覧（loop:drift #755 の D-195 の (1)）に行がある。
+  5. §4.2 の検査のうち、相対 link（anchor を除く）は `tests/slices_contract.rs` の `markdown_relative_links_resolve`、builtin の一覧と生成文書は `tests/builtin_registry_contract.rs` が、どちらも `cargo test` で確かめている。版の番号を確かめるテストは無い。`docs` job も無く（冒頭の逸脱一覧）、`.github/**` は凍結ファイルなのでループは job を足せない。`cargo test` に置けば今の CI で走る。
+  6. engine 差には、機械可読な一覧が 1 つある。`tests/vm_parity.rs:2808` の `KNOWN_DIFFS`（0 件）で、実際の差と完全一致しなければ CI が落ちる。ただし比べるのは同テストのケースの範囲だけで、VM だけに当たる行は各 spec の逸脱一覧に残っている（例: `docs/determinism-and-audit.md:26`、`docs/execution-control.md:52`、`docs/capability-model.md:31`）。その行を backend 差として見分ける印は無く、§4.2 の「`language-spec.md`が既知backend差として挙げる事項と、各specの逸脱一覧にある既知backend差の行が一致する」は機械では確かめられない。
+  7. 実装 status の正本は、報告書のあとに粒度ごとに 1 か所へ分かれた（[ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」）。スライスは `slices.toml`（`tests/slices_contract.rs` が検査）、Phase の完了 gate は `docs/phase-gates.toml`（`tests/phase_gates_contract.rs` が検査。§19）、項目はロードマップの表、逸脱は各 spec の逸脱一覧である。項目と逸脱は機械可読なファイルではない。
+- **実装範囲:**
+  1. `tests/version_contract.rs` を足す。正本から 3 つの値を読む: 言語 revision は `docs/language-spec.md` の「バージョン: 」の行（ちょうど 1 行あること）、package version と MSRV は Cargo が渡す `CARGO_PKG_VERSION`・`CARGO_PKG_RUST_VERSION`。依存 crate は足さない。
+  2. 写しの箇所を表にして持つ。1 項目は「ファイル・値の種類・値を差し込む文の型」で、正本の値を差し込んだ文がそのファイルにあることを確かめる。無ければ、ファイルと期待する文を並べて 1 度に全部報告する。項目は事実 1 の表の「写している箇所」のうち、`LanguageRevision::CURRENT` を除くすべてとする。`ci.yml` は読むだけで変えない。改行は CRLF を LF に直してから比べる（Windows の CI）。
+  3. `LanguageRevision::CURRENT.as_str()` が正本と一致することを確かめる。あわせて、`docs/embedding-api.md` §3 の擬似コードの `LanguageRevision` の variant の並びが、`src/embedding.rs` の enum と一致することを確かめる。
+  4. 検査は「ファイルの中身の表 → 問題の一覧」の関数にし、古い番号を入れた文字列で落ちることを同じファイルのテストで確かめる。
+  5. 事実 4 のコメントから現在値の番号を外す（「既定は `CURRENT`」の形）。`src/embedding.rs:62` は「（現行）」だけを外し、その版で変わった挙動の説明は残す。`src/embedding.rs:51-53` は、番号の正本が言語仕様で、package version とは独立に管理する（本書 §3.1）という説明に直す。挙動は変えない。
+- **番号を上げるときの手順（この検査のあと）:** 正本を直して `cargo test` を走らせ、報告された箇所を直す。報告書の受入条件「1 箇所変更すると生成物以外の手修正不要」は満たさない（写しは手で直す）。直し忘れは CI で落ちる（Q1=A）。
+- **範囲外（逸脱）:**
+  - engine 差の突き合わせ（事実 6）。後続の `rev-011-backend-deviations`（`todo`）で扱う（Q2=A）。
+  - 実装 status の新しい正本や、文書どうしの status の突き合わせ。状態の正本は粒度ごとに 1 か所ずつ決まっていて（事実 7）、別の正本を足すと同じ状態が 2 か所になる（Q3=A）。
+  - release manifest・release note・Git tag・OCI label との一致と、`tsumugi --version` に言語 revision と commit を出すこと。§16 Slice 4・5 の範囲で、冒頭の逸脱一覧に行がある。
+  - `docs` job（凍結ファイル）、Markdown の anchor の検査、§4.2 のほかの項目。
+  - 表に無い写し。検査が通っても、番号を上げたときに次の箇所は古いまま残りうるので、手で直す。新しい文書に現在値を書いたときも、表に足さなければ検査されない。
+    - MSRV: `Cargo.toml:9` と `.github/workflows/ci.yml:87` のコメント（1.97.0）、`.claude/skills/loop-advance/scripts/scheduled_ci_window.py:193` の job 名（後の 2 つは凍結ファイル）、本書の中で §3.2 の宣言の文以外に書いた行（§1・§2.2・§3.2 の例と運用規則・§4.1 の表・§9.2・§15.2・§17 の VRO-AT-01）。
+    - 言語 revision: `docs/language-spec.md:1058`（「言語仕様のバージョン（0.21）は変えず」）。
+    - `Cargo.lock` の package version は Cargo が管理し、CI の `--locked` が食い違いで落ちるので、表に入れない。
+  - ある版で挙動が変わったことの記録（「revision 0.21 以降」、決定記録の「仕様 revision は 0.21 のまま変えない」、`docs/design.md:779` の経緯、過去のスライス小節など）と、期待値や例の入力として番号を直接書く既存テスト。その時点の記録か固定の値で、現在値の写しではない。
+- **既存テスト:** 期待値の変わるものは無い。`src/embedding.rs` の `default_config_is_tree_walk_current` と `tests/audit_core.rs:225` は `"0.21"` を直接書き、`tests/differential.rs` の `fbcb3_at_05_revision_7_and_default_total_fuel` は `CURRENT` が `V0_21` であることを確かめる。本スライスは番号を変えないので、どれも今のまま通る。番号を上げる PR では、意図した変更として手で直す。
+- **done にする実装 PR で直す文書:** 冒頭の逸脱一覧の `docs` job の行に、版の番号は `cargo test` で確かめていることを書き足す（job が無い逸脱は残る）。組み込みAPI仕様の逸脱一覧の D-195 の行から (1) を外す（(2)・(3) は残す）。ロードマップの REV-011 を 🟡 にし、owning spec を本書にする。
+- **想定の変更規模:** `src/` はコメントだけで 10〜20 行。テストは 150〜250 行（既存テストはコメント 1 行）。文書は 5〜10 行。触る仕組みは文書の契約テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、同節の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威:** 該当なし。テストとコメントだけで、[脅威モデル](threat-model.md) §6 の B1〜B6 の実行時の挙動を変えない。
+- **受入基準:**
+  - **VDC-AT-01（言語 revision）:** `docs/language-spec.md` の「バージョン: 」の値が、`LanguageRevision::CURRENT.as_str()` と、事実 1 の表の言語 revision の写しすべてに一致する。組み込みAPI仕様 §3 の variant の並びが `src/embedding.rs` の enum と一致する。確かめ方: `tests/version_contract.rs`。
+  - **VDC-AT-02（package version）:** `Cargo.toml` の `version` が、事実 1 の表の package version の写しすべてに一致する。確かめ方: 同上。
+  - **VDC-AT-03（MSRV）:** `Cargo.toml` の `rust-version` が、事実 1 の表の MSRV の写しすべて（`ci.yml` の `msrv` job の toolchain を含む）に一致する。確かめ方: 同上。
+  - **VDC-AT-04（ずれを入れると落ちる）:** 表のどの項目についても、その箇所だけを古い番号にした文字列を渡すと、そのファイルを挙げた問題がちょうど 1 件返る。variant を 1 つ欠いた擬似コードと、「バージョン: 」の行が無い・2 行ある言語仕様も問題になる。確かめ方: 同じファイルのテスト。
+  - **VDC-AT-05（挙動を変えない）:** `src/` の差分がコメントだけで、事実 4 に挙げた箇所すべて（`src/embedding.rs:51-53`・`:62` を含む）に、現在値としての番号と「（現行）」が残らない（`:62` の `V0_21` の説明にある版の番号そのものは残す）。既存テストは `tests/integration.rs` のコメント 1 行のほかを変えずに `cargo test` が通る。確かめ方: 差分と CI。
+- **決定記録（判断役が選択（PR #887）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/887#issuecomment-8232253348 、決定 https://github.com/kamonabe1927/Tsumugi/pull/887#issuecomment-8232306118 。
+  - **Q1 = A**（番号のそろえ方）: 正本は今のまま（言語 revision は `docs/language-spec.md` の「バージョン: 」、package version と MSRV は `Cargo.toml`）にし、写しとの一致を `cargo test` の契約テストで確かめる。理由: §4.2 が求めるのは各正本と一致することの検査で、生成ではない。足す仕組みがテスト 1 つで済み（原則 8）、ずれが再現可能な検査で落ちる（原則 9、優先順位の表「再現可能な検証」）。報告書の「1 箇所変更すると生成物以外の手修正不要」は満たさない（上の「番号を上げるときの手順」）。採らなかった案: B（`project-metadata.toml` を正本にして生成する）は、§3.1 の正本の決定を変え、build か生成の仕組みが増える。variant の追加は挙動の分岐を伴い enum を生成しきれないので、手修正も残る。C（文書の一部だけをツールで書き換える）は、写しが 10 か所ほどで番号の変わる頻度も低く、手書きの文章に生成の区間の印を入れる重さに見合わない。
+  - **Q2 = A**（分け方）: 本スライスは版の番号だけにし、engine 差は後続の `rev-011-backend-deviations`（`todo`）に分ける。理由: engine 差は、逸脱一覧の行を backend 差と見分ける印の形を先に決め、8 つの spec の行を仕分ける必要がある別の判断である。分ければ番号の検査が先に入り、§4.2 の engine 差の項目は `todo` のスライスとして残る（原則 9、[開発ループ手順書](loop-runbook.md) §14.1）。採らなかった案: B（1 本で両方を扱う）は、印の判断と仕分けが同じ PR に入り、番号の検査が遅れる。C（`KNOWN_DIFFS` で足りるとし、スライスを作らない）は、逸脱一覧に残る VM の行を確かめないまま差が無いように見せうるので、原則 5・9 に反しうるとして外した。
+  - **Q3 = A**（実装 status）: 新しい正本は作らない。理由: ドキュメント運用ガイド「状態の正本は粒度ごとに 1 箇所だけ」が置き場所を 1 つずつ決めている。別の status のファイルを足すと同じ事項の状態が 2 か所になり、報告書が直したかった drift を作る側に回る（原則 8）。採らなかった案: B（ロードマップと `slices.toml` の食い違いを調べるテストを後続にする）は、REV-022 が ✅ のまま `todo` のスライス（`fix-fs-metadata-host-error`）を持つ今の状態で落ちるか、✅ のあとに fix を足してよいかの規則をテストが先に決めることになる。規則が決まってから別に扱える。C（項目ごとの status のファイルを作る）は、ロードマップの表と二重になり、同ガイドの決定と食い違う。
+
 ## 17. 最終受入基準
 
 本文書の「実装済み」への変更は次をすべて満たした場合だけ許可する。
