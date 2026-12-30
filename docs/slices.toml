@@ -3801,7 +3801,7 @@ acceptance = ["VDC-AT-01..05"]
 design_pr  = 887
 order      = 164
 
-# placeholder-rev-011（REV-011）の設計で、engine 差の分を分けた。verification-release-operations §4.2 の「language-spec.md が既知 backend 差として
+# placeholder-rev-011（REV-011）の設計で、engine 差の分を分けた（判断役が選択（PR #887）、Q2=A）。verification-release-operations §4.2 の「language-spec.md が既知 backend 差として
 #   挙げる事項と、各 spec の逸脱一覧にある既知 backend 差の行が一致する」を cargo test で確かめる。先に、逸脱一覧の行のうちどれが backend 差かを
 #   機械で見分ける印と、tests/vm_parity.rs の KNOWN_DIFFS（0 件）との関係を決める（設計の判断）。
 #   見積もり: src/ 0 行、テスト 150〜300 行、文書は逸脱一覧の行の仕分け（8 つの spec）。受入基準 3〜4。1 本。
