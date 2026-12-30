@@ -3831,6 +3831,7 @@ status     = "ready"
 parent     = "REV-014"
 spec       = { doc = "docs/embedding-api.md", section = "placeholder-rev-014 実装スライス（同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する）" }
 acceptance = ["EIS-AT-01..05"]
+design_pr  = 888
 order      = 165
 
 # placeholder-rev-014（REV-014）の設計で見つけた残り。legacy の filesystem（FilesystemCapability::new_legacy）が、相対 path を操作のたびに process の CWD で
