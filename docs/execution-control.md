@@ -6379,7 +6379,7 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
 
 ### placeholder-rev-010 実装スライス（script の Int から `usize` への変換を checked にし、List の要素数の検査を確保の前に正しく行う）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-010` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-010 を直す。§7.1 の「byte 長変換は `checked_*` を使う」「wrapping 更新してはならない」と §15.1 の「`usize` 変換で wrap しない」を、List・Str の index・`slice`・`range` に当てる。判断の候補 Q1〜Q3 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-010` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-010 を直す。§7.1 の「byte 長変換は `checked_*` を使う」「wrapping 更新してはならない」と §15.1 の「`usize` 変換で wrap しない」を、List・Str の index・`slice`・`range` に当てる。判断の候補 Q1〜Q3 を設計 PR #886 に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
 
 - **設計時点の事実**（main `0d5988a`。探し方は 2 種類: (1) `src/` を `as usize`・`as isize`・`try_from(`・`try_into(` で grep し、当たった箇所の型を読んだ。(2) `cargo clippy --all-features --lib --bins` に `clippy::cast_possible_truncation`・`clippy::cast_sign_loss` を足して走らせ、「32-bit wide pointers」の警告を拾った。(2) は型で見つけるが macOS で有効な cfg だけを見る。(1) は cfg によらない。2 つの結果は一致した）:
   1. 32-bit target で値が切り詰められる変換は、次の 7 関数の 13 か所だけである。残りの `as usize` は `u8`・`u16`・`u32`・enum・ポインタからの変換で、32-bit でも値を失わない。
