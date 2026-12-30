@@ -3603,6 +3603,37 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **Q2（既存テスト B2-AT-04 の期待値をどうするか）= A**: テストを §10 に合わせる。理由: (1) 「queue 上限の yield の区切りでは、その yield の組をこの 1 組とする」は決定済み（PR #820 の Q9=A）で、handle の経路はこの規則で動いている（`src/engine/audit_drive.rs` の `hold_yield`）。(2) spec が実装の正本で、テストの今の期待値は §10 と両立しない。(3) 今の確かめを残したうえで、区切りの内側に組が無いことを新しく確かめるので、検証は弱まらない（原則 9）。(4) 同じ待ちの記録が 2 つの経路で同じ形になる（原則 5）。
   - Q2 で採らなかった案 B（テストを変えず、facade だけ queue の上限の yield の区切りでも 1 組足せるようにする）: 決定済みの規則を facade についてだけ書き換え、同じ待ちの記録が経路で違う形になる。このスライスの目標にも例外を作る。マニフェストに反するとまでは見ないが、spec の既存の決定との一貫性と変更の小ささ（原則 8）で A に劣る。
 
+#### audit-result-policy-secret-test 実装スライス（登録 host function の結果の policy が `Omit`・`TypeOnly` のとき、結果の本文が sink の event に出ないことをテストで固定する）
+
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。[Capability Model仕様](capability-model.md) §19 の CAP-AT-22 の Phase 6 の部分（「Phase 6でsink eventも同じ」）のうち、まだ確かめていない結果側を、テストだけで埋める（週次計画 #857 の P-4）。目標の章は変えない。スライスの一行概要は「tree と VM」で確かめるとしていたが、VM は登録 host function を持てない。この扱いは判断の候補 Q1 で、以下は推奨の A（tree で確かめ、VM は build の拒否を根拠にする）の形で書いてある。
+
+設計時点（main `f332408`）の事実（探し方: `registered_value_field`・`registered_host_call_finished`・`settle_registered_result` の語で `src/` を grep し、呼び出し元を読んだ。挙動は、作業用の clone の `tests/audit_redaction.rs` に一時のテストを入れて流した。commit していない）:
+
+- **確かめていない部分**: `tests/audit_redaction.rs` の `ahf_at_03_registered_values_never_revealed_by_allow_list` は、引数に 3 つの policy を宣言するが、結果は `LengthOnly` だけである。結果の `Omit` の形は `tests/audit_hostcall.rs` の `ahf_at_03_shape_follows_descriptor_metadata` が、消費されない結果の `TypeOnly` の形は `tests/sync_run_host_call.rs` の `ahf_at_04_reevaluated_sync_call_does_not_leak_into_unconsumed_result` が見るが、どちらも fake secret の不在を見ない。`docs/phase-gates.toml` の CAP-AT-22（Phase 6）の行は、このため `tests` が空である（判断役が選択（PR #853）、Q1=A）。
+- **結果の値が event に入る道は 2 つ**: どちらも `registered_value_field`（`src/builtin_core.rs:2148`）で畳む。(a) script へ写す結果は `settle_registered_result`（`src/eval.rs:2114`）を通る。同期の呼び出し（`:4964`）と、cooperative の `Ready`・resume の後の消費（`:5374`）が使う。(b) resume で受け取ったが script へ写す前に実行が終わった結果は `close_open_host_call`（`:2033`）を通る。`Err`・Deny・打ち切りの response の `body` は `Omitted` で、値を持たない。
+- **漏れは無い**: 結果の policy 3 種、結果の形 3 種（Str、Str を持つ List、キーと値が Str の Dict）、道 4 つ（同期、`Ready`、`Pending` の後の消費、消費されない結果）の 36 通りを、body の allow-list を開けた監査付きの実行で流した。どれも sink の全 envelope の Debug に fake secret が無く、`body` は宣言どおりの形だった。`src/` の変更は要らない見込みである。
+- **テストが漏れを見つけられること**: `registered_value_field` の `Omit` か `TypeOnly` の腕、または `close_open_host_call` を、値の本文を載せる形に 1 つずつ書き換えると、一時のテストは 3 回とも失敗した。`close_open_host_call` の書き換えでは、`tests/audit_redaction.rs` の既存のテストは 1 件も失敗しなかった。
+- **VM には経路が無い**: `EngineBuilder::build` は、空でない host function registry と `VmExperimental` の同時設定を `ConfigError::HostFunctionsWithExperimentalBackend` で拒否する（`src/embedding.rs:483`）。`src/embedding.rs` の `vrr_at_05_host_functions_with_experimental_backend_is_rejected` と `tests/engine_api.rs` のテストが確かめている。差は [組み込みAPI仕様](embedding-api.md) と [Capability Model仕様](capability-model.md) の逸脱一覧にあり、延期先は E9 の残りである。
+
+- **実装範囲**:
+  1. `tests/audit_redaction.rs` に、fake secret を結果として返す登録 host function のテストを足す。request と response の field を allow-list に入れ、`max_revealed_body_bytes` を十分にとる（`ahf_at_03_registered_values_never_revealed_by_allow_list` と同じ）。script の source には fake secret を書かない。
+  2. `docs/phase-gates.toml` の CAP-AT-22（Phase 6）の行の `tests` に、`ahf_at_03_registered_values_never_revealed_by_allow_list` と 1 のテストを入れ、`open` を空にする。`note` は、引数側と結果側をどのテストが確かめるかと、VM を確かめていない理由（build の拒否と、延期先が E9 の残りであること）に書き直す。
+- **範囲外**:
+  - VM に登録 host function を入れること（E9 の残り）。入れるスライスで、このテストを VM に広げ、CAP-AT-22 の行を見直す。
+  - scheduler の handle の経路での確かめ。event を組むのは同じ評価器の上の 2 つの道だが、この経路では流していない。
+  - `response_bytes`。`Omit` でも、script へ写した結果の課金した byte 数が出る（一時のテストで Str 1 つのとき 20）。本文ではなく、CAP-AT-22 の対象ではない。
+  - `Err` の結果と、host が付けるエラーの文字列。`result_audit` は `Ok` の値の policy である。
+- **受入基準**:
+  - **ARP-AT-01（script へ写す結果）**: `result_audit` が `Omit`・`TypeOnly` の登録で、Str・Str を持つ List・キーと値が Str の Dict の fake secret を、同期・cooperative の `Ready`・`Pending` の後の消費で返す。sink の全 envelope の Debug に fake secret が 1 度も現れない。response の `body` は、`Omit` なら `Omitted { class: Body, original_bytes: 0 }`、`TypeOnly` なら型名だけである。呼び出しが `Success` で `response_bytes` が 0 でないことも見て、fake secret が実際に返ったことを示す。
+  - **ARP-AT-02（消費されない結果）**: `Pending` の結果を resume で受け取った後、script へ写す前に実行が止まる script（`ahf_reevaluated_sync_call_with` と同じ作り）で、同じ policy と形について同じことを確かめる。`response_bytes` は 0 なので、`Success` の `HostCallFinished` が 1 件あることで、結果が届いたことを示す。
+  - **ARP-AT-03（gate の行）**: 実装範囲 2 のとおりに行を直し、`cargo test --test phase_gates_contract -- --nocapture` の Phase 6 の「満たした」が、このスライスの前より 1 増える（設計時点は `満たした 0 / 全 4`）。
+- **テストが漏れを見つけたとき**: 設計時点では漏れは無い。実装までに main が変わって失敗したら、期待値を緩めず、このスライスの中で `src/` も直さずに止まる（documentation-guide「実装中に止まる場合」）。
+- **既存テスト**: 期待値は 1 つも変えない。`src/` を変えず、新しい期待値は既存の `ahf_at_03_*`・`ahm_at_*` と同じ `registered_value_field` の形なので、両立する。
+- **tree と VM**: 言語の挙動・課金・監査を変えない。同じ入力を VM で流せないので、[開発ループ手順書](loop-runbook.md) §6.7 の差分テストに足すケースも無い。
+- **done PR で行う文書の更新**: `docs/phase-gates.toml`（実装範囲 2）だけである。逸脱一覧に足す行・消す行は無い（VM の差の行は残る）。
+- **想定の変更規模**: `src/` は 0 行。テストは 150〜250 行（一時のテストは約 130 行）。触る仕組みは、登録 host function の response の redaction 1 つ。受入基準 3 項目。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B5（audit sink）と B3（host function registry/callback）。§10 の TM-010（audit event からの引数・result・secret の漏れ）に当たり、受入は ARP-AT-01・ARP-AT-02 と既存の TM-AT-10・CAP-AT-22 である。境界の実装は変えない。
+
 ### Slice 6: VM conformance
 
 - Charge opcode、StableError、FunctionId、host boundary、transaction、audit semantic eventをtreeと一致させる
