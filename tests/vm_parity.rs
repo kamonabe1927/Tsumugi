@@ -5283,6 +5283,84 @@ fn audit_cases() -> Vec<AuditCase> {
     cases
 }
 
+/// FBP-AT-05（audit-facade-backpressure-pair）: Started を含む全 event の最初の submit に `Pending` を
+/// 返すケース（ケース名 `audit/pending_all_<名前>_<slice fuel>_<queue の上限>`）。位置で決まる plan でも
+/// 全 event が対象なので、`HeapBytes` の `BudgetCharged` の件数が違う tree と VM で同じ組の位置になる。
+fn pending_all_audit_cases() -> Vec<AuditCase> {
+    // どのケースの event 数よりも多い（`fbp_at_05_pending_all_cases_are_not_vacuous` で確かめる）。
+    let plan = vec![tsumugi::ScriptedResponse::PendingThenAck { pending_times: 1 }; 4096];
+    let mut cases = Vec::new();
+    for (name, source, grant) in [
+        ("fs", AUDIT_FS_SOURCE, AuditGrant::ReadWrite),
+        ("caught", AUDIT_CAUGHT_SOURCE, AuditGrant::None),
+        ("loop", AUDIT_LOOP_SOURCE, AuditGrant::ReadWrite),
+        (
+            "runtime_error",
+            "let a = 1\nlet b = [1][5]\n",
+            AuditGrant::None,
+        ),
+    ] {
+        for slice_fuel in [None, Some(7)] {
+            for limit in [None, Some(0), Some(AUDIT_MEDIUM_LIMIT)] {
+                let label = |value: Option<u64>| value.map_or("default".into(), |v| v.to_string());
+                cases.push(AuditCase {
+                    slice_fuel,
+                    ..audit_case(
+                        &format!("pending_all_{name}_{}_{}", label(slice_fuel), label(limit)),
+                        source,
+                        grant,
+                        plan.clone(),
+                        limit,
+                    )
+                });
+            }
+        }
+    }
+    cases
+}
+
+/// FBP-AT-05: 全 event に `Pending` を返すケースの監査の列と outcome が tree と VM で一致する
+/// （`KNOWN_DIFFS` に項目を足さない）。どのケースも Started の直後に組が入り、監査が成立する。
+#[test]
+fn fbp_at_05_pending_all_cases_match() {
+    assert!(KNOWN_DIFFS.iter().all(|k| k.axis != Axis::Audit));
+    let diffs = with_stack(|| audit_diffs(pending_all_audit_cases()));
+    let problems = gate(&diffs, KNOWN_DIFFS, "audit/pending_all_");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// FBP-AT-05: 上のケースが空振りでないこと（plan が尽きず、Started の組と区切りの組が入る）。
+#[test]
+fn fbp_at_05_pending_all_cases_are_not_vacuous() {
+    use tsumugi::{AuditEvent, AuditYieldReason};
+    with_stack(|| {
+        for case in pending_all_audit_cases() {
+            for backend in [tsumugi::Backend::TreeWalk, tsumugi::Backend::VmExperimental] {
+                let run = run_audited_case(&case, backend, "fbp", &fake_clock());
+                let label = format!("{} {backend:?}: {}", case.name, run.outcome);
+                assert!(run.outcome.starts_with("Outcome("), "{label}");
+                assert!(run.raw.len() < case.plan.len(), "{label}");
+                assert!(
+                    matches!(
+                        run.raw[1].event,
+                        AuditEvent::Yielded {
+                            reason: AuditYieldReason::AuditBackpressure,
+                            ..
+                        }
+                    ),
+                    "{label}"
+                );
+                let pairs = run
+                    .envelopes
+                    .iter()
+                    .filter(|e| e.contains("Yielded { reason: AuditBackpressure"))
+                    .count();
+                assert!(pairs >= 2, "{label}: Started の組と terminal の区切りの組");
+            }
+        }
+    });
+}
+
 /// HCN-AT-05（fix-heap-charge-audit-notify）: HCN-AT-01・02 の script の監査の軸のケース（名前, source,
 /// `audit_slice_fuel`）。source は `tests/audit_core.rs` の HCN の script と同じ。
 const HCN_AUDIT_SOURCES: &[(&str, &str, Option<u64>)] = &[

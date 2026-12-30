@@ -220,8 +220,9 @@ fn assert_host_call_triples_complete(envelopes: &[AuditEnvelope]) {
 }
 
 /// Yielded/Resumed を LIFO で突き合わせ、pair が poll_index と reason を共有し、Yielded の
-/// poll_index が厳密単調増加することを検証する（§8/§15.3）。queue 上限 yield の flush 中に sink
-/// `Pending` が起きるとネストする（B-1 と同じ規律）。
+/// poll_index が厳密単調増加することを検証する（§8/§15.3）。slice fuel の yield の flush 中に sink
+/// `Pending` が起きるとネストする（B-1 と同じ規律）。queue 上限 yield の flush 中には、sink 由来の
+/// 組を積まない（§10）。
 fn assert_yield_pairs_lifo(envelopes: &[AuditEnvelope]) {
     let mut stack: Vec<(AuditYieldReason, u64)> = Vec::new();
     let mut last_poll_index: Option<u64> = None;
@@ -347,10 +348,10 @@ fn b2_at_03_queue_yield_respects_rules_7_8_9() {
 // -----------------------------------------------------------------------------
 
 #[test]
-fn b2_at_04_queue_yield_and_sink_pending_nest_and_complete() {
+fn b2_at_04_queue_yield_absorbs_sink_pending_and_completes() {
     // 既定 slice fuel（u64::MAX）では最初の flush は queue 上限 yield の境界で起きる。
     // Started の次に配送される envelope（その flush の先頭）で sink が 2 回 Pending を返すので、
-    // queue 由来の Yielded の内側に sink 由来の Yielded/Resumed がネストする。
+    // その区切りでは queue 由来の組が 1 組で、sink 由来の組は積まれない（§10、PR #878 の Q2=A）。
     let sink = Arc::new(ScriptedAuditSink::new([
         ScriptedResponse::AckCorrect,
         ScriptedResponse::PendingThenAck { pending_times: 2 },
@@ -370,25 +371,30 @@ fn b2_at_04_queue_yield_and_sink_pending_nest_and_complete() {
     let _ = std::fs::remove_dir_all(&base);
 
     assert_completed(&audited);
-    assert!(
-        backpressure_yield_count(&envelopes) >= 2,
-        "queue 由来と sink 由来の両方の AuditBackpressure yield が出る"
+    let (baseline, without_pending) = run_with_limit(TOP_LEVEL_LOOP, Some(SMALL_LIMIT), "at04-ack");
+    assert_completed(&baseline);
+    assert!(backpressure_yield_count(&without_pending) >= 2);
+    assert_eq!(
+        backpressure_yield_count(&envelopes),
+        backpressure_yield_count(&without_pending),
+        "sink の Pending で組は増えない（queue 由来の組だけ）"
     );
     assert_yield_pairs_lifo(&envelopes);
     assert_sequence_integrity(&envelopes);
     assert_host_call_triples_complete(&envelopes);
 
-    // ネストの確認: 先頭の 2 つの yield/resume event はどちらも AuditBackpressure の Yielded。
+    // queue 由来の Yielded の内側に組が無い: 各 Yielded の次の yield/resume event は対の Resumed。
     let yr: Vec<&AuditEvent> = envelopes
         .iter()
         .map(|e| &e.event)
         .filter(|e| matches!(e, AuditEvent::Yielded { .. } | AuditEvent::Resumed { .. }))
         .collect();
-    assert!(
-        is_backpressure_yield(yr[0]) && is_backpressure_yield(yr[1]),
-        "queue Yielded の内側に sink Yielded がネストする: {:?}",
-        &yr[..2]
-    );
+    for pair in yr.chunks(2) {
+        assert!(
+            is_backpressure_yield(pair[0]) && matches!(pair[1], AuditEvent::Resumed { .. }),
+            "queue 由来の組の内側に sink 由来の組が入らない: {pair:?}"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
