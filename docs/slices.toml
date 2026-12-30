@@ -1682,8 +1682,8 @@ order      = 121
 # order は元のスライスの次（loop-runbook §6.1 の 6。117〜120 は done）の 121。121 以上の todo・ready を相対順を変えずに後ろへ送った（各エントリの直前のコメント）。
 # 見積もり: src/ 約 10〜40 行（src/engine/audit_drive.rs の印を立てる箇所か settle の箇所）、触る仕組みは handle の経路の控えた失敗の閉じ方 1 つ、
 # 受入基準は設計で決める（2〜3。tree の scheduler だけ。この経路に VM は無い）。
-# 設計で確かめたこと（main ccee8c7）: Terminal の後の pause・resume が積む event は、記録に成功しても journal に入らずに捨てられる（§8 規則9）。推奨の直し方は、Terminal を
-#   append した後の pause・resume では何も積まないこと（src/ 約 5〜20 行、受入基準 3）。直し方は判断の候補 Q1 として設計 PR に出した。
+# 設計で確かめたこと（main ccee8c7）: Terminal の後の pause・resume が積む event は、記録に成功しても journal に入らずに捨てられる（§8 規則9）。直し方は、Terminal を
+#   append した後の pause・resume では何も積まないこと（src/ 約 5〜20 行、受入基準 3。判断役が選択（PR #884）、Q1=A。spec の小節の決定記録）。
 [[slice]]
 id         = "audit-yield-deferred-failure-acked-terminal"
 title      = "journal が Terminal を append 済みで ack 待ちの handle に pause・resume の記録の失敗が立ったとき、監査の Terminal と handle の結果を食い違わせない（audit-yield-emission-engine-poll の設計 PR #845 の審査の引き継ぎ）"

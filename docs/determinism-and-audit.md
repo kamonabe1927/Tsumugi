@@ -3641,7 +3641,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-yield-deferred-failure-acked-terminal 実装スライス（Terminal を journal に置いた後の `pause`・`resume` は監査に何も積まず、監査の Terminal と handle の結果を食い違わせない）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。scheduler の handle の経路で、Terminal の ack を待つ間の `pause` が記録に失敗すると、監査には `Completed` などの Terminal が残り、`poll` は `AuditFailure` を返す。冒頭の逸脱一覧の「Terminal そのものの submit が `Pending` で ack 待ちの handle…」の行がこれに当たり、本スライスで解消する（audit-yield-emission-engine-poll の設計 PR #845 の審査の引き継ぎ、週次計画 #857 の P-4）。目標の章は変えない。直し方（判断の候補 Q1）は判断役の選択を待っており、実装範囲・受入基準は推奨の A の形で書いてある。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。scheduler の handle の経路で、Terminal の ack を待つ間の `pause` が記録に失敗すると、監査には `Completed` などの Terminal が残り、`poll` は `AuditFailure` を返す。冒頭の逸脱一覧の「Terminal そのものの submit が `Pending` で ack 待ちの handle…」の行がこれに当たり、本スライスで解消する（audit-yield-emission-engine-poll の設計 PR #845 の審査の引き継ぎ、週次計画 #857 の P-4）。目標の章は変えない。直し方（判断の候補 Q1）は、判断役が A（Terminal の後は何も積まない）を選んだ（判断役が選択（PR #884）。下の「決定記録」）。実装範囲・受入基準はその形で書いてある。
 
 設計時点（main `ccee8c7`）の事実（探し方: `src/engine/audit_drive.rs` を通して読み、`src/engine.rs` の `pause`・`resume`・`Drop` と、`src/eval.rs` の `record_host_pause`・`record_host_resume` を読んだ。挙動は、作業用の clone の `src/engine.rs` に一時のテストと A の試作を入れ、main と試作の両方で流した。どちらも commit していない）:
 
@@ -3652,7 +3652,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 - **Terminal の配送の失敗は別の話**: Terminal の ack が失敗で返るか、ack が無いまま deadline・cancel に当たると、結果は `AuditFailure`（`Sink`・`BackpressureDeadline`）になり、journal の Terminal は先に決まった outcome のまま 1 件残る。これは §10.2 と audit-handle-path-sink の実装範囲 6 が決めた形で、sink が Terminal を受け取ったと確かめられないことを host に伝える。本スライスの食い違いは、sink がすべて ack しているのに起きる点が違う。
 
 - **実装範囲**（`src/engine/audit_drive.rs`。Q1=A の形）:
-  1. `record_audited_pause` と `record_audited_resume` は、journal が Terminal を append 済み（`AuditJournal::is_terminated`）なら、評価器に触れずに返る。印（`marked`）が立っているときに何も積まないのと同じ場所で判定する。
+  1. `record_audited_pause` と `record_audited_resume` は、journal が Terminal を append 済み（`AuditJournal::is_terminated`）なら、評価器に触れずに返る。印（`marked`）が立っているときに何も積まないのと同じ場所で判定する。`held` が `Terminal` かどうかでは判定しない。決まった Terminal が、Terminal でない event の ack を待っている間（journal は終わっていない）は、今までどおり記録し、失敗すれば印を立てる。
   2. その結果、Terminal の後には記録の失敗が起きず、印も立たない。`held` は決まった outcome のままで、`poll` は journal の Terminal と同じ結果を返す。
   3. `pause`・`resume` の戻り値、状態の遷移、run-turn の扱いは変えない。Terminal の前に立った印の扱い（audit-yield-emission-engine-poll の実装範囲 3）も変えない。
 - **観測できる変化**:
@@ -3665,11 +3665,16 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **YDT-AT-01（結果が一致する）**: Terminal にだけ `Pending` を返す sink で、`Completed`・`RuntimeError`・`Cancelled` に決まった handle のそれぞれに、`poll_index` を使い切らせてから `pause`・`resume` する。ack の前の `poll` は `Yielded(AuditBackpressure)` を返し、submit は増えず、ticket は取り消されない。ack の後の `poll` は決まった outcome を返し、sink の Terminal の outcome も同じで、`assert_stream` を通る。`poll` の代わりに ack の後で drop しても、sink の Terminal は同じ 1 件で、その後の `create_execution` が成功する。
   - **YDT-AT-02（Terminal の後は何も積まない）**: 同じ待ちの間に `pause`・`resume` を 3 回繰り返しても、`poll_index` を使い切らせた場合と使い切らせない場合の両方で、評価器の buffer と accumulator の件数、audit drain queue の byte 数、submit の回数が変わらず、印も立たない。
   - **YDT-AT-03（配送の失敗は今のまま）**: 同じ待ちの間に `pause`・`resume` した handle で、ticket が失敗で返ると `AuditFailure { error: Sink }`、`Completed` に決まった handle を ack の前に cancel して `poll` すると `AuditFailure { error: BackpressureDeadline }` になる。どちらも journal の Terminal は決まった outcome の 1 件のままである。
-- **既存テスト**: 期待値を変えるものは無い。A の試作を入れた `cargo test` は全件成功した（macOS）。`pause` 中の記録の失敗を見る `yep_at_03_*`（`src/engine.rs`）は、どれも Terminal を append する前に印を立てるので、上の判定に掛からない。`tests/audit_handle_yield.rs` の `yep_at_03_pause_inside_backpressure_wait` は sequence 2 の event の待ちで、`HostPaused` の組は今までどおり届く。YDT-AT-01 のうち ack の後の `poll` で結果を見る部分と、YDT-AT-02 は、main では失敗する。
+- **既存テスト**: 期待値を変えるものは無い。A の試作を入れた `cargo test` は全件成功した（macOS）。`pause` 中の記録の失敗を見る `yep_at_03_*`（`src/engine.rs`）は、どれも Terminal を append する前に印を立てるので、上の判定に掛からない。このうち `yep_at_03_mark_after_cancel_decided_waits_for_ack` は、`held` が `Terminal` で journal が終わっていない間に印が立つことを確かめるので、判定を `held` で行う誤りを見つける。`tests/audit_handle_yield.rs` の `yep_at_03_pause_inside_backpressure_wait` は sequence 2 の event の待ちで、`HostPaused` の組は今までどおり届く。YDT-AT-01 のうち ack の後の `poll` で結果を見る部分と、YDT-AT-02 は、main では失敗する。
 - **tree と VM**: この経路は scheduler の handle だけにあり、VM は無い（audit-handle-path-sink と同じ）。[開発ループ手順書](loop-runbook.md) §6.7 の差分テストに足すケースも無い。
 - **done PR で行う文書の更新**: 逸脱一覧の該当行を消す。`docs/phase-gates.toml` の EMB-AT-23 と CAP-AT-30 の `open` から本スライスを外し、`tests` に YDT-AT のテストを足し、`note` の未確認の記述から Terminal の submit が `Pending` の handle の分を消す。
 - **想定の変更規模**: `src/` の production で 5〜20 行（試作は 5 行）、テスト 100〜200 行。触る仕組みは handle の経路の `pause`・`resume` の記録 1 つ。受入基準 3 項目。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B5（audit sink）。§10 の TM-011（event の drop・reorder で実行の経過を隠す）に当たり、監査の記録と host が受け取る結果の食い違いを無くす側の変更である。受入は YDT-AT-01・YDT-AT-03 と既存の TM-AT-11。event の中身と redaction は変えない。
+- **決定記録（判断役が選択（PR #884）、Q1=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/884#issuecomment-8213769717 、判断 https://github.com/kamonabe1927/Tsumugi/pull/884#issuecomment-8213810603 。
+  - **Q1（Terminal を journal に置いた後の `pause`・`resume` で、監査の Terminal と handle の結果をどう一致させるか）= A**: 監査に何も積まない。理由: (1) §8 規則 9 は Terminal の後の event を禁じており、この間の `HostPaused` の組には行き先が無い。積まなければ記録の失敗も起きず、食い違いの原因が無くなる（原則 7）。(2) 失敗を無視する場所も、印の例外も増えない。判定を 1 つ足すだけで済む（原則 8）。(3) `pause`・`resume` の公開の挙動は変わらない（原則 5、[実行予算・協調実行仕様](execution-control.md) §9.2）。(4) YDT-AT-01〜03 で確かめられる（原則 9）。
+  - 弱い点: この間の `pause` は監査に残らない。今も sink に届いていないので、記録は今より減らない。§8 の「pause は `Yielded(HostPaused)` として記録する」は、Terminal より前の stream の話として規則 9 と両立する。
+  - 設計で守ること: 判定は `AuditJournal::is_terminated` で行い、`held` が `Terminal` かどうかでは行わない（実装範囲 1）。
+  - 採らなかったもの: B（今までどおり積み、Terminal の後なら記録の失敗を `AuditFailure` にしない）は、届かない event を作って捨てる動きと audit drain queue の計上が残り、記録の失敗を無視する場所が増える（原則 6・7・8）。C（印を立てたまま、`poll` が結果を返すときに journal の Terminal の outcome へ戻す）は、印を見た `poll` が実行を止める処理を Terminal の後だけ外すなど、印の扱いに例外が増える。issue #833・#840・#844 の疑いが印の専用の分岐から起きた経緯とも合わない（原則 8）。D（この間の `pause` を `HandleError::InvalidState` で拒否する）は、host から見て同じ `Yielded(AuditBackpressure)` なのに `pause` の成否が変わり、公開の状態遷移も変わる（原則 5 に反しうる）。
 
 ### Slice 6: VM conformance
 
