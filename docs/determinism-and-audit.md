@@ -3639,6 +3639,38 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
   - **Q1（結果側の `Omit`・`TypeOnly` を tree だけで確かめて、CAP-AT-22（Phase 6）を「満たした」に数えてよいか）= A**: 数える。理由: (1) 原文が求めるのは「sink に届く event に本文が無い」ことで、backend の一致を要素に持たない（同じ表の CAP-AT-20 は tree/VM/compiler と書き分けている）。(2) VM は登録 host function の event を出せず、そのことを既存のテストが固定しているので、引数・結果と 3 つの policy の全要素がテストで裏付く（[マニフェスト](manifesto.md) 原則 9、「現在地の扱い」）。(3) Capability Model の逸脱一覧の VM の行が当たるのは §17 の共通 resolver と CAP-AT-20 で、CAP-AT-22 の Phase 6 の要素ではない。(4) `src/` を変えず（原則 8）、今ある経路の秘密の漏れの検証を先送りしない（原則 7・9）。見直し忘れは、実装範囲 2 の拒否のテストと 3 の `note` で防ぐ。
   - 採らなかったもの: B（VM 対応の `todo` のスライスを足して `open` に置く）は、E9 の残りを切る仕事が週次計画の分割（[開発ループ手順書](loop-runbook.md) §10）のもので、本スライスの範囲を超える（PR #746 の Q1 と同じ）。`open` が「この ID を満たすのに要るスライス」でなくなる点も合わない。C（VM が対応するまで待つ）は、いま確かめられる漏れの検証を予定の無い作業まで先送りにし、原則 7・9 に反しうる。
 
+#### audit-yield-deferred-failure-acked-terminal 実装スライス（Terminal を journal に置いた後の `pause`・`resume` は監査に何も積まず、監査の Terminal と handle の結果を食い違わせない）
+
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。scheduler の handle の経路で、Terminal の ack を待つ間の `pause` が記録に失敗すると、監査には `Completed` などの Terminal が残り、`poll` は `AuditFailure` を返す。冒頭の逸脱一覧の「Terminal そのものの submit が `Pending` で ack 待ちの handle…」の行がこれに当たり、本スライスで解消する（audit-yield-emission-engine-poll の設計 PR #845 の審査の引き継ぎ、週次計画 #857 の P-4）。目標の章は変えない。直し方（判断の候補 Q1）は判断役の選択を待っており、実装範囲・受入基準は推奨の A の形で書いてある。
+
+設計時点（main `ccee8c7`）の事実（探し方: `src/engine/audit_drive.rs` を通して読み、`src/engine.rs` の `pause`・`resume`・`Drop` と、`src/eval.rs` の `record_host_pause`・`record_host_resume` を読んだ。挙動は、作業用の clone の `src/engine.rs` に一時のテストと A の試作を入れ、main と試作の両方で流した。どちらも commit していない）:
+
+- **食い違いが起きる順**: Terminal を journal に append した後、sink が `Pending` を返すと、handle の状態は `Yielded(AuditBackpressure)` になる。この状態は `pause` を受ける（`src/engine.rs:1059`・`resume_target`）。`pause` の中で `Yielded(HostPaused)` の記録に失敗すると、`mark_failed`（`src/engine/audit_drive.rs:328-338`）が `held` を `AuditFailure` に置き換える。ack の後の `poll` では、`pump` が journal の終わりを見て止まり（`:374-376`）、`deliver` が置き換わった `held` を結果として返す（`:778`）。
+- **流して確かめた結果**: Terminal にだけ `Pending` を返す sink で、`Completed`・`RuntimeError`・`Cancelled` に決まった handle のそれぞれに、`poll_index` を使い切らせてから `pause`・`resume` し、ack してから `poll` した。3 つとも、journal と sink の Terminal は決まった outcome のままで、`poll` の結果は `AuditFailure { error: InvariantViolation }` だった。`Completed` では Terminal の `context_committed` が `true` で、変数の変更も確定している。
+- **記録に成功しても、event は届かない**: 同じ待ちの間に `pause`・`resume` が成功すると、評価器の buffer に `Yielded(HostPaused)`・`Resumed(HostPaused)` の 2 件が積まれ、audit drain queue に約 270 bytes が計上される。`pump` は journal が終わっているので、これを配送しない。handle が終わるときに `end_handle_audit`（`src/eval.rs:1520`）が捨てる。§8 規則 9 は Terminal の後の event を禁じるので、この記録には行き先が無い。
+- **Terminal の後に記録しうるのは `pause`・`resume` だけ**: ack 待ちの `poll` は `resume_delivery`（`src/engine/audit_drive.rs:717-743`）の中で返るので、admission 待ち・非 head を記録する `poll_step` の後の処理には進まない。`take_ack` は、Terminal の待ちでは `paired` が偽なので `Resumed` を積まない（`:471`・`:525`）。`close_failed` は journal が終わっていれば何も置かずに返る（`:548-550`）。
+- **Terminal の配送の失敗は別の話**: Terminal の ack が失敗で返るか、ack が無いまま deadline・cancel に当たると、結果は `AuditFailure`（`Sink`・`BackpressureDeadline`）になり、journal の Terminal は先に決まった outcome のまま 1 件残る。これは §10.2 と audit-handle-path-sink の実装範囲 6 が決めた形で、sink が Terminal を受け取ったと確かめられないことを host に伝える。本スライスの食い違いは、sink がすべて ack しているのに起きる点が違う。
+
+- **実装範囲**（`src/engine/audit_drive.rs`。Q1=A の形）:
+  1. `record_audited_pause` と `record_audited_resume` は、journal が Terminal を append 済み（`AuditJournal::is_terminated`）なら、評価器に触れずに返る。印（`marked`）が立っているときに何も積まないのと同じ場所で判定する。
+  2. その結果、Terminal の後には記録の失敗が起きず、印も立たない。`held` は決まった outcome のままで、`poll` は journal の Terminal と同じ結果を返す。
+  3. `pause`・`resume` の戻り値、状態の遷移、run-turn の扱いは変えない。Terminal の前に立った印の扱い（audit-yield-emission-engine-poll の実装範囲 3）も変えない。
+- **観測できる変化**:
+  - 上の食い違いが無くなる。起きるのは `poll_index` か組の深さが上限に達したときだけで、通常の実行では届かない。
+  - Terminal の ack を待つ間の `pause`・`resume` は、buffer と audit drain queue を変えなくなる。sink に届く event の列は、今も届いていないので変わらない。
+- **範囲外**:
+  - Terminal の配送の失敗で結果が `AuditFailure` になること（上の事実の最後の項）と、そのとき確定済みの変数の変更が戻らないこと（逸脱一覧の「Terminal 配送失敗後に…」の行）。
+  - facade の経路（`pause` が無い）と、`AuditFailed` のときに Terminal を append しない経路（`audit-failed-terminal`・`audit-facade-flush-failure-close`）。
+- **受入基準**（確かめ方はどれも `src/engine.rs` の `#[cfg(test)]`。記録の失敗は既存の `exhaust_yield_poll_index_for_test` で起こす）:
+  - **YDT-AT-01（結果が一致する）**: Terminal にだけ `Pending` を返す sink で、`Completed`・`RuntimeError`・`Cancelled` に決まった handle のそれぞれに、`poll_index` を使い切らせてから `pause`・`resume` する。ack の前の `poll` は `Yielded(AuditBackpressure)` を返し、submit は増えず、ticket は取り消されない。ack の後の `poll` は決まった outcome を返し、sink の Terminal の outcome も同じで、`assert_stream` を通る。`poll` の代わりに ack の後で drop しても、sink の Terminal は同じ 1 件で、その後の `create_execution` が成功する。
+  - **YDT-AT-02（Terminal の後は何も積まない）**: 同じ待ちの間に `pause`・`resume` を 3 回繰り返しても、`poll_index` を使い切らせた場合と使い切らせない場合の両方で、評価器の buffer と accumulator の件数、audit drain queue の byte 数、submit の回数が変わらず、印も立たない。
+  - **YDT-AT-03（配送の失敗は今のまま）**: 同じ待ちの間に `pause`・`resume` した handle で、ticket が失敗で返ると `AuditFailure { error: Sink }`、`Completed` に決まった handle を ack の前に cancel して `poll` すると `AuditFailure { error: BackpressureDeadline }` になる。どちらも journal の Terminal は決まった outcome の 1 件のままである。
+- **既存テスト**: 期待値を変えるものは無い。A の試作を入れた `cargo test` は全件成功した（macOS）。`pause` 中の記録の失敗を見る `yep_at_03_*`（`src/engine.rs`）は、どれも Terminal を append する前に印を立てるので、上の判定に掛からない。`tests/audit_handle_yield.rs` の `yep_at_03_pause_inside_backpressure_wait` は sequence 2 の event の待ちで、`HostPaused` の組は今までどおり届く。YDT-AT-01 のうち ack の後の `poll` で結果を見る部分と、YDT-AT-02 は、main では失敗する。
+- **tree と VM**: この経路は scheduler の handle だけにあり、VM は無い（audit-handle-path-sink と同じ）。[開発ループ手順書](loop-runbook.md) §6.7 の差分テストに足すケースも無い。
+- **done PR で行う文書の更新**: 逸脱一覧の該当行を消す。`docs/phase-gates.toml` の EMB-AT-23 と CAP-AT-30 の `open` から本スライスを外し、`tests` に YDT-AT のテストを足し、`note` の未確認の記述から Terminal の submit が `Pending` の handle の分を消す。
+- **想定の変更規模**: `src/` の production で 5〜20 行（試作は 5 行）、テスト 100〜200 行。触る仕組みは handle の経路の `pause`・`resume` の記録 1 つ。受入基準 3 項目。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B5（audit sink）。§10 の TM-011（event の drop・reorder で実行の経過を隠す）に当たり、監査の記録と host が受け取る結果の食い違いを無くす側の変更である。受入は YDT-AT-01・YDT-AT-03 と既存の TM-AT-11。event の中身と redaction は変えない。
+
 ### Slice 6: VM conformance
 
 - Charge opcode、StableError、FunctionId、host boundary、transaction、audit semantic eventをtreeと一致させる
