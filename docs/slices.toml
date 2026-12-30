@@ -3324,11 +3324,17 @@ order      = 159
 #   VRO-AT-01（branch protection の required checks、GitHub の設定）・VRO-AT-13（「存在せず」の形）のようにテストで確かめにくい要素の扱いは、このスライスを ready にする設計 PR で決める。
 # order は phase-gates-c の次の 155 に置き、155〜181 の todo を 1 つ後ろへ付け直した（最後は空いている 182。done の order は変えない）: placeholder-rev-007 155 → 156、placeholder-rev-010 156 → 157、placeholder-rev-011 157 → 158、placeholder-rev-014 158 → 159、placeholder-rev-016 159 → 160、placeholder-rev-019 160 → 161、placeholder-rev-024 161 → 162、placeholder-rev-025 162 → 163、placeholder-aud-021 163 → 164、placeholder-aud-022 164 → 165、placeholder-aud-045 165 → 166、placeholder-phase5-rest 166 → 167、placeholder-quality 167 → 168、robustness-seed-b 168 → 169、audit-queue-engine-limit 169 → 170、phase1-emb-gate-cli-exit-unreachable 170 → 171、cli-vm-engine-route 171 → 172、fix-remove-junction-contract3 172 → 173、audit-failed-terminal 173 → 174、record-replay-io-record 174 → 175、record-replay-io-replay 175 → 176、record-replay-fs 176 → 177、record-replay-host-fn-import 177 → 178、determinism-input-snapshot 178 → 179、placeholder-e10-scheduler-facade-unify 179 → 180、audit-handle-orphan-queue 180 → 181、audit-handle-link-resolver 181 → 182。
 # 見積もり: docs/phase-gates.toml に Phase 7 の行（[[gate]] 15 行ほか、120〜200 行）。src/ 0 行。受入基準は設計で決める。
+# 設計（main 4e6d8b4）: §17 の VRO-AT-01〜15 を [[gate]] に、§6 の matrix のうち VRO-AT の原文が挙げない条件（16 行）・§18 の 4 箇条・§4.1.1 の Windows の引き上げ（1 行）を [[unnumbered]] に置く。
+#   GitHub の設定や「存在せず」の形の要素は、確かめるテストが無いかぎり「満たした」に数えない。判断役が選択（PR #885）、Q1=A・Q2=A・Q3=A・Q4=A。spec の小節の決定記録に書いた。
+# 見積もり（設計後）: src/ 0 行、docs/phase-gates.toml +170〜240 行（36 行のエントリ。[[gate]] は 15 行）、ロードマップ 1 行、逸脱一覧 1 行。受入基準 4（PGC2-AT-01..04）。
 [[slice]]
 id         = "phase-gates-c2"
-title      = "Phase の完了 gate の一覧に Phase 7 の受入 ID とテストを載せる（verification-release-operations §19、issue #547）"
-status     = "todo"
+title      = "Phase の完了 gate の一覧に Phase 7 の受入 ID と未採番の条件を載せる（verification-release-operations §19、issue #547）"
+status     = "ready"
 parent     = "AUD-022"
+spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-c2 実装スライス（Phase の完了 gate の一覧に Phase 7 の受入 ID と未採番の条件を載せる）" }
+acceptance = ["PGC2-AT-01..04"]
+design_pr  = 885
 depends_on = ["phase-gates-c"]
 order      = 160
 

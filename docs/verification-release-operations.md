@@ -1868,6 +1868,96 @@ Phase 3・4 の gate の正本（[ロードマップ](roadmap.md)の列）は [�
     C（`depends_on` を phase-gates-a に変えて書き直す）は、Q3=A の前提（Phase 2 の行の `note` が範囲外にした部分を切り出す）を変える設計のやり直しになり、phase-gates-b の `sleep_round` は 1 で依存の組み直しを比べる場面（loop-guard §4.5）でもない。
     D（PR を閉じる）は、決定記録と小節が main に残らず同じ判断をやり直す（原則 9 で A に劣る）。
 
+### phase-gates-c2 実装スライス（Phase の完了 gate の一覧に Phase 7 の受入 ID と未採番の条件を載せる）
+
+issue #547 を受け入れて足した §19 の一覧の 5 本目（phase-gates-c 小節の分け方の表で、phase-gates-c から Phase 7 を分けたもの。判断役が選択（PR #847）、Q1=A）。目標は §19。
+[ロードマップ](roadmap.md)の Phase 7 の列「第6節 matrix、第17節 VRO-AT-01〜15、第18節」を §19.2 のとおり開く。`[[gate]]` 15 行と `[[unnumbered]]` 21 行の 36 行で、phase-gates-c（49 行）より少ないので分けない。
+Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
+
+- **Phase 7 の gate の開き方**（判断役が選択（PR #885）、Q1=A・Q2=A・Q4=A。下の決定記録）:
+  - **§17**: VRO-AT-01〜15 を `[[gate]]` に 1 行ずつ置く（15 行。`source` は `"17. 最終受入基準"`）。範囲は原文の全体で、絞らない（「Phase N で」の書き分けが無い）。
+  - **§6 の matrix**: VRO-AT の原文が matrix の名前か観点を挙げている条件は、その VRO-AT の行の要素にする。挙げていない条件だけを `[[unnumbered]]` に 1 条件 1 行で置く（16 行）。
+
+    | 節 | VRO-AT の行の要素にするもの | `[[unnumbered]]` に置くもの |
+    |---|---|---|
+    | 6.1 | 冒頭の 2 段落（`CapabilitySet::empty()` が既定、各 row は他 authority なしで単独検証、deny 時は adapter・callback・OS call が 0、拒否の結果が catch 可能な error か terminal `Denied` か）・表の 14 行・「追加の必須条件」の 5 箇条のすべて（VRO-AT-06 の「Capability matrix」） | なし |
+    | 6.2 | 冒頭の段落（N-1/N/N+1 と `N=0`、対象操作の前の拒否）・表の全 field・overflow の箇条・複合 reservation の箇条（VRO-AT-07）。`BudgetCharged` 合計・`Terminal.usage`・`BudgetPeaks` の一致の箇条（VRO-AT-08 の「budget」。§6.3 の budget の行と同じ条件） | 残りの 3 箇条（cumulative・live・per-item の区別、yield・pause・resume で total usage を補充しない、tree/VM の charge point・N 境界・terminal reason の一致） |
+    | 6.3 | lifecycle・host call・budget・cooperation・sink failure・redaction の 6 行（VRO-AT-08） | capability・replay・drop/cancel の 3 行と、表の下の正式な event 名の段落の 4 行 |
+    | 6.4 | 冒頭の段落（production backend は tree だけ、全行が 0 差分になるまで experimental、production 選択肢として宣伝しない）（VRO-AT-09） | 表の 9 行 |
+
+    `source` は `"6.2 Budget N-1 / N / N+1"`・`"6.3 Audit completeness"`・`"6.4 Backend conformance"`。§6.4 の表の下の 2 段落（known deviations の決定記録、証拠にしないものの説明）は条件でないので行にしない。
+  - **§18**: 4 箇条（Phase 7・AUD-022・AUD-045・配布・運用資材不足）を 1 箇条 1 行の `[[unnumbered]]` に置く（`source` は `"18. ロードマップ・AUD項目との対応"`）。最後の段落（未決定事項は残さない）は条件でないので行にしない。
+  - **§4.1.1**: 「release（Phase 7）での引き上げ」の箇条を 1 行の `[[unnumbered]]` に置く（`source` は `"4.1.1 Windowsの保証レベル（開発フェーズとPhase 7の区別）"`）。列は §4.1.1 を挙げないが、同節が「この区別はロードマップのPhase 7完了gateに紐づく」と書く。
+    同節の開発フェーズの箇条（退行検出・セキュリティ境界の健全性・先送りの作法）は行にしない。
+  - 置かないもの: §16 の Slice 1〜7（列が挙げない。§18 の箇条が Slice を指す）、[脅威モデル](threat-model.md) §11 の TM-AT-03 stress（列が threat-model を挙げない。判断役が選択（PR #831）、Q4=A と同じ扱い）、
+    CAP-AT-11（Phase の列 `2/7`）の独立した行（原文に「Phase 7で」の書き分けが無い。race の stress は §6.1 の「CAP-AT-01〜30のうち実装Phaseに該当する全項目」として VRO-AT-06 の要素に入れる）、E9（`5/7`。conformance は §6.4 の行が持つ）。
+- **実装範囲**:
+  1. `docs/phase-gates.toml` の末尾に `# ── Phase 7（…）──` の見出しのコメントと、上の 36 行を足す。冒頭のフィールド定義と、ほかの Phase の行は変えない。`[[unnumbered]]` の `note` は原文の箇条・表の行をそのまま写し、要約で条件を落とさない。
+  2. `[[gate]]` の `tests`・`open` は §19.2 と、「phase-gates-b の目覚めの設計」の実装範囲 2・3 と同じ基準で置く。原文を要素に分け、要素ごとに「リポジトリのテストが assert で観測するか」を見る。
+     - 1 つでもテストの無い要素か、逸脱一覧に行が残る要素があれば「満たした」に数えない。`tests = []` にし、直すスライスを `open` に書き、部分を確かめるテストの名前と確かめていない要素と逸脱一覧の行を `note` に書く。
+     - 構造やコードの読みだけで成り立つ要素、片方の入口・片方の backend・一部の field や authority だけで確かめた要素は、テストの無い要素に数える。
+     - リポジトリのテストで観測できない要素は、下の 3 のとおり扱う。
+  3. **リポジトリのテストの外にある要素**（判断役が選択（PR #885）、Q3=A）: GitHub の設定（VRO-AT-01 の「required」、VRO-AT-03 の protected job・environment）、公開済みの成果物や cluster での実行（VRO-AT-10〜12・14・15）、
+     「存在せず」「追加せず」の形（VRO-AT-13・15）は、確かめるテストが無いかぎりテストの無い要素に数える。CI の設定ファイルに job が書いてあること、GitHub API の応答、ファイルが今は無いことを見ただけでは「満たした」に数えない。見た事実を `note` に書くときは、テストの観測でないと分かる書き方にし、日付を添える。
+  4. 設計時点の各行の見込みは次の表のとおり（15 行とも「満たした」に数えない）。実装の時点の main で各行を確かめ直し、違っていれば PR 本文に根拠を書く。
+
+     | ID | 「満たした」に数えない理由 | `open` |
+     |---|---|---|
+     | VRO-AT-01 | `rust-version`・CI の job・required check を確かめるテストが無い | placeholder-aud-045 |
+     | VRO-AT-02 | 逸脱一覧の coverage の行と、`docs`・`manifest` job の行 | placeholder-aud-045 |
+     | VRO-AT-03 | 逸脱一覧の `uses:` の SHA pin の行。release workflow が無い | placeholder-aud-045 |
+     | VRO-AT-04・05 | 逸脱一覧の fuzz・stress・資源制約・failure injection の行 | placeholder-aud-022 |
+     | VRO-AT-06 | §6.1 の matrix を全 authority で確かめる harness が無い。CAP-AT-20 は [Capability Model仕様](capability-model.md) の逸脱一覧に行がある | placeholder-aud-022 |
+     | VRO-AT-07 | 全 field の N-1/N/N+1 を確かめる harness が無い。String の counter に数えない body が[実行予算・協調実行仕様](execution-control.md) の逸脱一覧（§5.1〜§5.3 の `input`・`args()` の行）にある | placeholder-aud-022・fix-str-result-heap-track |
+     | VRO-AT-08 | 監査の失敗で Terminal を append しない経路が[決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧（§10.1/§10.2 の行）にある | placeholder-aud-022・audit-failed-terminal |
+     | VRO-AT-09 | 「差分0まで」を backend の公開の条件として確かめるテストが無い。CLI の `--vm` は Engine API の opt-in（`allow_experimental_backend`）を通らない（[組み込みAPI仕様](embedding-api.md) の逸脱一覧の CLI の VM 経路の行） | placeholder-aud-022・cli-vm-engine-route |
+     | VRO-AT-10・11 | 逸脱一覧の release の行。11 は README の install・uninstall の案内の行も | placeholder-aud-045 |
+     | VRO-AT-12 | 逸脱一覧の OCI の行 | placeholder-aud-045 |
+     | VRO-AT-13・14 | 逸脱一覧の Kubernetes の行 | placeholder-aud-045 |
+     | VRO-AT-15 | 逸脱一覧の運用 SLO の行。service・Helm・CronJob が無いことを確かめるテストも無い | placeholder-aud-045 |
+
+     VRO-AT-06〜08 は他の spec の受入 ID と逸脱一覧の全体に掛かる。`note` には上の例と、残りの正本（`docs/phase-gates.toml` の Phase 1〜6 の行と各 spec の逸脱一覧）を指すことだけを書き、行を写し切らない。`open` の列は当たるスライスの全数ではないので、`open` が空になっても、要素の対応表を作り直すまで「満たした」にしないことを 3 行の `note` に書く。
+  5. ロードマップのマイルストーン表の Phase 7 の「完了 gate」列を、Phase 5・6 と同じ形（「受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 7（元の gate: 第6節 matrix、第17節 VRO-AT-01〜15、第18節）」）に直す。残りの数は書かない（§19.1）。
+  6. 本書の逸脱一覧の §19 の行から Phase 7 を外し、実装の時点でまだ行の無い Phase（設計時点なら Phase 2〜4）と延期先だけを書く形に直す。
+- **範囲外**: Phase 2〜4 の行。§19.2・§19.3・`tests/phase_gates_contract.rs` の検査の中身。§19.4 の各項目。足りない要素を確かめるテスト・CI の job・release や Kubernetes の資材を作ること（`.github/` は凍結）。§6・§18・§4.1.1 の条件に受入 ID を振ること。各 spec の逸脱一覧の行を足す・消すこと（上の 6 を除く）。
+  探し方の限界: 開き方は、列が挙げる §6・§17・§18 の原文と、`docs/*.md` を `Phase 7` の文字列で探した結果と、Embedding §14・Capability §19 の表の Phase の列に 7 を含む行から決めた。別の言い方で Phase 7 の条件を書いた箇所は残りうる。
+  §16 の各 Slice の「受入」の箇条、§5 の表、§7〜§14 の目標のうち VRO-AT と §18 の原文に現れないものは、一覧に独立した行として現れない。上の見込みの表の逸脱一覧の行は、本書の逸脱一覧の全行と、他の spec は例として挙げた行だけを確かめたもので、VRO-AT-06〜09 に当たる行の全数ではない。
+- **受入基準（phase-gates-c2）**:
+  - **PGC2-AT-01**（行の過不足）: `docs/phase-gates.toml` の Phase 7 の `[[gate]]` の `id` の集合が VRO-AT-01〜15 と一致し、`[[unnumbered]]` が §6.2 の 3 行・§6.3 の 4 行・§6.4 の 9 行・§18 の 4 行・§4.1.1 の 1 行の 21 行である。
+    確かめ方: `cargo test --test phase_gates_contract`（§19.3 の 1〜3）と、PR 本文に §6.1・§6.2・§6.4 の冒頭の段落、§6 の表の行と箇条、§6.3 の表の下の段落、§18 の箇条ごとに、置いた行か、要素として持つ VRO-AT の行を書き（どちらも無い段落・表の行・箇条を残さない）、レビュー役が原文と突き合わせる。
+  - **PGC2-AT-02**（tests の基準）: 15 行の対応表（原文の要素、要素ごとに assert で観測するテスト、テストの無い要素、当たる逸脱一覧の行）が PR 本文にある。VRO-AT-06〜09 の要素には、上の開き方の表で「VRO-AT の行の要素にするもの」とした §6 の条件がすべて入る。テストの無い要素か逸脱一覧の行が残る行は `tests = []` で、`note` にその要素がある。
+    「満たした」に数える行があれば、全要素にテストの assert がある。VRO-AT-06〜08 の `note` に実装範囲 4 の最後の文がある。確かめ方: レビュー役が対応表を §17・§6 の原文と突き合わせる。
+  - **PGC2-AT-03**（数）: `cargo test --test phase_gates_contract -- --nocapture` の Phase 7 の行の `全` が 15、`ID 未採番` が 21 になる。ほかの Phase の行は実装前と同じ。確かめ方: 実装前後の出力を PR 本文に貼る。
+  - **PGC2-AT-04**（参照と逸脱一覧）: ロードマップの Phase 7 の「完了 gate」列が `docs/phase-gates.toml` の Phase 7 を参照し、残りの数を書かない。本書の逸脱一覧の §19 の行が Phase 7 を行の無い Phase に挙げない。`cargo test`（`slices_contract`・`phase_gates_contract` を含む）がすべて通る。確かめ方: 差分と CI。
+- **想定の変更規模**: `src/` の差分は 0 行。`docs/phase-gates.toml` +170〜240 行（36 行のエントリ）、ロードマップ 1 行、本書の逸脱一覧 1 行。テストの変更は無い。触る仕組みは文書の契約テストの入力 1 つ、受入基準は 4 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+  手間の大半は `[[gate]]` 15 行の対応表である。言語の挙動・課金・監査を変えないので、§14.1 の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威**: 該当なし。文書だけを足し、[脅威モデル](threat-model.md) §6 の B1〜B6 のどの境界の実行時の挙動も変えない。確かめていない要素を「満たした」に数えないこと（PGC2-AT-02）が、保証の範囲を過大に見せない守りになる（[マニフェスト](manifesto.md)原則 9、「現在地の扱い」）。
+- **設計時点の事実**（main 4e6d8b4）:
+  - `cargo test --test phase_gates_contract -- --nocapture` の出力は、Phase 0 が `満たした 1 / 全 2（残り 1。ID 未採番 2）`、Phase 1 が `満たした 3 / 全 13（残り 10。ID 未採番 6）`、Phase 5 が `満たした 0 / 全 0（残り 0。ID 未採番 26）`、Phase 6 が `満たした 0 / 全 4（残り 4。ID 未採番 19）`、Phase 2・3・4・7 が `一覧なし` で、5 テストが通る。
+  - `tests/phase_gates_contract.rs` で `docs/phase-gates.toml` を読むのは `phase_gates_follow_field_definitions` だけで、問題の一覧が空かだけを assert し、数では失敗しない。残りの 4 テストは埋め込みの文字列を使う。行を足しても既存テストの期待値は変わらない。
+    `open` の id は `slices.toml` にあり `done` でないことが要る（`check`）。placeholder を分割して id が消えるとこのテストが落ち、行の読み直しが起きる。Phase 1 の行も `placeholder-e10-scheduler-facade-unify` を `open` に置いている。
+  - 見出し: `### 4.1.1 …`（180 行）・`## 6. Phase 7受入matrix`（382）・`### 6.1`（384）・`### 6.2`（415）・`### 6.3`（453）・`### 6.4`（469）・`## 17. 最終受入基準`（1871）・`## 18. …`（1893）。VRO-AT-01〜15 は §17 の表に 1 行ずつある。
+    数えた行: §6.1 の冒頭の段落 2（386・388 行）と表 14 行と追加の箇条 5、§6.2 の「全fieldで次も必須」の箇条 6、§6.3 の表 9 行、§6.4 の表 9 行、§18 の箇条 4。
+  - `tests/*.rs` と `src/` を `rust-version`・`ci.yml`・`.github`・`deploy/`・`Dockerfile` で探すと、当たるのは `tests/slices_contract.rs:303`（Markdown のリンクの検査で `.github` をたどる）だけで、VRO-AT-01・13・15 を確かめるテストは無い。リポジトリに `fuzz/`・`deploy/`・`Dockerfile` は無い。
+  - `Cargo.toml:11` は `rust-version = "1.97"`、`ci.yml` は 3 OS の `test` と `msrv`（1.97.0）の job を持つ。GitHub API（`rulesets`、2026-12-30 に読んだ）では main のルールセットの required status check に 3 OS の Test・MSRV・Lint・Coverage がある。これはリポジトリの外の設定で、テストの観測ではない（Q3=A のとおり数えない）。
+  - VRO-AT-09 の部分を確かめるテストは、`src/embedding.rs` の `default_config_is_tree_walk_current`・`builder_default_builds_tree_walk_engine`（既定が tree）・`vm_experimental_requires_opt_in`（opt-in 無しの build を拒否）と、`tests/cli_vm_warning.rs` の `cvw_at_01_*`（CLI の警告）である。
+    `tests/vm_experimental_exit.rs` は文書の語の有無だけを見る（同ファイルの冒頭のコメント）。VM が experimental である条件の残りは[決定性・実行時監査仕様](determinism-and-audit.md) の未実装範囲の行（60 行）が持つ。
+  - 見込みの表が挙げる他の spec の行: `docs/capability-model.md:31`（CAP-AT-20）、`docs/execution-control.md:53`、`docs/determinism-and-audit.md:21`、`docs/embedding-api.md:41`。挙げたスライス（placeholder-aud-022・placeholder-aud-045・fix-str-result-heap-track・audit-failed-terminal・cli-vm-engine-route）はどれも `todo` である。
+  - ロードマップの Phase 7 の行（`docs/roadmap.md:29`）は `docs/phase-gates.toml` を参照しない。本書の逸脱一覧の §19 の行（53 行）は「Phase 2〜4・7 の行が無い」とする。
+  - 「phase-gates-b の目覚めの設計」の PGW-AT-04 と実装範囲 7 は「Phase 7 は一覧なし」を前提にする。本スライスが先に `done` になると合わなくなるが、phase-gates-b は `blocked` で、次の目覚めの設計がその時点の main で書き直す。
+  - VRO-AT-01〜15 の原文に「文書に明記される」の形の行は無い。§19.2 の TM-AT-12 の決定記録（判断役が選択（PR #716）、Q2=B）を一般化する必要は生じない。
+- **決定記録（判断役が選択（PR #885）、Q1=A・Q2=A・Q3=A・Q4=A。判断 https://github.com/kamonabe1927/Tsumugi/pull/885#issuecomment-8219528027 ）:**
+  - Q1=A（§6 の matrix の開き方）: VRO-AT-06〜09 の原文が挙げる条件はその行の要素にし、挙げない 16 条件だけを `[[unnumbered]]` に 1 条件 1 行で置く。理由: ロードマップの列は「第6節 matrix」を節ごと挙げ、§19.2 は受入 ID の無い条件を 1 行ずつ置くとする。
+    この形なら列が挙げる条件が 1 つも落ちず、同じ条件が Phase 7 の中で 2 か所に現れない（原則 9、「現在地の扱い」）。設計で守ること: 要素にした条件は、対応表で §6 の表の行・箇条ごとにどの VRO-AT の行が持つかを書き、要素から落とさない（PGC2-AT-01・02）。
+    採らなかった B（すべて VRO-AT に任せる）は、16 条件が一覧に現れず未解決を少なく見せうるので、原則 9・「現在地の扱い」に反しうるとして外した。C（表の全行と全箇条を置く）は、同じ条件を `[[gate]]` の要素と `[[unnumbered]]` で 2 度数え、60 行を超えて突き合わせが粗くなる。
+  - Q2=A（§18 の開き方）: 4 箇条を 1 箇条 1 行の `[[unnumbered]]` に置き、§16 の Slice 1〜7 には開かない。理由: 列は §18 を挙げ §16 を挙げない。AUD-022 の「維持」や「存在しないimageを参照する先行manifestは禁止」は VRO-AT の原文と同じ言い方では現れず、行を置けば落ちない（原則 9）。
+    `[[unnumbered]]` は全数に入らないので、VRO-AT との重なりで「全」は増えない。採らなかった B（Slice の行も置く）は、列が Slice を名指しする Phase 5 と違い根拠が無い。C（行を置かない）は、列が挙げる条件が一覧に現れず原則 9 に反しうるとして外した。
+  - Q3=A（リポジトリのテストの外にある要素）: 確かめるテストが無いかぎりテストの無い要素に数え、その行は `tests = []` で残りに数える。理由: 「現在地の扱い」は再現可能なテストで裏付けられるまで保証として扱わないとし、§19.2 の「満たした」と D-198 の決定記録を変えずに当てられる（優先順位の表「再現可能な検証」）。
+    採らなかった B（契約テストをこのスライスで足す）は、required の設定や公開後の条件が残って「満たした」になる行が増えず、一覧を足すスライスにテストの追加が混ざる（原則 8）。足すなら Slice 1〜7 の設計で決める。
+    C（GitHub API の応答や手での確認で数える）は、設定が変わっても CI が落ちず、原則 9・「現在地の扱い」に反しうるとして外した。
+  - Q4=A（§4.1.1 の条件）: 「release（Phase 7）での引き上げ」を `[[unnumbered]]` に 1 行置く。理由: 原文が Phase 7 の完了 gate を名指しし、本書の逸脱一覧の 5 行が「Phase 7 で解除する」としてこの条件を待っている。どの VRO-AT の原文にも現れないので、置かなければ残りに数えられない（原則 9）。
+    原文が Phase を名指しする点で、列も原文も名指ししないものを足さない PR #831 の Q4=A・PR #852 の Q4=B と分かれる。設計で守ること: 行はこの箇条だけにし、同節の開発フェーズの箇条は行にしない。採らなかった B（「探し方の限界」に書く）は、残りに数えられない。
+
 ## 17. 最終受入基準
 
 本文書の「実装済み」への変更は次をすべて満たした場合だけ許可する。
