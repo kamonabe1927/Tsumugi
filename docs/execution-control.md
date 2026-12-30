@@ -6379,7 +6379,7 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
 
 ### placeholder-rev-010 実装スライス（script の Int から `usize` への変換を checked にし、List の要素数の検査を確保の前に正しく行う）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-010` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-010 を直す。§7.1 の「byte 長変換は `checked_*` を使う」「wrapping 更新してはならない」と §15.1 の「`usize` 変換で wrap しない」を、List・Str の index・`slice`・`range` に当てる。判断の候補 Q1〜Q3 を設計 PR #886 に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-010` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-010 を直す。§7.1 の「byte 長変換は `checked_*` を使う」「wrapping 更新してはならない」と §15.1 の「`usize` 変換で wrap しない」を、List・Str の index・`slice`・`range` に当てる。判断の候補 Q1〜Q3 を設計 PR #886 に出し、判断役が Q1〜Q3 = A を選択した（PR #886）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
 
 - **設計時点の事実**（main `0d5988a`。探し方は 2 種類: (1) `src/` を `as usize`・`as isize`・`try_from(`・`try_into(` で grep し、当たった箇所の型を読んだ。(2) `cargo clippy --all-features --lib --bins` に `clippy::cast_possible_truncation`・`clippy::cast_sign_loss` を足して走らせ、「32-bit wide pointers」の警告を拾った。(2) は型で見つけるが macOS で有効な cfg だけを見る。(1) は cfg によらない。2 つの結果は一致した）:
   1. 32-bit target で値が切り詰められる変換は、次の 7 関数の 13 か所だけである。残りの `as usize` は `u8`・`u16`・`u32`・enum・ポインタからの変換で、32-bit でも値を失わない。
@@ -6423,6 +6423,10 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
   - **CUC-AT-03（index の helper）:** 長さ 0 と 3 に対し、`-長さ`・`-1`・`0`・`長さ - 1` は（範囲内なら）正しい位置、`-長さ - 1`・`長さ`・`u32::MAX + 1`・`-(u32::MAX + 1) - 1`・`i64::MIN`・`i64::MAX` は範囲外になる。確かめ方: 同じ unit test。
   - **CUC-AT-04（tree と VM の一致）:** 同じ script を tree と VM に流し、結果・error の種類と文言が一致する。対象は、事実の 6 の `slice`・index の読み出し（List・Str）・index 代入・`range(0, 4294967296)`、事実の 3 の `int_overflow`（`try` で捕捉できる）、事実の 4 の上限を `u64::MAX` にした `range`（panic せず、`try` で捕捉できない collection の上限の error になる）。確かめ方: `tests/differential.rs`。
   - **CUC-AT-05（既存の値を変えず、戻りを止める）:** 既存テストの期待値を変えずに `cargo test` が通り、`fuel_accounting_revision` が変わらない。表の 7 関数と helper に上の `#[deny(..)]` が付いた状態で `cargo clippy --all-targets --all-features -- -D warnings` が通る。確かめ方: 差分と CI。付いていることは、`src/` を読んで関数ごとに attribute を探すテストで固定する。
+- **決定記録（判断役が選択（PR #886）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/886#issuecomment-8225830636 、決定 https://github.com/kamonabe1927/Tsumugi/pull/886#issuecomment-8225885628 。
+  - **Q1 = A**（error の引数の型）: `TsumugiError::collection_limit` の `requested`・`limit` を `u64` にする。理由: `usize` のままでは 32-bit で §7.1 の `requested = u64::MAX` を載せられず、文言の数が実際と違う数になる（原則 6・7）。`pub` の関数の引数の型は変わるが、個別モジュールは埋め込み API として安定させておらず（`src/lib.rs` の冒頭）、64-bit の文言は変わらない。採らなかった案: B（型を変えず `usize::MAX` に丸める）は、直す対象の切り詰めを文言に残す。
+  - **Q2 = A**（`range` を止める要素数）: `Vec<Value>` が持てる要素数（`isize::MAX / size_of::<Value>()`）でも確保の前に止める。超過は `CollectionElements` の `requested = u64::MAX`（§7.1）とし、fuel は払わない。理由: script の入力で host を panic させず、構造化した超過で終える（原則 1・6、優先順位の表の「構造化された停止・失敗」）。採らなかった案: B（`usize::MAX` で止める）は、起きると分かっている panic を残し、原則 6 に反しうる。
+  - **Q3 = A**（要素数が `i64` に収まらないときの `int_overflow`）: catch できる `int_overflow` のまま変えず、done にする実装 PR で冒頭の逸脱一覧に §7.1 との差として行を足す。§7.1 の目標は書き換えない。理由: 確保も複製もせずに止まるので、捕捉しても上限を超える資源は得られず、原則 6 が禁じる「予算超過を捕捉して制限を回避する経路」に当たらない。tree と VM の結果も同じ（原則 5）。本スライスを 64-bit の言語の挙動を変えない修正に保てる（原則 8・9）。採らなかった案: B（collection の上限の超過に変える）は、catch できる error を catch できない error に変えるので language revision の扱いという別の判断が要り、REV-010 の範囲を超える。
 
 ## 15. 境界受入テスト
 
