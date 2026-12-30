@@ -1960,7 +1960,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
 ### placeholder-rev-011 実装スライス（言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-011` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-011（revision・engine 差・実装 status の文書の drift）のうち、版の番号の分を直す。目標は §3.1・§3.2 と §4.2 の「package versionと言語revisionが各正本と一致する」。判断の候補 Q1〜Q3 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-011` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-011（revision・engine 差・実装 status の文書の drift）のうち、版の番号の分を直す。目標は §3.1・§3.2 と §4.2 の「package versionと言語revisionが各正本と一致する」。判断の候補 Q1〜Q3 を設計 PR #887 に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
 
 - **設計時点の事実**（main `788b4db`。探し方は 2 種類: (1) `git ls-files` の全ファイルから `docs/slices.toml`・`semantic-review/`・`docs/history/` を除き、今の値の `0.21`・`V0_21`・`0_21`・`0.1.0`・`1.97` を文字列で探して 1 件ずつ読んだ。(2) ルートの `*.md`・`docs/`・`.github/` から `0.10`〜`0.29` を探し、revision・version・現行などの語がある行を読んで、古い番号が現在値として残っていないかを見た。番号を書かずに版を述べる文は、どちらでも見つからない）:
   1. 報告書が挙げた番号の食い違い（README 0.14・design 0.11・embedding-api `V0_11`）は、今はどれも直っている。現在値を書いた箇所は下の表で、値はすべて一致している。残る問題は、一致を確かめる検査が無く、次に番号を上げたときに同じずれが起きることである。
