@@ -1953,6 +1953,51 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
     - Q2 (3): この 2 case を「完了済みの外部 I/O が残る」の裏付けに数えない（確かめる case と観測 3）。
   - 小節は Q1=A・Q2=A の形で書いてあるので、直したのは冒頭の文・確かめる case と観測 2・3・実装範囲 4 の追記とこの決定記録だけである。
 
+### placeholder-rev-014 実装スライス（同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-014` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-014（sandbox・env・limits・stdio・clock が process-global か first-use global）を扱う。目標は §3・§6・§10 規則 7、[Capability Model仕様](capability-model.md) §15、[次期意味論・実装決定](semantic-decisions.md) §14.3 の「同一processの2 executionが異なるpolicyを持てる」。判断の候補 Q1〜Q3 を設計 PR に出し、下は推奨案（Q1〜Q3 = A）の形で書いてある。
+
+- **設計時点の事実**（main `c5fc16e`）:
+  1. 報告書が挙げた現行箇所は、facade の `Engine`（`src/embedding.rs`）の経路では 1 つを除いて残っていない。残るのは事実 8 の CWD である。
+
+     | 報告書の指摘 | 今の実装 |
+     |---|---|
+     | sandbox・env allow-list・collection limit の `OnceLock` | `src/sandbox.rs` は無い。env・filesystem は `CapabilitySet`、collection の上限は `BudgetConfig.max_collection_elements`（`src/budget.rs:390`）で、どちらも `ExecutionRequest` が持つ（`src/embedding.rs:2608`） |
+     | max steps を評価器の構築時に env から読む | env を読むのは CLI の `LegacyBudgetEnv::read`（`src/main.rs`）だけで、`BudgetConfig` へ写す |
+     | argv・stdin・stdout・clock・exit が ambient | 引数は `with_arguments`、ほかは capability の adapter。deadline の clock は `ExecutionRequest::new(budget, clock)` で受け取る |
+     | module の基準 directory が process の CWD | import は `LinkRequest` の capability の resolver だけで解決する。resolver は CWD を見ない（legacy の filesystem は事実 8） |
+  2. `Engine::run` は実行のたびに request の budget・clock・token・引数・capability を入れ直す（tree は `install_execution_state`、`src/embedding.rs:4224-4265`。VM は `install_vm_execution_state`、`:3983-4005`）。
+  3. production コードに残る process 全体・thread 全体の状態は 5 つで、どれも policy を持たない: clock の ID（`src/budget.rs:113`）、`EngineId`（`src/embedding.rs:100`）、fault ID（`:5001`）、CLI の link の operation ID（`src/main.rs:286`）、監査 callback の再入の検出（`src/audit.rs:2410` の `thread_local!`。`EngineId` ごとの要素）。`src/chunk.rs:151` の `OnceCell` は値ごとの field で、共有の状態ではない。探し方: `tests/support/source_scan.rs` の `production_lines` で `#[cfg(test)]` を除いた行から、`static` の宣言と `OnceLock`・`LazyLock`・`LazyCell`・`OnceCell`・`thread_local` を探した。
+  4. ambient な直接利用は `tests/ambient_access_audit.rs` の `core_has_no_direct_ambient_os_access` が止めている（検出しない形は Capability Model仕様の逸脱一覧の CAP-AT-27 の行）。この検査は `static`・`OnceLock` を見ない。
+  5. 報告書の受入テスト 4 項目を直接確かめるテストは無い。近いものは、grant 1 つずつの単体テスト（`src/embedding.rs` の `c3_*`・`c4_*`・`c7_*`）、fuel の据え直し（`e11_reset_budget_isolates_fuel_between_runs`）、binding が別の context に漏れないこと（`tests/engine_api.rs` の `context_reuse_preserves_bindings_without_leaking_between_contexts`）で、異なる policy の実行を並べて比べるものではない。探し方: `tests/`・`src/` のテスト関数名を `tenant`・`isolat`・`leak`・`differ`・`snapshot` などで、`docs/`・`tests/`・`src/` を「同一 process」「別 engine」などの語で探した。別の名前のものは見落としうる。
+  6. 下の EIS-AT-01〜03 と同じ形の一時的なテスト（commit していない）を tree と VM で回し、今の実装で成り立つことを確かめた。Engine も context も分けると、outcome・stdout・`BudgetUsage` の全体が単独の実行と一致した（1 つの Engine を 8 thread で使っても同じ）。1 つの context を交互に使うと、outcome の種類・stdout・`usage.committed` は一致し、`live_heap_bytes` と `peak_heap_bytes` を含む usage 全体は一致しないことがある（context に残る値が baseline になるため。[実行予算・協調実行仕様](execution-control.md) §5.2）。EIS-AT-04・05 は回していない（05 の対象は事実 3 で数えた）。
+  7. scheduler の `Engine`（`src/engine.rs`）は、引数・capability を request でなく `ExecutionContext` に設定し（`set_script_args`・`set_capabilities`）、budget は context の評価器の既定を使う。process-global ではないが、「`ExecutionRequest` へ移す」は満たさない。差は実行予算・協調実行仕様の逸脱一覧の scheduler の `ExecutionRequest` の行にある。
+  8. library に、実行中に process の CWD を読む経路が 1 つある。`FilesystemCapability::new_legacy` で作った capability で script が相対 path を使うと、操作のたびに `LegacyFsTranslator::translate`（`src/builtin_core.rs:3168` から呼ぶ）→ `legacy_lexical_check` → `absolutize_lexical`（`src/capability.rs:1072` の `std::env::current_dir`）で絶対化する。Capability Model仕様 §14.3 の目標は start 時の CWD の snapshot なので、host が途中で CWD を変えると route 先が変わりうる（コードを読んで確かめた。実行での再現はしていない）。逸脱一覧に行が無かったので、同仕様に足した。CLI の `src/cli_capability.rs:590`・`:896` は起動時の profile の構築で読むもので、目標どおりである。`new_legacy` を使わない capability は CWD を読まない（`current_dir` を `src/` 全体で探し、当たったのは以上の 3 か所）。
+- **実装範囲:**
+  1. `tests/engine_isolation.rs` を足す。tenant A・B の設定の組を 2 つ持ち、同じ script を facade の `Engine` で流す。違えるのは env の値と key の有無、引数、`FixedClock` の時刻、stdin の行、stdout の書き込み先、filesystem の grant の有無、`ProcessExit` の grant の有無、`max_collection_elements`、`total_fuel` とする。
+  2. script は各値を `print` し、grant が無い操作は `try/catch` で canonical 種別を `print` する。期待は、tenant ごとの固定の期待値（stdout の全文と outcome の種類）と、単独で実行した結果との一致の 2 つで確かめる。前者が無いと、両方に同じ漏れがあるとき見逃す。
+  3. tree（`Backend::TreeWalk`）と VM（`Backend::VmExperimental`）の両方で流し、stdout・outcome・`usage.committed` が tenant ごとに一致することも確かめる。
+  4. 同じテストファイルか `tests/ambient_access_audit.rs` に、production コードの共有の状態を許可リストで固定する静的検査を足す（Q2）。切り出しと `use` の照合は `tests/support/source_scan.rs` を共有し、許可リストは事実 3 の 5 つに理由を付けたものとする。`&'static` の型と `chunk.rs` の `OnceCell` を違反に数えない。
+  5. `src/` は変えない。テストが落ちたら、推測で直さず止まって PM に返す。
+- **範囲外（逸脱）:**
+  - scheduler の `Engine` の request に capability・引数・budget を持たせること（事実 7）。後続は `placeholder-e10-scheduler-facade-unify`（`todo`）。
+  - 事実 8 の CWD。後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す（Q3）。本スライスのテストは `FilesystemCapability::new`（mount 相対の path）だけを使う。
+  - terminal のあと arguments が context に残ること（本書の逸脱一覧の行。`rev-007-exec-state-tree`・`rev-007-exec-state-vm`）。次の `run` が入れ直すので、本スライスの期待とは食い違わない。
+  - 報告書の改善設計の `host_services`・`admission` を `EngineConfig` に置く形。§3 は `EngineConfig` を 2 field と決めている。
+  - `EngineLimits` の既定が `available_parallelism` を読むこと（`src/scheduler.rs:142`。実行予算・協調実行仕様 §12 が決めた既定で、host が値を渡せば使わない）。
+  - semantic-decisions §14.3 のテスト行列の残り（symlink の policy・rename・mount の全組合せ）。本スライスは `Read` の許可と拒否だけを使う。
+  - 静的検査が見ない形の共有の状態（依存 crate の中、macro が作る `static`、OS の資源）。
+- **既存テスト:** 期待値の変わるものは無い（`src/` を変えず、テストを足すだけ）。受入基準どうしは、事実 6 のとおり EIS-AT-02 だけ比べる範囲を `usage.committed` に絞ることで両立する。
+- **done にする実装 PR で直す文書:** ロードマップの REV-014 を 🟡 にし、残りが scheduler の request（E10）と legacy の CWD（`rev-014-legacy-cwd-snapshot`）だと書く（Q1）。本書の逸脱一覧に足す行・消す行は無い。
+- **想定の変更規模:** `src/` 0 行、テスト 250〜400 行、文書 1〜3 行。触る仕組みは埋め込み API の分離のテスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えない。
+- **触る trust boundary と脅威:** B2（認可境界）と B5（情報流出境界）。実行時の挙動は変えない。[脅威モデル](threat-model.md) の TM-020（context の再利用で前の実行の capability・引数・env が漏れる）を EIS-AT-02、TM-001（ambient な利用）の process 全体の設定の面を EIS-AT-01・05 で確かめる。
+- **受入基準:**
+  - **EIS-AT-01（2 つの Engine と順序）:** A 用と B 用の 2 つの Engine を同じ process に作り、A→B→A と B→A→B の順（Engine の構築の順も入れ替える）で流す。どの回も、tenant ごとの固定の期待値と、単独の実行の outcome・stdout・`BudgetUsage` に一致する。tree と VM。
+  - **EIS-AT-02（1 つの context の再利用）:** 1 つの Engine と 1 つの context で A・B を交互に流しても、outcome の種類・stdout・`usage.committed` が tenant ごとの期待に一致する。B の実行から A の env の key・引数・時刻・file の中身が読めない。A の実行のあとに空の `CapabilitySet` で env・clock・stdin・stdout・filesystem・exit を 1 操作ずつ別の script で流すと、どれも未捕捉の `RuntimeError`（filesystem は `sandbox`、ほかは `capability`）になる。tree と VM。
+  - **EIS-AT-03（並列）:** 1 つの Engine を複数の thread で共有し、thread ごとの context と request で A・B を同時に繰り返し流しても、結果が単独の実行と一致する。tree と VM。
+  - **EIS-AT-04（import の resolver）:** 同じ specifier に別の source を返す 2 つの resolver と、resolver の無い request で link する。どの順でも、それぞれの source で実行され、resolver の無い link は `LinkError::Denied` になる。tree と VM。
+  - **EIS-AT-05（共有の状態の静的検査）:** production コードの `static`・`thread_local!`・`OnceLock`・`LazyLock` が、理由付きの許可リストのものだけである。許可リストに無い `static` と `OnceLock` を入れた文字列で落ち、使われない許可でも落ちることを同じテストで確かめる。
+
 ## 15. 受入基準
 
 | ID | Phase | 基準 |
