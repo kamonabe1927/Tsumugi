@@ -3605,7 +3605,7 @@ Terminal の `Emergency` への置き換えで `AuditError` の encode が失敗
 
 #### audit-result-policy-secret-test 実装スライス（登録 host function の結果の policy が `Omit`・`TypeOnly` のとき、結果の本文が sink の event に出ないことをテストで固定する）
 
-> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。[Capability Model仕様](capability-model.md) §19 の CAP-AT-22 の Phase 6 の部分（「Phase 6でsink eventも同じ」）のうち、まだ確かめていない結果側を、テストだけで埋める（週次計画 #857 の P-4）。目標の章は変えない。スライスの一行概要は「tree と VM」で確かめるとしていたが、VM は登録 host function を持てない。この扱いは判断の候補 Q1 で、以下は推奨の A（tree で確かめ、VM は build の拒否を根拠にする）の形で書いてある。
+> 状態: **未実装**（設計のみ。本小節は設計時点の記録）。現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。[Capability Model仕様](capability-model.md) §19 の CAP-AT-22 の Phase 6 の部分（「Phase 6でsink eventも同じ」）のうち、まだ確かめていない結果側を、テストだけで埋める（週次計画 #857 の P-4）。目標の章は変えない。スライスの一行概要は「tree と VM」で確かめるとしていたが、VM は登録 host function を持てない。この扱いは判断の候補 Q1（PR #882）で、以下は推奨の A（tree で確かめ、VM は build の拒否を根拠にする）の形で書いてある。
 
 設計時点（main `f332408`）の事実（探し方: `registered_value_field`・`registered_host_call_finished`・`settle_registered_result` の語で `src/` を grep し、呼び出し元を読んだ。挙動は、作業用の clone の `tests/audit_redaction.rs` に一時のテストを入れて流した。commit していない）:
 

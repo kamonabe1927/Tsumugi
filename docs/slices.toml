@@ -4411,7 +4411,7 @@ impl_pr    = 881
 #   Omit・TypeOnly のどちらでも sink の全 envelope に fake secret が現れず、response の body が宣言どおりの形になることを tree と VM で確かめる、CAP-AT-22 の行の tests が埋まり open が空になる）。
 # テストが漏れを見つけたら実装の変更が要るので、その扱い（同じスライスで直すか分けるか）は設計で決める。
 # parent・order の置き方は上の (1)〜(4) と同じ（order は (4) の 47 の次。空きが無いため旧 48〜190 を 1 つずつ後ろへ付け直した。相対順は変えない。対応は PR 本文）。
-# 設計で確かめた範囲: VM は登録 host function を持てない（空でない registry と VmExperimental の build を拒否する）ので、「tree と VM で確かめる」は tree だけにした（判断の候補 Q1）。
+# 設計で確かめた範囲: VM は登録 host function を持てない（空でない registry と VmExperimental の build を拒否する）ので、「tree と VM で確かめる」は tree だけにした（判断の候補 Q1、PR #882）。
 #   main f332408 では漏れは無く、src/ は 0 行。テストが漏れを見つけたら、このスライスでは直さずに止まる。
 [[slice]]
 id         = "audit-result-policy-secret-test"
@@ -4421,4 +4421,4 @@ parent     = "Phase 6 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-result-policy-secret-test 実装スライス（登録 host function の結果の policy が `Omit`・`TypeOnly` のとき、結果の本文が sink の event に出ないことをテストで固定する）" }
 acceptance = ["ARP-AT-01..03"]
 order      = 48
-design_pr  = 0
+design_pr  = 882
