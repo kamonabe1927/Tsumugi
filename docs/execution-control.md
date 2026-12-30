@@ -6377,6 +6377,53 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
   - **Q4 = A**: `rev-007-exec-state-tree`・`rev-007-exec-state-vm` に `lineage` は付けない。2 本は placeholder を大きさ（[開発ループ手順書](loop-runbook.md) §14.1）で分けたスライスで、`slices.toml` の `lineage` の定義（「前提の見直しや審査の引き継ぎで生まれたスライスに、元のスライスの id を書く」）のどちらにも当たらない。理由: (1) [開発ループの守り](loop-guard.md) §4.3 が `lineage` のあるスライスを 3 件目で `blocked` にするのは、分けて数え直すことで止まらなくなるのを防ぐためで、placeholder-rev-007 には審査の疑いの issue が 1 件も無く（判断役が `needs-design` の issue を全件見て、rev-007 を含む題は 0 件）、数え直しで逃げる件数が無い。外しても守りは弱まらない。(2) 手順書が `lineage` を付けさせるのは §6.1 の前提の見直しと審査の引き継ぎの 2 つだけで、大きさでの分割には書いていない。(3) main の `slices.toml` の先例 4 か所（compile-parse-budget、audit-handle-path-sink で分けた 2 本など）は、どれも「`lineage` は付けない」と理由付きで書いている。(4) 付けると、小節もまだ無い 2 本が最初から前提の見直しを受けられず（loop-guard §4.3）、判断役の「`lineage` を持つスライスをさらに分ける選択肢は選ばない」も掛かる。2 本の見積もりは上に外れうる（上の見積もり）ので、後続の設計で §14.1 に収まらないと分かったときに分け直す余地を残す（原則 8・9）。採らなかったもの: B（`lineage` を付けたまま例外の理由を書く。マニフェストには反しないが、定義と 4 つの先例から外れる例外を作り、loop-guard §4.3 の止まり方を本来の対象でないスライスに広げる。系統を追う利点〔loop-guard §4.5 の「同じ系統」〕も、元の placeholder が分割で `slices.toml` から消え、審査の疑いも持たないので、結び付けて数える相手が無い）。
   - 反映: `slices.toml` の 2 本から `lineage` を外し、エントリ直前のコメントに「`lineage` は付けない」と理由と先例を書いた。上の Q1 = A の文言（`lineage = "placeholder-rev-007"`）は判断の時点の記録として書き換えず、`lineage` については本 Q4 = A が優先する。
 
+### placeholder-rev-010 実装スライス（script の Int から `usize` への変換を checked にし、List の要素数の検査を確保の前に正しく行う）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-010` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-010 を直す。§7.1 の「byte 長変換は `checked_*` を使う」「wrapping 更新してはならない」と §15.1 の「`usize` 変換で wrap しない」を、List・Str の index・`slice`・`range` に当てる。判断の候補 Q1〜Q3 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1=A・Q2=A・Q3=A）の形で書いてある。
+
+- **設計時点の事実**（main `0d5988a`。探し方は 2 種類: (1) `src/` を `as usize`・`as isize`・`try_from(`・`try_into(` で grep し、当たった箇所の型を読んだ。(2) `cargo clippy --all-features --lib --bins` に `clippy::cast_possible_truncation`・`clippy::cast_sign_loss` を足して走らせ、「32-bit wide pointers」の警告を拾った。(2) は型で見つけるが macOS で有効な cfg だけを見る。(1) は cfg によらない。2 つの結果は一致した）:
+  1. 32-bit target で値が切り詰められる変換は、次の 7 関数の 13 か所だけである。残りの `as usize` は `u8`・`u16`・`u32`・enum・ポインタからの変換で、32-bit でも値を失わない。
+
+     | 場所 | 変換 | 32-bit での結果 |
+     |---|---|---|
+     | `builtin_slice`（`src/builtin_core.rs:383-384`） | start・end の `i64` → `usize` | `slice(xs, 0, 4294967296)` が空になる |
+     | `builtin_range`（同 `:522`） | 要素数の `i64` → `usize` | `range(0, 4294967296)` の要素数が 0 になって上限の検査を通り、その後の `collect` が約 43 億要素を作ろうとする |
+     | VM の `eval_index`（`src/vm.rs:3979`・`:3981`・`:3993`・`:3995`） | 範囲の検査の**前**に `i64` → `usize` | `xs[4294967296]` が `xs[0]` を返す。tree は範囲外の error なので tree と VM も食い違う |
+     | tree の `eval_index`（`src/eval.rs:4556`・`:4573`）・共有の `assign_index`（`src/builtin_core.rs:211`） | 範囲の検査の**後**に `i64` → `usize` | 値は正しい（`0 <= actual < len`）。検査が離れると壊れる形なので同じ helper に寄せる |
+     | `check_collection_size`（同 `:50`）・`control_stop_to_error`（`src/budget.rs:3182`） | error 文言に載せる `u64` → `usize` | 判定は `u64` で正しいが、文言の数が切り詰められる |
+  2. `result_element_count`（`src/builtin_core.rs:3334`。tree は `src/builtin.rs:365`、VM は `src/vm.rs:4336` から呼ぶ、確保の前の fuel の課金の数え上げ）は、`slice` の start・end を `usize::try_from(..).unwrap_or(0)` で変換する。32-bit では `4294967296` が 0 に落ちて課金が 0 要素になる。今は `builtin_slice` も空を返すので釣り合うが、**`builtin_slice` だけを直すと、List 全体を複製しながら fuel を払わない抜け道になる**。両方を同じ helper にする必要がある。`range` の側は `u64` で数えていて正しい。
+  3. `range` の要素数が `i64` に収まらないとき（`range(-9223372036854775807, 9223372036854775807)` など）は、catch できる `int_overflow` になる（`src/builtin_core.rs:519-521`。tree・`--vm` の release binary で確かめた）。§7.1 は resource の演算の overflow を `BudgetExceeded` とするので目標と食い違うが、冒頭の逸脱一覧に行が無い。何も確保せずに止まる。扱いは Q3。
+  4. **64-bit でも**、host が `max_collection_elements` を `Vec` が持てる要素数より大きくすると、`range` は `capacity overflow` で panic する。`TSUMUGI_MAX_COLLECTION_SIZE`・`TSUMUGI_MAX_STEPS` を `u64::MAX` にした `range(0, 4611686018427387904)` で確かめた（tree は内部障害の exit 70、`--vm` は exit 1）。既定の上限 1,000,000 では起きない。扱いは Q2。
+  5. 数だけから大きさの決まる List を作る builtin は `range` だけである（`src/builtin_registry.rs` の一覧を読んだ）。ほかは、すでにある値・読んだ byte の長さから作る。
+  6. 64-bit での今の結果は tree・`--vm` で同じで、`slice` の範囲外は長さへクランプ、index の範囲外（`4294967296`・`-4294967297`・`i64::MIN`）は `index` の error、`range(0, 4294967296)` は catch できない collection の上限の error になる（release binary で確かめた）。
+  7. `TsumugiError::collection_limit(line, requested: usize, limit: usize)`（`src/error.rs:677`）の呼び出しは表の 2 か所だけで、`tests/`・`benches/` には無い。隣の `single_string_limit` は `u64` を受ける。`pub mod error` の関数だが、`src/lib.rs` の冒頭は、個別モジュールを埋め込み API として安定させないと書いている。
+- **実装範囲（tree と VM を同じスライスで直す）:**
+  - `src/builtin_core.rs` に、変換の helper を 3 つ置く。どれも確保も課金もしない純粋な関数とする。
+    - **クランプ**: `i64` の位置と長さから、0 以上・長さ以下の位置を返す。負は 0、長さを超える値は長さにする。比較は `u64` で行い、変換は長さ以下と決まった後に行う。`builtin_slice`（List・Str）と `result_element_count` の `slice` の両方がこれを使う。
+    - **index**: `i64` の index（負は末尾から）と長さから、範囲内なら位置を、範囲外なら「無い」を返す。検査は `i64` のまま変換の前に行う。`assign_index`・tree の `eval_index`・VM の `eval_index` の 3 つがこれを使う。error の種類・文言・課金の位置は変えない。
+    - **range の要素数**: `u64` で数え、`max_collection_elements` と「`Vec<Value>` が持てる要素数の上限」（`isize::MAX / size_of::<Value>()`。Q2=A）の両方を確保の前に確かめる。持てる上限は引数で受け取り、テストが 32-bit の値を渡せるようにする。`builtin_range` と `result_element_count` の `range` の両方がこれを使う。
+  - `range` の検査の順は「`int_overflow` → `max_collection_elements` → 持てる要素数の上限 → fuel → 確保」とする。`max_collection_elements` の超過は今と同じ error（要素数と上限を載せる）、持てる上限だけの超過は同じ `CollectionElements` の超過で `requested = u64::MAX`（§7.1）とする。どちらも fuel を払わない。
+  - `check_collection_size` の要素数と `TsumugiError::collection_limit` の `requested`・`limit` を `u64` にする（Q1=A）。64-bit の文言は変わらない。
+  - 戻りを防ぐため、表の 7 関数と新しい helper に `#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]` を付ける。この lint は 64-bit の host でも 32-bit での切り詰めを警告する（上の探し方の (2)）ので、CI の clippy が `as usize` への戻りを止める。
+- **範囲外（逸脱）:**
+  - 32-bit target の正式対応。release の対象は 64-bit の 6 つだけで（[検証・リリース・運用設計](verification-release-operations.md) §7.2）、CI にも 32-bit の job は無い。本スライスは 32-bit で build・test が通ることを確かめず、対応を宣言しない。
+  - `range` の要素数が `i64` に収まらないときの `int_overflow`（事実の 3）。挙動は変えず、done にする実装 PR で冒頭の逸脱一覧に行を足す（Q3=A）。
+  - 持てる要素数の上限より小さいが、実際のメモリには足りない確保の失敗。host が上限を大きくしたときだけ起き、[脅威モデル](threat-model.md) TM-006 の残余リスク（allocation failure）に当たる。
+  - 幅が target で変わらない変換。`src/budget.rs` の `amount as u32`（source・import の数）は、`reserve_one` が `u32` の上限以下と確かめた量だけが届く。`now()` の `u64 as i64` は placeholder-rev-019 の範囲。
+  - `usize` どうしの加算・乗算の 32-bit での overflow。上の探し方は型変換だけを見るので、数えていない。
+- **既存テストと観測値:**
+  - 期待値の変わる既存テストは無い見込み。関係するのは `tests/integration.rs` の `shared_builtin_range_gates_via_ledger_collection_limit_in_both_engines`、`tests/differential.rs` の `budget_boundary_collection_subprocess` と FBCa の `range`・`slice` の fuel の差（`:2243-2289`）・collection の上限が fuel より先に出る検査（`:2478-2491`）、`tests/canonical_error_inventory.rs` の index の文言で、どれも小さい値か既定の上限を使う。`capacity overflow` や `range` の `int_overflow` を期待するテストは無い（`tests/` を grep）。
+  - 64-bit で変わるのは、`max_collection_elements` と `range` の要素数の両方が持てる上限を超えるときだけである。今は fuel が足りなければ fuel の超過、足りれば panic になる。直した後はどちらも collection の上限の error になる。
+  - 課金表は変えないので、`fuel_accounting_revision` と language revision は上げない。
+- **想定の変更規模:** `src/` は 80〜160 行（helper 40〜70 行、呼び出し側の置き換え 40〜90 行）。テストは 150〜250 行。触る仕組みは「script の Int から位置・要素数への変換」1 つ（tree と VM の両方に当てる）。受入基準は 5 項目。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+- **触る trust boundary と脅威:** [脅威モデル](threat-model.md) §6 の B1〜B6 の受け渡しは変えない（core の中の値の変換だけ）。関係する脅威は、TM-006（上限の検査をすり抜けた巨大な List。CUC-AT-02・04）、TM-005（課金されない複製。CUC-AT-01）、TM-015（script 起因の panic。CUC-AT-04）、TM-017（tree と VM の差。CUC-AT-03・04）。
+- **受入基準:**
+  - **CUC-AT-01（`slice` のクランプと課金の一致）:** クランプの helper が、`i64::MIN`・`-1`・`0`・長さ・長さ + 1・`u32::MAX`・`u32::MAX + 1`・`i64::MAX` に対して 0 以上・長さ以下の正しい位置を返す。同じ値の組で、`result_element_count` の `slice` の数が、`builtin_slice` の返す List の長さと一致する。確かめ方: `src/builtin_core.rs` の unit test。
+  - **CUC-AT-02（`range` の要素数を 32-bit の上限で確かめる）:** 持てる上限に 32-bit 相当の値を渡した helper が、上限ちょうどを通し、+1・`u32::MAX + 1`・`i64::MAX` を collection の上限の超過にする。`max_collection_elements` を先に超えるときの `requested` は要素数、持てる上限だけを超えるときは `u64::MAX` になる。start ≥ end は 0 要素になる。確かめ方: 同じ unit test（List は作らない）。
+  - **CUC-AT-03（index の helper）:** 長さ 0 と 3 に対し、`-長さ`・`-1`・`0`・`長さ - 1` は（範囲内なら）正しい位置、`-長さ - 1`・`長さ`・`u32::MAX + 1`・`-(u32::MAX + 1) - 1`・`i64::MIN`・`i64::MAX` は範囲外になる。確かめ方: 同じ unit test。
+  - **CUC-AT-04（tree と VM の一致）:** 同じ script を tree と VM に流し、結果・error の種類と文言が一致する。対象は、事実の 6 の `slice`・index の読み出し（List・Str）・index 代入・`range(0, 4294967296)`、事実の 3 の `int_overflow`（`try` で捕捉できる）、事実の 4 の上限を `u64::MAX` にした `range`（panic せず、`try` で捕捉できない collection の上限の error になる）。確かめ方: `tests/differential.rs`。
+  - **CUC-AT-05（既存の値を変えず、戻りを止める）:** 既存テストの期待値を変えずに `cargo test` が通り、`fuel_accounting_revision` が変わらない。表の 7 関数と helper に上の `#[deny(..)]` が付いた状態で `cargo clippy --all-targets --all-features -- -D warnings` が通る。確かめ方: 差分と CI。付いていることは、`src/` を読んで関数ごとに attribute を探すテストで固定する。
+
 ## 15. 境界受入テスト
 
 実装完了には、通常unit testに加えて次をすべて自動化する。
