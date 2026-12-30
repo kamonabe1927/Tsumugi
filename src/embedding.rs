@@ -2993,7 +2993,7 @@ impl ExecutionContext {
         }
     }
 
-    /// backpressure の待ちの各ステップで cancel → deadline の順に checkpoint を評価する
+    /// backpressure の待ちで ack がまだ無いときに、cancel → deadline の順に checkpoint を評価する
     /// （backend の ledger の token と clock。audit-vm-triple-c）。止めるべきなら `true`。
     fn audit_backpressure_stop_requested(&self) -> bool {
         match &self.vm {
@@ -3290,7 +3290,7 @@ impl Engine {
     /// test 専用の facade-driver poll API（設計 §9(b)）。
     ///
     /// 監査付き経路を回し、facade poll driver が観測した公開 [`crate::engine::PollResult`] の列
-    /// （sink が `Pending` を返して execution が実際に `Yielded(AuditBackpressure)` へ遷移するたびに
+    /// （sink が `Pending` を返して待ちに入るたびに、監査の列へ組を積まない待ちでも
     /// 1 件積まれる）と、最終 [`AuditedOutcome`] を返す。これにより公開
     /// [`crate::engine::YieldReason::AuditBackpressure`] が facade driver によって実際に構築・返却
     /// される returnable variant であること（dead variant でないこと、設計 §5/§7.1）を、
@@ -3355,9 +3355,10 @@ impl Engine {
     ///    「開始していない execution」で Started を発行しない。§8）。
     /// 2. `execution_id` の存在を確認（§7.1、engine は ambient random source へ触れない）。
     ///    未指定なら script work 前に fail-closed。
-    /// 3. journal を開き、`ExecutionStarted` を sequence 0 へ append → sink へ submit → Ack 待ち。
-    ///    Started が ack されるまで script/import work を開始しない（§10.1）。sink が `Failed`
-    ///    なら emergency slot へ `Terminal(AuditFailure)` を append し `AuditFailed` を返す。
+    /// 3. journal を開き、`ExecutionStarted` を sequence 0 へ append → sink へ submit → Ack 待ち
+    ///    （`Pending` ならこの中で待つ）。Started が ack されるまで script/import work を開始しない
+    ///    （§10.1）。ack を得られなければ emergency slot へ `Terminal(AuditFailure)` を append し
+    ///    `AuditFailed` を返す。
     /// 4. 実行本体（panic 捕捉付き）を回して terminal outcome を得る。
     /// 5. outcome を `TerminalOutcome` へ写し、`Terminal` を予約 slot へ append → submit。
     ///    Terminal の submit が `Failed` でも journal 上の Terminal は確定済み（§8 規則10）。
@@ -3371,8 +3372,8 @@ impl Engine {
         #[cfg(test)] poll_trace: Option<&mut Vec<crate::engine::PollResult>>,
     ) -> AuditedOutcome {
         use crate::audit::{
-            AuditEnvelope, AuditEvent, AuditFailure, AuditJournal, AuditSubmit, AuditWaker,
-            ExecutionMode, HostTimestamp, TerminalOutcome,
+            AuditEnvelope, AuditEvent, AuditFailure, AuditJournal, AuditWaker, ExecutionMode,
+            HostTimestamp, TerminalOutcome,
         };
 
         let sink = match &self.config.audit_sink {
@@ -3430,15 +3431,26 @@ impl Engine {
         let timestamp = HostTimestamp {
             unix_nanoseconds: i128::from(request.clock.now().as_nanos()),
         };
-        // envelope を組む小ヘルパ（borrow を避けるため値 clone で閉じる）。
-        let make_envelope = |sequence: u64, event: AuditEvent| AuditEnvelope {
-            schema_version: 2,
+        // 配送ヘルパ（§10 / §10.2）。sink round-trip（Ack 検証 / backpressure round-trip）を
+        // 1 箇所へ集約し、Started / host-call triple / Yielded・Resumed / BudgetCharged / Terminal の
+        // 各 submit 口が同じ規約を共有する（B-1 scope 5、audit-facade-backpressure-pair）。
+        // test 専用: poll_trace が要求されていれば AuditDelivery に空の収集 buffer を持たせ、
+        // backpressure 突入ごとに公開 PollResult::Yielded(AuditBackpressure) を積む。本番では None。
+        #[cfg(test)]
+        let collect_poll_trace = poll_trace.is_some();
+        let mut delivery = AuditDelivery {
+            sink: Arc::clone(&sink),
+            engine_id: self.id,
             execution_id,
+            schema_version: 2,
             source_hash,
-            language_revision: language_revision.clone(),
-            sequence,
+            language_revision,
             timestamp,
-            event,
+            started_pair_due: false,
+            #[cfg(test)]
+            poll_trace: collect_poll_trace.then(Vec::new),
+            #[cfg(not(test))]
+            poll_trace: None,
         };
 
         let mut journal = AuditJournal::open(self.audit_budget);
@@ -3458,7 +3470,8 @@ impl Engine {
             redaction_policy_id: self.redaction_policy.policy_id.clone(),
             mode: ExecutionMode::Live,
         };
-        let started_seq = match journal.append_normal(&make_envelope(0, started_event.clone())) {
+        let started_seq = match journal.append_normal(&delivery.envelope(0, started_event.clone()))
+        {
             Ok(seq) => seq,
             // journal 自体が Started を受け付けない（予算等）→ fail-closed（Terminal も出せない）。
             Err(failure) => {
@@ -3472,22 +3485,13 @@ impl Engine {
         // sink へ submit し Ack を待つ（§10.1: Started が ack されるまで script work しない）。
         // §10 の ack 規則どおり、ack は submit した exact execution と連続 sequence を指すこと。
         // 別 execution の ack / gap / 未送信 sequence の ack は protocol 違反として fail-closed。
+        // `Pending` は cancel・deadline・再送の上限まで待つ（audit-facade-backpressure-pair）。
         let started_batch: Arc<[AuditEnvelope]> =
-            Arc::from(vec![make_envelope(started_seq, started_event)]);
-        let started_ok = match crate::audit::submit_guarded(
-            self.id,
-            &*sink,
-            started_batch,
-            AuditWaker::noop(),
-        ) {
-            AuditSubmit::Ack(ack) => {
-                ack.execution_id == execution_id && ack.through_sequence == started_seq
-            }
-            // Failed / Pending（A-1 では Pending は起きない）は未 ack 扱い。
-            _ => false,
-        };
-        if !started_ok {
-            // Started の ack 失敗（Failed / 不正 ack、または A-1 では起きない Pending）→ fail-closed。
+            Arc::from(vec![delivery.envelope(started_seq, started_event)]);
+        if let Err(started_failure) =
+            delivery.deliver_started(&started_batch, started_seq, &request)
+        {
+            // Started の ack を得られなかった → fail-closed。
             // emergency slot へ Terminal(AuditFailure) を append し、script work は行わない（§10.1）。
             let terminal_event = AuditEvent::Terminal {
                 outcome: TerminalOutcome::AuditFailure,
@@ -3497,19 +3501,19 @@ impl Engine {
                 context_committed: false,
                 host_effects_may_remain: false,
             };
-            let failure = match journal.append_terminal(&make_envelope(
-                journal.next_sequence(),
-                terminal_event.clone(),
-            )) {
-                Ok(seq) => {
-                    let batch: Arc<[AuditEnvelope]> =
-                        Arc::from(vec![make_envelope(seq, terminal_event)]);
+            let terminal_envelope = delivery.envelope(journal.next_sequence(), terminal_event);
+            let failure = match journal.append_terminal(&terminal_envelope) {
+                Ok(_) => {
+                    // ack を待たずに 1 回だけ submit する。
+                    let batch: Arc<[AuditEnvelope]> = Arc::from(vec![terminal_envelope]);
                     let _ =
                         crate::audit::submit_guarded(self.id, &*sink, batch, AuditWaker::noop());
-                    AuditFailure::Sink
+                    started_failure
                 }
                 Err(failure) => failure,
             };
+            #[cfg(test)]
+            delivery.export_poll_trace(poll_trace);
             // script は 1 命令も走っていないので「保留された本来の terminal」は無い。参考情報
             // として、監査自体が壊れたことを表す AuditFailure を載せる（Completed の捏造を避ける）。
             return AuditedOutcome::AuditFailed {
@@ -3517,27 +3521,6 @@ impl Engine {
                 failure,
             };
         }
-
-        // 配送ヘルパ（§10 / §10.2）。sink round-trip（Ack 検証 / backpressure round-trip）を
-        // 1 箇所へ集約し、host-call triple / Yielded・Resumed / BudgetCharged / Terminal の各
-        // submit 口が同じ規約を共有する（B-1 scope 5）。
-        // test 専用: poll_trace が要求されていれば AuditDelivery に空の収集 buffer を持たせ、
-        // backpressure 突入ごとに公開 PollResult::Yielded(AuditBackpressure) を積む。本番では None。
-        #[cfg(test)]
-        let collect_poll_trace = poll_trace.is_some();
-        let mut delivery = AuditDelivery {
-            sink: Arc::clone(&sink),
-            engine_id: self.id,
-            execution_id,
-            schema_version: 2,
-            source_hash,
-            language_revision: language_revision.clone(),
-            timestamp,
-            #[cfg(test)]
-            poll_trace: collect_poll_trace.then(Vec::new),
-            #[cfg(not(test))]
-            poll_trace: None,
-        };
 
         // 4. 実行本体（panic 捕捉付き）。Started 発行後なので pre-cancel も Started+Terminal を持つ。
         // B-1: 同期 loop を poll driver へ置換し、各 poll ステップ境界で評価器 buffer を従来 drain
@@ -3587,11 +3570,7 @@ impl Engine {
             AuditDrive::Failed { withheld, failure } => {
                 // test 専用: driver が観測した公開 PollResult(AuditBackpressure yield) を返す。
                 #[cfg(test)]
-                if let Some(out) = poll_trace
-                    && let Some(trace) = delivery.poll_trace.as_ref()
-                {
-                    out.extend(trace.iter().cloned());
-                }
+                delivery.export_poll_trace(poll_trace);
                 return AuditedOutcome::AuditFailed { withheld, failure };
             }
         };
@@ -3643,17 +3622,13 @@ impl Engine {
                 Ok(terminal_seq) => {
                     // 配送が失敗しても failure は原因の InvariantViolation のままにする。
                     let batch: Arc<[AuditEnvelope]> = Arc::from(vec![failed_envelope]);
-                    let _ = delivery.deliver(context, &batch, terminal_seq);
+                    let _ = delivery.deliver(context, &batch, terminal_seq, &mut false);
                     AuditFailure::InvariantViolation
                 }
                 Err(failure) => failure,
             };
             #[cfg(test)]
-            if let Some(out) = poll_trace
-                && let Some(trace) = delivery.poll_trace.as_ref()
-            {
-                out.extend(trace.iter().cloned());
-            }
+            delivery.export_poll_trace(poll_trace);
             return AuditedOutcome::AuditFailed {
                 withheld: terminal_outcome,
                 failure,
@@ -3666,7 +3641,8 @@ impl Engine {
                 // deadline）は fail-closed: journal 上の Terminal は確定済み（§8 規則10）だが、監査が
                 // 成立していないので success な outcome は返さず AuditFailed を返す（§10.1）。
                 let batch: Arc<[AuditEnvelope]> = Arc::from(vec![terminal_envelope]);
-                match delivery.deliver(context, &batch, terminal_seq) {
+                // Terminal の配送では backpressure の組を積まない（§8 規則9・§10）。
+                match delivery.deliver(context, &batch, terminal_seq, &mut false) {
                     Ok(()) => AuditedOutcome::Outcome(Box::new(outcome)),
                     Err(failure) => AuditedOutcome::AuditFailed {
                         withheld: terminal_outcome,
@@ -3684,11 +3660,7 @@ impl Engine {
         // test 専用: driver が観測した公開 PollResult(AuditBackpressure yield) を呼び出し元へ返す。
         // Terminal 配送中に起きた backpressure も含め、全 yield observation をここで引き渡す。
         #[cfg(test)]
-        if let Some(out) = poll_trace
-            && let Some(trace) = delivery.poll_trace.as_ref()
-        {
-            out.extend(trace.iter().cloned());
-        }
+        delivery.export_poll_trace(poll_trace);
 
         audited
     }
@@ -3714,11 +3686,7 @@ impl Engine {
         delivery: &mut AuditDelivery,
     ) -> AuditDrive {
         // budget/capability/registry install（pre-cancel は命令0 の Cancelled terminal）。
-        let slice_fuel = match self.install_execution_state(context, request) {
-            Ok(slice_fuel) => slice_fuel,
-            // pre-cancel: script work 0。評価器 buffer は空なので flush 不要。Terminal を出す。
-            Err(pre_cancel) => return AuditDrive::Terminal(pre_cancel),
-        };
+        let installed = self.install_execution_state(context, request);
         // audit drain queue の per-execution 上限を張る（Phase 6 B-2、§10.2）。install
         // （据え直し）が計器を外した後に、この実行の envelope 固定部と共に設定する。
         context.evaluator.enable_audit_emission();
@@ -3732,6 +3700,21 @@ impl Engine {
             .evaluator
             .set_redaction_policy(self.redaction_policy.clone());
 
+        // Started の配送が `Pending` だったら、link の段（と pre-cancel の Terminal）の前に組を置く（§10）。
+        if let Err(failure) = delivery.deliver_started_pair(context, journal) {
+            context.evaluator.clear_capabilities();
+            context.evaluator.clear_host_registry();
+            return AuditDrive::Failed {
+                withheld: crate::audit::TerminalOutcome::Cancelled,
+                failure,
+            };
+        }
+        let slice_fuel = match installed {
+            Ok(slice_fuel) => slice_fuel,
+            // pre-cancel: script work 0。ほかに配送する event は無い。Terminal を出す。
+            Err(pre_cancel) => return AuditDrive::Terminal(pre_cancel),
+        };
+
         // begin_execution（E4: transactional=true）。Link 失敗は専用 terminal へ写す。
         if let Err((phase, error)) =
             Self::begin_execution_for(context, program, root_source_bytes, graph)
@@ -3740,7 +3723,7 @@ impl Engine {
             let outcome = match phase {
                 RunPhase::Link | RunPhase::Run => terminal_from_run_error(context, error),
             };
-            if let Err(failure) = delivery.flush_events(context, journal) {
+            if let Err(failure) = delivery.flush_events(context, journal, true) {
                 return AuditDrive::Failed {
                     withheld: crate::audit::terminal_outcome_from(&outcome, None),
                     failure,
@@ -3756,8 +3739,10 @@ impl Engine {
         let outcome = loop {
             let slice = context.evaluator.run_slice(slice_fuel);
             // §8 規則7/8/9 の順序で、この slice 境界までに確定した event を deliver する。
-            // backpressure（sink Pending）はこの flush の中で round-trip する（§10.2）。
-            if let Err(failure) = delivery.flush_events(context, journal) {
+            // backpressure（sink Pending）はこの flush の中で round-trip する（§10.2）。queue 上限の
+            // yield の区切りでは、その yield の組がこの配送の 1 組なので、もう積まない（§10）。
+            let pair_available = !matches!(slice, SliceOutcome::YieldedAuditQueue);
+            if let Err(failure) = delivery.flush_events(context, journal, pair_available) {
                 // mid-run の audit 失敗。評価器 session を畳んでから保留 terminal を推定する。
                 // run_slice が既に terminal を返していればその outcome、yield 途中なら Cancelled
                 // 相当の保守的な withheld を載せる（success を捏造しない）。
@@ -3798,7 +3783,7 @@ impl Engine {
                             // `finalize_session` が開いた host call を閉じた `HostCallFinished` を積んでいる。
                             // loop の flush を通らないので、Terminal より前にここで配送する
                             // （audit-host-function-scope、Q5=A・Q7=A）。
-                            if let Err(failure) = delivery.flush_events(context, journal) {
+                            if let Err(failure) = delivery.flush_events(context, journal, true) {
                                 context.evaluator.clear_capabilities();
                                 context.evaluator.clear_host_registry();
                                 return AuditDrive::Failed {
@@ -3857,10 +3842,7 @@ impl Engine {
                 "VM の状態を持たない実行コンテキストです",
             )));
         };
-        // pre-cancel: script work 0。begin_execution が buffer を空にしているので flush 不要。
-        if let Err(pre_cancel) = self.install_vm_execution_state(state, request) {
-            return AuditDrive::Terminal(pre_cancel);
-        }
+        let installed = self.install_vm_execution_state(state, request);
         // audit drain queue の per-execution 上限を張る（tree の `set_audit_queue` と同じ位置）。
         state.vm.enable_audit_emission();
         state.vm.set_audit_queue(
@@ -3875,15 +3857,30 @@ impl Engine {
         state
             .vm
             .set_slice_fuel(Some(self.config.audit_slice_fuel.unwrap_or(u64::MAX)));
-        let mut on_yield = |context: &mut ExecutionContext| delivery.flush_events(context, journal);
+        // Started の配送が `Pending` だったら、link の段（と pre-cancel の Terminal）の前に組を置く
+        // （tree の [`Self::run_audited_driver`] と同じ位置、§10）。
+        if let Err(failure) = delivery.deliver_started_pair(context, journal) {
+            Self::clear_vm_run_state(context);
+            return AuditDrive::Failed {
+                withheld: crate::audit::TerminalOutcome::Cancelled,
+                failure,
+            };
+        }
+        // pre-cancel: script work 0。ほかに配送する event は無い。
+        if let Err(pre_cancel) = installed {
+            Self::clear_vm_run_state(context);
+            return AuditDrive::Terminal(pre_cancel);
+        }
+        // queue 上限の yield の区切りでは、その yield の組がこの配送の 1 組なので、もう積まない（§10）。
+        let mut on_yield = |context: &mut ExecutionContext,
+                            reason: &crate::audit::AuditYieldReason| {
+            let pair_available =
+                !matches!(reason, crate::audit::AuditYieldReason::AuditBackpressure);
+            delivery.flush_events(context, journal, pair_available)
+        };
         let result =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield);
-        if let Some(state) = context.vm.as_deref_mut() {
-            state
-                .vm
-                .set_capabilities(crate::capability::CapabilitySet::empty());
-            state.vm.set_slice_fuel(None);
-        }
+        Self::clear_vm_run_state(context);
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(failure) => {
@@ -3893,13 +3890,23 @@ impl Engine {
                 };
             }
         };
-        if let Err(failure) = delivery.flush_events(context, journal) {
+        if let Err(failure) = delivery.flush_events(context, journal, true) {
             return AuditDrive::Failed {
                 withheld: crate::audit::terminal_outcome_from(&outcome, None),
                 failure,
             };
         }
         AuditDrive::Terminal(Box::new(outcome))
+    }
+
+    /// 監査付きの VM の実行の後始末（capability と slice fuel を context に持ち越さない）。
+    fn clear_vm_run_state(context: &mut ExecutionContext) {
+        if let Some(state) = context.vm.as_deref_mut() {
+            state
+                .vm
+                .set_capabilities(crate::capability::CapabilitySet::empty());
+            state.vm.set_slice_fuel(None);
+        }
     }
 
     /// [`Self::run`] の本体（precondition guard の後）。ここから返る InternalFailure は
@@ -3956,7 +3963,7 @@ impl Engine {
         // 監査を通さない経路は queue の計器と slice fuel を持たないので yield しない（強制 yield フックの
         // yield は配送せずに続きを回す）。
         state.vm.set_slice_fuel(None);
-        let mut on_yield = |_: &mut ExecutionContext| Ok(());
+        let mut on_yield = |_: &mut ExecutionContext, _: &crate::audit::AuditYieldReason| Ok(());
         let outcome =
             Self::run_vm_transactional(context, program, root_source_bytes, graph, &mut on_yield)
                 .unwrap_or_else(|_| internal_failure("監査の無い VM の実行が中断しました"));
@@ -3999,7 +4006,7 @@ impl Engine {
 
     /// 展開・課金・compile・実行を 1 つの transaction として回し、outcome へ写す（vm-engine-run-route）。
     ///
-    /// VM が queue 上限のトップレベル境界で中断するたびに `on_yield`（監査付き実行の buffer の配送）を
+    /// VM が中断するたびに `on_yield`（監査付き実行の buffer の配送）を yield の事由と一緒に
     /// 呼び、成功したら続きを回す（audit-vm-triple-c）。`on_yield` が失敗したら実行の開始時点へ
     /// rollback して `Err(failure)` を返す。中断をまたいでも commit・rollback は 1 回の実行として行う。
     fn run_vm_transactional(
@@ -4007,7 +4014,10 @@ impl Engine {
         program: &Program,
         root_source_bytes: u64,
         graph: &crate::module::GraphModules,
-        on_yield: &mut dyn FnMut(&mut ExecutionContext) -> Result<(), crate::audit::AuditFailure>,
+        on_yield: &mut dyn FnMut(
+            &mut ExecutionContext,
+            &crate::audit::AuditYieldReason,
+        ) -> Result<(), crate::audit::AuditFailure>,
     ) -> Result<ExecutionOutcome, crate::audit::AuditFailure> {
         use crate::error::ErrorKind;
         use crate::vm::VmRunStep;
@@ -4069,7 +4079,7 @@ impl Engine {
                         crate::audit::AuditYieldReason::AuditBackpressure
                             | crate::audit::AuditYieldReason::SliceFuelExhausted
                     ));
-                    let delivered = on_yield(context);
+                    let delivered = on_yield(context, &reason);
                     let Some(state) = context.vm.as_deref_mut() else {
                         return Ok(internal_failure("VM の状態を持たない実行コンテキストです"));
                     };
@@ -4630,10 +4640,10 @@ const AUDIT_BACKPRESSURE_MAX_RESENDS: u64 = 1_000_000;
 
 /// 監査 sink への配送（§10 / §10.2）を 1 箇所へ集約するヘルパ（Phase 6 B-1 scope 5）。
 ///
-/// host-call triple / Yielded・Resumed / BudgetCharged / Terminal の各 submit 口が、同じ Ack
-/// 検証規約と backpressure round-trip を共有する。sink が `Pending` を返したら
-/// `Yielded(AuditBackpressure)` へ入り、同一 `Arc` batch を ack まで再送して resume する（§10.2
-/// 「再送も同一 byte 列」）。
+/// Started / host-call triple / Yielded・Resumed / BudgetCharged / Terminal の各 submit 口が、同じ
+/// Ack 検証規約と backpressure の待ち（[`Self::wait_for_ack`]）を共有する。sink が `Pending` を
+/// 返したら、同一 `Arc` batch を ack まで再送して待つ（§10.2「再送も同一 byte 列」）。
+/// `Yielded`/`Resumed(AuditBackpressure)` の組は、1 回の配送（区切り）につき高々 1 組だけ積む（§10）。
 struct AuditDelivery {
     sink: Arc<dyn crate::audit::AuditSink>,
     /// 再入 guard（§10）に渡す、この配送を行う Engine の ID。
@@ -4643,9 +4653,12 @@ struct AuditDelivery {
     source_hash: [u8; 32],
     language_revision: String,
     timestamp: crate::audit::HostTimestamp,
+    /// Started の配送が `Pending` を経て ack されたか。立っていれば driver が link の段の前に組を
+    /// 1 組置く（[`Self::deliver_started_pair`]、§10）。
+    started_pair_due: bool,
     /// facade poll driver が観測した公開 `PollResult` の trace（Phase 6 B-1）。
     ///
-    /// sink が `Pending` を返して execution が実際に `Yielded(AuditBackpressure)` へ遷移するたびに
+    /// sink が `Pending` を返して待ちに入るたびに（監査の列へ組を積まない待ちでも）
     /// `PollResult::Yielded { reason: YieldReason::AuditBackpressure, .. }` を 1 件積む。これにより
     /// 公開 `engine::YieldReason::AuditBackpressure` は facade driver が実際に構築・返却する
     /// returnable variant になり（dead variant ではない、設計 §5/§7.1）、`#[cfg(test)]` の
@@ -4677,121 +4690,172 @@ impl AuditDelivery {
         ack.execution_id == self.execution_id && ack.through_sequence == through_seq
     }
 
-    /// backpressure で execution が `Yielded(AuditBackpressure)` へ遷移したことを、公開
+    /// sink の `Pending` で待ちに入ったことを、公開
     /// `PollResult::Yielded { reason: YieldReason::AuditBackpressure, .. }` として trace へ積む
     /// （設計 §5/§7.1: 公開 variant を facade driver が実際に構築・返却する returnable variant に
     /// する）。`poll_trace` が無い本番経路では no-op で、emission にも挙動にも影響しない。
-    fn record_backpressure_poll_yield(&mut self, context: &ExecutionContext) {
+    fn record_backpressure_poll_yield(&mut self, usage: BudgetUsage) {
         if let Some(trace) = self.poll_trace.as_mut() {
             trace.push(crate::engine::PollResult::Yielded {
                 reason: crate::engine::YieldReason::AuditBackpressure,
-                usage: context.budget_usage(),
+                usage,
             });
         }
     }
 
+    /// 収集した poll trace を呼び出し元の buffer へ足す（test 専用）。
+    #[cfg(test)]
+    fn export_poll_trace(&self, out: Option<&mut Vec<crate::engine::PollResult>>) {
+        if let (Some(out), Some(trace)) = (out, self.poll_trace.as_ref()) {
+            out.extend(trace.iter().cloned());
+        }
+    }
+
+    /// batch を 1 回 submit する。`Ok(None)` は正しい ack、`Ok(Some(ticket))` は `Pending`。
+    /// `Failed` と不正な ack（protocol 違反）は `Err(Sink)`。
+    fn submit(
+        &self,
+        batch: &Arc<[crate::audit::AuditEnvelope]>,
+        through_seq: u64,
+    ) -> Result<Option<crate::audit::AuditTicket>, crate::audit::AuditFailure> {
+        use crate::audit::{AuditFailure, AuditSubmit, AuditWaker};
+
+        match crate::audit::submit_guarded(
+            self.engine_id,
+            &*self.sink,
+            Arc::clone(batch),
+            AuditWaker::noop(),
+        ) {
+            AuditSubmit::Ack(ack) if self.ack_ok(&ack, through_seq) => Ok(None),
+            AuditSubmit::Pending(ticket) => Ok(Some(ticket)),
+            AuditSubmit::Ack(_) | AuditSubmit::Failed(_) => Err(AuditFailure::Sink),
+        }
+    }
+
+    /// `Pending` の ticket を、呼び出しの中で ack まで待つ（§10 の facade の待ちの順）。
+    ///
+    /// 各段で、(1) `try_take` を先に見て、ack があれば cancel・deadline が立っていても `Ok(())`、
+    /// (2) 無ければ `stop_requested`（cancel・deadline）と再送の上限を見て、当たれば ticket を
+    /// 取り消して `Err(BackpressureDeadline)`、(3) どちらでもなければ同一 `Arc` batch を再送する
+    /// （scripted/同期 sink は再送で Pending を減らし、尽きたら Ack を返す）。`Failed`・不正な ack は
+    /// `Err(Sink)`。
+    fn wait_for_ack(
+        &self,
+        mut ticket: crate::audit::AuditTicket,
+        batch: &Arc<[crate::audit::AuditEnvelope]>,
+        through_seq: u64,
+        stop_requested: &dyn Fn() -> bool,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        use crate::audit::{AuditFailure, AuditWaker};
+
+        let mut resends: u64 = 0;
+        loop {
+            ticket.register_waker(AuditWaker::noop());
+            if let Some(result) = ticket.try_take() {
+                return match result {
+                    Ok(ack) if self.ack_ok(&ack, through_seq) => Ok(()),
+                    _ => Err(AuditFailure::Sink),
+                };
+            }
+            // 再送の上限は deadline が効かない構成の backstop（§10.2）。永続 Pending を success にしない。
+            if stop_requested() || resends >= AUDIT_BACKPRESSURE_MAX_RESENDS {
+                ticket.cancel();
+                return Err(AuditFailure::BackpressureDeadline);
+            }
+            match self.submit(batch, through_seq)? {
+                None => return Ok(()),
+                Some(next) => ticket = next,
+            }
+            resends += 1;
+        }
+    }
+
+    /// `ExecutionStarted` を配送する（§10.1）。`Pending` は [`Self::wait_for_ack`] で待つ。
+    ///
+    /// まだ据え直しの前で評価器・VM に request の budget が入っていないので、cancel と deadline は
+    /// request の token・clock・`budget.deadline` で見る。組もここでは積めず（据え直しが buffer を空に
+    /// する）、`started_pair_due` を立てて driver に任せる。
+    fn deliver_started(
+        &mut self,
+        batch: &Arc<[crate::audit::AuditEnvelope]>,
+        through_seq: u64,
+        request: &ExecutionRequest,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        let Some(ticket) = self.submit(batch, through_seq)? else {
+            return Ok(());
+        };
+        // script は 1 命令も走っていないので usage は 0。
+        self.record_backpressure_poll_yield(BudgetUsage::default());
+        self.wait_for_ack(ticket, batch, through_seq, &|| {
+            request.cancellation.is_cancelled()
+                || request.clock.now().as_nanos() >= request.budget.deadline.as_nanos()
+        })?;
+        self.started_pair_due = true;
+        Ok(())
+    }
+
+    /// Started の配送が `Pending` だったときの `Yielded`/`Resumed(AuditBackpressure)` を 1 組積み、
+    /// その場で配送する（§10）。`Pending` でなかったら何もしない。
+    ///
+    /// driver が据え直しと監査の設定を終えた直後、link の段の前に呼ぶ。この配送の `Pending` では
+    /// 待つだけで、組を積まない。
+    fn deliver_started_pair(
+        &mut self,
+        context: &mut ExecutionContext,
+        journal: &mut crate::audit::AuditJournal,
+    ) -> Result<(), crate::audit::AuditFailure> {
+        if !std::mem::take(&mut self.started_pair_due) {
+            return Ok(());
+        }
+        if context.record_backpressure_yield().is_err() {
+            // poll_index overflow（通常到達不能）は internal fail-closed。
+            return Err(crate::audit::AuditFailure::Sink);
+        }
+        context.record_backpressure_resume();
+        self.flush_events(context, journal, false)
+    }
+
     /// 単一 batch を sink へ配送する（§10 / §10.2）。Ack 検証と backpressure round-trip を担う。
     ///
-    /// - `Ack(ack)`: 連続 sequence 一致なら `Ok(())`、違えば `Err(Sink)`（protocol 違反）。
-    /// - `Failed(_)`: `Err(Sink)`。
-    /// - `Pending(ticket)`: backpressure（§10.2）。`Yielded(AuditBackpressure)` を評価器へ記録 →
-    ///   waker 登録 → 各ステップ先頭で cancel→deadline checkpoint（`try_take` より先、§4.6
-    ///   linearization）→ `try_take` が ack を返すか、同一 `Arc` batch の再送が Ack されたら
-    ///   `Resumed(AuditBackpressure)` を記録して `Ok(())`。永続 Pending で deadline（または
-    ///   resend 上限）へ達したら `Err(BackpressureDeadline)`。
+    /// `Pending` なら [`Self::wait_for_ack`] で待つ。`pair_available`（この配送でまだ組を積めるか）が
+    /// 真なら、偽にしてから待ちの前後に `Yielded`/`Resumed(AuditBackpressure)` を評価器へ記録する。
+    /// 偽なら待つだけで、監査の列には何も足さない。
     fn deliver(
         &mut self,
         context: &mut ExecutionContext,
         batch: &Arc<[crate::audit::AuditEnvelope]>,
         through_seq: u64,
+        pair_available: &mut bool,
     ) -> Result<(), crate::audit::AuditFailure> {
-        use crate::audit::{AuditFailure, AuditSubmit, AuditWaker};
-
-        let waker = AuditWaker::noop();
-        match crate::audit::submit_guarded(
-            self.engine_id,
-            &*self.sink,
-            Arc::clone(batch),
-            waker.clone(),
-        ) {
-            AuditSubmit::Ack(ack) => {
-                if self.ack_ok(&ack, through_seq) {
-                    Ok(())
-                } else {
-                    Err(AuditFailure::Sink)
-                }
-            }
-            AuditSubmit::Failed(_) => Err(AuditFailure::Sink),
-            AuditSubmit::Pending(ticket) => {
-                // backpressure 突入（§10.2）。順序厳守（§4.6 linearization）:
-                // 1) Yielded(AuditBackpressure) を backend の単一 poll_index カウンタで記録。tree と VM は
-                //    読む先（yield/resume の記録・checkpoint）だけを分け、手順は 1 つ（audit-vm-triple-c）。
-                if context.record_backpressure_yield().is_err() {
-                    // poll_index overflow（通常到達不能）は internal fail-closed。
-                    ticket.cancel();
-                    return Err(AuditFailure::Sink);
-                }
-                // facade driver が公開 YieldReason::AuditBackpressure を実際に産出する点（設計
-                // §5/§7.1）。execution が本当に Yielded(AuditBackpressure) へ遷移したことを、公開
-                // PollResult として trace へ記録する（本番経路では poll_trace=None で no-op）。
-                self.record_backpressure_poll_yield(context);
-                // 2) waker を ticket へ登録。
-                ticket.register_waker(waker.clone());
-                let mut ticket = ticket;
-                let mut resends: u64 = 0;
-                loop {
-                    // 3) 各ステップ先頭で cancel→deadline を try_take より先に評価する（§10.2/§4.6）。
-                    if context.audit_backpressure_stop_requested() {
-                        // backpressure 中の cancel/deadline: ack が取れなかったので監査は未完了。
-                        // §10.2: script の Deadline より優先して BackpressureDeadline を確定する。
-                        ticket.cancel();
-                        return Err(AuditFailure::BackpressureDeadline);
-                    }
-                    // 4) try_take（async sink が out-of-band で ack を格納した場合の completion 路）。
-                    if let Some(result) = ticket.try_take() {
-                        match result {
-                            Ok(ack) if self.ack_ok(&ack, through_seq) => {
-                                context.record_backpressure_resume();
-                                return Ok(());
-                            }
-                            _ => return Err(AuditFailure::Sink),
-                        }
-                    }
-                    // 5) 同一 Arc batch を再送する（§10「再送も同一 byte 列」）。scripted/同期 sink は
-                    //    この resend で Pending を減らし、尽きたら Ack を返す。
-                    match crate::audit::submit_guarded(
-                        self.engine_id,
-                        &*self.sink,
-                        Arc::clone(batch),
-                        waker.clone(),
-                    ) {
-                        AuditSubmit::Ack(ack) if self.ack_ok(&ack, through_seq) => {
-                            context.record_backpressure_resume();
-                            return Ok(());
-                        }
-                        AuditSubmit::Ack(_) => return Err(AuditFailure::Sink),
-                        AuditSubmit::Failed(_) => return Err(AuditFailure::Sink),
-                        AuditSubmit::Pending(next) => {
-                            next.register_waker(waker.clone());
-                            ticket = next;
-                        }
-                    }
-                    resends = resends.saturating_add(1);
-                    if resends >= AUDIT_BACKPRESSURE_MAX_RESENDS {
-                        // deadline が効かない構成の backstop（§10.2）。永続 Pending を success に
-                        // しない。
-                        ticket.cancel();
-                        return Err(AuditFailure::BackpressureDeadline);
-                    }
-                }
-            }
+        let Some(ticket) = self.submit(batch, through_seq)? else {
+            return Ok(());
+        };
+        // Yielded(AuditBackpressure) を backend の単一 poll_index カウンタで記録する。tree と VM は
+        // 読む先（yield/resume の記録・checkpoint）だけを分け、手順は 1 つ（audit-vm-triple-c）。
+        let paired = std::mem::take(pair_available);
+        if paired && context.record_backpressure_yield().is_err() {
+            // poll_index overflow（通常到達不能）は internal fail-closed。
+            ticket.cancel();
+            return Err(crate::audit::AuditFailure::Sink);
         }
+        self.record_backpressure_poll_yield(context.budget_usage());
+        self.wait_for_ack(ticket, batch, through_seq, &|| {
+            context.audit_backpressure_stop_requested()
+        })?;
+        if paired {
+            context.record_backpressure_resume();
+        }
+        Ok(())
     }
 
     /// 評価器 buffer（host-call triple・Yielded/Resumed・slice 境界で flush した BudgetCharged を
     /// temporal 順に並べた 1 本の列）→ accumulator に残る BudgetCharged の順で deliver する
     /// （§8 規則3/7/8/9）。backpressure で評価器へ追加された Yielded/Resumed も buffer が空になるまで
     /// drain-and-deliver し切る。
+    ///
+    /// 1 回の呼び出しが §10 の「1 回の配送」で、`pair_available` はこの配送で backpressure の組を
+    /// 積めるか。最初の `Pending` で 1 組積んだら、残り（その組の event 自身を含む）の `Pending` では
+    /// 積まない。queue 上限の yield の区切りでは、呼び出し元が初めから偽を渡す。
     ///
     /// 各 poll ステップ境界で呼ぶ。yield が起きない実行では、評価器 buffer を terminal まで溜め、
     /// 従来の post-run drain と同じ順序・同じ envelope 列になる（§4.2、byte-for-byte 不変）。
@@ -4804,6 +4868,7 @@ impl AuditDelivery {
         &mut self,
         context: &mut ExecutionContext,
         journal: &mut crate::audit::AuditJournal,
+        mut pair_available: bool,
     ) -> Result<(), crate::audit::AuditFailure> {
         use crate::audit::{AuditEnvelope, AuditEvent, AuditFailure};
 
@@ -4837,7 +4902,7 @@ impl AuditDelivery {
                 let appended_seq = journal.append_normal(&self.envelope(seq, event.clone()))?;
                 let batch: Arc<[AuditEnvelope]> =
                     Arc::from(vec![self.envelope(appended_seq, event.clone())]);
-                self.deliver(context, &batch, appended_seq)?;
+                self.deliver(context, &batch, appended_seq, &mut pair_available)?;
                 // sink の ack を得たので audit drain queue から外す（B-2: in-flight は ack まで残る）。
                 context.audit_queue_release(&event);
             }
@@ -11142,8 +11207,8 @@ let y = 2
                 matches!(out.outcome(), Some(ExecutionOutcome::Completed { .. })),
                 "{case}: {out:?}"
             );
-            // Terminal の配送中の backpressure の Yielded/Resumed は Terminal の後に積まれ、配送されない
-            // （tree と同じ）。それ以外では 1 対が列に入る。
+            // Terminal の配送中の backpressure では Yielded/Resumed を積まない（§8 規則9・§10）。
+            // それ以外では 1 対が列に入る。
             let expected = if case == "terminal" { 0 } else { 1 };
             assert_eq!(backpressure_pairs(&envs), expected, "{case}: {envs:#?}");
         }
@@ -11278,6 +11343,40 @@ let y = 2
             })
             .collect();
         assert_eq!(traces, vec![1, 1], "tree と VM の poll trace");
+    }
+
+    /// audit-facade-backpressure-pair（FBP-AT-01・03）: test の poll trace には、組を積まない待ち（組の
+    /// event 自身・Terminal・Started）でも `Yielded(AuditBackpressure)` が 1 件ずつ積まれる。Started の
+    /// 待ちが失敗したときも残る。
+    #[test]
+    fn fbp_poll_trace_records_waits_without_pairs() {
+        let source = input("let x = 1\n", Grant::None);
+        for backend in [Backend::TreeWalk, Backend::VmExperimental] {
+            for (plan, completes) in [
+                (
+                    vec![ScriptedResponse::PendingThenAck { pending_times: 2 }; 256],
+                    true,
+                ),
+                (vec![ScriptedResponse::PendingForever], false),
+            ] {
+                let mut side = side_with(backend, Some(plan), None);
+                let linked = link_for(&side, &source);
+                let clock = Arc::new(FakeClock::new());
+                let request = request_for(&side, &source, 1104, &clock);
+                let (trace, out) =
+                    side.engine
+                        .poll_audited_for_test(&linked, &mut side.ctx, request);
+                assert_eq!(out.is_audited_ok(), completes, "{backend:?}: {out:?}");
+                let envs = (side.recorded)();
+                if completes {
+                    // 全 event が 1 回ずつ待ちに入る（待ちの中の再送では増えない）。
+                    assert_eq!(trace.len(), envs.len(), "{backend:?}");
+                    assert_eq!(backpressure_pairs(&envs), 2, "{backend:?}: {envs:#?}");
+                } else {
+                    assert_eq!(trace.len(), 1, "{backend:?}: Started の待ち");
+                }
+            }
+        }
     }
 
     /// AVT-AT-12（queue の計上）: VM の計器は、同じ event 列を tree の計器に通した値と同じ byte 数を数え、
