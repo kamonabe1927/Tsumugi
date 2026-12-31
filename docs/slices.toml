@@ -3881,6 +3881,7 @@ status     = "ready"
 parent     = "REV-024"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-rev-024 実装スライス（workflow の Action の参照と権限を、`cargo test` の契約テストで確かめる）" }
 acceptance = ["WFC-AT-01..05"]
+design_pr  = 894
 order      = 169
 
 # placeholder-rev-024（REV-024）の設計で、package の中身の検査を分けた。verification-release-operations §4.3 の「許可 list 外のファイル・secret・target/・
