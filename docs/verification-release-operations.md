@@ -2010,7 +2010,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
 ### placeholder-rev-024 実装スライス（workflow の Action の参照と権限を、`cargo test` の契約テストで確かめる）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-024` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-024（CI／release gate の現状差）の残りのうち、ループが凍結ファイルを変えずに進められる分を切る。目標は §4.4。判断の候補 Q1〜Q3 を設計 PR に出し、下の実装範囲・受入基準は推奨案（Q1〜Q3 = A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-024` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-024（CI／release gate の現状差）の残りのうち、ループが凍結ファイルを変えずに進められる分を切る。目標は §4.4。判断の候補 Q1〜Q3 を設計 PR #894 に出し、判断役が Q1〜Q3 = A を選択した（PR #894）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
 
 - **設計時点の事実**（main `8543c42`）:
   1. 報告書の REV-024 が挙げた現状差のうち、次はもう直っている: MSRV の宣言（`Cargo.toml` の `rust-version`）と `msrv` job、Clippy の `--all-targets --all-features`、test の `--locked`（どれも `.github/workflows/ci.yml` を読んで確かめた）。
@@ -2048,6 +2048,10 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - **WFC-AT-03（`pull_request_target`）:** 使う workflow が 2 つだけで、実装範囲 4 の条件を満たす。確かめ方: 同上。
   - **WFC-AT-04（崩すと落ちる）:** 次の文字列をそれぞれ渡すと、そのファイルを挙げた問題が返る: 一覧に無い Action を tag で足す、一覧にある Action を 1 か所増やす、1 か所を SHA に固定して一覧を直さない、SHA だけで tag の comment が無い、`permissions:` が無い、job 単位で `id-token: write` を足す、`permissions: write-all`、3 つ目の `pull_request_target`、`ref:` の付いた checkout、`persist-credentials: false` の無い checkout、読めない形の `uses`。全部を SHA と tag の comment で固定し、一覧を空にした表では、問題が 0 件になる。確かめ方: 同じファイルのテスト。
   - **WFC-AT-05（変えない範囲）:** 差分に `src/`・`.github/`・`Cargo.toml`・`Cargo.lock` が無く、既存テストを変えずに 3 OS の `cargo test` が通る。確かめ方: 差分と CI。
+- **決定記録（判断役が選択（PR #894）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/894#issuecomment-8258228495 、決定 https://github.com/kamonabe1927/Tsumugi/pull/894#issuecomment-8258294472 。
+  - **Q1 = A**（契約テストで何を落とすか）: 今の 16 か所を既知の一覧（workflow・Action・か所の数）として持ち、増えても減っても落とす。理由: 逸脱の量を両方向で固定するので、増えたときだけでなく、固定したあとに tag の参照へ戻したときも落ちる（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。凍結ファイルを変えずに今の CI で走る。SHA pin の PR で一覧を減らす手間は、どのみち `frozen-ok` が要る PR の中の数行である。採らなかった案: B（増えたときだけ落とす）は、一覧に古い項目が残り、固定した参照を元に戻しても気づけない。C（SHA pin が済むまでテストを足さない）は、§4.4 の逸脱や権限が増えても再現できる検査で分からないので、原則 9 に反しうるとして外した。
+  - **Q2 = A**（分け方）: 本スライスは workflow の検査だけにし、package の中身の検査を `rev-024-package-contents`（`todo`）に分ける。fuzz・stress は `placeholder-aud-022`、release は `placeholder-aud-045` に任せる。理由: 2 つの検査は読む対象も決めることも別で、後者は何を package に入れるかの判断が先に要る（原則 8、[開発ループ手順書](loop-runbook.md) §14.1）。採らなかった案: B（package の検査も入れる）は、仕組みが 2 つになり、その判断が本スライスを止めうる。C（fuzz・stress のスライスを REV-024 の側にも作る）は、`placeholder-aud-022` と重なり、状態の正本が 2 か所になる（[ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」）。
+  - **Q3 = A**（`.github/**` の変更が要る残り）: スライスにせず、上の「ループの外の分」と冒頭の逸脱一覧の行に残し、REV-024 は 🟡 のままにする。kamonabe には報告の「要確認」で知らせる。理由: ループは `guard` 区分のファイルを変える PR を自分から出さず、改善したいことは「要確認」に書く（[開発ループの守り](loop-guard.md) §3.1）。未実装範囲の正本は逸脱一覧で、`slices.toml` に写す必要はない。採らなかった案: B（`blocked` のスライスを作る）は、同 §4.5 の寝かせの期限ごとに目覚め、凍結が解けないかぎり同じ理由で寝かせ直す PR が出る。
 
 ## 17. 最終受入基準
 

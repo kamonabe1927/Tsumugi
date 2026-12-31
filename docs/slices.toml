@@ -3884,7 +3884,7 @@ acceptance = ["WFC-AT-01..05"]
 design_pr  = 894
 order      = 169
 
-# placeholder-rev-024（REV-024）の設計で、package の中身の検査を分けた。verification-release-operations §4.3 の「許可 list 外のファイル・secret・target/・
+# placeholder-rev-024（REV-024）の設計で、package の中身の検査を分けた（判断役が選択（PR #894）、Q2=A）。verification-release-operations §4.3 の「許可 list 外のファイル・secret・target/・
 #   fuzz の crash artifact を cargo package --list へ含めない」を cargo test で確かめる。先に、何を package に入れるかを決める（設計の判断。
 #   main 8543c42 では Cargo.toml に include / exclude が無く、.claude/・.github/・semantic-review/ も入る）。
 #   見積もり: src/ 0 行、テスト 100〜200 行、Cargo.toml 0〜10 行。受入基準 3〜4。1 本。
