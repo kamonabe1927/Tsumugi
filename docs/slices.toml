@@ -3855,11 +3855,15 @@ order      = 167
 # order の付け直し: 156 → 157（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 157 → 158（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 159 → 160（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計（main ea120d5）で、Clock capability の注入・monotonic と wall の型の分離は済んでいると確かめた。残りは now() の変換と Clock の失敗の扱いで、tree と VM が共有する
+#   resolve_now 1 か所に収まる（src/ 50〜120 行、テスト 150〜250 行、受入基準 5）。1 本。
 [[slice]]
 id         = "placeholder-rev-019"
-title      = "placeholder: now() の epoch 前 / clock error と u64 as i64 を clock capability と checked で扱う（REV-019。分割前）"
-status     = "todo"
+title      = "now() の時刻の変換を checked にし、Clock の失敗を host error にする（REV-019）"
+status     = "ready"
 parent     = "REV-019"
+spec       = { doc = "docs/capability-model.md", section = "placeholder-rev-019 実装スライス（`now()` の時刻の変換を checked にし、Clock の失敗を `host` error にする）" }
+acceptance = ["NCC-AT-01..05"]
 order      = 168
 
 # 見積もり: MSRV 固定・action pin・release / fuzz / stress gate の段階導入の残り。action pin は .github/**（凍結）に触れるので、ループの外の分がある。2〜4 本。
