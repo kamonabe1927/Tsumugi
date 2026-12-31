@@ -1969,8 +1969,8 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
      | source | 診断 | stderr |
      |---|---|---|
      | `)` と改行の繰り返し | 1,048,576 件 | 約 52 MB（最大 RSS 約 369 MB） |
-     | `break ` の繰り返し（1 行） | 349,525 件 | 約 20 MB |
-     | `if` の中の `return` の繰り返し | 299,591 件 | 約 19 MB |
+     | `break ` の繰り返し（1 行） | 349,524 件 | 約 20 MB |
+     | `if` の中の `return` の繰り返し | 299,590 件 | 約 19 MB |
      | `let` のあとに、`+` を並べた式を持つ f-string 1 個 | 1 件 | 約 71 MB |
      | `let` のあとに、U+200B を並べた文字列 1 個 | 1 件 | 約 5.6 MB |
      | 9 を並べた整数リテラル | 1 件 | 約 2.1 MB |
@@ -1978,7 +1978,7 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
      `--vm` でも 1 行目は同じ件数、同じ source を import した module でも同じ件数が `LinkError::InvalidModule` の診断として出る。
   4. 件数が増えると時間も source の長さに比例しなくなる。`a[` と改行の繰り返しでは、文ごとに対応する `]` を EOF まで探すので（`is_index_assign_stmt`、`src/parser.rs`）、10,000・20,000・40,000 行で 0.06・0.25・0.96 秒と、行数が 2 倍で約 4 倍になった。この探索が EOF まで届く文は `]` が無いので必ず構文エラーになる。
   5. 文言が長くなるのは、token を `{:?}` で埋め込む箇所、f-string の中の error を包む箇所、lexer の `Token::Error` の文言（`src/lexer.rs:153・158`。数字の並びをそのまま含む）をそのまま使う箇所である（`src/parser.rs` の `format!` と `Token::Error` を読んで確かめた）。
-  6. production で `Parser` を使うのは、facade の compile（`src/embedding.rs:1286`）、import した module の parse（同 1758）、scheduler の compile（`src/engine.rs:143`）、REPL の EOF の診断（`src/main.rs:792`）と、compile・link で一度成功した source の再 parse（`src/embedding.rs:4164`、`src/module.rs:98`）である（`Parser::new` を `src/` で探した）。上限を `Parser` に置けば全部に当たる。
+  6. production で `Parser` を使うのは、facade の compile（`src/embedding.rs:1286`）、import した module の parse（同 1758）、scheduler の compile（`src/engine.rs:143`）、REPL の EOF の診断（`src/main.rs:792`）と、compile・link で一度成功した source の再 parse（run の `src/embedding.rs:4164`、CLI の VM 経路が使う `expand_for_repl` の同 1021、保持した module の `src/module.rs:98`）である（`Parser::new` を `src/` で探し、`#[cfg(test)]` の中を除いた）。ほかに、f-string の中の式を読む子の `Parser` がある（`src/parser.rs:1037`）。上限を `Parser` に置けば全部に当たる。
   7. 同じ位置で止まり続ける回復は無い。文の先頭のキーワードで始まる文は必ずそのキーワードを消費し、それ以外の token は `synchronize` が消費する（`parse_stmt_inner` の各分岐を読んで確かめた。block の深い所は既存の `parse_import_at_max_block_depth_makes_progress` が見ている）。
   8. facade は、文言に「ネストが深すぎます」を含む error を `AstDepth` に分類する（`compile_diagnostic_from`、`src/embedding.rs:5059`）。文言には source の文字列が入るので、`let x "ネストが深すぎます"` の error も `AstDepth` になる。逸脱一覧に行は無い。
   9. 既存テストで、構文エラーが 100 件を超えるか、文言が 1,024 byte を超えるものは 2 種類ある（`Parser::parse` が記録を残すようにした一時的な変更で `cargo test --all-features` を流して探した。この変更は commit していない。落ちたのは、一時的な変更のコードそのものを検出した `core_has_no_direct_ambient_os_access` と `lib_has_no_unwrap_or_expect_outside_allowlist` の 2 件だけ）。
@@ -2004,7 +2004,7 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
   - **PDL-AT-01（件数の境界）:** 構文エラーが 99・100 件の source はその件数がそのまま返り、101 件の source と 2 MiB の `)` と改行の繰り返しは、100 件と印の計 101 件になる。印の行は 101 件目の error の行である。facade の compile（code は `TooManyDiagnostics`）、scheduler の compile、import した module の `LinkError::InvalidModule` で確かめる。
   - **PDL-AT-02（block の中と 1 行の繰り返し）:** `if` の中の `return` と `import` の繰り返し、`break ` を 1 行に並べた source、`a[` と改行の繰り返しも、同じ 101 件で終わる。印のあとの source を読まないことは、101 件目のあとに別の種類の構文エラーを置いても結果が変わらないことで確かめる。
   - **PDL-AT-03（文言の長さ）:** 事実 3 の下の 3 つの source と、入れ子の f-string の中の error で、どの文言も 1,024 byte 以下の正しい UTF-8 で、token の埋め込みで切ったものは `…` で終わる。ちょうど 1,024 byte の文言は切らず、1,025 byte の文言は切る。300 段の入れ子の f-string の error は、原因の「ネストが深すぎます」を含み、code は `AstDepth` のままである。印と同じ文言を文字列リテラルに書いた source の error は `TooManyDiagnostics` にならない。
-  - **PDL-AT-04（CLI と両 engine）:** 101 件の source を file と stdin で渡すと、tree と `--vm` で stderr が同じ 101 行になり、exit 1 で終わる。REPL では、1 つの入力の compile の失敗と EOF の診断が同じ上限に従う。`TreeWalk` と `VmExperimental` の engine で `CompileErrors` が一致する（`tests/vm_parity.rs`）。
+  - **PDL-AT-04（CLI と両 engine）:** 101 件の source を file と stdin で渡すと、tree の stderr は 101 行になり、`--vm` の stderr は先頭の experimental の警告 1 行（`WARN_VM_EXPERIMENTAL`、`src/cli_capability.rs`。既存の CVW-AT-01 が固定）を除いて tree と一致し、どちらも exit 1 で終わる。REPL では、1 つの入力の compile の失敗と EOF の診断が同じ上限に従う。`TreeWalk` と `VmExperimental` の engine で `CompileErrors` が一致する（`tests/vm_parity.rs`）。
   - **PDL-AT-05（変えない範囲）:** 既存テストの期待値を変えずに `cargo test` が通る（事実 9 の 2 種類を含む）。100 件以下で、文言が 1,024 byte 以下の構文エラーは、件数・順・行・文言・code が変わらない。
 - **受入基準どうしの両立:** PDL-AT-01〜04 が変えるのは、101 件以上か 1,024 byte を超える場合だけで、PDL-AT-05 の範囲と重ならない。
 - **決定記録（判断役が選択（PR #895）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/895#issuecomment-8267785056 、決定 https://github.com/kamonabe1927/Tsumugi/pull/895#issuecomment-8267828321 。
