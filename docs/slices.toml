@@ -3864,6 +3864,7 @@ status     = "ready"
 parent     = "REV-019"
 spec       = { doc = "docs/capability-model.md", section = "placeholder-rev-019 実装スライス（`now()` の時刻の変換を checked にし、Clock の失敗を `host` error にする）" }
 acceptance = ["NCC-AT-01..05"]
+design_pr  = 893
 order      = 168
 
 # 見積もり: MSRV 固定・action pin・release / fuzz / stress gate の段階導入の残り。action pin は .github/**（凍結）に触れるので、ループの外の分がある。2〜4 本。
