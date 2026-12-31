@@ -6523,6 +6523,7 @@ REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、�
   5. **捕捉する箇所は 3 つ。** tree は `Env::capture_referenced` を呼ぶ `src/eval.rs:4004`・`:4474`、VM は `OpCode::MakeClosure`（`src/vm.rs:3306`）である。探し方: `capture_referenced(`・`captured:`・`upvalues:`・`MakeClosure` の文字列検索。ほかの形があれば RCR-AT-01 の形の表で漏れとして出うるが、表に無い形までは保証しない。
   6. **実行の結果は script の値を host へ返さない。** `ExecutionOutcome::Completed`・`Exited` が持つのは usage（と終了コード）だけである（`src/embedding.rs:635-`）。登録 host function は引数を `&[Value]` で受け取る（`src/host_function.rs:384`）ので、thread local に関数値を複製して残すことはできる。
   7. 名前付きの関数が自分を呼ぶだけでは循環にならない（[設計](design.md) の self-bind。計測でも破棄のあとの残りは 0）。
+  8. **試作で確かめたこと**（commit していない）: 実装範囲 1〜5 を約 30 行で試すと、トップレベル・関数の局所・Dict 経由・2 つの closure・入れ子の closure・未捕捉 error・fuel の `BudgetExceeded` のどれでも、破棄のあとの残りが tree・VM とも 0 になった。clear の列は回数に依らず、生きている context 自身の分（tree 616、VM 36,342）だけになった。既存テストは lib（997 件）と `vm_parity`・`differential`・`engine_api`・`scheduler_api`・`audit_core`・`for_iter_copy_order` が、期待値を変えずに通った。残りの統合テストは試作では流していない。実装範囲 3 の件数の上限、scheduler の経路の memory、速さも測っていない。
 - **実装範囲**:
   1. 捕捉された cell の登録簿を crate 内の型として足す。`Rc` のアドレスを鍵、`Weak<TrackedCell>` を値とする表で、同じ cell は 1 回だけ載せる。`Weak` が確保領域を保つので、載っている間にアドレスが使い回されることは無い。cell に `Weak` が付いても COW の判定（`Rc::weak_count` を見るのは List・Dict の backing だけ）は変わらない。
   2. 事実 5 の 3 か所で、closure を作り終えたときに捕捉した cell を載せる。
@@ -6536,12 +6537,12 @@ REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、�
   - VM で、トップレベルの名前を次の実行で `let` し直すと前の値が残ること。循環なしの script を 4 回流すと、VM の `live_heap_bytes` は 64,584 → 128,608 → 192,632 → 256,656 と増えた（tree は 64,446 のまま）。循環とは別の原因で、[決定性・実行時監査仕様](determinism-and-audit.md) の vm-parity-binding-slot-heap の小節が「main で確かめてから別に扱う」とした件に当たる。
   - fuel・heap の課金の値、`HEAP_ACCOUNTING_REVISION`、公開 API の形の変更。
 - **受入基準**（どれも tree と VM の両方。RCR-AT-04 だけは、scheduler が VM を持たないので tree だけ）:
-  - **RCR-AT-01（破棄で戻る）**: context を作る → 実行する → 破棄する、を繰り返しても、確保と解放の差が回数に比例して増えない。形は、トップレベル、関数の局所、Dict 経由、2 つの closure が互いの cell を捕捉する形、入れ子の closure。終わり方は、完了、未捕捉 error、`BudgetExceeded`。確かめ方: 確保と解放の差を数える allocator を持つ新しい統合テスト（先例 `tests/for_iter_copy_order.rs`）で、1 回分の List の大きさより十分小さい差を上限にする。
+  - **RCR-AT-01（破棄で戻る）**: context を作る → 実行する → 破棄する、を繰り返しても、確保と解放の差が回数に比例して増えない。形は、トップレベル、関数の局所、Dict 経由、2 つの closure が互いの cell を捕捉する形、入れ子の closure。終わり方は、完了、未捕捉 error、`BudgetExceeded`。`BudgetExceeded` は小さい fuel の上限を渡して起こす（既定の上限まで回すと debug build で 1 本が分単位になり、CI の時間を食う）。確かめ方: 確保と解放の差を数える allocator を持つ新しい統合テスト（先例 `tests/for_iter_copy_order.rs`）で、1 回分の List の大きさより十分小さい差を上限にする。
   - **RCR-AT-02（clear で戻る）**: 1 つの context で実行と `clear_user_state` を繰り返しても同じく増えない。clear のあとの実行の `live_heap_bytes` は、新しい context での同じ実行と等しい。
   - **RCR-AT-03（使い続ける context は上限で止まり、clear で戻る）**: 循環を作る script を同じ context で流し続けると `BudgetExceeded(HeapBytes)` で終わり、`clear_user_state` のあとは同じ script が完了する。
   - **RCR-AT-04（scheduler の経路）**: `src/engine.rs` の `ExecutionContext` でも、循環を作る実行のあとの破棄と、途中まで進めた handle を drop したあとの context の破棄で、差が回数に比例して増えない。
   - **RCR-AT-05（登録簿が有界で、観測が変わらない）**: crate 内のテストで、closure を多数作っては捨てる loop と、同じ cell を多数回捕捉する loop のあと、登録簿の件数が実装範囲 3 の上限以下である。既存テストの期待値（fuel・`live_heap_bytes`・`peak_heap_bytes`・監査の event）は 1 つも変えない。`tests/vm_parity.rs` の `KNOWN_DIFFS` は 0 件のまま。
-  - **既存テストとの両立**: 変わるのは評価器・VM が drop されるときの挙動だけで、実行中の課金の点と値は変わらない（実装範囲 3）。RCR-AT-03 は事実 3 の今の挙動を固定するもので、RCR-AT-01・02 の「戻る」は破棄と clear のときだけなので、互いに食い違わない。評価器を破棄したあとに関数値の捕捉した変数を読む既存テストがあれば影響を受ける。設計では全数を探していないので、実装で落ちたら期待値を変えずに止まり、判断の候補を出す。
+  - **既存テストとの両立**: 変わるのは評価器・VM が drop されるときの挙動だけで、実行中の課金の点と値は変わらない（実装範囲 3）。RCR-AT-03 は事実 3 の今の挙動を固定するもので、RCR-AT-01・02 の「戻る」は破棄と clear のときだけなので、互いに食い違わない。評価器を破棄したあとに関数値の捕捉した変数を読む既存テストがあれば影響を受ける。試作で流した範囲（事実 8）には無かったが、残りの統合テストは確かめていないので、実装で落ちたら期待値を変えずに止まり、判断の候補を出す。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 の境界は動かさない。TM-006（memory の枯渇）について、1 回の上限の内側の実行を繰り返して process の memory を積み上げる経路を塞ぐ（RCR-AT-01・02・04）。TM-020（context の再利用で値が次へ漏れる）について、clear のあとに前の値が memory に残り続けることも無くなる（RCR-AT-02。script から読めないことは既存の `e4_clear_user_state_discards_bindings`）。
 - **想定の変更規模**: `src/` 約 80〜180 行（登録簿の型と `Drop` 50〜100、3 か所の登録と field 15〜40、doc comment 15〜40）、テスト約 200〜350 行。触る仕組みは捕捉された cell の寿命 1 つ。受入基準 5。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
 - **done PR で行う更新**: 冒頭の逸脱一覧の、循環が破棄と clear のあとも残る行を消す。[設計](design.md) の「既知のトレードオフ」の循環参照の項を、破棄と clear では解放され、使い続ける間は live heap に残る、に直す。ロードマップの REV-016 の行を更新する。
