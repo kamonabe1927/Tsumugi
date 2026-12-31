@@ -415,7 +415,7 @@ continuation frameの課金対象は、スコープを作るframe（96 + local s
 - 台帳をexecution間で持ち越す経路: 台帳を作り直さず、前のexecutionの使用量（committed・reserved・peaks）を0に戻し、live上限を新しいexecutionの`max_live_heap_bytes`に据え直し、peakをその時点のliveに戻す。前のexecutionのartifact（AST・chunk）の分は先にreleaseする。contextに残る値は同じ台帳に1回だけ課金されたまま残り、そのliveがbaselineになる。値を手放せば、最後の参照が消えた時点で同じ台帳からreleaseされる（§10のjournalが旧valueを保持する間はcommit / rollbackまでliveに残る）。
 - 台帳を作り直す経路: 到達graphを反復worklistで走査し、baseline live heapとして新しい台帳へ課金する。再帰走査は使わず、同じ`AllocationId`をvisited setで除外する。残った値が手放されたときに新しい台帳からreleaseされるよう、値の台帳の参照も新しい台帳へ付け替える。
 
-`ExecutionContext`の破棄と`clear_user_state`は、scriptが作った参照のcycleも含めて、そのcontextのscript値のmemoryを解放する。使い続けるcontextの中に残るcycleは解放せず、live heapに数え続ける。
+`ExecutionContext`の破棄と`clear_user_state`は、scriptが作った参照のcycleも含めて、そのcontextのscript値のmemoryを解放する。使い続けるcontextの中に残るcycleは解放せず、live heapに数え続ける（判断役が選択（PR #892）、Q1=A。§14「placeholder-rev-016 実装スライス」の決定記録）。
 
 facadeの`Engine::run`とREPLは持ち越しの経路を使う（判断役が選択（PR #496 の Q1=A・PR #499 の Q1=A・Q2=A）。§14「fix-link-context-baseline-charge 実装スライス」の決定記録）。
 
@@ -6500,7 +6500,7 @@ PR #888（docs だけ）の CI の `Test (ubuntu-latest)`（run 52863875655）�
 
 > 状態の正本は `slices.toml`、現在の逸脱・未実装範囲の正本は冒頭の逸脱一覧である。本小節は設計時点（main `0699d77`）の記録。
 
-REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、今も残る穴を直す。script は `let l = []` のあと `push(l, fn() len(l) end)` で `cell → List → closure → cell` の循環を作れる。循環の中の `Rc` は 0 にならないので、context を捨てても memory が process に残る。判断の候補 Q1〜Q3 は PR のコメントに出した。この小節は推奨案（Q1=A・Q2=A・Q3=A）で書いてある。
+REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、今も残る穴を直す。script は `let l = []` のあと `push(l, fn() len(l) end)` で `cell → List → closure → cell` の循環を作れる。循環の中の `Rc` は 0 にならないので、context を捨てても memory が process に残る。判断の候補 Q1〜Q3 は、判断役が選択（PR #892）Q1=A・Q2=A・Q3=A で確定した（下の決定記録）。
 
 - **REV-016 の改善案のうち済んでいるもの**:
   - context に残る値の baseline の課金: fix-link-context-baseline-charge で済み（§5.2 末尾）。
@@ -6527,12 +6527,12 @@ REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、�
 - **実装範囲**:
   1. 捕捉された cell の登録簿を crate 内の型として足す。`Rc` のアドレスを鍵、`Weak<TrackedCell>` を値とする表で、同じ cell は 1 回だけ載せる。`Weak` が確保領域を保つので、載っている間にアドレスが使い回されることは無い。cell に `Weak` が付いても COW の判定（`Rc::weak_count` を見るのは List・Dict の backing だけ）は変わらない。
   2. 事実 5 の 3 か所で、closure を作り終えたときに捕捉した cell を載せる。
-  3. 登録簿は有界にする。件数が「前回の整理で残った件数の 2 倍」と 64 の大きいほうに届いたら、死んだ `Weak` を除く。仕事は捕捉 1 回あたり償却 O(1) で、件数は最大でも生きている捕捉された cell の約 2 倍 + 64 に収まる。生きている cell は 1 つ 32 byte で課金済みなので、登録簿の大きさも `max_live_heap_bytes` で抑えられる。登録簿そのものは課金しない（Q2=A）。
+  3. 登録簿は有界にする。件数が「前回の整理で残った件数の 2 倍」と 64 の大きいほうに届いたら、死んだ `Weak` を除く。仕事は捕捉 1 回あたり償却 O(1) で、件数は、死んだ `Weak` も含めて、前回の整理の時点で生きていた捕捉された cell の数の 2 倍と 64 の大きいほうを超えない。その cell は 1 つ 32 byte で課金済みだったので、登録簿の大きさは、それまでの実行の `max_live_heap_bytes` に比例した範囲に収まる。死んだ `Weak` が整理まで保つのは cell 1 つ分の固定長の確保領域だけで（中身の値は最後の強参照が消えたときに破棄される）、これも件数の上限の内側である。登録簿そのものは課金しない（Q2=A）。
   4. 登録簿の `Drop` で循環を切る。生きている cell をすべて強参照にしてから、中身を 1 つずつ `Value::Null` に替える。先に全部を強参照で持つので、値の破棄が cell から cell へ再帰しない。`try_borrow_mut` が失敗した cell は飛ばす（panic の巻き戻しの途中で二重に panic しないため）。
   5. 登録簿は `Evaluator` と `Vm` が 1 つずつ持ち、`env`・stack・frame より先に drop される位置の field に置く。`Evaluator`・`Vm` 自体には `Drop` を実装しない。こうすると context の破棄、`clear_user_state`（作り直しで古い評価器が drop される）、poison された context の破棄、scheduler の `ExecutionContext`（`src/engine.rs:385`。`Evaluator` を持つ）の破棄が、同じ 1 つの仕組みで済む。
   6. `clear_user_state` と 2 つの `ExecutionContext` の doc comment に次を書く。破棄と clear は循環も含めて解放する。使い続ける間の循環は live heap に残り、上限に届いたら clear するか新しい context を使う。host function が関数値を複製して context の寿命の外へ持ち出した場合、捕捉した変数は `Null` になる。
 - **範囲外**:
-  - 使い続ける context の中で、届かなくなった循環を実行の途中や execution の間に解放すること（Q1 の B）。live heap に数え続け、上限で止まる（事実 3）。
+  - 使い続ける context の中で、届かなくなった循環を実行の途中や execution の間に解放すること（Q1 の B）。live heap に数え続け、上限で止まる（事実 3）。後続のスライスも足さない（Q3=A）。
   - closure の capture の連鎖の破棄による stack 枯渇。`fix-closure-capture-chain-stack` が扱う。実装範囲 4 の順序は context の破棄のときの連鎖を浅くするが、実行の途中の破棄には効かないので、このスライスでは直ったと数えない。
   - VM で、トップレベルの名前を次の実行で `let` し直すと前の値が残ること。循環なしの script を 4 回流すと、VM の `live_heap_bytes` は 64,584 → 128,608 → 192,632 → 256,656 と増えた（tree は 64,446 のまま）。循環とは別の原因で、[決定性・実行時監査仕様](determinism-and-audit.md) の vm-parity-binding-slot-heap の小節が「main で確かめてから別に扱う」とした件に当たる。
   - fuel・heap の課金の値、`HEAP_ACCOUNTING_REVISION`、公開 API の形の変更。
@@ -6541,11 +6541,17 @@ REV-016（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、�
   - **RCR-AT-02（clear で戻る）**: 1 つの context で実行と `clear_user_state` を繰り返しても同じく増えない。clear のあとの実行の `live_heap_bytes` は、新しい context での同じ実行と等しい。
   - **RCR-AT-03（使い続ける context は上限で止まり、clear で戻る）**: 循環を作る script を同じ context で流し続けると `BudgetExceeded(HeapBytes)` で終わり、`clear_user_state` のあとは同じ script が完了する。
   - **RCR-AT-04（scheduler の経路）**: `src/engine.rs` の `ExecutionContext` でも、循環を作る実行のあとの破棄と、途中まで進めた handle を drop したあとの context の破棄で、差が回数に比例して増えない。
-  - **RCR-AT-05（登録簿が有界で、観測が変わらない）**: crate 内のテストで、closure を多数作っては捨てる loop と、同じ cell を多数回捕捉する loop のあと、登録簿の件数が実装範囲 3 の上限以下である。既存テストの期待値（fuel・`live_heap_bytes`・`peak_heap_bytes`・監査の event）は 1 つも変えない。`tests/vm_parity.rs` の `KNOWN_DIFFS` は 0 件のまま。
+  - **RCR-AT-05（登録簿が有界で、観測が変わらない）**: crate 内のテストで、closure を多数作っては捨てる loop と、同じ cell を多数回捕捉する loop のあと、登録簿の件数（死んだ `Weak` を含む）が実装範囲 3 の上限以下である。既存テストの期待値（fuel・`live_heap_bytes`・`peak_heap_bytes`・監査の event）は 1 つも変えない。`tests/vm_parity.rs` の `KNOWN_DIFFS` は 0 件のまま。
   - **既存テストとの両立**: 変わるのは評価器・VM が drop されるときの挙動だけで、実行中の課金の点と値は変わらない（実装範囲 3）。RCR-AT-03 は事実 3 の今の挙動を固定するもので、RCR-AT-01・02 の「戻る」は破棄と clear のときだけなので、互いに食い違わない。評価器を破棄したあとに関数値の捕捉した変数を読む既存テストがあれば影響を受ける。試作で流した範囲（事実 8）には無かったが、残りの統合テストは確かめていないので、実装で落ちたら期待値を変えずに止まり、判断の候補を出す。
 - **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 の境界は動かさない。TM-006（memory の枯渇）について、1 回の上限の内側の実行を繰り返して process の memory を積み上げる経路を塞ぐ（RCR-AT-01・02・04）。TM-020（context の再利用で値が次へ漏れる）について、clear のあとに前の値が memory に残り続けることも無くなる（RCR-AT-02。script から読めないことは既存の `e4_clear_user_state_discards_bindings`）。
 - **想定の変更規模**: `src/` 約 80〜180 行（登録簿の型と `Drop` 50〜100、3 か所の登録と field 15〜40、doc comment 15〜40）、テスト約 200〜350 行。触る仕組みは捕捉された cell の寿命 1 つ。受入基準 5。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
 - **done PR で行う更新**: 冒頭の逸脱一覧の、循環が破棄と clear のあとも残る行を消す。[設計](design.md) の「既知のトレードオフ」の循環参照の項を、破棄と clear では解放され、使い続ける間は live heap に残る、に直す。ロードマップの REV-016 の行を更新する。
+- **決定記録（判断役が選択（PR #892）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/892#issuecomment-8247732855 、決定 https://github.com/kamonabe1927/Tsumugi/pull/892#issuecomment-8247766053 。
+  - **Q1 = A**（context の破棄と `clear_user_state` のときだけ解放する）: 残っている穴は、破棄と clear のあとに循環の memory がどの台帳にも数えられないまま process に残り、回数に比例して増えること（原則 1・3）で、A はそこを塞ぐ。使い続ける context の中の循環は live heap に数えられたままで、上限に届けば `BudgetExceeded(HeapBytes)` という構造化された失敗になり（原則 6）、§5.2 の「cycle等により到達可能性が残るobjectはreleaseしない」とも合う。実行中の課金の点と値、tree と VM の一致は動かない（原則 5・8）。変わる挙動は、host function が関数値を複製して context の寿命の外へ持ち出した場合に、捕捉した変数が `Null` になること（実装範囲 6 で doc comment に書く）。採らなかった案:
+    - B（A に加えて execution の終わりごとに届かない循環を解放する）: 毎回の走査とその課金、2 回目以降の `live_heap_bytes`、§5.2 の目標を新しく決めることになり、中核に collector を足す（原則 8）。長寿命の session を求める要件は今の spec に無い。
+    - C（解放せず文書に書く）: 上限の内側の実行を繰り返すだけで process の memory が増え続け、host に予算で止める手段が無い（原則 1・3 に反しうる）。
+  - **Q2 = A**（登録簿を課金せず、件数を有界にする）: 登録簿の大きさは `max_live_heap_bytes` に比例した範囲に収まり、上限を制御できること（原則 3）は保たれる。課金した項目に比例して有界な付随の memory を課金の外に置く先例がある（PR #634 の Q2=A）。課金の値と `HEAP_ACCOUNTING_REVISION`（3）が変わらないので、tree・VM の既存の期待値を動かさずに確かめられる（原則 5・9）。前提は、上限を件数として RCR-AT-05 で確かめることと、死んだ `Weak` が保つ確保領域もその上限の内側にあること（実装範囲 3）。採らなかった案 B（cell ごとに固定の量を課金する）は、§5.1 の表と版（3 → 4）が変わり、穴を塞ぐスライスに広い期待値の書き換えが混ざる（原則 8）。
+  - **Q3 = A**（使い続ける context の中での解放のスライスを足さない）: Q1=A のあと、使い続ける context の中の循環は §5.2 の目標どおりで、逸脱も予算に数えられない memory も残らない。要件が無いまま collector の設計を列に入れない（原則 8）。事実は範囲外の項と、done PR で直す [設計](design.md) の「既知のトレードオフ」に残る（原則 9）。採らなかった案 B（`todo` を 1 本足す）は、目標も受入基準も置けない `todo` が残る。
 
 ## 15. 境界受入テスト
 
