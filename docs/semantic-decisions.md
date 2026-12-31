@@ -144,6 +144,7 @@ message内の型名は `Int`、`Float`、`Str`、`Bool`、`Null`、`List`、`Dic
 | 文字列等からIntへ変換不能 | `conversion` | `to_int で Int に変換できません: {reason}` |
 | Float→Int不能 | `conversion` | `{builtin} で Int に変換できません: {reason}` |
 | file sizeがi64範囲外 | `int_overflow` | `ファイルサイズを Int で表現できません` |
+| 現在時刻（`now()` のUNIX秒）がi64範囲外（[Capability Model仕様](capability-model.md) §6。判断役が選択（PR #893）、Q3=A） | `int_overflow` | `現在時刻を Int で表現できません` |
 | `exit` code範囲外 | `argument` | `exit の終了コードは 0 から 255 の範囲で指定してください: {code}` |
 | `exit` の引数が2個以上 | `argument` | `exit() は引数0〜1個ですが、{actual}個渡されました` |
 | `path_join`非Str | `builtin_type` | `path_join の第 {position} 引数は Str である必要があります: {actual_type}` |
