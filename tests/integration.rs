@@ -254,13 +254,34 @@ fn run_fixture(name: &str, kind: FixtureKind, use_vm: bool) {
     }
 }
 
-/// fixture 以外の任意スクリプトを timeout 付きで実行する（bespokeテスト用）
+/// 既定の fuel 上限付近まで実行する4テストだけ、子プロセスを1本ずつ起動する。
+/// 起動前の待機は子の計測に含めない。軽いスクリプトは直接 run_script_process_with_args を使う。
 fn run_script_process(
     script: &std::path::Path,
     use_vm: bool,
     envs: &[(&str, &str)],
     context: &str,
 ) -> std::process::Output {
+    use std::sync::{Mutex, TryLockError};
+    use std::time::{Duration, Instant};
+
+    static SLOT: Mutex<()> = Mutex::new(());
+    // 4テストの子は計12本（2 + 2 + 6 + 2）。ほかの全11本の上限と起動の余裕1本分で打ち切る。
+    let started = Instant::now();
+    let _slot = loop {
+        match SLOT.try_lock() {
+            Ok(guard) => break guard,
+            // 保護するデータはない。先行テストの失敗をほかへ波及させない。
+            Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                assert!(
+                    started.elapsed() < DEFAULT_TIMEOUT * 12,
+                    "{context}: 重い CLI テストの起動待ちが上限を超えました"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
     run_script_process_with_args(script, use_vm, &[], envs, context)
 }
 
@@ -535,7 +556,7 @@ fn stack_overflow_reports_depth_limit_with_trace() {
         let mode = if use_vm { "VM" } else { "tree-walk" };
         let context = format!("error_stack_overflow [{mode}]");
         let script = fixtures_dir().join("error_stack_overflow.tsg");
-        let output = run_script_process(&script, use_vm, &[], &context);
+        let output = run_script_process_with_args(&script, use_vm, &[], &[], &context);
         let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
         let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
         let lines: Vec<&str> = stderr.lines().collect();
@@ -592,7 +613,7 @@ fn user_call_depth_boundary_is_identical_across_engines() {
             std::fs::write(&script, source).expect("深度スクリプトの作成に失敗");
 
             let context = format!("call-depth [{mode}] n={target}");
-            let output = run_script_process(&script, use_vm, &[], &context);
+            let output = run_script_process_with_args(&script, use_vm, &[], &[], &context);
             let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
             let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
 
@@ -653,7 +674,7 @@ fn user_call_depth_limit_applies_to_all_call_forms() {
             std::fs::write(&script, source).expect("再帰スクリプトの作成に失敗");
 
             let context = format!("call-form [{mode}] {label}");
-            let output = run_script_process(&script, use_vm, &[], &context);
+            let output = run_script_process_with_args(&script, use_vm, &[], &[], &context);
             let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
             let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
 
@@ -768,7 +789,7 @@ fn legacy_budget_env_applies_to_all_cli_paths_with_one_warning() {
 fn assert_cli_completes_with_legacy_override(script: &Path, envs: &[(&str, &str)], warning: &str) {
     for use_vm in [false, true] {
         let context = format!("ASR-AT-03 CLI [vm={use_vm}]");
-        let output = run_script_process(script, use_vm, envs, &context);
+        let output = run_script_process_with_args(script, use_vm, &[], envs, &context);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
         assert_eq!(
@@ -867,7 +888,7 @@ fn cli_default_budget_allows_light_import_less_script_tree() {
     std::fs::write(&script, "let a = 1\nprint(a + 2)\n").expect("軽量スクリプトの作成に失敗");
 
     let context = "cli option-b light [tree-walk]";
-    let output = run_script_process(&script, false, &[], context);
+    let output = run_script_process_with_args(&script, false, &[], &[], context);
     let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
     let stderr = normalize(&stderr_without_vm_warning(&output.stderr));
 
@@ -4572,7 +4593,7 @@ fn f2c_at_04_representative_scripts_succeed_with_default_fuel() {
         std::fs::write(&script, source).expect("スクリプトの作成に失敗");
         for use_vm in [false, true] {
             let context = format!("workload {index} [vm={use_vm}]");
-            let output = run_script_process(&script, use_vm, &[], &context);
+            let output = run_script_process_with_args(&script, use_vm, &[], &[], &context);
             assert!(
                 output.status.success(),
                 "{context}: {}",
