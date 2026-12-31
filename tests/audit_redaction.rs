@@ -1651,3 +1651,317 @@ fn ahf_at_03_registered_values_never_revealed_by_allow_list() {
     }
     assert_no_substring(&envelopes, AHF_SECRET);
 }
+
+// -----------------------------------------------------------------------------
+// ARP-AT-01・02（audit-result-policy-secret-test）: 結果の policy が Omit・TypeOnly の登録 host function の
+// 結果の本文は、allow-list を全部開けても sink の event に出ない
+// ARP-AT-03（CAP-AT-22 の Phase 6 の gate の行）は docs/phase-gates.toml に置き、tests/phase_gates_contract.rs が検査する。
+// -----------------------------------------------------------------------------
+
+mod arp {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::num::{NonZeroU64, NonZeroU128};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use tsumugi::value::Tracked;
+    use tsumugi::{
+        AdapterError, AuditDirection, AuditEnvelope, AuditEvent, AuditSink, AuditValuePolicy,
+        BudgetConfig, CapabilityCallContext, CapabilitySet, CompileOptions,
+        CooperativeHostFunction, EmbeddingContext, EmbeddingEngine, EmbeddingOutcome,
+        EmbeddingRequest, ExecutionId, FakeClock, HostArity, HostCallCompleter, HostCallError,
+        HostCallOutcome, HostCallPoll, HostCallTicket, HostCost, HostFunction,
+        HostFunctionDescriptor, HostFunctionId, HostFunctionRegistry, InMemoryAuditSink,
+        LinkRequest, MonotonicClock, MonotonicInstant, Source, SourceId, Value, new_ticket,
+    };
+
+    use super::{assert_no_substring, body_key, host_metadata, reveal_policy};
+
+    /// どの fake secret もこの文字列を含む。script の source には書かない。
+    const SECRET: &str = "fake-secret-ARP-9d2e";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Str,
+        List,
+        Dict,
+    }
+
+    impl Shape {
+        fn value(self) -> Value {
+            let text = |suffix: &str| Value::str_constant(format!("{SECRET}-{suffix}"));
+            match self {
+                Shape::Str => text("str"),
+                Shape::List => Value::List(Tracked::constant(vec![text("item")])),
+                Shape::Dict => Value::Dict(Tracked::constant(BTreeMap::from([(
+                    format!("{SECRET}-key"),
+                    text("value"),
+                )]))),
+            }
+        }
+
+        fn type_name(self) -> &'static str {
+            match self {
+                Shape::Str => "str",
+                Shape::List => "list",
+                Shape::Dict => "dict",
+            }
+        }
+    }
+
+    /// 結果が script へ写るまでの道。
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Path {
+        Sync,
+        Ready,
+        PendingConsumed,
+        PendingUnconsumed,
+    }
+
+    thread_local! {
+        /// `Value` は `!Send` なので、completer は作成 thread に置き、同じ thread の clock から complete する。
+        static COMPLETER: RefCell<Option<HostCallCompleter<Value>>> = const { RefCell::new(None) };
+    }
+
+    /// fake secret を返す `c`。
+    struct Secret {
+        descriptor: HostFunctionDescriptor,
+        shape: Shape,
+        path: Path,
+    }
+
+    impl HostFunction for Secret {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+
+        fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+            Ok(self.shape.value())
+        }
+    }
+
+    impl CooperativeHostFunction for Secret {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+
+        fn start(
+            &self,
+            _context: &mut CapabilityCallContext<'_>,
+            _arguments: &[Value],
+        ) -> HostCallPoll<Value> {
+            if self.path == Path::Ready {
+                return HostCallPoll::Ready(Ok::<_, AdapterError>(self.shape.value()));
+            }
+            let (ticket, completer): (HostCallTicket<Value>, HostCallCompleter<Value>) =
+                new_ticket::<Value>(1);
+            COMPLETER.with(|c| *c.borrow_mut() = Some(completer));
+            HostCallPoll::Pending(ticket)
+        }
+    }
+
+    /// 呼ぶたびに長さの違う Str を返す `g`。2 回目は `max_result_bytes` を超えて実行が止まる。
+    struct Growing {
+        descriptor: HostFunctionDescriptor,
+        calls: AtomicUsize,
+    }
+
+    impl HostFunction for Growing {
+        fn descriptor(&self) -> &HostFunctionDescriptor {
+            &self.descriptor
+        }
+
+        fn call(&self, _arguments: &[Value]) -> Result<Value, HostCallError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::str_constant("g".repeat(if n == 0 { 3 } else { 50 })))
+        }
+    }
+
+    /// completer が置かれたら、次の `now()` で結果を complete する clock。
+    struct CompletingClock {
+        clock_id: u64,
+        now_ns: AtomicU64,
+        shape: Shape,
+    }
+
+    impl MonotonicClock for CompletingClock {
+        fn clock_id(&self) -> u64 {
+            self.clock_id
+        }
+
+        fn now(&self) -> MonotonicInstant {
+            if let Some(completer) = COMPLETER.with(|c| c.borrow_mut().take()) {
+                completer.complete(Ok(self.shape.value()));
+            }
+            self.instant_at(self.now_ns.fetch_add(1_000, Ordering::Relaxed))
+        }
+    }
+
+    fn descriptor(id: u128, name: &str, policy: AuditValuePolicy) -> HostFunctionDescriptor {
+        HostFunctionDescriptor {
+            id: HostFunctionId::new(NonZeroU128::new(id).unwrap()),
+            name: name.to_string(),
+            arity: HostArity::Exact(0),
+            cost: HostCost::default(),
+            argument_audit: Vec::new(),
+            result_audit: policy,
+            may_block: false,
+        }
+    }
+
+    /// `c` の結果を `path` で流し、sink の全 envelope を返す。
+    fn run(policy: AuditValuePolicy, shape: Shape, path: Path) -> Vec<AuditEnvelope> {
+        let mut c_descriptor = descriptor(1, "c", policy);
+        c_descriptor.may_block = path != Path::Sync;
+        let secret = Arc::new(Secret {
+            descriptor: c_descriptor,
+            shape,
+            path,
+        });
+        let mut g_descriptor = descriptor(2, "g", AuditValuePolicy::Omit);
+        g_descriptor.cost = HostCost {
+            max_result_bytes: NonZeroU64::new(10),
+            ..HostCost::default()
+        };
+        let builder = HostFunctionRegistry::builder()
+            .register(Arc::new(Growing {
+                descriptor: g_descriptor,
+                calls: AtomicUsize::new(0),
+            }))
+            .unwrap();
+        let registry = if path == Path::Sync {
+            builder.register(secret)
+        } else {
+            builder.register_cooperative(secret)
+        }
+        .unwrap()
+        .build()
+        .unwrap();
+        let mut keys = Vec::new();
+        for direction in [AuditDirection::Request, AuditDirection::Response] {
+            for field in ["body", "arguments", "function"] {
+                keys.push(body_key("c", direction, field));
+            }
+        }
+        let sink = Arc::new(InMemoryAuditSink::new());
+        let engine = EmbeddingEngine::builder()
+            .host_functions(registry)
+            .audit_sink(sink.clone() as Arc<dyn AuditSink>)
+            .audit_redaction_policy_for_test(reveal_policy(keys, 1 << 20))
+            .build()
+            .expect("build");
+        // 消費されない道: resume の文の再評価で 2 回目の `g` が止まり、`c` の結果は script へ写らない。
+        let text: &'static str = if path == Path::PendingUnconsumed {
+            "let x = g() + c()\n"
+        } else {
+            "let r = c()\n"
+        };
+        let script = engine
+            .compile(
+                Source::new(SourceId::new("m").unwrap(), text),
+                &CompileOptions {
+                    retain_source: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile");
+        let clock: Arc<dyn MonotonicClock> = Arc::new(CompletingClock {
+            clock_id: FakeClock::new().clock_id(),
+            now_ns: AtomicU64::new(0),
+            shape,
+        });
+        let budget = BudgetConfig::standard(clock.as_ref()).unwrap();
+        let linked = engine
+            .link(
+                &script,
+                LinkRequest::new(
+                    ExecutionId::new(1u128.try_into().unwrap()),
+                    CapabilitySet::empty(),
+                    budget,
+                ),
+            )
+            .expect("link");
+        let capabilities = CapabilitySet::builder()
+            .grant_host_function(HostFunctionId::new(NonZeroU128::new(1).unwrap()))
+            .unwrap()
+            .grant_host_function(HostFunctionId::new(NonZeroU128::new(2).unwrap()))
+            .unwrap()
+            .build();
+        let request = EmbeddingRequest::new(budget, clock)
+            .unwrap()
+            .with_execution_id(ExecutionId::new(2u128.try_into().unwrap()))
+            .with_capabilities(capabilities);
+        let mut ctx = EmbeddingContext::new(&engine);
+        let audited = engine.run_audited(&linked, &mut ctx, request);
+        let outcome = audited.outcome().expect("監査は成立する");
+        if path == Path::PendingUnconsumed {
+            assert!(
+                matches!(outcome, EmbeddingOutcome::BudgetExceeded { .. }),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, EmbeddingOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+        }
+        sink.snapshot()
+    }
+
+    /// `c` の `HostCallFinished` を確かめる。戻り値は `response_bytes`。
+    fn assert_result_redacted(policy: AuditValuePolicy, shape: Shape, path: Path) -> u64 {
+        let context = format!("{policy:?} {shape:?} {path:?}");
+        let envelopes = run(policy, shape, path);
+        assert_no_substring(&envelopes, SECRET);
+        // `c` の operation_id は、消費されない道だけ 1 回目の `g` の後の 1。
+        let c = u64::from(path == Path::PendingUnconsumed);
+        let finished: Vec<_> = envelopes
+            .iter()
+            .filter_map(|e| match &e.event {
+                AuditEvent::HostCallFinished {
+                    operation_id,
+                    outcome,
+                    response,
+                    response_bytes,
+                    ..
+                } if *operation_id == c => Some((*outcome, response, *response_bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 1, "{context}");
+        let (outcome, response, response_bytes) = finished[0];
+        assert_eq!(outcome, HostCallOutcome::Success, "{context}");
+        let expected = match policy {
+            AuditValuePolicy::Omit => host_metadata::omitted(),
+            _ => host_metadata::typed(shape.type_name(), None),
+        };
+        assert_eq!(response.fields.get("body"), Some(&expected), "{context}");
+        response_bytes
+    }
+
+    const POLICIES: [AuditValuePolicy; 2] = [AuditValuePolicy::Omit, AuditValuePolicy::TypeOnly];
+    const SHAPES: [Shape; 3] = [Shape::Str, Shape::List, Shape::Dict];
+
+    #[test]
+    fn arp_at_01_consumed_result_body_never_reaches_sink() {
+        for policy in POLICIES {
+            for shape in SHAPES {
+                for path in [Path::Sync, Path::Ready, Path::PendingConsumed] {
+                    let bytes = assert_result_redacted(policy, shape, path);
+                    assert_ne!(bytes, 0, "{policy:?} {shape:?} {path:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arp_at_02_unconsumed_result_body_never_reaches_sink() {
+        for policy in POLICIES {
+            for shape in SHAPES {
+                let bytes = assert_result_redacted(policy, shape, Path::PendingUnconsumed);
+                assert_eq!(bytes, 0, "{policy:?} {shape:?}");
+            }
+        }
+    }
+}

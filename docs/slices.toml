@@ -4467,9 +4467,10 @@ order      = 48
 [[slice]]
 id         = "audit-result-policy-secret-test"
 title      = "結果の policy が Omit・TypeOnly の登録 host function で、fake secret の本文が sink に届く event に 0 であることをテストで確かめる（VM は登録 host function を持てないので tree だけ。capability-model §19 CAP-AT-22 の Phase 6 の部分、週次計画 #857 P-4）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-result-policy-secret-test 実装スライス（登録 host function の結果の policy が `Omit`・`TypeOnly` のとき、結果の本文が sink の event に出ないことをテストで固定する）" }
 acceptance = ["ARP-AT-01..03"]
 order      = 49
 design_pr  = 882
+impl_pr    = 883
