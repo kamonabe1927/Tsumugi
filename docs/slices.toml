@@ -3845,6 +3845,7 @@ status     = "ready"
 parent     = "REV-016"
 spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-016 実装スライス（script が作った参照の循環を、context の破棄と `clear_user_state` で解放する）" }
 acceptance = ["RCR-AT-01..05"]
+design_pr  = 892
 order      = 167
 
 # 見積もり: now() の epoch 前 / clock error と u64 as i64 を clock capability と checked で扱う。src/ 100〜300 行（tree・VM）、1〜2 本。
