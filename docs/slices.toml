@@ -3836,11 +3836,16 @@ order      = 166
 # order の付け直し: 155 → 156（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 156 → 157（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 158 → 159（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計（main 0699d77）で、baseline の課金（fix-link-context-baseline-charge）・clear_user_state・tenant の契約（capability-model §15 の 6）は済んでいると確かめた。残りは、context の破棄と
+#   clear_user_state のあとも循環の memory が process に残る穴 1 つ（src/ 80〜180 行、テスト 200〜350 行、受入基準 5）で、1 本に収まる。
 [[slice]]
 id         = "placeholder-rev-016"
-title      = "placeholder: script からの Rc cycle による回収不能 heap を扱う（baseline 課金・clear・tenant 分離。REV-016。分割前）"
-status     = "todo"
+title      = "script が作った参照の循環を、context の破棄と clear_user_state で解放する（REV-016）"
+status     = "ready"
 parent     = "REV-016"
+spec       = { doc = "docs/execution-control.md", section = "placeholder-rev-016 実装スライス（script が作った参照の循環を、context の破棄と `clear_user_state` で解放する）" }
+acceptance = ["RCR-AT-01..05"]
+design_pr  = 892
 order      = 167
 
 # 見積もり: now() の epoch 前 / clock error と u64 as i64 を clock capability と checked で扱う。src/ 100〜300 行（tree・VM）、1〜2 本。
