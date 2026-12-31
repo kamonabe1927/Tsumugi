@@ -4438,7 +4438,8 @@ impl_pr    = 881
 # needs-design issue #890 の判断（Q1=A）で足した修正スライス（loop-runbook §6.1 の 6）。PR #888（docs だけ）の CI の run 52863875655（Test (ubuntu-latest)）で、既定の fuel の上限の近くまで
 #   CLI の子プロセスを流す tests/integration.rs の 4 件が、tree で 30 秒に届いて落ちた。4 件の子だけを 1 本ずつ起動する。4 件の本体・属性・script・期待値、30 秒の上限、CLI の deadline は変えない。
 # 見積もり: src/ 0 行、tests/integration.rs 60〜120 行。触る仕組みは 4 件の子の起動の順番 1 つ。受入基準 4。
-# 取り残し（spec の小節の「このスライスで直らないもの」）: 1 本だけで 30 秒を超える runner、OS のほかの負荷や軽いテストとの競合は防げない。直列化のあとも同じ 4 件が落ちるなら、
+# 取り残し（spec の小節の「このスライスで直らないもの」）: 1 本だけで 30 秒を超える runner、同じ binary のほかのテスト（約 30 秒 CPU を使う
+#   eca_at_04_tree_cli_deadline_exceeded_exits_one を含む）や OS のほかの負荷との競合は防げない。直列化のあとも同じ 4 件が落ちるなら、
 #   テストを変えずに実装の側（tree の実行と課金の固定費。#890 の候補 B）を直す。
 # PR #889（ループの PR ではない）が同じ考え方の変更を持つ。先に main に入っていれば、その時点の main で受入基準に足りない分だけを実装する。
 # order は loop-runbook §8 の「不具合の報告」の既定どおり今ある ready の先頭（audit-result-policy-secret-test、48）より前。0〜192 に空きが無いため、48 以降の done でないスライスを
