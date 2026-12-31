@@ -1955,7 +1955,7 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
 
 ### placeholder-rev-025 実装スライス（1 つの source が返す構文エラーの件数と、1 件の文言の長さに上限を置く）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-025` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-025（parse diagnostic件数の無上限）から設計した。判断の候補 Q1〜Q3 は設計 PR のコメントに書き、下の実装範囲・受入基準は推奨案（Q1〜Q3 とも A）の形で書いてある。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-025` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-025（parse diagnostic件数の無上限）から設計した。判断の候補 Q1〜Q3 は設計 PR #895 のコメント（https://github.com/kamonabe1927/Tsumugi/pull/895#issuecomment-8267785056 ）に書き、下の実装範囲・受入基準は推奨案（Q1〜Q3 とも A）の形で書いてある。
 
 - **設計時点の事実**（main `a17681d`。計測は `src/` が同じ release ビルドの CLI で行い、入力は commit していない）:
   1. `Parser::parse`（`src/parser.rs:91-111`）は、文の error を `errors` に積み（99 行）、`synchronize`（116 行）で次の文へ進んで EOF まで続ける。`parse_block` も、block の中の `import` と関数の外の `return` を 1 件ずつ積んで続ける（587・595 行）。積む場所はこの 3 か所だけで、件数の上限は無い（`errors.push` を `src/parser.rs` で探した）。
