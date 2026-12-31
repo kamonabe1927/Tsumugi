@@ -3904,11 +3904,15 @@ order      = 194
 # order の付け直し: 158 → 159（audit-host-function-scope の設計し直しの PR（needs-design issue #806 の Q23=A）で、後続の audit-host-function-metadata を元の次の 133（done の audit-import-resolver-deny で動かさない）の次の 134 に差し込んだため。done の order は変えない。todo・ready どうしの相対順は変えない）。
 # order の付け直し: 159 → 160（fix-f1-at-09-cli-timeout を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-yield-emission-engine-poll）より前の 110 に差し込んだため。0〜109 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 161 → 162（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
+# 設計（main a17681d）で、source の長さと AST node の上限は済んでいて、残りは構文エラーの件数と 1 件の文言の長さだけと確かめた。どちらも tree と VM が共有する Parser の
+#   error の記録 1 か所に収まる（src/ 80〜150 行、テスト 150〜250 行、受入基準 5）。1 本。
 [[slice]]
 id         = "placeholder-rev-025"
-title      = "placeholder: parse diagnostic の件数に上限を置く（REV-025。分割前）"
-status     = "todo"
+title      = "1 つの source が返す構文エラーの件数と、1 件の文言の長さに上限を置く（REV-025）"
+status     = "ready"
 parent     = "REV-025"
+spec       = { doc = "docs/embedding-api.md", section = "placeholder-rev-025 実装スライス（1 つの source が返す構文エラーの件数と、1 件の文言の長さに上限を置く）" }
+acceptance = ["PDL-AT-01..05"]
 order      = 170
 
 # 見積もり: language-spec / LANG_GUIDE / design の drift の解消。文書だけで、整合点検の輪番と重なる。1〜3 本。

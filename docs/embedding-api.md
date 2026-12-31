@@ -1953,6 +1953,57 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
     - Q2 (3): この 2 case を「完了済みの外部 I/O が残る」の裏付けに数えない（確かめる case と観測 3）。
   - 小節は Q1=A・Q2=A の形で書いてあるので、直したのは冒頭の文・確かめる case と観測 2・3・実装範囲 4 の追記とこの決定記録だけである。
 
+### placeholder-rev-025 実装スライス（1 つの source が返す構文エラーの件数と、1 件の文言の長さに上限を置く）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-025` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-025（parse diagnostic件数の無上限）から設計した。判断の候補 Q1〜Q3 は設計 PR のコメントに書き、下の実装範囲・受入基準は推奨案（Q1〜Q3 とも A）の形で書いてある。
+
+- **設計時点の事実**（main `a17681d`。計測は `src/` が同じ release ビルドの CLI で行い、入力は commit していない）:
+  1. `Parser::parse`（`src/parser.rs:91-111`）は、文の error を `errors` に積み（99 行）、`synchronize`（116 行）で次の文へ進んで EOF まで続ける。`parse_block` も、block の中の `import` と関数の外の `return` を 1 件ずつ積んで続ける（587・595 行）。積む場所はこの 3 か所だけで、件数の上限は無い（`errors.push` を `src/parser.rs` で探した）。
+  2. source の長さは lex の前に確かめる（compile-parse-budget。既定の `max_single_source_bytes` は 2 MiB、`src/budget.rs:428`）。parse が失敗すると AST node の課金には進まない（`src/embedding.rs` の `compile_with_ledger`、1273 行から）。つまり、報告書が挙げた `max_source_bytes` は済んでいて、token の数は source の長さで、AST node の数は fuel で抑えられている。件数と文言の長さだけが残っている。
+  3. 2 MiB の source を CLI に渡した結果:
+
+     | source | 診断 | stderr |
+     |---|---|---|
+     | `)` と改行の繰り返し | 1,048,576 件 | 約 52 MB（最大 RSS 約 369 MB） |
+     | `break ` の繰り返し（1 行） | 349,525 件 | 約 20 MB |
+     | `if` の中の `return` の繰り返し | 299,591 件 | 約 19 MB |
+     | `let` のあとに、`+` を並べた式を持つ f-string 1 個 | 1 件 | 約 71 MB |
+     | `let` のあとに、U+200B を並べた文字列 1 個 | 1 件 | 約 5.6 MB |
+     | 9 を並べた整数リテラル | 1 件 | 約 2.1 MB |
+
+     `--vm` でも 1 行目は同じ件数、同じ source を import した module でも同じ件数が `LinkError::InvalidModule` の診断として出る。
+  4. 件数が増えると時間も source の長さに比例しなくなる。`a[` と改行の繰り返しでは、文ごとに対応する `]` を EOF まで探すので（`is_index_assign_stmt`、`src/parser.rs`）、10,000・20,000・40,000 行で 0.06・0.25・0.96 秒と、行数が 2 倍で約 4 倍になった。この探索が EOF まで届く文は `]` が無いので必ず構文エラーになる。
+  5. 文言が長くなるのは、token を `{:?}` で埋め込む箇所、f-string の中の error を包む箇所、lexer の `Token::Error` の文言（`src/lexer.rs:153・158`。数字の並びをそのまま含む）をそのまま使う箇所である（`src/parser.rs` の `format!` と `Token::Error` を読んで確かめた）。
+  6. production で `Parser` を使うのは、facade の compile（`src/embedding.rs:1286`）、import した module の parse（同 1758）、scheduler の compile（`src/engine.rs:143`）、REPL の EOF の診断（`src/main.rs:792`）と、compile・link で一度成功した source の再 parse（`src/embedding.rs:4164`、`src/module.rs:98`）である（`Parser::new` を `src/` で探した）。上限を `Parser` に置けば全部に当たる。
+  7. 同じ位置で止まり続ける回復は無い。文の先頭のキーワードで始まる文は必ずそのキーワードを消費し、それ以外の token は `synchronize` が消費する（`parse_stmt_inner` の各分岐を読んで確かめた。block の深い所は既存の `parse_import_at_max_block_depth_makes_progress` が見ている）。
+  8. facade は、文言に「ネストが深すぎます」を含む error を `AstDepth` に分類する（`compile_diagnostic_from`、`src/embedding.rs:5059`）。文言には source の文字列が入るので、`let x "ネストが深すぎます"` の error も `AstDepth` になる。逸脱一覧に行は無い。
+  9. 既存テストで、構文エラーが 100 件を超えるか、文言が 1,024 byte を超えるものは 2 種類ある（`Parser::parse` が記録を残すようにした一時的な変更で `cargo test --all-features` を流して探した。この変更は commit していない。落ちたのは、一時的な変更のコードそのものを検出した `core_has_no_direct_ambient_os_access` と `lib_has_no_unwrap_or_expect_outside_allowlist` の 2 件だけ）。
+     - `tests/depth_boundary.rs` の `dbt_at_01_block_nesting_boundary_tree_and_vm`: 深さ 257 の `if` で 255 件（深さの error が 1 件目、残りは余った `end`）。見るのは exit 1 と、深さの文言が stderr に含まれることなので、先頭の 100 件を残せば期待値は変わらない。
+     - `tests/numeric_mix_and_fstring_coverage.rs` の入れ子の f-string: 1 件で最大 12,542 byte。段ごとに `f-string内の式のパースに失敗: N行目: ` が前に付き、原因の「ネストが深すぎます」は末尾にある。`nested_fstring_beyond_limit_is_rejected` は stderr にこの原因が含まれることを見るので、末尾を切るだけの形では落ち、`AstDepth` の分類（事実 8）も失われる。実装範囲 4 の f-string の扱いはこのためである。
+- **実装範囲**（`src/parser.rs`・`src/limits.rs`・`src/embedding.rs`。`Parser::parse` の型は変えない）:
+  1. **件数**: 1 回の parse が返す構文エラーは先頭から 100 件までとする。101 件目が起きたらそれは積まず、代わりに打ち切りの印を 1 件足して、残りの source を読まずに終わる。返るのは最大 101 件である。ちょうど 100 件なら印は付かない。印は通常の `TsumugiError::Parse` で、行は 101 件目の error の行、文言は `構文エラーが多すぎます (上限: 100)` とする。
+  2. **積む場所**: 事実 1 の 3 か所を 1 つの関数に集める。`parse_block` は打ち切りになったら `Err` で抜け、`parse` のループは打ち切りの印があれば終わる。
+  3. **分類**: `CompileDiagnosticCode` に `TooManyDiagnostics`（field なし）を足す。facade は、文言が印の文言と完全に一致する error をこれに写す。ほかの構文エラーの文言は固定の前置きを持つので、source の中身で印を騙ることはできない。
+  4. **文言の長さ**: 構文エラー 1 件の文言は 1,024 byte までとする。超えるときは、末尾の `…` を含めて 1,024 byte 以下になる最も長い文字境界で切る。事実 5 の箇所はどれも、上限に届いたら書くのをやめる 1 つの整形の関数を通す（71 MB の文字列を作ってから切る形にしない）。f-string の中の error を包むときは、前置きを付けると 1,024 byte を超えるなら前置きを付けず、内側の文言をそのまま使う（原因が切れて消えないようにする。事実 9）。1,024 byte 以下の文言は 1 byte も変えない。
+  5. **置き場所**: 2 つの上限は `src/limits.rs` の定数とし、host・CLI・環境変数の設定の入口は作らない。
+- **範囲外（逸脱）:**
+  - lexer が作る token の列のメモリ（事実 3 の f-string の例では、文言のほかに token の列も大きい）。source の長さの上限で抑えられている。
+  - REPL の継続判定が溜める入力の長さと lex（`fix-cli-input-budget`）、REPL の EOF の診断を Engine API に移すこと（`fix-cli-repl-compile-diagnostics`）。
+  - 診断の文言に入る source の断片の redaction。長さは抑えるが、中身は隠さない。
+  - 事実 8 の分類の誤り。文言でなく構造で分類する形にするには error の型を変える必要があるので、本スライスでは直さず、done にする実装 PR で逸脱一覧に行を足す。
+  - 事実 4 の探索そのもの。打ち切りで 101 回までになるが、1 回の探索の長さは変わらない。
+- **判断の反映で直す目標の章:** §4 の `CompileDiagnosticCode` と、`compile` の失敗の返し方の段落（件数・文言の長さ・印）。[言語仕様](language-spec.md)「エラーメッセージ」に、構文エラーは先頭の 100 件までで打ち切ることを 1 文足す。
+- **done にする実装 PR で直す文書:** 本書の逸脱一覧に事実 8 の行を足す。ロードマップの REV-025 を ✅ にし、owning spec を本書にする。
+- **想定の変更規模:** `src/` 80〜150 行、テスト 150〜250 行。触る仕組みは parser の error の記録 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。parser は tree と VM が共有するので、1 つの変更が両方に当たる。課金・会計版・監査の event は変えない。
+- **触る trust boundary と脅威:** B1（lexer/parser/linker）。[脅威モデル](threat-model.md) §10 の TM-006（巨大な入力によるメモリの枯渇）と TM-018（大量の出力）に、構文エラーの経路の上限を足す。確かめるのは PDL-AT-01〜03。
+- **受入基準:**
+  - **PDL-AT-01（件数の境界）:** 構文エラーが 99・100 件の source はその件数がそのまま返り、101 件の source と 2 MiB の `)` と改行の繰り返しは、100 件と印の計 101 件になる。印の行は 101 件目の error の行である。facade の compile（code は `TooManyDiagnostics`）、scheduler の compile、import した module の `LinkError::InvalidModule` で確かめる。
+  - **PDL-AT-02（block の中と 1 行の繰り返し）:** `if` の中の `return` と `import` の繰り返し、`break ` を 1 行に並べた source、`a[` と改行の繰り返しも、同じ 101 件で終わる。印のあとの source を読まないことは、101 件目のあとに別の種類の構文エラーを置いても結果が変わらないことで確かめる。
+  - **PDL-AT-03（文言の長さ）:** 事実 3 の下の 3 つの source と、入れ子の f-string の中の error で、どの文言も 1,024 byte 以下の正しい UTF-8 で、token の埋め込みで切ったものは `…` で終わる。ちょうど 1,024 byte の文言は切らず、1,025 byte の文言は切る。300 段の入れ子の f-string の error は、原因の「ネストが深すぎます」を含み、code は `AstDepth` のままである。印と同じ文言を文字列リテラルに書いた source の error は `TooManyDiagnostics` にならない。
+  - **PDL-AT-04（CLI と両 engine）:** 101 件の source を file と stdin で渡すと、tree と `--vm` で stderr が同じ 101 行になり、exit 1 で終わる。REPL では、1 つの入力の compile の失敗と EOF の診断が同じ上限に従う。`TreeWalk` と `VmExperimental` の engine で `CompileErrors` が一致する（`tests/vm_parity.rs`）。
+  - **PDL-AT-05（変えない範囲）:** 既存テストの期待値を変えずに `cargo test` が通る（事実 9 の 2 種類を含む）。100 件以下で、文言が 1,024 byte 以下の構文エラーは、件数・順・行・文言・code が変わらない。
+- **受入基準どうしの両立:** PDL-AT-01〜04 が変えるのは、101 件以上か 1,024 byte を超える場合だけで、PDL-AT-05 の範囲と重ならない。
+
 ## 15. 受入基準
 
 | ID | Phase | 基準 |
