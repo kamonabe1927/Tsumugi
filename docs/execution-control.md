@@ -6430,6 +6430,63 @@ REV-007 の残りのうち、観測できる挙動の差はすでに別のスラ
   - **Q2 = A**（`range` を止める要素数）: `Vec<Value>` が持てる要素数（`isize::MAX / size_of::<Value>()`）でも確保の前に止める。超過は `CollectionElements` の `requested = u64::MAX`（§7.1）とし、fuel は払わない。理由: script の入力で host を panic させず、構造化した超過で終える（原則 1・6、優先順位の表の「構造化された停止・失敗」）。採らなかった案: B（`usize::MAX` で止める）は、起きると分かっている panic を残し、原則 6 に反しうる。
   - **Q3 = A**（要素数が `i64` に収まらないときの `int_overflow`）: catch できる `int_overflow` のまま変えず、done にする実装 PR で冒頭の逸脱一覧に §7.1 との差として行を足す。§7.1 の目標は書き換えない。理由: 確保も複製もせずに止まるので、捕捉しても上限を超える資源は得られず、原則 6 が禁じる「予算超過を捕捉して制限を回避する経路」に当たらない。tree と VM の結果も同じ（原則 5）。本スライスを 64-bit の言語の挙動を変えない修正に保てる（原則 8・9）。採らなかった案: B（collection の上限の超過に変える）は、catch できる error を catch できない error に変えるので language revision の扱いという別の判断が要り、REV-010 の範囲を超える。
 
+### fix-heavy-cli-tree-timeout 実装スライス（既定の fuel の上限の近くまで流す CLI のテスト 4 件の子プロセスを、1 本ずつ起動する）
+
+> 状態: **ready**。本小節は設計時点の記録で、現在の逸脱・未実装範囲は冒頭の逸脱一覧が正本である。needs-design issue #890 の判断（Q1=A）で足した修正スライス（[開発ループ手順書](loop-runbook.md) §6.1 の 6）。変えるのは `tests/integration.rs` の子プロセスの起動の順番だけで、言語の挙動・課金・公開 API・出荷するバイナリは変えない。
+
+PR #888（docs だけ）の CI の `Test (ubuntu-latest)`（run 52863875655）で、下の 4 件がどれも tree（`[vm=false]`）で 30 秒に届いて落ちた。4 件は同じ test binary の中で並列に走り、重い子プロセスどうしが CPU を取り合う。確かめる中身は変えずに、同時に走る重い子を 1 本にして、並列の負荷で結果が変わることを減らす。
+
+設計時点（main `c5fc16e`）の事実:
+
+1. 対象の 4 件は `tests/integration.rs` にあり、子は合わせて 12 本である。どれも `run_script_process` で、1 件の中では 1 本ずつ流す。
+
+   | テスト | 場所 | 子の本数 |
+   |---|---|---|
+   | `cli_default_budget_is_finite_in_both_engines` | `:684` | 2 |
+   | `unparsable_legacy_budget_env_is_ignored_without_warning` | `:844` | 2 |
+   | `f1_default_fuel_limit_matches_in_both_engines` | `:4237` | 6 |
+   | `f1_fuel_limit_is_not_catchable_in_both_engines` | `:4324` | 2 |
+
+2. 時間の上限は 2 つある。親は `wait_with_timeout`（`tests/support/cli_fixture.rs:17`）が呼ばれてから `DEFAULT_TIMEOUT`（同 `:8`、30 秒）を数え、`run_script_process_with_args`（`tests/integration.rs:270`）はこれを子の spawn の直後に呼ぶ。tree の CLI 自身は、子の中で `BudgetConfig::standard`（`src/budget.rs:411`）を作った時点から 30 秒の deadline を持つ（`LegacyBudgetEnv::budget`、`src/main.rs`）。どちらも spawn の前の待ち時間を含まない。
+3. 子どうしを直列にする仕組みは無い。`run_script_process`（`tests/integration.rs:258`）は `run_script_process_with_args` に空の追加引数を渡すだけである。
+4. `run_script_process` を呼ぶのは、4 件のほかに 6 箇所ある（`grep -n run_script_process tests/integration.rs` で探した）: `:538`（`stack_overflow_reports_depth_limit_with_trace`）、`:595`（`user_call_depth_boundary_is_identical_across_engines`）、`:656`（`user_call_depth_limit_applies_to_all_call_forms`）、`:771`（`assert_cli_completes_with_legacy_override`）、`:870`（`cli_default_budget_allows_light_import_less_script_tree`）、`:4575`（`f2c_at_04_representative_scripts_succeed_with_default_fuel`）。
+5. CI は `cargo test --all-features --locked` と `cargo llvm-cov` で流す（`.github/workflows/ci.yml`）。test binary は 1 つずつ走るので、競合するのは同じ binary の中のテストと、runner のほかの負荷である。
+6. 手元の時間（10 コアの macOS、debug、各 1 回。ほかの作業も動いていた参考値）: 子 1 本は 2.7〜4.6 秒（`f1_default_fuel_limit_matches_in_both_engines` の 1,111,109 反復の 2 本は測っていない）。4 件だけを `--test-threads=4` で流すと 25.74 秒、`--test-threads=1` で 50.09 秒。
+7. `tests/threat_model_traceability.rs` の TM-AT-05・TM-AT-16 は `f1_fuel_limit_is_not_catchable_in_both_engines` をテスト名で指す。名前は変えないので、この表は変わらない。
+
+- **実装範囲**（`tests/integration.rs` だけ）:
+  1. `run_script_process` を「重い 4 件の専用の入口」にする。binary に 1 つの排他（`static` の `Mutex<()>`）を取ってから `run_script_process_with_args` を呼び、子の終了を待ち終えるまで持つ。4 件の本体は今も `run_script_process` を呼んでいるので、1 文字も変えずに直列になる。
+  2. 排他を取って処理を走らせる部分は、`Mutex` と処理を引数で受ける小さな helper に分ける（HCS-AT-01 を重い子を流さずに確かめるため）。先に走ったテストが panic して `Mutex` が poison しても、排他を保ったまま続ける（守るデータは無く、1 件の失敗をほかの 3 件に広げない）。
+  3. 待ちの上限は置かない。排他を持つ側は子 1 本ごとに 30 秒で必ず終わるので、待ちはほかの子 11 本分で有限である。
+  4. 事実の 4 の 6 箇所は、`run_script_process_with_args` に空の追加引数を渡す直接の呼び出しに変える。子に渡る引数・環境変数・上限は今と同じで、排他は取らない。
+  5. `run_script_process` の doc コメントに、使ってよいのは既定の fuel の上限の近くまで流すテストだけであることと、理由（issue #890）を書く。
+- **範囲外**（変えないもの）:
+  - 4 件の本体・属性・script・期待値、`tests/support/cli_fixture.rs`、CLI の deadline、`DEFAULT_TOTAL_FUEL`、`src/`、`.github/`。issue #615 の「テストを緩めない」を字義どおりで最も厳しく読んだ範囲である（下の決定記録）。
+  - 4 件のほかのテストの並列。release ビルドでだけ走る `asr_at_03_reviewer_reproduction_script_release` も直列にしない（debug では ignore で、CI の `cargo test` では走らない）。
+  - tree の実行と課金の固定費（issue #890 の候補 B）。
+- **このスライスで直らないもの（取り残し）**:
+  - 1 本だけでも 30 秒を超えるほど遅い runner では、4 件は今と同じく落ちる。#888 の run は lib のテストがふだんの約 8 倍かかっており、原因は分かっていない。同じ遅さなら、1 本でも 30 秒に届くことがありうる。
+  - 同じ binary の軽いテスト、別の process、OS のほかの負荷との競合は防げない。
+  - テスト全体の時間は延びる（事実の 6 では、4 件だけで約 26 秒が約 50 秒になる）。
+  - 直列化のあとも同じ 4 件が時間切れで落ちるなら、テストをこれ以上変えず、実装の側（候補 B の向き）を直す。このスライスの実装 PR の CI で起きたときは、数値を添えて止まり、判断の候補を出す。マージのあとに起きたときは、手順書 §6.1 の 6 のとおり別の issue で扱う。
+- **受入基準**:
+  - **HCS-AT-01（重い子は同時に 1 本）**: helper に局所の `Mutex` を渡し、複数のスレッドから同時に呼ぶと、処理の中にいるスレッドは常に 1 つだけである。排他を持ったまま panic したスレッドのあとも、残りは排他を保って最後まで走る。確かめ方: `tests/integration.rs` に足す軽いテスト（子プロセスを使わず、経過時間を assert しない）。`run_script_process` が spawn の前に binary に 1 つの排他を取り、待ち終えるまで持つことは、レビュー役が diff で確かめる。
+  - **HCS-AT-02（テストを緩めていない）**: 実装 PR の差分で、4 件の本体と属性、`tests/support/cli_fixture.rs`、`src/`、`.github/` に変更が無く、`#[ignore]`・`cfg_attr(..., ignore)` が増えていない。排他の待ちは子の spawn の前だけにあり、子 1 本ごとの 30 秒に入らず、30 秒を延ばしもしない。確かめ方: 実装 PR 本文に diff の結果を貼り、レビュー役が確かめる。
+  - **HCS-AT-03（ほかのテストの並列を変えない）**: `run_script_process` を呼ぶのは 4 件だけで、事実の 4 の 6 箇所は排他を取らずに同じ引数・環境変数で子を起動する。`--list` のテストは、HCS-AT-01 で足したもののほかは main と同じである。確かめ方: 実装 PR 本文に `grep` と `--list` の比較を貼る。
+  - **HCS-AT-04（負荷の下での比較）**: 同じ機械で main と PR の head の `integration` の test binary を、4 件だけ `--test-threads=4` で 2 回ずつ流す。CPU の割当の制限（container など）か、並行して走らせる busy loop で、main の 4 件のうち 1 件以上が 30 秒の上限で落ちる負荷を作り、同じ負荷で head は 2 回とも 4 件が通る。確かめ方: 実装 PR 本文に、機械・負荷の作り方・各回の結果と時間を貼る。試した負荷は、head が落ちたものも含めてすべて書く。CI の壁時計の assert にはしない。
+  - 受入基準どうしと既存テストの両立: 期待値を変える既存テストは無い。6 箇所は呼ぶ関数が変わるだけで、assert は変わらない。4 件の本体を変えないこと（HCS-AT-02）と直列にすること（HCS-AT-01）は、4 件が今も `run_script_process` を呼んでいる（事実の 1）ので両立する。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B1〜B6 の境界は動かさない（テストの起動の順番だけ）。関わる脅威は TM-005（CPU の枯渇）と TM-016（予算超過を script が捕まえて続ける）で、§11 の TM-AT-05・TM-AT-16 が指すテストの観測を変えずに保つ（HCS-AT-02）。
+- **想定の変更規模**: `src/` 0 行、`tests/integration.rs` 約 60〜120 行（helper と排他 20〜40、6 箇所の置き換え 約 12、HCS-AT-01 のテスト 30〜60）。触る仕組みは 4 件の子の起動の順番 1 つ。受入基準 4。[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+- **done PR で行う逸脱一覧の更新**: この spec の逸脱一覧は変えない（目標仕様 §1〜§13 と実装の差ではない）。
+- **ほかのスライス・PR との関係**:
+  - PR #888 は一時停止中で、再開の条件はこのスライスが `done`（issue #890 の判断 Q2=A、手順書 §6.6）。
+  - PR #889（ループの PR ではなく、設計時点で開いている）は、`run_script_process` に排他を入れ、6 箇所を直接の呼び出しに変える同じ考え方の変更である。先に main に入っていれば、実装役はその時点の main を受入基準と照らし、足りない分だけを実装する。#889 は待ちに 360 秒の上限を置いている。子の 30 秒を延ばす形ではなく、ほかの 11 本の上限の合計より長いので、入っていればそのままでよい。#889 の本文の計測は、この設計では測り直していない。
+  - この設計 PR 自身の CI が同じ 4 件で赤になったときは、手順書 §6.1 の 6 のとおり、設計と実装を 1 本の実装 PR にする。
+- **決定記録（判断役が選択（issue #890）。Q1=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/issues/890#issuecomment-8242999311 、決定 https://github.com/kamonabe1927/Tsumugi/issues/890#issuecomment-8243040118 。
+  - **Q1 = A**（4 件の子プロセスだけを 1 本ずつ起動する）: issue #615 の「テストを緩めない」は、PR #835 の判断と同じく「既定の上限まで回す重い実行を、CLI の 30 秒の上限の下に置いたまま保つ」と最も厳しく読む。A はこれを満たし、変わるのは同じ binary の中で重い子が同時に走る本数だけである。これは 4 件のどれも確かめる対象にしていない。測る中身を減らさず、測る対象でないものに結果が左右されにくくなる（原則 9、優先順位の表の「再現可能な検証」）。`src/` に触れないので、予算と backend の一致（原則 3・5）の観測値に影響しない。採らなかったもの:
+    - B（tree の実行と課金の固定費を下げる）: どれだけ下げれば足りるかが分かっておらず、受入基準を測れる形に置けない。課金の経路に触れて変更が大きく、並列の競合も残る。A のあとも落ちるときの次の手として残す。
+    - C（スライスを足さずに待つ）: PR #889 がいつ入るか決まっておらず、人が来ることを前提に待つ形になる（loop-guard §1）。不安定なテストを分かったまま置くことにもなる（原則 9）。
+
 ## 15. 境界受入テスト
 
 実装完了には、通常unit testに加えて次をすべて自動化する。
