@@ -3876,10 +3876,26 @@ order      = 168
 # order の付け直し: 160 → 161（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-rev-024"
-title      = "placeholder: MSRV 固定・action pin・release / fuzz / stress gate の段階導入の残り（REV-024。分割前）"
+title      = "workflow の Action の参照と権限を cargo test の契約テストで確かめる（REV-024 の残りのうち、凍結ファイルを変えずに進められる分）"
+status     = "ready"
+parent     = "REV-024"
+spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-rev-024 実装スライス（workflow の Action の参照と権限を、`cargo test` の契約テストで確かめる）" }
+acceptance = ["WFC-AT-01..05"]
+design_pr  = 894
+order      = 169
+
+# placeholder-rev-024（REV-024）の設計で、package の中身の検査を分けた（判断役が選択（PR #894）、Q2=A）。verification-release-operations §4.3 の「許可 list 外のファイル・secret・target/・
+#   fuzz の crash artifact を cargo package --list へ含めない」を cargo test で確かめる。先に、何を package に入れるかを決める（設計の判断。
+#   main 8543c42 では Cargo.toml に include / exclude が無く、.claude/・.github/・semantic-review/ も入る）。
+#   見積もり: src/ 0 行、テスト 100〜200 行、Cargo.toml 0〜10 行。受入基準 3〜4。1 本。
+#   lineage は付けない（決めることの違いで分けたスライスで、前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。
+#   order はすべてのスライスより後（169〜193 が埋まっていて、間に入れると todo の付け直しが要る。急ぐ理由が無い）。
+[[slice]]
+id         = "rev-024-package-contents"
+title      = "package に入れるファイルを決め、cargo package --list の中身を契約テストで確かめる（REV-024 の残り）"
 status     = "todo"
 parent     = "REV-024"
-order      = 169
+order      = 194
 
 # 見積もり: parse diagnostic の件数の上限。src/ 50〜200 行、1 本の見込み。
 # order の付け直し: 143 → 144（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
