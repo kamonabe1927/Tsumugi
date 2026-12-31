@@ -255,6 +255,7 @@ fn run_fixture(name: &str, kind: FixtureKind, use_vm: bool) {
 }
 
 /// 既定の fuel 上限付近まで実行する4テストだけ、子プロセスを1本ずつ起動する。
+/// 並列起動で CPU を取り合うと子が 30 秒の上限に届くため（issue #890）。
 /// 起動前の待機は子の計測に含めない。軽いスクリプトは直接 run_script_process_with_args を使う。
 fn run_script_process(
     script: &std::path::Path,
@@ -262,14 +263,24 @@ fn run_script_process(
     envs: &[(&str, &str)],
     context: &str,
 ) -> std::process::Output {
-    use std::sync::{Mutex, TryLockError};
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    with_heavy_cli_slot(&SLOT, context, || {
+        run_script_process_with_args(script, use_vm, &[], envs, context)
+    })
+}
+
+fn with_heavy_cli_slot<T>(
+    slot: &std::sync::Mutex<()>,
+    context: &str,
+    run: impl FnOnce() -> T,
+) -> T {
+    use std::sync::TryLockError;
     use std::time::{Duration, Instant};
 
-    static SLOT: Mutex<()> = Mutex::new(());
     // 4テストの子は計12本（2 + 2 + 6 + 2）。ほかの全11本の上限と起動の余裕1本分で打ち切る。
     let started = Instant::now();
     let _slot = loop {
-        match SLOT.try_lock() {
+        match slot.try_lock() {
             Ok(guard) => break guard,
             // 保護するデータはない。先行テストの失敗をほかへ波及させない。
             Err(TryLockError::Poisoned(error)) => break error.into_inner(),
@@ -282,7 +293,47 @@ fn run_script_process(
             }
         }
     };
-    run_script_process_with_args(script, use_vm, &[], envs, context)
+    run()
+}
+
+// HCS-AT-01。HCS-AT-02 は差分、HCS-AT-03 は呼び出し箇所とテスト一覧、
+// HCS-AT-04 は負荷をかけた比較で確認する（実装 PR 本文）。
+#[test]
+fn heavy_cli_slot_is_exclusive_even_after_panic() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex, TryLockError};
+    use std::thread;
+
+    let slot = Mutex::new(());
+    for poisoned in [false, true] {
+        if poisoned {
+            let result = thread::scope(|scope| {
+                scope
+                    .spawn(|| with_heavy_cli_slot(&slot, "panic", || panic!("intentional")))
+                    .join()
+            });
+            assert!(result.is_err());
+            assert!(slot.is_poisoned());
+        }
+
+        let start = Barrier::new(4);
+        let active = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    with_heavy_cli_slot(&slot, "worker", || {
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        assert!(matches!(slot.try_lock(), Err(TryLockError::WouldBlock)));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+        assert_eq!(completed.load(Ordering::SeqCst), 4);
+    }
 }
 
 /// [`run_script_process`] に script path より前へ渡す追加 CLI 引数（例: `--allow-import-root`）を

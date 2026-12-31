@@ -4452,7 +4452,7 @@ impl_pr    = 881
 [[slice]]
 id         = "fix-heavy-cli-tree-timeout"
 title      = "既定の fuel の上限の近くまで流す CLI のテスト 4 件の子プロセスを 1 本ずつ起動し、並列の負荷で 30 秒の上限に届くことを減らす（issue #890 Q1=A）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec       = { doc = "docs/execution-control.md", section = "fix-heavy-cli-tree-timeout 実装スライス（既定の fuel の上限の近くまで流す CLI のテスト 4 件の子プロセスを、1 本ずつ起動する）" }
 acceptance = ["HCS-AT-01..04"]
