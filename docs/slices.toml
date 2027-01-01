@@ -3979,6 +3979,7 @@ status     = "ready"
 parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-022 実装スライス（`BudgetConfig` の全 field の境界を、tree と VM の同じ表で確かめる）" }
 acceptance = ["BBM-AT-01..05"]
+design_pr  = 902
 order      = 172
 
 # placeholder-aud-022（AUD-022）の設計で分けた後続 5 本（aud-022-capability-matrix・aud-022-audit-budget-matrix・aud-022-failure-stress・aud-022-fuzz-targets・

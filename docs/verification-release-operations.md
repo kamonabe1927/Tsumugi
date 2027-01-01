@@ -2103,7 +2103,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
 ### placeholder-aud-022 実装スライス（`BudgetConfig` の全 field の境界を、tree と VM の同じ表で確かめる）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-022` を正とする。AUD-022（fuzz・stress・failure injection・網羅 matrix の gate）の残りのうち、§6.2 の budget の境界の表を切る。判断の候補 Q1〜Q3 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1〜Q3 = A）で書いてあり、判断役の選択を反映するまで確定しない。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-022` を正とする。AUD-022（fuzz・stress・failure injection・網羅 matrix の gate）の残りのうち、§6.2 の budget の境界の表を切る。判断の候補 Q1〜Q3 を設計 PR #902 に出した（https://github.com/kamonabe1927/Tsumugi/pull/902#issuecomment-8289172933 ）。下の実装範囲・受入基準は推奨案（Q1〜Q3 = A）で書いてあり、判断役の選択を反映するまで確定しない。
 
 - **設計時点の事実**（main `541d91e`。値は、実装範囲の形を試作したテスト〔commit していない〕を `cargo test` で走らせて得た）:
   1. §6.2 の表の field は 22 個（版 2、上限 19、`deadline`）ある。上限の境界のテストは `src/budget.rs`・`src/embedding.rs`・`tests/integration.rs`・`tests/host_function_call_charge.rs` などに散らばっていて、全 field を 1 つの表で tree と VM の両方に流すテストは無い（`tests/` と `src/` を `max_` の field 名と `limit`・`boundary` を含むテスト名で探した。別の名前のテストは残りうる）。
