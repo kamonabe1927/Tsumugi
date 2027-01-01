@@ -2933,6 +2933,143 @@ mod tests {
         )
     }
 
+    const YDT_SLICE: PollSlice = PollSlice { max_fuel: 1000 };
+
+    fn with_pending_terminal(
+        expected: TerminalOutcome,
+        check_next: bool,
+        check: impl FnOnce(&mut ExecutionHandle<'_, '_, '_>, &HandleSink),
+    ) {
+        let sink = HandleSink::new(|e| match &e.event {
+            AuditEvent::Terminal { .. } => Reply::Pend,
+            _ => Reply::Ack,
+        });
+        let engine = hps_engine(&sink, |_| {});
+        let source = if expected == TerminalOutcome::RuntimeError {
+            "let x = 1 / 0\n"
+        } else {
+            "let x = 1\n"
+        };
+        let script = engine.compile(source).unwrap();
+        let mut context = ExecutionContext::new();
+        let mut handle = engine
+            .create_execution(&script, &mut context, hps_request())
+            .unwrap();
+        if expected == TerminalOutcome::Cancelled {
+            handle.cancellation_token().cancel();
+        }
+        assert!(hps_waiting(&handle.poll(YDT_SLICE).unwrap()));
+        assert!(sink.is_waiting());
+        assert_eq!(outcome_of(&sink.log()), expected);
+        check(&mut handle, &sink);
+        drop(handle);
+        for log in [journal(&engine), sink.log()] {
+            assert_stream(&log);
+            assert_eq!(outcome_of(&log), expected);
+        }
+        if check_next {
+            let next = ExecutionRequest::new().with_execution_id(execution_id(8));
+            engine
+                .create_execution(&script, &mut context, next)
+                .unwrap();
+        }
+    }
+
+    // YDT-AT-01
+    #[test]
+    fn ydt_at_01_ack_preserves_terminal_outcome() {
+        for expected in [
+            TerminalOutcome::Completed,
+            TerminalOutcome::RuntimeError,
+            TerminalOutcome::Cancelled,
+        ] {
+            for poll in [false, true] {
+                with_pending_terminal(expected.clone(), !poll, |handle, sink| {
+                    let submits = sink.submits();
+                    handle.context.evaluator.exhaust_yield_poll_index_for_test();
+                    handle.pause().unwrap();
+                    handle.resume().unwrap();
+                    assert!(hps_waiting(&handle.poll(YDT_SLICE).unwrap()));
+                    assert_eq!(sink.submits(), submits);
+                    assert!(sink.is_waiting());
+                    assert!(sink.ack());
+                    if poll {
+                        let result = handle.poll(YDT_SLICE).unwrap();
+                        let actual = match result {
+                            PollResult::Terminal {
+                                outcome: ExecutionOutcome::Completed,
+                                ..
+                            } => TerminalOutcome::Completed,
+                            PollResult::Terminal {
+                                outcome: ExecutionOutcome::RuntimeError { .. },
+                                ..
+                            } => TerminalOutcome::RuntimeError,
+                            PollResult::Terminal {
+                                outcome: ExecutionOutcome::Cancelled,
+                                ..
+                            } => TerminalOutcome::Cancelled,
+                            other => panic!("unexpected result: {other:?}"),
+                        };
+                        assert_eq!(actual, expected);
+                    }
+                });
+            }
+        }
+    }
+
+    // YDT-AT-02
+    #[test]
+    fn ydt_at_02_pause_resume_leave_audit_unchanged() {
+        for exhaust in [false, true] {
+            with_pending_terminal(TerminalOutcome::Completed, false, |handle, sink| {
+                if exhaust {
+                    handle.context.evaluator.exhaust_yield_poll_index_for_test();
+                }
+                let snapshot = |h: &ExecutionHandle<'_, '_, '_>| {
+                    (
+                        h.context.evaluator.audit_buffered_counts(),
+                        h.context.evaluator.audit_queue_bytes(),
+                        sink.submits(),
+                        h.audit.as_ref().unwrap().is_marked(),
+                    )
+                };
+                let before = snapshot(handle);
+                assert!(!handle.audit.as_ref().unwrap().is_marked());
+                for _ in 0..3 {
+                    handle.pause().unwrap();
+                    assert_eq!(snapshot(handle), before);
+                    handle.resume().unwrap();
+                    assert_eq!(snapshot(handle), before);
+                }
+                assert!(sink.ack());
+            });
+        }
+    }
+
+    // YDT-AT-03
+    #[test]
+    fn ydt_at_03_terminal_delivery_failure_still_fails_closed() {
+        for cancel in [false, true] {
+            with_pending_terminal(TerminalOutcome::Completed, false, |handle, sink| {
+                handle.pause().unwrap();
+                handle.resume().unwrap();
+                let expected = if cancel {
+                    handle.cancellation_token().cancel();
+                    BACKPRESSURE_DEADLINE
+                } else {
+                    assert!(sink.answer(Reply::Fail));
+                    ExecutionOutcome::AuditFailure {
+                        error: AuditFailure::Sink,
+                    }
+                };
+                let PollResult::Terminal { outcome, .. } = handle.poll(YDT_SLICE).unwrap() else {
+                    panic!("expected terminal");
+                };
+                assert_eq!(outcome, expected);
+            });
+        }
+    }
+
     const BACKPRESSURE_DEADLINE: ExecutionOutcome = ExecutionOutcome::AuditFailure {
         error: AuditFailure::BackpressureDeadline,
     };

@@ -833,19 +833,26 @@ impl ExecutionHandle<'_, '_, '_> {
     }
 
     /// 成功した `pause` の `Yielded(HostPaused)` を積む（Q3=A・Q5=A）。sink を呼ばない。記録の失敗は
-    /// 印にする。印の後は何も積まない（実装範囲 3 の (iv)）。
+    /// 印にする。印または Terminal の後は何も積まない（実装範囲 3 の (iv)）。
     pub(super) fn record_audited_pause(&mut self) {
         let Some(audit) = self.audit.as_mut() else {
             return;
         };
-        if !audit.marked && self.context.evaluator.record_host_pause().is_err() {
+        if audit.marked || audit.journal.is_terminated() {
+            return;
+        }
+        if self.context.evaluator.record_host_pause().is_err() {
             audit.mark_failed();
         }
     }
 
-    /// 成功した `resume` の `Resumed(HostPaused)` を積む（Q3=A）。sink を呼ばない。印の後は積まない。
+    /// 成功した `resume` の `Resumed(HostPaused)` を積む（Q3=A）。sink を呼ばない。印または Terminal の後は積まない。
     pub(super) fn record_audited_resume(&mut self) {
-        if self.audit.as_ref().is_some_and(|audit| !audit.marked) {
+        if self
+            .audit
+            .as_ref()
+            .is_some_and(|audit| !audit.marked && !audit.journal.is_terminated())
+        {
             self.context.evaluator.record_host_resume();
         }
     }

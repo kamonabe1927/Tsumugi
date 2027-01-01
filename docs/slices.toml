@@ -1687,7 +1687,7 @@ order      = 121
 [[slice]]
 id         = "audit-yield-deferred-failure-acked-terminal"
 title      = "journal が Terminal を append 済みで ack 待ちの handle に pause・resume の記録の失敗が立ったとき、監査の Terminal と handle の結果を食い違わせない（audit-yield-emission-engine-poll の設計 PR #845 の審査の引き継ぎ）"
-status     = "ready"
+status     = "done"
 parent     = "Phase 6 残"
 spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-deferred-failure-acked-terminal 実装スライス（Terminal を journal に置いた後の `pause`・`resume` は監査に何も積まず、監査の Terminal と handle の結果を食い違わせない）" }
