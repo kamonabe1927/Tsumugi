@@ -26,7 +26,7 @@
 | 4 | 協調実行と負荷制御 | [実行予算・協調実行仕様](execution-control.md) | 🟡 | 第6.2・9・11〜12・15.3〜15.5・16節、EMB-AT-22 |
 | 5 | 規範意味論と決定的境界 | [決定性・実行時監査仕様](determinism-and-audit.md)・[次期意味論・実装決定](semantic-decisions.md) | 🟡 | 受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 5（元の gate: Determinism 第2〜6・14節 Slice 1〜4/6・15.1/15.2/15.5・16節） |
 | 6 | 実行時監査 | [決定性・実行時監査仕様](determinism-and-audit.md) | 🟡 | 受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 6（元の gate: 第7〜12・14節 Slice 5・15.3/15.4・16節、EMB-AT-23・CAP-AT-30） |
-| 7 | 運用保証と検証 | [検証・リリース・運用設計](verification-release-operations.md) | 🟡 | 第6節 matrix、第17節 VRO-AT-01〜15、第18節 |
+| 7 | 運用保証と検証 | [検証・リリース・運用設計](verification-release-operations.md) | 🟡 | 受入 ID の一覧とテストの対応は `docs/phase-gates.toml` の Phase 7（元の gate: 第6節 matrix、第17節 VRO-AT-01〜15、第18節） |
 
 > 長時間処理について「確実に終わる」とは、任意の script の成功を保証することではない。ホストを不安定にせず、完了・停止・失敗を観測可能な結果として扱い、有限の処理を設定された負荷の中で着実に進められることを目標とする。
 >

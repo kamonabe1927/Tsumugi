@@ -445,3 +445,230 @@ note   = "Slice 5 の完了条件: schema version 1、logical journal、sequence
 phase  = 6
 source = { doc = "docs/determinism-and-audit.md", section = "16. Phase完了条件" }
 note   = "§16 の Phase 6 の完了条件: Phase 6は、schema version 2（§7.1）の全event、redaction、bounded journal、fail-closed sink、host call correlation、budget集約、Started/Terminal完全性、record/replay連携が全terminal pathで検証された時点で完了とする。（受入 ID が未採番）"
+
+# ── Phase 7（運用保証と検証）──
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-01"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "rust-version 1.97、stable/MSRV CI、3 OS test の required 設定を検証するテストが無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-02"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "markdown_relative_links_resolve は相対リンクを検査する。fmt・all-targets Clippy・coverage 80%・docs drift・manifest validation の CI 成功は未検証。逸脱一覧 §4.1〜4.3 の coverage 閾値と docs・manifest job が未実装。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-03"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "全 Action の 40 桁 SHA pin と release permission の protected job・environment 限定は未検証。逸脱一覧 §4.4 の uses: が未固定で、§7・8 の release workflow も無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-04"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022"]
+note   = "4 fuzz target の PR・weekly・release profile、minimize、artifact retention は未検証。逸脱一覧 §4.1・§5 の fuzz target・fuzz-smoke job が無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-05"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022"]
+note   = "failing_sink_is_fail_closed_and_not_success は sink 失敗時の AuditFailed を確認する。逸脱一覧 §5 の資源制約・stress・failure injection の試験階層が無く、panic・deadlock・OOM 前の無制限 allocation が 0 か未検証。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-06"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022"]
+note   = "empty_denies_all_authorities・single_grant_isolated・clone_has_equal_id_and_permissions は空集合の権限、Clock の分離、clone の ID・権限を確認する。§6.1 全行の単独 grant・拒否結果・外部呼出 0・隣接権限分離、revoke 不在・開始後の不変性、FS 全組合せ・race、profile 差と safe の ambient access 0、該当 CAP-AT-01〜30 の網羅は未検証。capability-model の逸脱一覧に CAP-AT-20（VM・compiler の登録 host function）が残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-07"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022", "fix-str-result-heap-track"]
+note   = "f2a_at_02_validate_rejects_unsupported_accounting_revisions は非対応版、host_calls_limit_is_enforced は回数上限、deadline_allows_execution_just_before・deadline_stops_at_exact_deadline は期限直前と同時点を確認する。heap_charge_overflow_reports_requested_u64_max は heap 加算の overflow、composite_reservation_does_not_partially_reserve_on_success_mix は OutputCalls 超過時の Fuel 未予約を確認する。§6.2 全 field の独立した N-1/N/N+1・N=0、操作前拒否、overflow 防止と複合 reservation の原子性は網羅していない。execution-control の逸脱一覧 §5.1〜5.3 に input・args() 等の String body の計上漏れが残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-08"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022", "audit-failed-terminal"]
+note   = "journal_started_is_sequence_zero_then_terminal_is_last は開始と終端、backpressure_emits_alternating_yielded_resumed_with_shared_poll_index は連番と再開、failing_sink_is_fail_closed_and_not_success は開始時の失敗を確認する。granted_fs_calls_emit_ordered_triples_with_correlated_ids は FS の host pair、budget_charged_emitted_between_started_and_terminal は課金 event の位置、r1b_at_04_path_argument_zero_is_never_body_revealed は path の秘匿を確認する。全経路の Started・Terminal と連番、host pair、BudgetCharged 合計・Terminal.usage・BudgetPeaks の一致、yield/resume と停止理由、sink failure 時の fail closed・終端予約、event・diagnostic の redaction は網羅していない。determinism-and-audit の逸脱一覧 §10.1・10.2 に監査失敗時の Terminal 未 append が残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-09"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-022", "cli-vm-engine-route"]
+note   = "default_config_is_tree_walk_current・builder_default_builds_tree_walk_engine は tree 既定、vm_experimental_requires_opt_in は明示許可の必須化、cvw_at_01_vm_file_warns_once_before_script は CLI の警告を確認する。tree だけを production とし、§6.4 全行が差分 0 になるまで VM の experimental を強制し production として宣伝しないことは未検証。embedding-api の逸脱一覧 §12 の CLI の VM 経路は Engine API を通らず、determinism-and-audit の逸脱一覧 §2.1 に解除条件が残る。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-10"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "6 binary artifact・SHA256SUMS・GitHub Release・SBOM・provenance・signature の完全性は未検証。逸脱一覧 §7・8 の release workflow・artifact・GitHub Release が無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-11"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "release tag での Cargo install・upgrade・uninstall・rollback の再現は未検証。逸脱一覧 §7・8 の release と §7.1 の README の install・PATH・uninstall 案内が無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-12"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "逸脱一覧 §9 の OCI image が無く、amd64/arm64、固定 SemVer tag・index digest、UID/GID 65532、read-only、entrypoint、SBOM・署名は未検証。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-13"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "image 公開前の manifest 不在と公開後の規範 template 一致は未検証。逸脱一覧 §10・11 の Kubernetes 参照用 Job・NetworkPolicy が無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-14"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "kubeconform strict、server dry-run、CNI・競合 policy・negative probe、deploy 順、rollback drill は未検証。逸脱一覧 §10・11 の Kubernetes 参照用 Job・NetworkPolicy が無い。"
+
+[[gate]]
+phase  = 7
+id     = "VRO-AT-15"
+source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
+tests  = []
+open   = ["placeholder-aud-045"]
+note   = "service・Helm・CronJob の不追加と参照用 Job の SLO・証跡は未検証。逸脱一覧 §13 の運用 SLO・運用指標が無い。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.2 Budget N-1 / N / N+1" }
+note   = "- cumulative、live、per-itemのaccountingを区別する。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.2 Budget N-1 / N / N+1" }
+note   = "- yield、pause、resumeを跨いでもtotal usageを補充しない。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.2 Budget N-1 / N / N+1" }
+note   = "- tree/VMでcharge point、N境界、terminal reasonを一致させる。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.3 Audit completeness" }
+note   = "| capability | 全allow/denyを`CapabilityDecision`で外部効果前に記録しackする |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.3 Audit completeness" }
+note   = "| replay | capability/budgetをbypassせず、request順・ID・entry差を`ReplayMismatch`にする |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.3 Audit completeness" }
+note   = "| drop/cancel | orphan queue引継ぎでもevent欠落・重複なし、callback再入でdeadlockなし |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.3 Audit completeness" }
+note   = "監査event名は`ExecutionStarted`、`CapabilityDecision`、`HostCallStarted`、`HostCallFinished`、`BudgetCharged`、`Yielded`、`Resumed`、`Terminal`を正式名とし、旧暫定名を追加しない。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| 規範fixture | return value、error、source位置、trace、context commitが完全一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| host effect | FakeHost effect logがbyte・順序とも一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| resource | fuel charge、budget usage/peak、yield位置、terminal reasonが一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| audit | `normalize_for_conformance`後のsemantic event、sequence、payloadが一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| identity | function生成履歴、closure、同一scope再宣言を含む値同一性が一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| state | REPL継続、未捕捉error、rollback、import marker、pause/resumeが一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| record/replay | tree recordとVM replayを含む全組合せが一致 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| fuzz | AUD-022 generation matrixと4 fuzz targetで差分0 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "6.4 Backend conformance" }
+note   = "| known deviations | 各specの逸脱一覧（逸脱一覧をまだ持たない移行中のspecは、整備され次第その一覧）にある既知非適合0件 |"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "18. ロードマップ・AUD項目との対応" }
+note   = "- **Phase 7:** timeout・golden・scalingという現行土台へ、本文書のfuzz、stress、資源制約、failure injection、capability、budget、audit、backend conformance、release/OCI/Kubernetes gateを追加する。VRO-AT-01〜15完了までPhase 7は部分実装のままとする。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "18. ロードマップ・AUD項目との対応" }
+note   = "- **AUD-022:** 既存のtimeout、完全一致golden、fixture整合、一時directory分離を維持し、Slice 3で網羅matrix、fuzz、failure artifact、backend semantic comparisonを完成させる。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "18. ロードマップ・AUD項目との対応" }
+note   = "- **AUD-045:** Slice 1、2、4でMSRV、Cargo install、release artifact、GitHub Release、Action SHA pin、rollbackを完成させる。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "18. ロードマップ・AUD項目との対応" }
+note   = "- **配布・運用資材不足:** Slice 4〜7でbinary release、OCI、参照用Kubernetes Job、runbook、SLOを順に追加する。存在しないimageを参照する先行manifestは禁止する。"
+
+[[unnumbered]]
+phase  = 7
+source = { doc = "docs/verification-release-operations.md", section = "4.1.1 Windowsの保証レベル（開発フェーズとPhase 7の区別）" }
+note   = "- **release（Phase 7）での引き上げ:** release gate（§4.1の全job + §6 matrix）でWindowsを含む全対象OSの機能完全性を検証する。`#[ignore]` / `#[cfg(unix)]` で先送りしたOS境界テストは、Phase 7で解除・実装し、全対象OSでgreenにすることをreleaseの前提とする。"
