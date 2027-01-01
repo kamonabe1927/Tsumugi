@@ -3994,9 +3994,10 @@ parent     = "AUD-022"
 order      = 197
 
 # 見積もり: src/ 0 行、テスト 300〜500 行。受入基準 5。監査の失敗の Terminal は audit-failed-terminal が直すので、設計のときにその状態を見る。
+#   §6.2 の表の「操作の前の拒否」のうち adapter を通らない上限の順序（heap の allocation 前・source の parse 前・collection の mutation 前など）も持つ（placeholder-aud-022 の範囲外。PR #902 のレビュー）。大きければ分ける。
 [[slice]]
 id         = "aud-022-audit-budget-matrix"
-title      = "Audit completeness（verification-release-operations §6.3）の全行と、§6.2 の「全fieldで次も必須とする」の箇条を、終了の経路ごとに確かめる（AUD-022 の残り）"
+title      = "Audit completeness（verification-release-operations §6.3）の全行と、§6.2 の「全fieldで次も必須とする」の箇条・操作の前の拒否の順序を、終了の経路ごとに確かめる（AUD-022 の残り）"
 status     = "todo"
 parent     = "AUD-022"
 order      = 198
