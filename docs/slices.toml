@@ -3935,7 +3935,7 @@ acceptance = ["PDL-AT-01..05"]
 design_pr  = 895
 order      = 170
 
-# 見積もり: language-spec / LANG_GUIDE / design の drift の解消。文書だけで、整合点検の輪番と重なる。1〜3 本。
+# 見積もり: 設計で、コード例を走らせる契約テスト（本スライス。src/ 0 行、テスト 250〜350 行、受入基準 5）と、design.md の照合（aud-021-design-reconcile）に分けた。
 # order の付け直し: 144 → 145（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 145 → 146（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 152 → 156（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
@@ -3944,10 +3944,26 @@ order      = 170
 # order の付け直し: 162 → 163（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-aud-021"
-title      = "placeholder: language-spec / LANG_GUIDE / design の drift を解消する（AUD-021。分割前）"
+title      = "言語仕様と LANG_GUIDE のコード例を、cargo test で tree と VM の両方で走らせて確かめる（AUD-021）"
+status     = "ready"
+parent     = "AUD-021"
+spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-021 実装スライス（言語仕様と LANG_GUIDE のコード例を、`cargo test` で tree と VM の両方で走らせて確かめる）" }
+acceptance = ["DEX-AT-01..05"]
+design_pr  = 900
+order      = 171
+
+# placeholder-aud-021（AUD-021）の設計で、design.md の分を分けた（判断役が選択（PR #900）、Q3=A）。design.md の本文を今の src/ と照合し、食い違いを直して、逸脱一覧を作る
+#   （documentation-guide「逸脱一覧の持ち方」の移行中の注記で、design.md だけが一覧を持たない）。
+#   守ること（PR #900 の判断 Q3）: 同ガイドの「事実を確かめたものから寄せる（まとめて一度には作らない）」を字義どおりに読み、逸脱一覧には、照合して事実を確かめた節の行だけを書く（先例: language-spec.md などの「照合した節の分だけ」）。
+#   設計で決めること: 照合の範囲。監査・scheduler・record など、design.md に出てこない src/ のファイルをどこまで書くか（領域別の spec を指すだけにするか）。「設計判断の経緯」と日付付きの小節を経緯の記録として残す範囲。
+#   見積もり: src/ 0 行、文書 50〜200 行。受入基準 3〜4。1〜2 本（設計で照合の範囲を決める）。
+#   lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後（172〜195 が埋まっている）。
+[[slice]]
+id         = "aud-021-design-reconcile"
+title      = "design.md の本文を今の実装と照合して食い違いを直し、確かめた節の分の逸脱一覧を作る（AUD-021 の残り）"
 status     = "todo"
 parent     = "AUD-021"
-order      = 171
+order      = 196
 
 # 見積もり: fuzz・stress・failure injection の gate（verification-release-operations Slice 3）。fuzz/ と CI job（凍結）に触れる分がある。3〜5 本。
 # order の付け直し: 145 → 146（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
