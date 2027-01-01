@@ -2061,12 +2061,12 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   1. コード例を走らせるテストは無い。`tests/`・`src/` で [`language-spec.md`](language-spec.md) を読むのは `tests/builtin_registry_contract.rs` の `language_spec_builtin_rows`（組み込み関数の表だけ）で、`LANG_GUIDE.md` を読むものは無い（`language-spec`・`LANG_GUIDE` を `git grep` で探した）。今は整合点検の輪番の回にだけ走らせている（[開発ループ手順書](loop-runbook.md) §12.1）。
   2. 対象のコード例は 62 個ある。`LANG_GUIDE.md` の `tsg` の印が付いた 17 個と、`language-spec.md` の 45 個（印はどれも無い）である。`LANG_GUIDE.md` にはほかに印の無いブロックが 23 個あり、誤りの例・文法・予約語の一覧である。
   3. 62 個を debug build の CLI に、ファイルとして option 無し（safe profile）で渡し、tree と `--vm` で走らせた。終了コード・stdout・stderr（`--vm` の experimental の警告の 1 行を除く）は 62 個とも両方で同じだった。
-  4. 62 個のうち 43 個は、終了コード 0 で、下の実装範囲 3 の読み方でコメントと出力が合う。残る 19 個の内訳は次の表のとおりで、どれも文書の誤りではない。「#n」は、そのファイルの中で同じ見出しの文の下にあるブロックの通し番号（印の有無を問わず数える）である。
+  4. 62 個のうち 43 個は、終了コード 0 で、下の実装範囲 3 の読み方でコメントと出力が合う。残る 19 個の内訳は次の表のとおりで、どれも文書の誤りではない。「#n」は、そのファイルの中で同じ見出しの文の下にあるブロックの通し番号（印の有無を問わず数える）である。見出しは、行頭の `#` の並びと続く空白を除いた全文（バッククォートも含む）で書く。
 
      | 扱い | `LANG_GUIDE.md` | `language-spec.md` |
      |---|---|---|
      | 走らせない（書式の型・断片・出力の例。14 個） | Anonymous Functions (Lambda) #1、Control Flow #1、Loops #1、Import #1、Built-in Functions (Calling Convention) #1 | 条件分岐 #1、while #1、for #1、関数 #1・#2、モジュール / import #1、エラー処理（try / catch） #1、エラーメッセージ #1・#2 |
-     | エラーで終わる（2 個） | — | 再代入 #2（1 行目、未定義の変数に代入）、大小比較 #1（2 行目、`<` は Str と Str に適用できない） |
+     | エラーで終わる（2 個） | — | 再代入 #2（1 行目、未定義の変数に代入）、大小比較（`<` / `>` / `<=` / `>=`） #1（2 行目、`<` は Str と Str に適用できない） |
      | module が要る（1 個） | — | 基本的な使い方 #2（すぐ前の #1 が `math.tsg`） |
      | コメントが値そのものでない行がある（2 個） | Error Handling Pattern #1（3 行） | 基本的な使い方 #4（1 行） |
   5. 「module が要る」の 1 個は、#1 を `math.tsg` として同じ directory に置き、`--allow-import-root default=<directory>` を付けると、tree・`--vm` とも `25`・`27` を出して終了コード 0 になる。
