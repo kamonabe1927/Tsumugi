@@ -3950,14 +3950,15 @@ acceptance = ["DEX-AT-01..05"]
 design_pr  = 900
 order      = 171
 
-# placeholder-aud-021（AUD-021）の設計で、design.md の分を分けた（PR #900 の判断の候補 Q3）。design.md の本文を今の src/ と照合し、食い違いを直して、逸脱一覧を作る
+# placeholder-aud-021（AUD-021）の設計で、design.md の分を分けた（判断役が選択（PR #900）、Q3=A）。design.md の本文を今の src/ と照合し、食い違いを直して、逸脱一覧を作る
 #   （documentation-guide「逸脱一覧の持ち方」の移行中の注記で、design.md だけが一覧を持たない）。
-#   設計で決めること: 監査・scheduler・record など、design.md に出てこない src/ のファイルをどこまで書くか（領域別の spec を指すだけにするか）。「設計判断の経緯」と日付付きの小節を経緯の記録として残す範囲。
+#   守ること（PR #900 の判断 Q3）: 同ガイドの「事実を確かめたものから寄せる（まとめて一度には作らない）」を字義どおりに読み、逸脱一覧には、照合して事実を確かめた節の行だけを書く（先例: language-spec.md などの「照合した節の分だけ」）。
+#   設計で決めること: 照合の範囲。監査・scheduler・record など、design.md に出てこない src/ のファイルをどこまで書くか（領域別の spec を指すだけにするか）。「設計判断の経緯」と日付付きの小節を経緯の記録として残す範囲。
 #   見積もり: src/ 0 行、文書 50〜200 行。受入基準 3〜4。1〜2 本（設計で照合の範囲を決める）。
 #   lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後（172〜195 が埋まっている）。
 [[slice]]
 id         = "aud-021-design-reconcile"
-title      = "design.md の本文を今の実装と照合して食い違いを直し、逸脱一覧を作る（AUD-021 の残り）"
+title      = "design.md の本文を今の実装と照合して食い違いを直し、確かめた節の分の逸脱一覧を作る（AUD-021 の残り）"
 status     = "todo"
 parent     = "AUD-021"
 order      = 196
