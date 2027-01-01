@@ -3336,6 +3336,7 @@ parent     = "AUD-022"
 spec       = { doc = "docs/verification-release-operations.md", section = "phase-gates-c2 実装スライス（Phase の完了 gate の一覧に Phase 7 の受入 ID と未採番の条件を載せる）" }
 acceptance = ["PGC2-AT-01..04"]
 design_pr  = 885
+impl_pr    = 901
 depends_on = ["phase-gates-c"]
 order      = 161
 
