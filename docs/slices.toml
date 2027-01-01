@@ -3838,13 +3838,13 @@ order      = 166
 #   絶対化する（src/capability.rs の absolutize_lexical）のを、start 時の CWD の snapshot に直す（capability-model §14.3、同仕様の逸脱一覧の行）。
 #   設計で決めること: CWD を公開の new_legacy の引数で受けるか、構築時に 1 回読むか。filesystem を grant しない legacy の set の形式検査（legacy_lexical_check）も同じ関数を使う。
 #   見積もり: src/ 30〜100 行（capability.rs・cli_capability.rs）、テスト 60〜150 行。受入基準 3〜4。tree と VM が共有する経路なので 1 本。
-#   lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後（166〜192 が埋まっている）。
+#   lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後（167〜194 が埋まっている）。
 [[slice]]
 id         = "rev-014-legacy-cwd-snapshot"
 title      = "legacy の filesystem が相対 path を start 時の CWD の snapshot で route し、実行中に process の CWD を読まないようにする（capability-model §14.3、REV-014 の残り）"
 status     = "todo"
 parent     = "REV-014"
-order      = 193
+order      = 195
 
 # 見積もり: script からの Rc cycle による回収不能 heap の扱い（baseline 課金・clear・tenant 分離）。design.md に設計の詳細が要る見込みで、2〜4 本。
 # order の付け直し: 138 → 139（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。

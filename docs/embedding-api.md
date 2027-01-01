@@ -2017,7 +2017,7 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
 
 > 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-014` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-014（sandbox・env・limits・stdio・clock が process-global か first-use global）を扱う。目標は §3・§6・§10 規則 7、[Capability Model仕様](capability-model.md) §15、[次期意味論・実装決定](semantic-decisions.md) §14.3 の「同一processの2 executionが異なるpolicyを持てる」。判断の候補 Q1〜Q3 を設計 PR #888 に出し、判断役が Q1〜Q3 = A を選択した（PR #888）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
 
-- **設計時点の事実**（main `c5fc16e`）:
+- **設計時点の事実**（main `c5fc16e`。一時停止のあと main `3b21467` を取り込んだときに見直した。このあいだに `src/`・`tests/support/`・`tests/ambient_access_audit.rs` の変更は無く、下の行番号と挙動はそのまま成り立つ。変わったテストは `tests/audit_redaction.rs` と `tests/integration.rs` だけで、足されたテストは事実 5 の 4 項目を確かめるものではない）:
   1. 報告書が挙げた現行箇所は、facade の `Engine`（`src/embedding.rs`）の経路では、見つけた範囲で、事実 8 の CWD に依る経路を除いて残っていない。
 
      | 報告書の指摘 | 今の実装 |
