@@ -44,10 +44,56 @@ use crate::value::{IndexTarget, NumericOrder, NumericOrdering, Tracked, Value};
 // これにより、旧実装の process-global な `OnceLock` を廃止し、上限を execution
 // 単位の config へ一本化する（execution-control.md §13）。
 
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn clamp_position(position: i64, len: usize) -> usize {
+    let bounded = u64::try_from(position).unwrap_or(0).min(len as u64);
+    usize::try_from(bounded).unwrap_or(len)
+}
+
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn resolve_index(index: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let actual = if index < 0 { len + index } else { index };
+    if (0..len).contains(&actual) {
+        usize::try_from(actual).ok()
+    } else {
+        None
+    }
+}
+
+const MAX_LIST_ELEMENTS: u64 = (isize::MAX as usize / size_of::<Value>()) as u64;
+
+#[derive(Debug, PartialEq)]
+enum RangeError {
+    IntOverflow,
+    CollectionLimit { requested: u64 },
+}
+
+// 課金前の検査ではエラー文言も確保しない。dispatch で同じ検査を行い文言を作る。
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn range_count(start: i64, end: i64, limit: u64, capacity: u64) -> Result<u64, RangeError> {
+    if start >= end {
+        return Ok(0);
+    }
+    let count = end.abs_diff(start);
+    if count > i64::MAX as u64 {
+        Err(RangeError::IntOverflow)
+    } else if count > limit {
+        Err(RangeError::CollectionLimit { requested: count })
+    } else if count > capacity {
+        Err(RangeError::CollectionLimit {
+            requested: u64::MAX,
+        })
+    } else {
+        Ok(count)
+    }
+}
+
 /// コレクションサイズが上限を超えていないかチェックする（上限は呼び出し側が渡す）。
-fn check_collection_size(size: usize, limit: u64, line: usize) -> Result<(), TsumugiError> {
-    if size as u64 > limit {
-        return Err(TsumugiError::collection_limit(line, size, limit as usize));
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn check_collection_size(size: u64, limit: u64, line: usize) -> Result<(), TsumugiError> {
+    if size > limit {
+        return Err(TsumugiError::collection_limit(line, size, limit));
     }
     Ok(())
 }
@@ -184,6 +230,7 @@ pub fn builtin_len(args: &[Value], line: usize) -> Result<Value, TsumugiError> {
 /// ツリーウォーク評価器と VM の双方がこの関数だけを使うため、境界判定・
 /// コレクション上限・エラーメッセージは両エンジンで同一になる。
 /// 呼び出し側は index と value を評価し終えた後に呼ぶこと（規範評価順）。
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn assign_index(
     target: &mut Value,
     index: &Value,
@@ -203,12 +250,9 @@ pub fn assign_index(
                     return Err(TsumugiError::list_index_type(line, other));
                 }
             };
-            let len = list.len() as i64;
-            let actual_idx = if i < 0 { len + i } else { i };
-            if actual_idx < 0 || actual_idx >= len {
-                return Err(TsumugiError::list_index_out_of_range(line, i, list.len()));
-            }
-            IndexTarget::ListIndex(actual_idx as usize)
+            let actual = resolve_index(i, list.len())
+                .ok_or_else(|| TsumugiError::list_index_out_of_range(line, i, list.len()))?;
+            IndexTarget::ListIndex(actual)
         }
         Value::Dict(map) => {
             let key = match index {
@@ -227,7 +271,7 @@ pub fn assign_index(
                     })?;
             }
             if !map.contains_key(&key) {
-                check_collection_size(map.len().saturating_add(1), max_collection, line)?;
+                check_collection_size(map.len().saturating_add(1) as u64, max_collection, line)?;
             }
             IndexTarget::DictKey(key)
         }
@@ -252,7 +296,7 @@ pub fn builtin_push(
 ) -> Result<Value, TsumugiError> {
     check_arity("push", args, 2, line)?;
     if let Value::List(v) = &args[0] {
-        check_collection_size(v.len().saturating_add(1), max_collection, line)?;
+        check_collection_size(v.len().saturating_add(1) as u64, max_collection, line)?;
         args[1].check_element_depth(line)?;
         // COW: backing を複製して 1 要素追加し、untracked で包む。heap 課金は
         // 呼び出し側の `track_result` で行う（REV-015 案A）。
@@ -305,7 +349,7 @@ pub fn builtin_keys(
 ) -> Result<Value, TsumugiError> {
     check_arity("keys", args, 1, line)?;
     if let Value::Dict(map) = &args[0] {
-        check_collection_size(map.len(), max_collection, line)?;
+        check_collection_size(map.len() as u64, max_collection, line)?;
         let keys: Vec<Value> = map.keys().map(|k| Value::str_constant(k.clone())).collect();
         Ok(Value::List(Tracked::constant(keys)))
     } else {
@@ -322,7 +366,7 @@ pub fn builtin_values(
 ) -> Result<Value, TsumugiError> {
     check_arity("values", args, 1, line)?;
     if let Value::Dict(map) = &args[0] {
-        check_collection_size(map.len(), max_collection, line)?;
+        check_collection_size(map.len() as u64, max_collection, line)?;
         let vals: Vec<Value> = map.values().cloned().collect();
         Ok(Value::List(Tracked::constant(vals)))
     } else {
@@ -361,6 +405,7 @@ pub fn builtin_type(args: &[Value], line: usize) -> Result<Value, TsumugiError> 
     Ok(Value::str_from(t))
 }
 
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn builtin_slice(args: &[Value], line: usize) -> Result<Value, TsumugiError> {
     check_arity("slice", args, 3, line)?;
     let start = match &args[1] {
@@ -379,13 +424,10 @@ pub fn builtin_slice(args: &[Value], line: usize) -> Result<Value, TsumugiError>
             ));
         }
     };
-    // 負数は 0 にクランプ
-    let start = if *start < 0 { 0usize } else { *start as usize };
-    let end = if *end < 0 { 0usize } else { *end as usize };
     match &args[0] {
         Value::List(v) => {
-            let s = start.min(v.len());
-            let e = end.min(v.len());
+            let s = clamp_position(*start, v.len());
+            let e = clamp_position(*end, v.len());
             // start > end の場合は空リストを返す（パニックしない）
             if s > e {
                 return Ok(Value::List(Tracked::constant(Vec::new())));
@@ -394,8 +436,8 @@ pub fn builtin_slice(args: &[Value], line: usize) -> Result<Value, TsumugiError>
         }
         Value::Str(s) => {
             let chars: Vec<char> = s.chars().collect();
-            let st = start.min(chars.len());
-            let en = end.min(chars.len());
+            let st = clamp_position(*start, chars.len());
+            let en = clamp_position(*end, chars.len());
             // start > end の場合は空文字列を返す（パニックしない）
             if st > en {
                 return Ok(Value::str_constant(String::new()));
@@ -492,6 +534,7 @@ pub fn builtin_reverse(args: &[Value], line: usize) -> Result<Value, TsumugiErro
     }
 }
 
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn builtin_range(
     args: &[Value],
     max_collection: u64,
@@ -514,16 +557,12 @@ pub fn builtin_range(
             ));
         }
     };
-    let size = if end > start {
-        // checked_sub でオーバーフローを防ぐ
-        let diff = end
-            .checked_sub(start)
-            .ok_or_else(|| TsumugiError::int_overflow(line, "range の範囲が大きすぎます"))?;
-        diff as usize
-    } else {
-        0
-    };
-    check_collection_size(size, max_collection, line)?;
+    range_count(start, end, max_collection, MAX_LIST_ELEMENTS).map_err(|err| match err {
+        RangeError::IntOverflow => TsumugiError::int_overflow(line, "range の範囲が大きすぎます"),
+        RangeError::CollectionLimit { requested } => {
+            TsumugiError::collection_limit(line, requested, max_collection)
+        }
+    })?;
     let list: Vec<Value> = (start..end).map(Value::Int).collect();
     Ok(Value::List(Tracked::constant(list)))
 }
@@ -542,7 +581,7 @@ pub fn builtin_split(
     let sep = require_str(&args[1], "split", 2, line)?;
     let mut parts = Vec::new();
     for part in s.split(sep.as_str()) {
-        check_collection_size(parts.len().saturating_add(1), max_collection, line)?;
+        check_collection_size(parts.len().saturating_add(1) as u64, max_collection, line)?;
         parts.push(Value::str_constant(part.to_string()));
     }
     Ok(Value::List(Tracked::constant(parts)))
@@ -2900,7 +2939,7 @@ fn dispatch_filesystem_capability_labeled(
             let content = String::from_utf8_lossy(&bytes).into_owned();
             let mut lines = Vec::new();
             for content_line in content.lines() {
-                check_collection_size(lines.len().saturating_add(1), max_collection, line)?;
+                check_collection_size(lines.len().saturating_add(1) as u64, max_collection, line)?;
                 lines.push(Value::str_constant(content_line.to_string()));
             }
             Ok(Value::List(Tracked::constant(lines)))
@@ -3058,7 +3097,7 @@ fn dispatch_filesystem_capability_labeled(
                         "invalid_entry_name",
                     ));
                 }
-                check_collection_size(names.len().saturating_add(1), max_collection, line)?;
+                check_collection_size(names.len().saturating_add(1) as u64, max_collection, line)?;
                 names.push(Value::str_constant(entry.name));
             }
             // REV-017: 整列キーを全順序 TotalOrder へ一本化する。list_dir の要素は常に Str
@@ -3327,23 +3366,20 @@ pub fn builtin_path_join_budgeted(
 /// 要素を作る・複製する builtin（`range` / `keys` / `values` / List の `slice` / List の `reverse` /
 /// `split`）の結果の要素数 n を、`dispatch` の前に tree・VM が同じ位置で fuel へ払うために数える。
 ///
-/// 順は「arity・型の検査 → `max_collection_elements` の検査 → fuel n → 結果の確保」。ここは検査を
+/// 順は「arity・型の検査 → 要素数の上限の検査（range は Vec の容量も） → fuel n → 結果の確保」。ここは検査を
 /// 通る引数のときだけ `Some(n)` を返し、arity・型の誤りや n が上限を超える場合は `None`（課金せず、
 /// その後の `dispatch` が同じ error を返す）。Str の `slice` / `reverse` は要素でなく UTF-8 の copy
 /// なので `None`（fuel-bulk-charge-b の範囲）。
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn result_element_count(name: &str, args: &[Value], max_collection: u64) -> Option<u64> {
     let count: u64 = match (name, args) {
         ("range", [Value::Int(start), Value::Int(end)]) => {
-            if end > start {
-                u64::try_from(end.checked_sub(*start)?).ok()?
-            } else {
-                0
-            }
+            range_count(*start, *end, max_collection, MAX_LIST_ELEMENTS).ok()?
         }
         ("keys", [Value::Dict(map)]) | ("values", [Value::Dict(map)]) => map.len() as u64,
         ("slice", [Value::List(v), Value::Int(start), Value::Int(end)]) => {
-            let start = usize::try_from(*start).unwrap_or(0).min(v.len());
-            let end = usize::try_from(*end).unwrap_or(0).min(v.len());
+            let start = clamp_position(*start, v.len());
+            let end = clamp_position(*end, v.len());
             end.saturating_sub(start) as u64
         }
         ("reverse", [Value::List(v)]) => v.len() as u64,
@@ -5214,6 +5250,131 @@ mod ahf_registered_triple_tests {
                     assert_eq!(values, fixed);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod checked_conversion_tests {
+    use super::*;
+
+    // CUC-AT-01
+    #[test]
+    fn slice_clamp_matches_charged_count() {
+        let max = i64::from(u32::MAX);
+        let cases = [
+            (i64::MIN, 0),
+            (-1, 0),
+            (0, 0),
+            (1, 1),
+            (3, 3),
+            (4, 3),
+            (max, 3),
+            (max + 1, 3),
+            (i64::MAX, 3),
+        ];
+        let list = Value::List(Tracked::constant(vec![Value::Int(1); 3]));
+        for (start, s) in cases {
+            assert_eq!(clamp_position(start, 3), s);
+            for (end, e) in cases {
+                let args = [list.clone(), Value::Int(start), Value::Int(end)];
+                let Value::List(result) = builtin_slice(&args, 1).unwrap() else {
+                    panic!("List を期待")
+                };
+                assert_eq!(result.len(), e.saturating_sub(s));
+                assert_eq!(
+                    result_element_count("slice", &args, 3),
+                    Some(result.len() as u64)
+                );
+            }
+        }
+    }
+
+    // CUC-AT-02
+    #[test]
+    fn range_checks_limit_before_32_bit_capacity() {
+        let cap = i64::from(i32::MAX) / size_of::<Value>() as i64;
+        let count = |start, end, limit| range_count(start, end, limit, cap as u64);
+        assert_eq!(count(0, cap, cap as u64), Ok(cap as u64));
+        for n in [cap + 1, 1 << 32, i64::MAX] {
+            assert_eq!(
+                count(0, n, u64::MAX),
+                Err(RangeError::CollectionLimit {
+                    requested: u64::MAX
+                })
+            );
+            assert_eq!(
+                count(0, n, 1),
+                Err(RangeError::CollectionLimit {
+                    requested: n as u64
+                })
+            );
+        }
+        assert_eq!(count(i64::MIN, 0, 0), Err(RangeError::IntOverflow));
+        assert_eq!(count(3, 3, 0), Ok(0));
+        assert_eq!(count(i64::MAX, i64::MIN, 0), Ok(0));
+    }
+
+    // CUC-AT-03
+    #[test]
+    fn index_checks_before_conversion() {
+        for (i, expected) in [(-3, 0), (-1, 2), (0, 0), (2, 2)] {
+            assert_eq!(resolve_index(i, 3), Some(expected));
+            assert_eq!(resolve_index(i, 0), None);
+        }
+        for len in [0, 3] {
+            for i in [-4, 3, 1 << 32, -(1i64 << 32) - 1, i64::MIN, i64::MAX] {
+                assert_eq!(resolve_index(i, len), None);
+            }
+        }
+    }
+
+    // CUC-AT-05
+    #[test]
+    fn conversion_lints_and_shared_count_helpers() {
+        fn checked_body<'a>(source: &'a str, name: &str) -> &'a str {
+            let (prefix, body) = source.split_once(&format!("fn {name}(")).unwrap();
+            assert_eq!(
+                prefix
+                    .rsplit_once('\n')
+                    .unwrap()
+                    .0
+                    .lines()
+                    .next_back()
+                    .unwrap()
+                    .trim(),
+                "#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]",
+                "{name}"
+            );
+            body.split_once("\n}").unwrap().0
+        }
+        let core = include_str!("builtin_core.rs");
+        for name in [
+            "assign_index",
+            "check_collection_size",
+            "clamp_position",
+            "resolve_index",
+            "range_count",
+        ] {
+            checked_body(core, name);
+        }
+        checked_body(include_str!("budget.rs"), "control_stop_to_error");
+        checked_body(include_str!("eval.rs"), "eval_index");
+        checked_body(include_str!("vm.rs"), "eval_index");
+        let count = checked_body(core, "result_element_count");
+        for (name, helper) in [("slice", "clamp_position("), ("range", "range_count(")] {
+            let builtin = checked_body(core, &format!("builtin_{name}"));
+            let arm = count
+                .split_once(&format!("(\"{name}\","))
+                .unwrap()
+                .1
+                .split("\n        (\"")
+                .next()
+                .unwrap();
+            assert!(arm.contains(helper) && builtin.contains(helper));
+        }
+        for cast in ["as usize", "usize::try_from", "try_into"] {
+            assert!(!count.contains(cast));
         }
     }
 }

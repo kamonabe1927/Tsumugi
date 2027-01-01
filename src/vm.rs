@@ -3964,6 +3964,7 @@ impl Vm {
         }
     }
 
+    #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn eval_index(
         &self,
         collection: &Value,
@@ -3975,12 +3976,8 @@ impl Vm {
                 let Value::Int(i) = index else {
                     return Err(TsumugiError::list_index_type(line, index));
                 };
-                let idx = if *i < 0 {
-                    (list.len() as i64 + i) as usize
-                } else {
-                    *i as usize
-                };
-                list.get(idx)
+                crate::builtin_core::resolve_index(*i, list.len())
+                    .and_then(|idx| list.get(idx))
                     .cloned()
                     .ok_or_else(|| TsumugiError::list_index_out_of_range(line, *i, list.len()))
             }
@@ -3989,13 +3986,8 @@ impl Vm {
                     return Err(TsumugiError::str_index_type(line, index));
                 };
                 let chars: Vec<char> = s.chars().collect();
-                let idx = if *i < 0 {
-                    (chars.len() as i64 + i) as usize
-                } else {
-                    *i as usize
-                };
-                chars
-                    .get(idx)
+                crate::builtin_core::resolve_index(*i, chars.len())
+                    .and_then(|idx| chars.get(idx))
                     .map(|c| Value::str_constant(c.to_string()))
                     .ok_or_else(|| TsumugiError::str_index_out_of_range(line, *i, chars.len()))
             }
