@@ -477,7 +477,7 @@ phase  = 7
 id     = "VRO-AT-04"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022"]
+open   = ["placeholder-aud-022", "aud-022-fuzz-targets"]
 note   = "4 fuzz target の PR・weekly・release profile、minimize、artifact retention は未検証。逸脱一覧 §4.1・§5 の fuzz target・fuzz-smoke job が無い。"
 
 [[gate]]
@@ -485,7 +485,7 @@ phase  = 7
 id     = "VRO-AT-05"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022"]
+open   = ["placeholder-aud-022", "aud-022-failure-stress"]
 note   = "failing_sink_is_fail_closed_and_not_success は sink 失敗時の AuditFailed を確認する。逸脱一覧 §5 の資源制約・stress・failure injection の試験階層が無く、panic・deadlock・OOM 前の無制限 allocation が 0 か未検証。"
 
 [[gate]]
@@ -493,7 +493,7 @@ phase  = 7
 id     = "VRO-AT-06"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022"]
+open   = ["placeholder-aud-022", "aud-022-capability-matrix"]
 note   = "empty_denies_all_authorities・single_grant_isolated・clone_has_equal_id_and_permissions は空集合の権限、Clock の分離、clone の ID・権限を確認する。§6.1 全行の単独 grant・拒否結果・外部呼出 0・隣接権限分離、revoke 不在・開始後の不変性、FS 全組合せ・race、profile 差と safe の ambient access 0、該当 CAP-AT-01〜30 の網羅は未検証。capability-model の逸脱一覧に CAP-AT-20（VM・compiler の登録 host function）が残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
 
 [[gate]]
@@ -501,7 +501,7 @@ phase  = 7
 id     = "VRO-AT-07"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022", "fix-str-result-heap-track"]
+open   = ["placeholder-aud-022", "aud-022-audit-budget-matrix", "fix-str-result-heap-track"]
 note   = "f2a_at_02_validate_rejects_unsupported_accounting_revisions は非対応版、host_calls_limit_is_enforced は回数上限、deadline_allows_execution_just_before・deadline_stops_at_exact_deadline は期限直前と同時点を確認する。heap_charge_overflow_reports_requested_u64_max は heap 加算の overflow、composite_reservation_does_not_partially_reserve_on_success_mix は OutputCalls 超過時の Fuel 未予約を確認する。§6.2 全 field の独立した N-1/N/N+1・N=0、操作前拒否、overflow 防止と複合 reservation の原子性は網羅していない。execution-control の逸脱一覧 §5.1〜5.3 に input・args() 等の String body の計上漏れが残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
 
 [[gate]]
@@ -509,7 +509,7 @@ phase  = 7
 id     = "VRO-AT-08"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022", "audit-failed-terminal"]
+open   = ["placeholder-aud-022", "aud-022-audit-budget-matrix", "audit-failed-terminal"]
 note   = "journal_started_is_sequence_zero_then_terminal_is_last は開始と終端、backpressure_emits_alternating_yielded_resumed_with_shared_poll_index は連番と再開、failing_sink_is_fail_closed_and_not_success は開始時の失敗を確認する。granted_fs_calls_emit_ordered_triples_with_correlated_ids は FS の host pair、budget_charged_emitted_between_started_and_terminal は課金 event の位置、r1b_at_04_path_argument_zero_is_never_body_revealed は path の秘匿を確認する。全経路の Started・Terminal と連番、host pair、BudgetCharged 合計・Terminal.usage・BudgetPeaks の一致、yield/resume と停止理由、sink failure 時の fail closed・終端予約、event・diagnostic の redaction は網羅していない。determinism-and-audit の逸脱一覧 §10.1・10.2 に監査失敗時の Terminal 未 append が残る。残りは docs/phase-gates.toml の Phase 1〜6 と各 spec の逸脱一覧を参照。open は全数ではなく、空になっても要素の対応表を作り直すまで「満たした」に数えない。"
 
 [[gate]]
@@ -517,7 +517,7 @@ phase  = 7
 id     = "VRO-AT-09"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-022", "cli-vm-engine-route"]
+open   = ["placeholder-aud-022", "aud-022-backend-conformance", "cli-vm-engine-route"]
 note   = "default_config_is_tree_walk_current・builder_default_builds_tree_walk_engine は tree 既定、vm_experimental_requires_opt_in は明示許可の必須化、cvw_at_01_vm_file_warns_once_before_script は CLI の警告を確認する。tree だけを production とし、§6.4 全行が差分 0 になるまで VM の experimental を強制し production として宣伝しないことは未検証。embedding-api の逸脱一覧 §12 の CLI の VM 経路は Engine API を通らず、determinism-and-audit の逸脱一覧 §2.1 に解除条件が残る。"
 
 [[gate]]

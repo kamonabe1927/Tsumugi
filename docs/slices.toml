@@ -3965,7 +3965,7 @@ status     = "todo"
 parent     = "AUD-021"
 order      = 196
 
-# 見積もり: fuzz・stress・failure injection の gate（verification-release-operations Slice 3）。fuzz/ と CI job（凍結）に触れる分がある。3〜5 本。
+# 見積もり: 設計で、budget の境界の表（本スライス。src/ 0 行、テスト 350〜450 行、受入基準 5）と、後続の aud-022-* 5 本に分けた。CI job（凍結）の分はスライスにしない。
 # order の付け直し: 145 → 146（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 146 → 147（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 154 → 157（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
@@ -3974,10 +3974,56 @@ order      = 196
 # order の付け直し: 163 → 164（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-aud-022"
-title      = "placeholder: REPL / differential / limit / defensive に加えて fuzz・stress・failure injection の gate を置く（AUD-022 の残り。分割前）"
+title      = "BudgetConfig の全 field の境界（N-1・N・N+1 と 0）を、tree と VM の同じ表で確かめる（AUD-022）"
+status     = "ready"
+parent     = "AUD-022"
+spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-022 実装スライス（`BudgetConfig` の全 field の境界を、tree と VM の同じ表で確かめる）" }
+acceptance = ["BBM-AT-01..05"]
+order      = 172
+
+# placeholder-aud-022（AUD-022）の設計で分けた後続 5 本（aud-022-capability-matrix・aud-022-audit-budget-matrix・aud-022-failure-stress・aud-022-fuzz-targets・
+#   aud-022-backend-conformance）。どれも lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後。
+#   .github/** の変更（fuzz-smoke・weekly・資源制約の job）は含めない（loop-guard §3.1。逸脱一覧に残す）。
+# 本スライスの見積もり: src/ 0 行、テスト 300〜500 行。受入基準 4〜5。登録 host function は VM で使えない（capability-model の逸脱一覧）ので tree だけになる。
+[[slice]]
+id         = "aud-022-capability-matrix"
+title      = "Capability matrix（verification-release-operations §6.1）の全 authority を、単独の grant・拒否・隣の authority との分離で確かめる（AUD-022 の残り）"
 status     = "todo"
 parent     = "AUD-022"
-order      = 172
+order      = 197
+
+# 見積もり: src/ 0 行、テスト 300〜500 行。受入基準 5。監査の失敗の Terminal は audit-failed-terminal が直すので、設計のときにその状態を見る。
+[[slice]]
+id         = "aud-022-audit-budget-matrix"
+title      = "Audit completeness（verification-release-operations §6.3）の全行と、§6.2 の「全fieldで次も必須とする」の箇条を、終了の経路ごとに確かめる（AUD-022 の残り）"
+status     = "todo"
+parent     = "AUD-022"
+order      = 198
+
+# 見積もり: src/ 0 行、テスト 400〜700 行。受入基準 5。stress の 30 分の soak を通常の cargo test に混ぜない形（§5.1）を設計で決める。大きければ failure injection と stress に分ける。
+[[slice]]
+id         = "aud-022-failure-stress"
+title      = "failure injection と stress（verification-release-operations §5.3）を、cargo test で走る分と手で走らせる長い分に分けて置く（AUD-022 の残り）"
+status     = "todo"
+parent     = "AUD-022"
+order      = 199
+
+# 見積もり: src/ 0 行、fuzz/ 300〜500 行。受入基準 4〜5。cargo-fuzz が要る nightly と依存 crate を本体の build・MSRV から切り離す形を設計で決める。
+#   placeholder-quality の「fuzzing 導入」と重なる。先に設計したほうが持ち、もう一方から外す。
+[[slice]]
+id         = "aud-022-fuzz-targets"
+title      = "fuzz/ に 4 つの target（lexer・parser・engine・vm）と corpus・dictionary・minimize の手順を置く（verification-release-operations §5.2、AUD-022 の残り）"
+status     = "todo"
+parent     = "AUD-022"
+order      = 200
+
+# 見積もり: src/ 0 行、テスト 200〜400 行。受入基準 4〜5。差分テストは tests/vm_parity.rs、生成した入力は robustness-seed-b、CLI の経路は cli-vm-engine-route が持つので、重ねない範囲を設計で決める。
+[[slice]]
+id         = "aud-022-backend-conformance"
+title      = "Backend conformance（verification-release-operations §6.4）の各行を確かめるテストを対応づけ、差分 0 まで VM の experimental を外せないことを確かめる（AUD-022 の残り）"
+status     = "todo"
+parent     = "AUD-022"
+order      = 201
 
 # 見積もり: MSRV・CI・install / release・artifact・署名 / SBOM / OCI・運用 gate（verification-release-operations Slice 1〜7）。
 #   .github/**（凍結）に触れる分が多く、ループの外の分がある。5〜10 本。
