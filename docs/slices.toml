@@ -3947,9 +3947,10 @@ status     = "ready"
 parent     = "AUD-021"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-021 実装スライス（言語仕様と LANG_GUIDE のコード例を、`cargo test` で tree と VM の両方で走らせて確かめる）" }
 acceptance = ["DEX-AT-01..05"]
+design_pr  = 900
 order      = 171
 
-# placeholder-aud-021（AUD-021）の設計で、design.md の分を分けた（設計 PR の判断の候補 Q3）。design.md の本文を今の src/ と照合し、食い違いを直して、逸脱一覧を作る
+# placeholder-aud-021（AUD-021）の設計で、design.md の分を分けた（PR #900 の判断の候補 Q3）。design.md の本文を今の src/ と照合し、食い違いを直して、逸脱一覧を作る
 #   （documentation-guide「逸脱一覧の持ち方」の移行中の注記で、design.md だけが一覧を持たない）。
 #   設計で決めること: 監査・scheduler・record など、design.md に出てこない src/ のファイルをどこまで書くか（領域別の spec を指すだけにするか）。「設計判断の経緯」と日付付きの小節を経緯の記録として残す範囲。
 #   見積もり: src/ 0 行、文書 50〜200 行。受入基準 3〜4。1〜2 本（設計で照合の範囲を決める）。

@@ -2055,10 +2055,10 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
 ### placeholder-aud-021 実装スライス（言語仕様と LANG_GUIDE のコード例を、`cargo test` で tree と VM の両方で走らせて確かめる）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-021` を正とする。AUD-021（language-spec / LANG_GUIDE / design の drift 解消）のうち、言語仕様と LANG_GUIDE のコード例の分を切る。判断の候補 Q1〜Q3 は設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1〜Q3 = A）の形で書いてあり、判断役の選択を待つ。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-021` を正とする。AUD-021（language-spec / LANG_GUIDE / design の drift 解消）のうち、言語仕様と LANG_GUIDE のコード例の分を切る。判断の候補 Q1〜Q3 を設計 PR #900 に出した。下の実装範囲・受入基準は推奨案（Q1〜Q3 = A）の形で書いてあり、判断役の選択を待つ。
 
 - **設計時点の事実**（main `dd7c2f9`）:
-  1. コード例を走らせるテストは無い。`tests/`・`src/` で [`language-spec.md`](language-spec.md) を読むのは `tests/builtin_registry_contract.rs` の `language_spec_builtin_rows`（組み込み関数の表だけ）で、`LANG_GUIDE.md` を読むものは無い（`language-spec`・`LANG_GUIDE` を `git grep` で探した）。今は整合点検の輪番で人手に近い形で走らせている（[開発ループ手順書](loop-runbook.md) §12.1）。
+  1. コード例を走らせるテストは無い。`tests/`・`src/` で [`language-spec.md`](language-spec.md) を読むのは `tests/builtin_registry_contract.rs` の `language_spec_builtin_rows`（組み込み関数の表だけ）で、`LANG_GUIDE.md` を読むものは無い（`language-spec`・`LANG_GUIDE` を `git grep` で探した）。今は整合点検の輪番の回にだけ走らせている（[開発ループ手順書](loop-runbook.md) §12.1）。
   2. 対象のコード例は 62 個ある。`LANG_GUIDE.md` の `tsg` の印が付いた 17 個と、`language-spec.md` の 45 個（印はどれも無い）である。`LANG_GUIDE.md` にはほかに印の無いブロックが 23 個あり、誤りの例・文法・予約語の一覧である。
   3. 62 個を debug build の CLI に、ファイルとして option 無し（safe profile）で渡し、tree と `--vm` で走らせた。終了コード・stdout・stderr（`--vm` の experimental の警告の 1 行を除く）は 62 個とも両方で同じだった。
   4. 62 個のうち 43 個は、終了コード 0 で、下の実装範囲 3 の読み方でコメントと出力が合う。残る 19 個の内訳は次の表のとおりで、どれも文書の誤りではない。「#n」は、そのファイルの中で同じ見出しの文の下にあるブロックの通し番号（印の有無を問わず数える）である。
