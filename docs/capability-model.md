@@ -21,6 +21,7 @@ issue #263 Q2=A）。理由: spec が実装の正本であり、adapter の cont
 | `AdapterError` の形が目標と違う。目標は `Host(HostError)`・`Control(ControlStop)`・`SecureResolutionUnsupported` の 3 variant で `Clone`/`Eq`/`PartialEq` を derive するが、実装（`src/capability.rs` の `AdapterError`）は `Host(String)`（`HostError` でなく文字列）で、目標に無い `DirectoryReadFailed`・`NonUtf8EntryName` を持ち、`#[non_exhaustive]` 付き、derive は `Debug` だけである | §4 | C4（`Host(String)`・`#[non_exhaustive]`・derive）、REV-009 §17.4（`DirectoryReadFailed`・`NonUtf8EntryName`） |
 | `CapabilityCallContext` に `execution_id`・`check_control`・`reserve` が無い。実装（`src/capability.rs` の `CapabilityCallContext`）が持つのは `capabilities`・`deadline`・`cancellation`・`remaining_request_bytes`・`remaining_response_bytes`・`may_yield`・`call_id` である。渡されるのは cooperative adapter（`src/host_pending.rs` の `CooperativeAdapter::start`）・cooperative host function（`src/host_function.rs` の `CooperativeHostFunction::start`）・`ModuleResolver::resolve`・`ModuleSource::read_chunk`（`src/capability.rs`）で、下の行の同期 adapter と同期 `HostFunction::call` には渡されない | §4 | C12 / exec-control Slice 5 |
 | 同期 adapter のメソッドが `&mut CapabilityCallContext` を取らない。実装（`src/capability.rs`）の `Clock::now_utc(&self)` は `Result<SystemTime, AdapterError>` でなく `SystemTime` を返し、`Input::read_line(&self)`・`Output::write_all(&self, bytes)`・`Output::flush(&self)`・`DirectoryHandle` と `FileHandle` の各メソッドも context 引数を持たない。`ReadLimit` 型は無く、`read_line` は上限引数を取らない | §6・§7・§8.3 | C3（Clock）、C4（Input/Output）、C5（DirectoryHandle/FileHandle） |
+| `now()` が Clock の時刻を `Int` へ写す変換が checked でない（`src/builtin_core.rs` の `resolve_now`）。epoch からの差がちょうど −2^63 秒の時刻では、負号の overflow で debug build が panic し、`Engine::run` は `InternalFailure` になる（macOS で確認）。epoch より前の時刻は 0 の方向へ切り捨てられ、−0.5 秒が `-1` でなく `0` になる。`Int` に収まらない秒の `int_overflow` error も無い（[次期意味論・実装決定](semantic-decisions.md) §3.4 の「現在時刻がi64範囲外」の行） | §6 | C3（解消は placeholder-rev-019） |
 | host function の呼び出し境界が目標と違う。実装（`src/host_function.rs`）に `HostCallContext` と `charge_external` は無く、`HostFunction::call(&self, arguments)` は context を取らない。`HostCallError` は `Host { category: String }` の 1 variant だけで（`#[non_exhaustive]`、derive は `Debug`）、`Control(ControlStop)` が無い | §11.1 | C8 |
 | 有限の byte 上限 N で N+1 byte を溜める前に止める規定が、file の読み込みと module source では未実装である。`read_file` / `read_lines` は `read_to_end` で全部読んでから課金し（`src/builtin_core.rs`）、link 時の module source も上限を見ずに全部読む（`src/embedding.rs` の `read_module_source`、`src/capability.rs` の OS の `ModuleSource::read_chunk`）。`input()` も、`resolve_input`（`src/builtin_core.rs`）が `stdin.read_line()` で上限なしに 1 行を読み切ってから課金する（`src/vm.rs` の `charge_input_bytes` も同じ順）。CAP-AT-07・CAP-AT-15・CAP-AT-17 の byte の境界のテストは無い（CAP-AT-17 のテストは module の本数の境界だけ）。loop:drift #318 D-40、loop:drift #420 D-109 | §7・§10・§19 | C11 |
 | 登録 host function の呼び出しで、arity の検査が引数の評価より後にあり、capability と arity の順も逆である。§11.2 規則1 と [次期意味論・実装決定](semantic-decisions.md) §3.7 の順序（symbol/arity → capability → host-call 回数 budget → 引数を左から右）に対し、同期の経路（`src/eval.rs` の host call の分岐）も cooperative の経路（`eval_cooperative_call`）も先に引数を全部評価し、そのあと `resolve_host_call`（`src/host_function.rs`）が capability → arity の順に検査する。arity の誤りや未 grant の前に引数の副作用が起きる。また、登録 host function の host-call 回数と request の byte は [実行予算・協調実行仕様](execution-control.md) §6.1 に従い capability 判定の前（引数の課金つきの走査の後）に払い、§11.2 規則2・[次期意味論・実装決定](semantic-decisions.md) §3.7 の位置（grant の後）と違う（fix-host-function-call-charge の Q3=A。`HostCost` の fuel は規則2 どおり grant と arity の検査の後・callback の前に払う）。loop:drift #420 D-107 | §11.2 | C8 |
@@ -233,6 +234,8 @@ pub trait Clock: Send + Sync + 'static {
 ```
 
 `now()`はこのtraitだけを使う。deadlineはscript用ClockでなくEngineのmonotonic clockを使う。test utilityとして`FixedClock`を提供する。Clockなしの`now()`はtrait call 0で内部`Denial`を生成し、script実行中はcatch可能なcanonical `capability` error、未捕捉時は`RuntimeError`とする。
+
+`now()`は、Clockが返した時刻を、その時刻以下の最大の整数のUNIX秒（`Int`）へ写す。UNIX epochより前の時刻も同じく切り下げる（−0.5秒は`-1`）。変換はcheckedで行い、`Int`に収まらない秒はcatch可能な`int_overflow` error（`現在時刻を Int で表現できません`）にし、wrapもpanicもしない。`AdapterError::Host`はcatch可能なcanonical `host` errorとし、`AdapterError::Control`は第4節どおりterminal outcomeへ投影する（判断役が選択（PR #893）、Q1=A・Q2=A・Q3=A。§18「placeholder-rev-019 実装スライス」の決定記録）。
 
 ## 7. Stdin / Stdout
 
@@ -2006,6 +2009,70 @@ loop:drift #755 の D-200（すり抜け）を直す。目標は §8.3 契約1�
 **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-003（check/use 間の symlink 差し替え）を FHB-AT-01〜03 で、TM-002（root の脱出）を FHB-AT-02 で、TM-017（backend 差）を FHB-AT-04 で確かめる。TM-012（依存 crate）は面が増える: production の依存が 0 から上に挙げた crate になるので、`fs` feature と Unix に絞り、`Cargo.lock` で固定する。B2 の事前認可は変えない。
 
 **想定の変更規模**: `src/` の production で 350〜600 行（Unix の handle の経路の新設。`Tree` の走査を含む）、テスト 300〜450 行、`Cargo.toml`・`Cargo.lock`。触る仕組みは OS の filesystem adapter 1 つ（tree と VM が共有）、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+
+### placeholder-rev-019 実装スライス（`now()` の時刻の変換を checked にし、Clock の失敗を `host` error にする）
+
+> 状態の正本は `slices.toml`、現在の逸脱・未実装範囲の正本は冒頭の逸脱一覧である。本小節は設計時点（main `ea120d5`）の記録。
+
+REV-019（`semantic-review/Tsumugi-detailed-review-20260907.md`）のうち、今も残る 3 つを直す。(1) epoch より前の時刻の秒への丸めが 0 の両側で重なる。(2) 時刻から `Int` への変換が checked でなく、端の値で panic する。(3) Clock adapter が失敗を返せない。判断の候補 Q1〜Q3 は、判断役が選択（PR #893）Q1=A・Q2=A・Q3=A で確定した（下の決定記録）。
+
+- **REV-019 の改善案のうち済んでいるもの**:
+  - Clock capability の注入: `now()` は grant された `Clock` だけを読む（`src/builtin_core.rs:2550` の `resolve_now`）。未 grant は catch 可能な `capability` error になる（`src/embedding.rs` の `c3_now_ungranted_is_runtime_error`・`c3_now_ungranted_is_catchable`）。
+  - monotonic と wall の型の分離: deadline は `MonotonicClock`・`MonotonicInstant`（`src/budget.rs`）、`now()` は `Clock`・`SystemTime`（`src/capability.rs:294`）で、別の型である。
+  - 決定的な test 用の時計: `FixedClock`（`src/capability.rs:333`）がある。
+- **設計時点の事実**（main `ea120d5`。1 と 2 は、`FixedClock` と自作の `Clock` を渡す一時的なテストを macOS で流して確かめた。テストは commit していない）:
+  1. **epoch より前は 0 の方向へ切り捨てる。** `resolve_now` は `duration_since` の `Err` の秒数に負号を付ける（`src/builtin_core.rs:2559-2564`）。レビュー時の「0 に畳む」挙動ではなくなっているが、端数は落ちる。tree と VM は同じ結果である。
+
+     | epoch からの差 | 今の `now()` | `format_time(now(), "%Y-%m-%d %H:%M:%S")` | 切り下げなら |
+     |---|---:|---|---:|
+     | +1.5 秒 | 1 | （測っていない） | 1 |
+     | −1 ナノ秒 | 0 | 1970-01-01 00:00:00 | −1 |
+     | −0.5 秒 | 0 | 1970-01-01 00:00:00 | −1 |
+     | −1 秒 | −1 | 1969-12-31 23:59:59 | −1 |
+     | −1.5 秒 | −1 | 1969-12-31 23:59:59 | −2 |
+
+     −1 秒から +1 秒までの約 2 秒間が、すべて 0 になる。`format_time` の側は、負の秒を `div_euclid`・`rem_euclid` で切り下げて分解する（`src/builtin_core.rs:3559-3565`）。
+  2. **端の値で panic する。** 差がちょうど −2^63 秒の `SystemTime` は macOS で作れる。このとき `d.as_secs() as i64` が `i64::MIN` になり、負号で overflow する。debug build では panic し、`Engine::run` は tree・VM とも `InternalFailure` を返した。`Evaluator`・`Vm` を直接使うと panic が呼び出し元へ届いた。release build では wrap して、たまたま正しい −2^63 になる。
+  3. **正の側の `u64 as i64` は、macOS では範囲を超えない。** +2^63 秒と −2^63−1 秒は `checked_add`・`checked_sub` が `None` を返し、`SystemTime` にできなかった。`SystemTime` の範囲は OS ごとに違い、std は範囲を約束していない。Linux と Windows では実行していない。細かさも OS ごとに違う。Windows の `SystemTime` は 100 ナノ秒単位で、std は足し引きする `Duration` の 100 ナノ秒未満を捨てる（rust 1.97.0 の `library/std/src/sys/pal/windows/time.rs` の `checked_dur2intervals`）。そのため Windows では、epoch の 1 ナノ秒前を `SystemTime` で作ると epoch と同じ値になる。
+  4. **Clock は失敗を返せない。** `Clock::now_utc(&self)` の戻り値は `SystemTime` である（`src/capability.rs:301`。冒頭の逸脱一覧の、同期 adapter の context 引数の行）。時刻を取れない host の adapter は、偽の時刻を返すか panic するしかない。panic すると `Engine::run` は `InternalFailure` で終わり、script は catch できない。`Input::read_line`・`Output::write_all` は、context 引数の無いまま `Result<_, AdapterError>` を返している（C4）。
+  5. **tree と VM は `resolve_now` を共有する。** 呼び出しは `src/builtin.rs:701` と `src/vm.rs:4514` の 2 か所で、どちらもその前に課金を、その後に監査の `emit_context_host_call` を呼ぶ。`src/`・`tests/` の `Clock` の実装は `SystemClock`・`FixedClock` と単体テストの `FakeClock`（`src/capability.rs:2598`）の 3 つである。探し方: `resolve_now`・`now_utc` と `impl .*Clock for` の文字列検索（`MonotonicClock` の実装は別の trait なので除いた）。
+  6. **監査は、grant された `now()` の `Err` をすでに扱える。** `src/builtin_core.rs:1932` の腕が、decision `Allow`・outcome `HostError`・`effect_status` `None`・`error_code` は error の kind にする。response の値は `Ok(Int)` のときだけ入る。
+  7. **`input`・`print` は `AdapterError::Control` も `host` error にする。** `resolve_input`・`resolve_print` は `Err(_)` をまとめて `host_adapter_failed` に写す（`src/builtin_core.rs`）。§4 の「`Control` は catch 可能な error へ変換しない」と食い違うが、逸脱一覧に行が無い。
+  8. **`control_stop_to_error` は、`Control` の 1 つの variant だけを catch 可能な error に写す。** `BudgetExceeded`・`DeadlineExceeded`・`Cancelled` は catch できない kind になる。`InternalFailure` のうち `AllocationIdExhausted` は catch 可能な `internal` になり（`src/budget.rs:3215`、`src/error.rs:153` の `is_uncatchable`）、ほかの 2 つは catch できない `InternalControl` になる。`cooperative_yield_in_sync_context_maps_to_internal_control`（`src/budget.rs:3612`）がこの写像を固定している。
+  9. **試作で確かめたこと**（commit していない）: 実装範囲 1〜3 を、`Control` の扱いを除いて試した。事実 1 の表の「切り下げなら」の列と、−2^63 秒での `-9223372036854775808` が、tree・VM とも得られた。失敗する Clock は tree・VM とも `host function の実行に失敗しました: now (clock)` の `RuntimeError` になり、adapter が渡した文字列は message に出なかった。既存テストは、試作の上で `cargo test`（debug build、macOS）を全部流し、期待値を変えずに失敗 0 件だった。書き換えたのは `src/capability.rs` の単体テストの `FakeClock` の戻り値だけである。実装範囲 5 の新しい文言と message_id は試していない。
+- **実装範囲**:
+  1. 時刻から `Int` への変換を、`src/builtin_core.rs` の 1 つの純粋関数にする。入力は「epoch の前か後か」と `Duration` とし、`SystemTime` では作れない値も単体テストできるようにする。`as` と裸の負号を使わず、`i64::try_from`・`checked_sub_unsigned`・`checked_sub` で計算する。
+  2. epoch より前は切り下げる（Q1=A）。秒の端数があれば 1 を引く。結果は「その時刻以下の最大の整数の秒」になる。epoch 以後の値は今と同じである。
+  3. `Clock::now_utc(&self)` の戻り値を `Result<SystemTime, AdapterError>` にする（Q2=A）。`SystemClock` と `FixedClock` は常に `Ok` を返す。`resolve_now` は、`Control` 以外の `Err` を catch 可能な `host` error（`now (clock)`）へ写し、adapter の文字列を message に入れない。
+  4. `AdapterError::Control` は §4 のとおり catch できない terminal にする。`resolve_now` は `ControlStop` を呼び出し側へ返し、tree と VM がそれぞれの `control_stop_to_error` を通す（超えた resource の記録も、その関数が行う）。呼び出し側は、error に写してから `emit_context_host_call` で監査の triple を積み、そのあとで error を返す。Clock を呼んだのに triple が残らない経路を作らないためで、cooperative の経路（`src/eval.rs:5367-5380`）と同じ順である。写像そのものは変えない。
+  5. `i64` に収まらない結果は `int_overflow` error にする（Q3=A）。文言は `現在時刻を Int で表現できません`、message_id は `int_overflow.unix_time` とし、`src/stable_error.rs` の表の末尾に新しい tag で足す。既存の tag は変えない。
+  6. `Clock` と `resolve_now` の doc comment を、上の挙動に合わせて直す。
+- **範囲外**:
+  - `now_utc` に `&mut CapabilityCallContext` を渡すこと。ほかの同期 adapter と一緒に扱う（冒頭の逸脱一覧の行に残す）。
+  - `input`・`print` が `Control` を `host` error にすること（事実 7）。done PR で逸脱一覧に行を足す。
+  - `Control` の `AllocationIdExhausted` が catch 可能な `internal` になること（事実 8）。[実行予算・協調実行仕様](execution-control.md) の budget-reservation-settle の小節も範囲外とし、既存テストが固定している。§4・§6 との差なので、done PR で逸脱一覧に行を足す。
+  - Clock adapter の panic。今と同じく `Engine::run` が `InternalFailure` にする。
+  - 秒より細かい時刻、時刻の後戻りの検出、監査の envelope の `timestamp`（[決定性・実行時監査仕様](determinism-and-audit.md) の逸脱一覧）。
+  - fuel・host call の課金、`LanguageRevision`。epoch 以後の結果は変わらないので、版は上げない。
+- **受入基準**（純粋関数の部分を除き、tree と VM の両方で確かめる）:
+  - **NCC-AT-01（epoch の前後）**: `FixedClock` で、差が +1.5 秒・0・−100 ナノ秒・−0.5 秒・−1 秒・−1.5 秒のとき、`now()` が 1・0・−1・−1・−1・−2 になる。−1 ナノ秒は、純粋関数の単体テストで −1 になることを確かめる（Windows の `SystemTime` では表せない。事実 3）。
+  - **NCC-AT-02（端の値で panic しない）**: 純粋関数が、+(2^63−1) 秒で `i64::MAX`、−2^63 秒で `i64::MIN`、−(2^63−0.5) 秒で `i64::MIN` を返す。`SystemTime` で −2^63 秒を作れる OS では、`now()` も `i64::MIN` を返して実行が完了する。作れない OS では、その部分を飛ばす。
+  - **NCC-AT-03（範囲外）**: 純粋関数が、+2^63 秒・−(2^63+0.5) 秒・`Duration::MAX`（前後とも）で `int_overflow` を返し、kind・message・message_id・行番号が実装範囲 5 のとおりである。
+  - **NCC-AT-04（Clock の失敗）**: `AdapterError::Host` を返す Clock で、`now()` が `host` error になる。`try` / `catch` で捕まえると `e["type"]` が `host` で、捕まえなければ `RuntimeError` になる。message に adapter の文字列が出ない。監査は decision `Allow`・outcome `HostError`・`error_code` `host` になる。`Control` の `BudgetExceeded`・`DeadlineExceeded`・`Cancelled`（§4 が挙げる 3 つ）を返す Clock では、`try` / `catch` で囲んでも catch の中が実行されず、対応する terminal になる。このときも triple が 1 組残り、decision は `Allow`、outcome は `HostError`、`error_code` は写した error の kind になる。
+  - **NCC-AT-05（ほかを変えない）**: 既存テストの期待値を変えない。書き換えてよいのは、trait の形に合わせた `src/capability.rs` の単体テストの `FakeClock` だけである。`tests/vm_parity.rs` の `KNOWN_DIFFS` は 0 件のまま。
+  - **既存テストとの両立**: 既存の `now()` のテストが使う時刻は、epoch から 0 秒以上の整数秒の固定時刻か実際の現在時刻で、実装範囲 2 で変わる「epoch より前」に当たらない。探し方: `FixedClock::new` と `now()` の文字列検索。
+- **触る trust boundary と脅威**: [脅威モデル](threat-model.md) §6 の B4（host adapter と OS の境界）。TM-015（runtime の bug や panic が host に届く）を NCC-AT-02、TM-010（host の message からの漏えい）と TM-016（`Control` を script が捕まえて続ける）を NCC-AT-04、TM-017（backend 差）を各基準の両 backend の実行で確かめる。TM-001（ambient access）は変わらない（既存の CAP-AT-06）。
+- **想定の変更規模**: `src/` の production で 50〜120 行、テスト 150〜250 行。触る仕組みは `now()` の解決 1 つ（tree と VM が共有）、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。
+- **互換性**: `Clock` を自分で実装している host は、`now_utc` の戻り値を `Ok(..)` で包む変更が要る。`FixedClock`・`SystemClock` を使うだけの host は変更が要らない。epoch より前の、端数のある時刻を渡す host では、`now()` が 1 小さくなる。
+- **done PR で行う更新**: 冒頭の逸脱一覧から、`now()` の変換の行を消す。同期 adapter の context 引数の行の `Clock` の記述を、「`Result<SystemTime, AdapterError>` を返すが context 引数を取らない」に直す。`input`・`print` の `Control` の行（対象の節は §4・§7）と、`AllocationIdExhausted` が catch 可能な `internal` になる行（対象の節は §4・§6）を足す。どちらも直すスライスはまだ無い。[言語仕様](language-spec.md) の `now()` の行に切り下げと 2 つの error を足す。ロードマップの REV-019 の行を更新する。
+- **決定記録（判断役が選択（PR #893）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/893#issuecomment-8252983219 、決定 https://github.com/kamonabe1927/Tsumugi/pull/893#issuecomment-8253022512 。目標は §6 と [次期意味論・実装決定](semantic-decisions.md) §3.4 の表に書いた。
+  - **Q1 = A**（epoch より前は切り下げる）: どの整数の秒も同じ 1 秒の幅を表し、負の秒を切り下げて分解する `format_time` と向きがそろう（原則 5）。値が変わるのは、epoch より前で端数のある時刻だけである。採らなかった案:
+    - B（今のまま 0 の方向へ切り捨てる）: 0 の両側が重なる丸めを正として残し、REV-019 が直らない。
+    - C（epoch より前はすべて error）: 1970 年より前を正しく渡す host まで失敗にする。spec に根拠が無い。
+  - **Q2 = A**（`now_utc` の戻り値を `Result<SystemTime, AdapterError>` にし、context 引数はまだ足さない）: host の時計の失敗を、制御できる結果として返せる（原則 6、§4・§6）。`Input`・`Output` と同じ形である。公開 trait の破壊的変更だが、マニフェストは alpha 段階の完全な後方互換を目標にしていない。`Control` は terminal にし、`input`・`print` の今の写し方（事実 7）にはそろえない。採らなかった案:
+    - B（context 引数を足す変更まで待つ）: 原則 6 に反しうる。そのスライスはまだ無く、偽の時刻か panic しかない状態が期限なく残る。
+    - C（失敗を返せる別のメソッドを足す）: 同じ役目のメソッドが 2 つになり、§6 の trait から離れる（原則 8）。失敗を返せない Clock も残る。
+  - **Q3 = A**（`Int` に収まらない秒は `int_overflow`）: `file_size` が `u64` を `Int` にできないときと同じ種類の失敗である（[次期意味論・実装決定](semantic-decisions.md) §10.1）。失敗の原因を区別して観測できる（原則 6・7）。採らなかった案 B（`host`）は、Clock の失敗と変換の失敗を、script も監査も区別できない。
 
 ## 19. 受入基準
 

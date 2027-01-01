@@ -2008,6 +2008,51 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - **Q2 = A**（分け方）: 本スライスは版の番号だけにし、engine 差は後続の `rev-011-backend-deviations`（`todo`）に分ける。理由: engine 差は、逸脱一覧の行を backend 差と見分ける印の形を先に決め、8 つの spec の行を仕分ける必要がある別の判断である。分ければ番号の検査が先に入り、§4.2 の engine 差の項目は `todo` のスライスとして残る（原則 9、[開発ループ手順書](loop-runbook.md) §14.1）。採らなかった案: B（1 本で両方を扱う）は、印の判断と仕分けが同じ PR に入り、番号の検査が遅れる。C（`KNOWN_DIFFS` で足りるとし、スライスを作らない）は、逸脱一覧に残る VM の行を確かめないまま差が無いように見せうるので、原則 5・9 に反しうるとして外した。
   - **Q3 = A**（実装 status）: 新しい正本は作らない。理由: ドキュメント運用ガイド「状態の正本は粒度ごとに 1 箇所だけ」が置き場所を 1 つずつ決めている。別の status のファイルを足すと同じ事項の状態が 2 か所になり、報告書が直したかった drift を作る側に回る（原則 8）。採らなかった案: B（ロードマップと `slices.toml` の食い違いを調べるテストを後続にする）は、REV-022 が ✅ のまま `todo` のスライス（`fix-fs-metadata-host-error`）を持つ今の状態で落ちるか、✅ のあとに fix を足してよいかの規則をテストが先に決めることになる。規則が決まってから別に扱える。C（項目ごとの status のファイルを作る）は、ロードマップの表と二重になり、同ガイドの決定と食い違う。
 
+### placeholder-rev-024 実装スライス（workflow の Action の参照と権限を、`cargo test` の契約テストで確かめる）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-024` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-024（CI／release gate の現状差）の残りのうち、ループが凍結ファイルを変えずに進められる分を切る。目標は §4.4。判断の候補 Q1〜Q3 を設計 PR #894 に出し、判断役が Q1〜Q3 = A を選択した（PR #894）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
+
+- **設計時点の事実**（main `8543c42`）:
+  1. 報告書の REV-024 が挙げた現状差のうち、次はもう直っている: MSRV の宣言（`Cargo.toml` の `rust-version`）と `msrv` job、Clippy の `--all-targets --all-features`、test の `--locked`（どれも `.github/workflows/ci.yml` を読んで確かめた）。
+  2. 残っているのは、Action の SHA pin、coverage 80% の gate、`docs`・`manifest`・`fuzz-smoke` の job、stress、release の workflow と artifact で、どれも冒頭の逸脱一覧に行がある。
+  3. `.github/**` は凍結ファイル（`.github/frozen-paths.txt`）で、ループはこれを変える PR を自分から出さない（[開発ループの守り](loop-guard.md) §3.1）。一方、`ci.yml` の `test`・`msrv` job は `cargo test --all-features --locked` を走らせるので、`tests/` に足した検査は `.github/` を変えずに CI で走る。
+  4. workflow は `ci.yml`・`delete-closed-branch.yml`・`frozen-guard.yml` の 3 つで、`.github/actions/` は無い（`git ls-files`）。`uses:` は 16 か所あり、40 桁の SHA に固定されたものは 0 である。
+
+     | workflow | 固定されていない Action（か所） |
+     |---|---|
+     | `ci.yml` | `actions/checkout`（5）、`dtolnay/rust-toolchain`（4）、`actions/cache`（4）、`taiki-e/install-action`（1）、`actions/upload-artifact`（1） |
+     | `frozen-guard.yml` | `actions/checkout`（1） |
+  5. `permissions:` は 3 つとも workflow 単位に 1 つずつあり、job 単位のものは無い。write は `frozen-guard.yml` の `pull-requests`・`statuses` と `delete-closed-branch.yml` の `contents` だけで、§4.4 の 2 つの例外と一致する。`pull_request_target` を使うのもこの 2 つだけである。`frozen-guard.yml` の checkout は 1 つで `persist-credentials: false` があり `ref:` は無い。`delete-closed-branch.yml` に `uses:` は無い。
+  6. 事実 4・5 の数は、下の実装範囲 1 の読み方を試作したスクリプト（commit していない）で数えた。今の 3 つの workflow に、この読み方で読めない行は無い。
+  7. workflow の中身を確かめるテストは `tests/`・`src/` に無い（`workflows/` を含むファイルを `git grep` で探した）。設計ずみの placeholder-rev-011 は `ci.yml` の MSRV の番号だけを読む。
+- **実装範囲**（`tests/workflow_contract.rs` を足す。`src/`・`.github/` は変えず、依存 crate も足さない）:
+  1. **読み方**: `.github/workflows/` の `*.yml`・`*.yaml` と、あれば `.github/actions/` の下の `action.yml`・`action.yaml` を全部読む。YAML の全体は解釈せず、行ごとに読む。CRLF は LF に直し（それでも残る CR は失敗にする）、空行と、空白を除いた先頭が `#` の行は除く。`uses`・`permissions` は単語の区切りで見分ける（`statuses:` は `uses` に当たらない）。読める形は `uses: <owner>/<repo>[/<path>]@<ref>`（後ろに ` # <tag>` があってよい）と、`permissions:` の下に字下げして `<名前>: read|write|none` を並べたものだけとする。`permissions:` の範囲は、字下げが `permissions:` の行と同じか浅い行の手前までで、間の空行や comment では終わらない。範囲の中が空のものと、上の形でない行も失敗にする。それ以外の形（引用符付きの key、`{…}` の形、`write-all` など）で `uses`・`permissions` が出たら、黙って飛ばさず「読めない行」として失敗にする。
+  2. **Action の参照**: 40 桁の小文字の 16 進で、同じ行に upstream の tag の comment がある `uses:` だけを固定ずみとする。固定ずみでないものを（workflow・Action・か所の数）で数え、テストの中の既知の一覧（事実 4 の表）と完全に一致することを確かめる。増えたときも減ったときも失敗にし、失敗の文に、一覧を直すのか workflow を直すのかを書く。一覧に tag は書かない（自動 PR が tag を上げても落ちない）。
+  3. **権限**: どの workflow にも workflow 単位（字下げの無い行）の `permissions:` があること、write の一覧が事実 5 の 3 つ（workflow・名前）と完全に一致することを、job 単位の `permissions:` も含めて確かめる。
+  4. **`pull_request_target`**: 使う workflow が事実 5 の 2 つだけであること、その 2 つに `ref:`・`repository:` の key が無いこと、どの `actions/checkout`（大文字と小文字を区別しない）にも同じ step の中に `persist-credentials: false` があること、`delete-closed-branch.yml` に `uses:` が無いことを確かめる（§4.4 の例外の条件のうち、文面から分かるもの）。「使う」は、comment を除いた行に `pull_request_target` の語が単語の区切りで出ることとし、形を問わない（`on:` の下の key、`on: pull_request_target`、`on: [push, pull_request_target]` のどれも当たる）。今の 3 つの workflow で当たるのは、2 つの workflow の trigger の行だけである。step の範囲は、その `uses:` を含む `- ` の行から、字下げがその行と同じか浅い次の行の手前までとする。使う workflow では、`ref`・`repository`・`persist-credentials` の key も、`<key>: <値>` だけの行を読める形とする。引用符付きの key や `{…}` の中の key は「読めない行」として失敗にする。key でない所に出る同じ語（`github.repository`・`head.ref` など）は対象にしない。今の 2 つの workflow で key として出るのは `frozen-guard.yml` の `persist-credentials: false` の 1 行だけである。
+  5. 検査は「ファイル名と中身の表、既知の一覧 → 問題の一覧」の関数にし（既知の一覧は定数を直接読まず、引数で渡す）、問題は 1 度に全部報告する。わざと崩した文字列で落ちることを、同じファイルのテストで確かめる。
+- **範囲外（逸脱）:**
+  - `package` に入るファイルの検査（§4.3 の `cargo package --list`）。後続の `rev-024-package-contents`（`todo`）で扱う（Q2=A）。
+  - fuzz・stress・failure injection は `placeholder-aud-022`、release・artifact・署名は `placeholder-aud-045` が持つ。REV-024 の側に同じスライスを作らない（Q2=A）。
+  - **ループの外の分**（`.github/**` の変更。kamonabe の `frozen-ok` が要る。Q3=A）: 事実 4 の 16 か所の SHA pin、`coverage` job の `--fail-under-lines 80` と `--workspace`、`lcov.info` の `retention-days: 30`、`fmt` と `clippy` の job の分割、`docs`・`manifest`・`fuzz-smoke` の job、release ビルドのテストを走らせる job。冒頭の逸脱一覧の行はそのまま残る。
+  - このテストは凍結ガードの代わりにならない。PR の側のテストで動くので、同じ PR でテストも変えれば通る。`.github/**` を守るのは凍結ガードである。
+  - `run:` の中の shell が PR のコードを取ってくること、SHA と tag の comment の対応、`actionlint` が見る文法の誤りは確かめない。同じ workflow の中で、固定していない同じ Action を 1 つ足して 1 つ消した場合も見分けない。YAML の escape（`"us\x65s"` など）や `? ` で始まる key のように、語や key をわざと隠す書き方も見分けない（レビューと凍結ガードで見る）。
+- **既存テスト:** 変えるものは無い。新しいテストファイルを足すだけで、読む対象も今のまま通る（事実 6）。
+- **SHA pin の PR が来たとき:** 固定した分だけ既知の一覧を同じ PR で減らす。減らし忘れは実装範囲 2 の検査で落ちる。一覧が空になったら、冒頭の逸脱一覧の SHA pin の行を外せる。
+- **done にする実装 PR で直す文書:** 冒頭の逸脱一覧の SHA pin の行に、固定していない参照が増えないことは `tests/workflow_contract.rs` で確かめていることを書き足す（固定していない逸脱は残る）。ロードマップの REV-024 は 🟡 のままにする。
+- **想定の変更規模:** `src/` 0 行、テスト 200〜300 行、文書 2〜3 行。触る仕組みは workflow の契約テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、同節の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威:** 該当なし。テストを足すだけで、[脅威モデル](threat-model.md) §6 の B1〜B6 の実行時の挙動を変えない。
+- **受入基準:**
+  - **WFC-AT-01（Action の参照）:** 固定ずみでない `uses:` が、既知の一覧と workflow・Action・か所の数まで一致する。確かめ方: `tests/workflow_contract.rs`。
+  - **WFC-AT-02（権限）:** どの workflow にも workflow 単位の `permissions:` があり、write の一覧が §4.4 の例外の 3 つと一致する。確かめ方: 同上。
+  - **WFC-AT-03（`pull_request_target`）:** 使う workflow が 2 つだけで、実装範囲 4 の条件を満たす。確かめ方: 同上。
+  - **WFC-AT-04（崩すと落ちる）:** 次の文字列をそれぞれ渡すと、そのファイルを挙げた問題が返る: 一覧に無い Action を tag で足す、一覧にある Action を 1 か所増やす、1 か所を SHA に固定して一覧を直さない、SHA だけで tag の comment が無い、`permissions:` が無い、job 単位で `id-token: write` を足す、`permissions: write-all`、`permissions:` の中の空行のあとに write を足す、3 つ目の workflow に `pull_request_target` を key の形で足す、同じく `on: [push, pull_request_target]` の形で足す、`ref:` の付いた checkout、`persist-credentials: false` の無い checkout、`persist-credentials: false` が別の step にある checkout、`persist-credentials: false` を字下げした comment にした checkout、`with: { ref: …, persist-credentials: false }` の checkout、引用符付きの `"ref": …`、読めない形の `uses`。全部を SHA と tag の comment で固定した中身の表と、空の既知の一覧を渡すと、問題が 0 件になる。確かめ方: 同じファイルのテスト。
+  - **WFC-AT-05（変えない範囲）:** 差分に `src/`・`.github/`・`Cargo.toml`・`Cargo.lock` が無く、既存テストを変えずに 3 OS の `cargo test` が通る。確かめ方: 差分と CI。
+- **決定記録（判断役が選択（PR #894）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/894#issuecomment-8258228495 、決定 https://github.com/kamonabe1927/Tsumugi/pull/894#issuecomment-8258294472 。
+  - **Q1 = A**（契約テストで何を落とすか）: 今の 16 か所を既知の一覧（workflow・Action・か所の数）として持ち、増えても減っても落とす。理由: 逸脱の量を両方向で固定するので、増えたときだけでなく、固定したあとに tag の参照へ戻したときも落ちる（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。凍結ファイルを変えずに今の CI で走る。SHA pin の PR で一覧を減らす手間は、どのみち `frozen-ok` が要る PR の中の数行である。採らなかった案: B（増えたときだけ落とす）は、一覧に古い項目が残り、固定した参照を元に戻しても気づけない。C（SHA pin が済むまでテストを足さない）は、§4.4 の逸脱や権限が増えても再現できる検査で分からないので、原則 9 に反しうるとして外した。
+  - **Q2 = A**（分け方）: 本スライスは workflow の検査だけにし、package の中身の検査を `rev-024-package-contents`（`todo`）に分ける。fuzz・stress は `placeholder-aud-022`、release は `placeholder-aud-045` に任せる。理由: 2 つの検査は読む対象も決めることも別で、後者は何を package に入れるかの判断が先に要る（原則 8、[開発ループ手順書](loop-runbook.md) §14.1）。採らなかった案: B（package の検査も入れる）は、仕組みが 2 つになり、その判断が本スライスを止めうる。C（fuzz・stress のスライスを REV-024 の側にも作る）は、`placeholder-aud-022` と重なり、状態の正本が 2 か所になる（[ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」）。
+  - **Q3 = A**（`.github/**` の変更が要る残り）: スライスにせず、上の「ループの外の分」と冒頭の逸脱一覧の行に残し、REV-024 は 🟡 のままにする。kamonabe には報告の「要確認」で知らせる。理由: ループは `guard` 区分のファイルを変える PR を自分から出さず、改善したいことは「要確認」に書く（[開発ループの守り](loop-guard.md) §3.1）。未実装範囲の正本は逸脱一覧で、`slices.toml` に写す必要はない。採らなかった案: B（`blocked` のスライスを作る）は、同 §4.5 の寝かせの期限ごとに目覚め、凍結が解けないかぎり同じ理由で寝かせ直す PR が出る。
+
 ## 17. 最終受入基準
 
 本文書の「実装済み」への変更は次をすべて満たした場合だけ許可する。

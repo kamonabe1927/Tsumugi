@@ -33,6 +33,7 @@
 |---|---|---|
 | ツリーウォーク版で、user 関数の再帰が深度上限 128 に届く前に host の stack を使い切り、構造化 error にならずにプロセスごと abort する入力がある。`tests/random_input_robustness.rs` の `d184_tree_recursion_in_print_argument_does_not_abort`（`#[ignore]`。`cargo test --test random_input_robustness -- --ignored d184_` で再現）の入力で、28 行目の `print(g(g(3, q), f(q)))` の `g` の再帰が、テストの実行（`Evaluator::with_budget(BudgetConfig::for_legacy(..))` を CLI と同じ 8MB のスレッドで走らせる）では `fatal runtime error: stack overflow`（SIGABRT）になる。同じ入力を `--vm` 版で走らせると構造化 error を返し、debug build の CLI（tree・`--vm` とも）では「28行目: スタックオーバーフロー: 再帰が深すぎます (上限: 128)」（exit 1）で止まる。テストと CLI の差は実行の経路の違いによる。abort するのは同期経路（`Evaluator::run` 系、`can_yield = false`。式の途中の user 関数呼び出しを Rust の再帰で評価する）で、`Engine::run`・CLI のような poll の入口（`can_yield = true`。呼び出しの frame をヒープに積む）は同じ入力・同じ予算・8MB のスレッドで構造化 error になる。予算の設定の違いは原因ではない（loop:drift #720 の D-184。CI と同じ debug build で確かめた） | コールフレーム深度制限 | —（発生スライスは未特定。直すスライスは fix-tree-sync-recursion-stack-abort（週次計画 #753 P-1、todo）） |
 | `remove_dir` は、非空以外の失敗（存在しないパス・通常ファイルなど）でも `host` エラーの category を `directory_not_empty` にする（`host function の実行に失敗しました: remove_dir (directory_not_empty)`）。目標は、非空のときだけ `directory_not_empty`、それ以外は `filesystem`。`src/builtin_core.rs` の `"remove_dir"` の腕が adapter の失敗を種類を見ずに写すためで、ツリーウォーク版・`--vm` 版、safe・legacy profile とも同じ。操作は失敗していて何も消えない（loop:drift #755 の D-203） | 組み込み関数、[次期意味論・実装決定](semantic-decisions.md) §17.6.5 | REV-021 |
+| パースエラーの件数と 1 件の文言の長さに上限が無く、100 件を超えても全部を表示し、長い文言も切らない（ツリーウォーク版と `--vm` 版で同じ。main `a17681d` の CLI で確かめた） | 「エラーメッセージ」 | —（未実装範囲。placeholder-rev-025 で実装する） |
 
 この表は loop:drift #382 の D-82 を受けて、それまでの箇条書きの「現在の既知非適合」（詳細の参照先をロードマップとしていた）から移した。表に載せたのは、整合点検の輪番で tree・VM とも今も成り立つことを確かめた REPL の import の 1 行だけである。逸脱一覧の形に移す案（Q1=A）は判断役が選択した（issue #382）。理由: spec の実装状態の正本を各 spec の逸脱一覧 1 つとする [ドキュメント運用ガイド](documentation-guide.md)「状態の正本は粒度ごとに 1 箇所だけ」に合わせ、同ガイドの移行の規則（輪番で事実を確かめたものから寄せる）どおりに移す。参照先だったロードマップには該当する節も ID も無く、状態の正本が読み手に分からなかった（[マニフェスト](manifesto.md) 原則 9）。採らなかった案B（次に本書に触れる done の実装 PR まで今の形のままにする）は、その PR がいつ来るか決まっておらず、その間ロードマップと本書に状態が分かれたままになるため採らない。
 
@@ -958,6 +959,7 @@ runtime error は operation ごとの共通 constructor から `kind`・メッ�
 ## エラーメッセージ
 
 パースエラー・ランタイムエラーともに行番号が付与される。
+パースエラーは先頭から100件まで表示する。101件目があれば、そこで解析をやめ、最後に `構文エラーが多すぎます (上限: 100)` を表示する。1件の文言は1,024 byteまでで、超える分は切る（[組み込みAPI仕様](embedding-api.md) §4）。
 関数内で発生したエラーにはスタックトレース（呼び出し経路）が追加表示される。
 
 ```
