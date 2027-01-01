@@ -2013,6 +2013,61 @@ issue #745 の判断の設計で守ること (1) のとおり、本小節は「�
   - **Q3 = A**（`src/limits.rs` の定数。設定の入口なし）: 理由: `MAX_AST_DEPTH`・`MAX_VALUE_DEPTH` と同じ扱いで、[実行予算・協調実行仕様](execution-control.md) の構造上限の方針（環境変数にしない。将来設定にするなら budget と同じ不変の config に置く）とも合う。どの入口でも同じ source が同じ診断になる（原則 5）。上限が無かった所に有限の上限を置くので原則 3 の後退ではなく、公開 API に設定を増やさない（原則 8）。採らなかった案: B（`BudgetConfig` の項目）は公開 API が増え、budget を受け取らない `Parser` の呼び出し（`src/main.rs:792`・`src/module.rs:98`）へ渡す口が要り、入口ごとに診断が変わりうる。
   - **候補の記述の誤り**: Q3 の B は、scheduler の compile も budget を持たないと書いたが、`src/engine.rs` の `compile_with_ledger` は台帳を持っている（`Parser::new` が budget を受け取らないだけ）。判断役が指摘したもので、選択には影響しない。
 
+### placeholder-rev-014 実装スライス（同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-rev-014` を正とする。[詳細レビュー報告書](../semantic-review/Tsumugi-detailed-review-20260907.md) の REV-014（sandbox・env・limits・stdio・clock が process-global か first-use global）を扱う。目標は §3・§6・§10 規則 7、[Capability Model仕様](capability-model.md) §15、[次期意味論・実装決定](semantic-decisions.md) §14.3 の「同一processの2 executionが異なるpolicyを持てる」。判断の候補 Q1〜Q3 を設計 PR #888 に出し、判断役が Q1〜Q3 = A を選択した（PR #888）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
+
+- **設計時点の事実**（main `c5fc16e`。一時停止のあと main `3b21467` を取り込んだときに見直した。このあいだに `src/`・`tests/support/`・`tests/ambient_access_audit.rs` の変更は無く、下の行番号と挙動はそのまま成り立つ。変わったテストは `tests/audit_redaction.rs` と `tests/integration.rs` だけで、足されたテストは事実 5 の 4 項目を確かめるものではない）:
+  1. 報告書が挙げた現行箇所は、facade の `Engine`（`src/embedding.rs`）の経路では、見つけた範囲で、事実 8 の CWD に依る経路を除いて残っていない。
+
+     | 報告書の指摘 | 今の実装 |
+     |---|---|
+     | sandbox・env allow-list・collection limit の `OnceLock` | `src/sandbox.rs` は無い。env・filesystem は `CapabilitySet`、collection の上限は `BudgetConfig.max_collection_elements`（`src/budget.rs:390`）で、どちらも `ExecutionRequest` が持つ（`src/embedding.rs:2608`） |
+     | max steps を評価器の構築時に env から読む | env を読むのは CLI の `LegacyBudgetEnv::read`（`src/main.rs`）だけで、`BudgetConfig` へ写す |
+     | argv・stdin・stdout・clock・exit が ambient | 引数は `with_arguments`、ほかは capability の adapter。deadline の clock は `ExecutionRequest::new(budget, clock)` で受け取る |
+     | module の基準 directory が process の CWD | import は `LinkRequest` の capability の resolver だけで解決する。`FilesystemModuleResolver` は `current_dir` を呼ばないが、root を `OsDirectoryHandle` で開くので、相対の `base` を渡すと事実 8 の (c) に当たる |
+  2. `Engine::run` は実行のたびに request の budget・clock・token・引数・capability を入れ直す（tree は `install_execution_state`、`src/embedding.rs:4224-4265`。VM は `install_vm_execution_state`、`:3983-4005`）。
+  3. production コードに残る process 全体・thread 全体の状態は 5 つで、どれも policy を持たない: clock の ID（`src/budget.rs:113`）、`EngineId`（`src/embedding.rs:100`）、fault ID（`:5001`）、CLI の link の operation ID（`src/main.rs:286`）、監査 callback の再入の検出（`src/audit.rs:2410` の `thread_local!`。`EngineId` ごとの要素）。`src/chunk.rs:151` の `OnceCell` は値ごとの field で、共有の状態ではない。探し方: `tests/support/source_scan.rs` の `production_lines` で `#[cfg(test)]` を除いた行から、`static` の宣言と `OnceLock`・`LazyLock`・`LazyCell`・`OnceCell`・`thread_local` を探した。
+  4. ambient な直接利用は `tests/ambient_access_audit.rs` の `core_has_no_direct_ambient_os_access` が止めている（検出しない形は Capability Model仕様の逸脱一覧の CAP-AT-27 の行）。この検査は `static`・`OnceLock` を見ない。
+  5. 報告書の受入テスト 4 項目を直接確かめるテストは無い。近いものは、grant 1 つずつの単体テスト（`src/embedding.rs` の `c3_*`・`c4_*`・`c7_*`）、fuel の据え直し（`e11_reset_budget_isolates_fuel_between_runs`）、binding が別の context に漏れないこと（`tests/engine_api.rs` の `context_reuse_preserves_bindings_without_leaking_between_contexts`）で、異なる policy の実行を並べて比べるものではない。探し方: `tests/`・`src/` のテスト関数名を `tenant`・`isolat`・`leak`・`differ`・`snapshot` などで、`docs/`・`tests/`・`src/` を「同一 process」「別 engine」などの語で探した。別の名前のものは見落としうる。
+  6. 下の EIS-AT-01〜03 と同じ形の一時的なテスト（commit していない）を tree と VM で回し、今の実装で成り立つことを確かめた。Engine も context も分けると、outcome・stdout・`BudgetUsage` の全体が単独の実行と一致した（1 つの Engine を 8 thread で使っても同じ）。1 つの context を交互に使うと、outcome の種類・stdout・`usage.committed` は一致し、`live_heap_bytes` と `peak_heap_bytes` を含む usage 全体は一致しないことがある（context に残る値が baseline になるため。[実行予算・協調実行仕様](execution-control.md) §5.2）。EIS-AT-04・05 は回していない（05 の対象は事実 3 で数えた）。
+  7. scheduler の `Engine`（`src/engine.rs`）は、引数・capability を request でなく `ExecutionContext` に設定し（`set_script_args`・`set_capabilities`）、budget は context の評価器の既定を使う。process-global ではないが、「`ExecutionRequest` へ移す」は満たさない。差は実行予算・協調実行仕様の逸脱一覧の scheduler の `ExecutionRequest` の行にある。
+  8. library に、実行中の process の CWD に依る経路を 3 つ見つけた。結果が CWD で変わりうるのは (a) と (c) である。
+     - (a) `FilesystemCapability::new_legacy` で作った capability で script が相対 path を使うと、操作のたびに `LegacyFsTranslator::translate`（`src/builtin_core.rs:3168` から呼ぶ）→ `legacy_lexical_check` → `absolutize_lexical`（`src/capability.rs:1072` の `std::env::current_dir`）で絶対化する。Capability Model仕様 §14.3 の目標は start 時の CWD の snapshot なので、host が途中で CWD を変えると route 先が変わりうる（コードを読んで確かめた。実行での再現はしていない）。逸脱一覧に行が無かったので、同仕様に足した。
+     - (b) `CapabilitySetBuilder::legacy_fs_syntax`（`src/capability.rs:1517`。`#[doc(hidden)]`）を付け、filesystem を grant しない set で fs builtin に相対 path を渡すと、`fs_syntax_before_grant`（`src/builtin_core.rs:2760`）が形式の検査に (a) と同じ `legacy_lexical_check` を使う。使うのは `is_ok()` だけで、形式の誤りは絶対化より前に決まり、絶対化した path は捨てるので、結果は CWD で変わらない（コードを読んで確かめた。PR #888 のレビューの指摘で足した）。
+     - (c) 公開の `OsDirectoryHandle::new`（`src/capability.rs:1763`）は、相対の `base` を絶対化も拒否もせずに持つ。Unix の `DenyAll` は構築時に root を fd で開き、以後はその fd からの相対で操作する（`src/capability/unix_fd.rs:31`）。Unix の `FollowWithinRoot`・`OperateOnFinalEntry` は、操作のたびに `os_secure` が `base` から path を組み立てて OS の file API に渡す（`resolve`、`src/capability.rs:1933`）ので、相対の `base` は OS がその時の CWD で解決する。一時的なテスト（commit していない。macOS、tree と VM）で、構築のあとに CWD を変えると、この 2 つの policy では `read_file` も `FilesystemModuleResolver` の import も別の directory の file を読み、`DenyAll` では変わらないことを確かめた。Windows は全 policy が `os_secure` を通る（コードを読んだだけで、実行していない）。操作のたびに path を解決し直すことは Capability Model仕様の逸脱一覧の AUD-020 の行にあり、`fix-fs-handle-bind-follow-policy`・`fix-fs-handle-bind-windows`（どちらも `todo`）が扱う（PR #888 の再レビューの指摘で足した）。
+     - CLI の `src/cli_capability.rs:590`・`:896` は起動時の profile の構築で CWD を読むもので、目標どおりである。CLI が `OsDirectoryHandle::new` に渡す path は、どれも先に絶対化してある（`:570`・`:815`・`:876`・`:959`）。
+     - 探し方は 2 種類: (1) `current_dir` と、`:1072` へ届く呼び出し元（`absolutize_lexical`・`legacy_lexical_check`・`translate`）を `src/` 全体で名前でたどった。(2) `src/` の production コードから、path を受ける file API（`fs::` の関数、`File::`・`OpenOptions`・`canonicalize`・`read_dir`・`symlink_metadata`・`rustix` の `open`・`openat` など）の呼び出しを文字列で探し、渡す path がどこから来るかを読んだ。lib で当たったのは `os_secure` と `src/capability/unix_fd.rs` だけで、bin は CLI が起動時に root source を読む `src/main.rs:250` と、文書を生成する `src/bin/gen_builtins_doc.rs` である。どちらの語にも当たらない形、依存 crate と std の中、host が自分で実装した adapter・resolver は見ていないので、これ以外に無いとは言わない。
+- **実装範囲:**
+  1. `tests/engine_isolation.rs` を足す。tenant A・B の設定の組を 2 つ持ち、同じ script を facade の `Engine` で流す。違えるのは env の値と key の有無、引数、`FixedClock` の時刻、stdin の行、stdout の書き込み先、filesystem の grant の有無、`ProcessExit` の grant の有無、`max_collection_elements`、`total_fuel` とする。
+  2. script は各値を `print` し、grant が無い操作は `try/catch` で canonical 種別を `print` する。期待は、tenant ごとの固定の期待値（stdout の全文と outcome の種類）と、単独で実行した結果との一致の 2 つで確かめる。前者が無いと、両方に同じ漏れがあるとき見逃す。
+  3. tree（`Backend::TreeWalk`）と VM（`Backend::VmExperimental`）の両方で流し、stdout・outcome・`usage.committed` が tenant ごとに一致することも確かめる。
+  4. 同じテストファイルか `tests/ambient_access_audit.rs` に、production コードの共有の状態を許可リストで固定する静的検査を足す（Q2=A）。切り出しと `use` の照合は `tests/support/source_scan.rs` を共有し、許可リストは理由付きにする。事実 3 の 5 つは main `c5fc16e` の値なので、実装時点の main で事実 3 と同じ探し方で探し直し、その結果と突き合わせてから書く。5 つと違えば、増減と理由を実装 PR の本文に書く。policy を持つものが増えていたら許可せず、止まって PM に返す。`&'static` の型と `chunk.rs` の `OnceCell` を違反に数えない。
+  5. `src/` は変えない。テストが落ちたら、推測で直さず止まって PM に返す。
+- **範囲外（逸脱）:**
+  - scheduler の `Engine` の request に capability・引数・budget を持たせること（事実 7）。後続は `placeholder-e10-scheduler-facade-unify`（`todo`）。
+  - 事実 8 の CWD。(a) は後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す（Q3=A）。本スライスのテストは `FilesystemCapability::new`（mount 相対の path）だけを使い、`new_legacy` は使わない。`OsDirectoryHandle` を使うときは `base` を絶対 path にし、CWD を変えない。CWD の差を期待値に入れない。(c) は `fix-fs-handle-bind-follow-policy`・`fix-fs-handle-bind-windows` の範囲で、本スライスでは直さない。
+  - terminal のあと arguments が context に残ること（本書の逸脱一覧の行。`rev-007-exec-state-tree`・`rev-007-exec-state-vm`）。次の `run` が入れ直すので、本スライスの期待とは食い違わない。
+  - 報告書の改善設計の `host_services`・`admission` を `EngineConfig` に置く形。§3 は `EngineConfig` を 2 field と決めている。
+  - `EngineLimits` の既定が `available_parallelism` を読むこと（`src/scheduler.rs:142`。実行予算・協調実行仕様 §12 が決めた既定で、host が値を渡せば使わない）。
+  - semantic-decisions §14.3 のテスト行列の残り（symlink の policy・rename・mount の全組合せ）。本スライスは `Read` の許可と拒否だけを使う。
+  - 静的検査が見ない形の共有の状態（依存 crate の中、macro が作る `static`、OS の資源）。
+- **既存テスト:** 期待値の変わるものは無い（`src/` を変えず、テストを足すだけ）。受入基準どうしは、事実 6 のとおり EIS-AT-02 だけ比べる範囲を `usage.committed` に絞ることで両立する。
+- **done にする実装 PR で直す文書:** ロードマップの REV-014 を 🟡 にし、残りが scheduler の request（E10）と legacy の CWD（`rev-014-legacy-cwd-snapshot`）だと書く（Q1=A）。本書の逸脱一覧に足す行・消す行は無い。
+- **想定の変更規模:** `src/` 0 行、テスト 250〜400 行、文書 1〜3 行。触る仕組みは埋め込み API の分離のテスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えない。
+- **触る trust boundary と脅威:** B2（認可境界）と B5（情報流出境界）。実行時の挙動は変えない。[脅威モデル](threat-model.md) の TM-020（context の再利用で前の実行の capability・引数・env が漏れる）を EIS-AT-02、TM-001（ambient な利用）の process 全体の設定の面を EIS-AT-01・05 で確かめる。
+- **受入基準:**
+  - **EIS-AT-01（2 つの Engine と順序）:** A 用と B 用の 2 つの Engine を同じ process に作り、A→B→A と B→A→B の順（Engine の構築の順も入れ替える）で流す。どの回も、tenant ごとの固定の期待値と、単独の実行の outcome・stdout・`BudgetUsage` に一致する。tree と VM。
+  - **EIS-AT-02（1 つの context の再利用）:** 1 つの Engine と 1 つの context で A・B を交互に流しても、outcome の種類・stdout・`usage.committed` が tenant ごとの期待に一致する。B の実行から A の env の key・引数・時刻・file の中身が読めない。A の実行のあとに空の `CapabilitySet` で env・clock・stdin・stdout・filesystem・exit を 1 操作ずつ別の script で流すと、どれも未捕捉の `RuntimeError`（filesystem は `sandbox`、ほかは `capability`）になる。tree と VM。
+  - **EIS-AT-03（並列）:** 1 つの Engine を複数の thread で共有し、thread ごとの context と request で A・B を同時に繰り返し流しても、結果が単独の実行と一致する。tree と VM。
+  - **EIS-AT-04（import の resolver）:** 同じ specifier に別の source を返す 2 つの resolver と、resolver の無い request で link する。どの順でも、それぞれの source で実行され、resolver の無い link は `LinkError::Denied` になる。tree と VM。
+  - **EIS-AT-05（共有の状態の静的検査）:** production コードの `static`・`thread_local!`・`OnceLock`・`LazyLock` が、実装時点の main で探し直した結果と突き合わせた、理由付きの許可リストのものだけである。許可リストに無い `static` と `OnceLock` を入れた文字列で落ち、使われない許可でも落ちることを同じテストで確かめる。
+- **決定記録（判断役が選択（PR #888）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/888#issuecomment-8238066434 、決定 https://github.com/kamonabe1927/Tsumugi/pull/888#issuecomment-8238108180 。
+  - **Q1 = A**（範囲）: facade の `Engine` の分離をテストで固定する 1 本にし、done のとき REV-014 は 🟡 にする。理由: facade の移設は済んでいて、残るのは「分かれていること」の裏付けである（[マニフェスト](manifesto.md) 原則 9、優先順位の表「再現可能な検証」）。scheduler の統合は `placeholder-e10-scheduler-facade-unify` の範囲なので、✅ でなく 🟡 が事実に合う。採らなかった案: B（scheduler の request への移設も含める）は、公開 API を変えて E10 の設計を先取りし、[開発ループ手順書](loop-runbook.md) §14.1 の「触る仕組みは 1 つ」と原則 8 に合わない。C（テスト無しで ✅）は、裏付けの無いまま完了とするので原則 9 に反しうる。
+  - **Q2 = A**（静的検査）: 共有の状態を理由付きの許可リストで固定する。理由: 動的なテストは script が触った設定しか見ないので、新しい process 全体の設定が足されても落ちない。静的検査で入口を固定するほうが、原則 2 を保つ検証として原則 9 に合う。`production_lines` を使えるので足すものは小さい。採らなかった案: B（動的なテストだけ）は、REV-014 の指摘そのもの（process-global な設定）の再発を見逃す。
+  - **Q3 = A**（legacy の CWD）: 逸脱一覧に行を足し、後続の `rev-014-legacy-cwd-snapshot`（`todo`）で直す。理由: 公開の `new_legacy` が CWD を引数で受けるか構築時に読むかを先に決める必要があり、挙動も変わるので、`src/` 0 行のスライスと分ける（§14.1、原則 8）。行とスライスの両方を残し、直す道筋を記録する（原則 9）。ずれの流入（手順書 §12.3）ではなく、ロードマップの項目の残りとして扱う（先例 `rev-011-backend-deviations`、PR #887）。採らなかった案: B（このスライスで直す）は、公開 API の判断と挙動の変更がテストの追加と同じ PR に入る。C（行だけにする）は、ambient な状態で route 先が変わる差（原則 2・5）に直す予定が残らない。
+  - **設計で守ること**（判断のとおり）: (1) EIS-AT-05 の許可リストは、実装時点の main で探し直した結果と突き合わせる（実装範囲 4）。(2) 本スライスのテストは `new_legacy` を使わず、CWD の差を期待値に入れない（範囲外の CWD の項）。
+
 ## 15. 受入基準
 
 | ID | Phase | 基準 |
