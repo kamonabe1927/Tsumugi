@@ -1693,6 +1693,7 @@ spec_slice = "determinism Slice 5"
 spec       = { doc = "docs/determinism-and-audit.md", section = "audit-yield-deferred-failure-acked-terminal 実装スライス（Terminal を journal に置いた後の `pause`・`resume` は監査に何も積まず、監査の Terminal と handle の結果を食い違わせない）" }
 acceptance = ["YDT-AT-01..03"]
 design_pr  = 884
+impl_pr    = 899
 depends_on = ["audit-yield-emission-engine-poll"]
 lineage    = "audit-yield-emission-engine-poll"
 order      = 132
