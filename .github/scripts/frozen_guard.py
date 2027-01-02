@@ -6,10 +6,14 @@
 
 環境変数:
     GITHUB_TOKEN  REPO  PR_NUMBER  HEAD_SHA  EVENT_ACTION
+    GITHUB_EVENT_NAME  GITHUB_EVENT_PATH  GITHUB_REPOSITORY  GITHUB_REF
+    GITHUB_SHA  GITHUB_WORKFLOW_SHA  GITHUB_WORKFLOW_REF
     FROZEN_FILE（省略時 .github/frozen-paths.txt）
 
-結果は PR の最新 commit に commit status（context: Frozen guard (status)）として付け、
-許可が無ければ終了コード 1 で終わる。
+対象はイベントの PR 先端。成功と結果番号には判定前と発行直前の main 一致が必要。
+main の照合不能・不一致では、信頼済み実行と対象を別途確認できた場合だけ
+Frozen guard (status) の failure を一度試みる。番号は出さず、終了コードは 1。
+対象不明なら書き込まない。発行後の例外では再送しない。
 """
 
 from __future__ import annotations
@@ -229,7 +233,7 @@ def oid(value):
     return value
 
 
-def main_tip(gh, env):
+def trusted_runtime(env):
     repo = "kamonabe1927/Tsumugi"
     ref = "refs/heads/main"
     workflow = env["GITHUB_WORKFLOW_SHA"]
@@ -240,46 +244,52 @@ def main_tip(gh, env):
             or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/frozen-guard.yml@{ref}"
             or env["GITHUB_SHA"] != workflow):
         raise ValueError
-    # Independent REST lookup, not a second copy of a runner variable.
-    current = gh.call("GET", "/git/ref/heads/main")
-    if current["ref"] != ref or current["object"]["type"] != "commit":
-        raise ValueError
-    return oid(current["object"]["sha"])
+    return workflow
 
 
-def guard_tree(gh, commit, parent=None):
-    obj = gh.call("GET", "/git/commits/" + oid(commit))
-    if obj["sha"] != commit or (parent and [p["sha"] for p in obj["parents"]] != [parent]):
-        raise ValueError
-    root = oid(obj["tree"]["sha"])
-    tree = gh.call("GET", "/git/trees/" + root)
-    if tree["sha"] != root or tree["truncated"] is not False:
-        raise ValueError
-    entry, = [e for e in tree["tree"] if e["path"] == ".github"]
-    if entry["type"] != "tree" or entry["mode"] != "040000":
-        raise ValueError
-    return oid(entry["sha"])
+def main_matches(gh, workflow):
+    ref = "refs/heads/main"
+    try:
+        current = gh.call("GET", "/git/ref/heads/main")
+        return (current["ref"] == ref and current["object"]["type"] == "commit"
+                and oid(current["object"]["sha"]) == workflow)
+    except Exception:
+        return False
 
 
-def verified_revocation(gh, env, pr_no, head, base, current):
-    # Only an already trusted execution may deny after one unrelated main update.
+def target(gh, repo, pr_no, head):
+    pr = gh.call("GET", f"/pulls/{pr_no}", strict=True)
+    if (type(pr["number"]) is not int or pr["number"] != pr_no or pr["state"] != "open"
+            or pr["head"]["sha"] != head or pr["base"]["ref"] != "main"
+            or pr["base"]["repo"]["full_name"] != repo or type(pr["labels"]) is not list):
+        raise ValueError
+    return pr
+
+
+def deny_unverified_base(gh, env, workflow, pr_no, head):
+    # A negative status is still a write. Require independent event and PR evidence.
+    if trusted_runtime(env) != workflow or pr_no <= 0:
+        raise ValueError
     with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
         event = json.load(source, object_pairs_hook=unique, parse_constant=invalid_number)
     repo = env["REPO"]
-    if (event["action"] != "unlabeled" or event["label"]["name"] != FROZEN_OK
+    action = env["EVENT_ACTION"]
+    base = event["pull_request"]["base"]
+    if (action not in {"opened","synchronize","reopened","edited","labeled","unlabeled"}
+            or event["action"] != action or type(event["number"]) is not int
             or event["number"] != pr_no or event["repository"]["full_name"] != repo
             or event["pull_request"]["head"]["sha"] != head
-            or event["pull_request"]["base"]["sha"] != base
-            or event["pull_request"]["base"]["ref"] != "main"
-            or guard_tree(gh, base) != guard_tree(gh, current, base)):
+            or base["repo"]["full_name"] != repo or base["ref"] != "main" or base["sha"] != workflow):
         raise ValueError
-    pr = gh.call("GET", f"/pulls/{pr_no}", strict=True)
-    if (pr["number"] != pr_no or pr["state"] != "open" or pr["head"]["sha"] != head
-            or pr["base"]["ref"] != "main" or pr["base"]["repo"]["full_name"] != repo
-            or pr["base"]["sha"] != current or type(pr["labels"]) is not list
-            or any(label["name"] == FROZEN_OK for label in pr["labels"])
-            or main_tip(gh, env) != current):
-        raise ValueError
+    pr = target(gh, repo, pr_no, head)
+    if action == "unlabeled" and event["label"]["name"] == FROZEN_OK:
+        if any(label["name"] == FROZEN_OK for label in pr["labels"]):
+            raise ValueError
+    gh.call("POST", f"/statuses/{head}", {
+        "state": "failure", "context": STATUS_CONTEXT,
+        "description": "実行基点と現在の main の一致を確認できませんでした",
+    })
+    return 1, None
 
 
 def evaluate():
@@ -289,11 +299,10 @@ def evaluate():
     head = env["HEAD_SHA"]
     action = env.get("EVENT_ACTION", "")
 
-    if not re.fullmatch(r"[0-9a-f]{40}", head):
-        raise ValueError
-    base = main_tip(gh, env)
-    if base != env["GITHUB_WORKFLOW_SHA"]:
-        raise ValueError
+    oid(head)
+    base = trusted_runtime(env)
+    if not main_matches(gh, base):
+        return deny_unverified_base(gh, env, base, pr_no, head)
 
     def status(ok: bool, msg: str) -> int:
         return gh.call("POST", f"/statuses/{head}", {
@@ -302,11 +311,11 @@ def evaluate():
             "description": msg[:139],
         })
 
+    pr = target(gh, env["REPO"], pr_no, head)
     decided = False
     try:
         with open(env.get("FROZEN_FILE", ".github/frozen-paths.txt"), encoding="utf-8") as fp:
             rules = parse_frozen(fp.read())
-        pr = gh.call("GET", f"/pulls/{pr_no}")
         labels = [lb["name"] for lb in pr.get("labels", [])]
 
         # 新しい commit が足されたら、許可は付け直す（loop-guard §3.2）
@@ -352,15 +361,10 @@ def evaluate():
     trusted_message = decided and not unsafe(msg)
     if not trusted_message:
         ok, msg = False, "判定できませんでした"
-    current = main_tip(gh, env)
-    if current != base:
-        if (ok or not trusted_message or action != "unlabeled"
-                or "guard" not in frozen.values() or pr_ok
-                or env["GITHUB_WORKFLOW_SHA"] != base):
-            raise ValueError
-        verified_revocation(gh, env, pr_no, head, base, current)
-        status(False, "frozen-ok の取消を確認しました")
-        return 1, None
+    if trusted_runtime(env) != base:
+        raise ValueError
+    if not main_matches(gh, base):
+        return deny_unverified_base(gh, env, base, pr_no, head)
     result = status(ok, msg)
     return (0 if ok else 1), (result if trusted_message else None)
 

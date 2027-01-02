@@ -15,8 +15,9 @@ HEAD="a"*40
 BASE="b"*40
 REPO="kamonabe1927/Tsumugi"
 REF="refs/heads/main"
+RULES=os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","frozen-paths.txt")
 def runtime():
-    return dict(GITHUB_EVENT_NAME="pull_request_target",GITHUB_REPOSITORY=REPO,
+    return dict(FROZEN_FILE=RULES,GITHUB_EVENT_NAME="pull_request_target",GITHUB_REPOSITORY=REPO,
                 GITHUB_REF=REF,GITHUB_SHA=BASE,GITHUB_WORKFLOW_SHA=BASE,
                 GITHUB_WORKFLOW_REF=REPO+"/.github/workflows/frozen-guard.yml@"+REF)
 
@@ -33,6 +34,13 @@ class Result(unittest.TestCase):
             alter(env)
         refs=[]
         def send(req,timeout):
+            if req.method == "GET" and req.full_url.endswith("/pulls/2"):
+                pr=dict(number=2,state="open",changed_files=0,labels=[],head=dict(sha=HEAD),
+                        base=dict(ref="main",repo=dict(full_name=REPO)))
+                result=io.BytesIO(json.dumps(pr).encode())
+                result.status=200
+                result.geturl=lambda: req.full_url
+                return result
             if req.method == "GET":
                 refs.append(req)
                 data=dict(ref=REF,object=dict(type="commit",sha=BASE))
@@ -69,7 +77,7 @@ class Result(unittest.TestCase):
             if loss=="get":
                 read.side_effect=OSError(LEAK)
             else:
-                read.side_effect=[io.BytesIO(b'{"changed_files":0}'),io.BytesIO(b'[]')]
+                read.side_effect=[io.BytesIO(b'[]')]
             opener.return_value.open.side_effect=send
             rc=g.main()
         self.assertNotIn(BASE,out.getvalue()+err.getvalue())
@@ -134,7 +142,7 @@ class Result(unittest.TestCase):
         self.reject(short=True)
 
     def test_base_variables(self):
-        for key in runtime():
+        for key in runtime().keys()-{"FROZEN_FILE"}:
             with self.subTest(key=key):
                 self.reject(alter=lambda env: env.pop(key))
                 self.reject(alter=lambda env: env.update({key:LEAK}))
@@ -209,8 +217,12 @@ class Denial(unittest.TestCase):
         new="c"*40
         posts=[]
         phases=[]
+        timeline=[]
         def call(api, method, path, body=None, *, strict=False):
             if method=="POST":
+                if case=="late":
+                    timeline.append("newer_success")
+                timeline.append(body["state"])
                 posts.append((path,body["state"],body["context"]))
                 if case=="lost":
                     raise TimeoutError(LEAK)
@@ -222,23 +234,16 @@ class Denial(unittest.TestCase):
                     value=new
                 if case=="again" and len(phases)==3:
                     value="d"*40
-                if case=="unavailable" and len(phases)==2:
-                    raise TimeoutError(LEAK)
+                if (case=="unavailable" and len(phases)==2) or (case=="first503" and len(phases)==1):
+                    raise g.urllib.error.HTTPError("mock",503,"fixture",{},None)
                 return dict(ref=REF,object=dict(type="commit",sha=value))
-            if path.startswith("/git/commits/"):
-                sha=path.split("/")[-1]
-                return dict(sha=sha,parents=[dict(sha=HEAD if case=="parent" else BASE)],
-                            tree=dict(sha="1"*40 if sha==BASE else "2"*40))
-            if path.startswith("/git/trees/"):
-                root=path.split("/")[-1]
-                value="4"*40 if case=="modified" and root=="2"*40 else "3"*40
-                return dict(sha=root,truncated=case=="truncated",
-                            tree=[dict(path=".github",mode="040000",type="tree",sha=value)])
             if path=="/pulls/2":
+                if strict and case=="missing_pr":
+                    raise TimeoutError(LEAK)
                 return dict(changed_files=1,number=2,state="open",
                             head=dict(sha=new if case=="head" else HEAD),
                             labels=[dict(name="frozen-ok")] if strict and case=="restored" else [],
-                            base=dict(ref="main",sha=new,repo=dict(full_name=REPO)))
+                            base=dict(ref="main",sha=BASE if case=="lag" else new,repo=dict(full_name=REPO)))
             if "check-suites" in path:
                 return dict(check_suites=[dict(created_at="2027-01-01T00:00:00Z")])
             raise ValueError
@@ -249,7 +254,7 @@ class Denial(unittest.TestCase):
         out,err=io.StringIO(),io.StringIO()
         with tempfile.NamedTemporaryFile("w") as payload:
             json.dump(dict(action="unlabeled",number=2,repository=dict(full_name=REPO),
-                           pull_request=dict(head=dict(sha=HEAD),base=dict(sha=BASE,ref="main")),
+                           pull_request=dict(head=dict(sha=HEAD),base=dict(sha=HEAD if case=="wrong_base" else BASE,ref="main",repo=dict(full_name=REPO))),
                            label=dict(name="other" if case=="other" else "frozen-ok")),payload)
             payload.flush()
             env=dict(runtime(),GITHUB_EVENT_PATH=payload.name,EVENT_ACTION="unlabeled",PR_NUMBER="2",
@@ -260,17 +265,26 @@ class Denial(unittest.TestCase):
         self.assertNotIn("private-marker",err.getvalue()+out.getvalue())
         self.assertEqual(out.getvalue(),MARK+"42\n" if case=="stable" else "")
         self.assertTrue(all(x==("/statuses/"+HEAD,"failure",g.STATUS_CONTEXT) for x in posts))
+        if case=="late":
+            self.assertEqual(timeline,["newer_success","failure"])
         return len(posts),len(phases)
 
-    def test_direct_child_denial(self):
-        self.assertEqual(self.simulate("unchanged_guard"),(1,3))
+    def test_denial(self):
         self.assertEqual(self.simulate("stable"),(1,2))
+        for case in ("initial","first503"):
+            self.assertEqual(self.simulate(case),(1,1))
+        for case in ("merge","lag","unavailable","unknown","allow","other"):
+            with self.subTest(case=case):
+                self.assertEqual(self.simulate(case),(1,2))
 
     def test_uncertain_response(self):
-        self.assertEqual(self.simulate("lost"),(1,3))
+        self.assertEqual(self.simulate("lost"),(1,2))
+
+    def test_late_overwrite_limit(self):
+        self.assertEqual(self.simulate("late"),(1,2))
+        self.assertEqual(self.simulate("restored")[0],0)
 
     def test_reject(self):
-        for case in ("initial","again","parent","modified","truncated","unavailable",
-                     "head","restored","other","allow","unknown"):
+        for case in ("head","restored","wrong_base","missing_pr"):
             with self.subTest(case=case):
                 self.assertEqual(self.simulate(case)[0],0)
