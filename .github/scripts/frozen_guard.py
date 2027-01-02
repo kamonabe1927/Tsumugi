@@ -189,7 +189,7 @@ class GitHub:
         self.token = token
         self.base = f"https://api.github.com/repos/{repo}"
 
-    def call(self, method: str, path: str, body: dict | None = None):
+    def call(self, method: str, path: str, body: dict | None = None, *, strict=False):
         req = urllib.request.Request(
             self.base + path,
             method=method,
@@ -202,7 +202,7 @@ class GitHub:
         )
         if method == "POST":
             return publish(req, body, path.rsplit("/", 1)[-1])
-        if path == "/git/ref/heads/main":
+        if path.startswith("/git/") or strict:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as r:
                 if r.status != 200 or r.geturl() != req.full_url:
                     raise ValueError
@@ -223,21 +223,62 @@ class GitHub:
         return out
 
 
-def verify_base(gh, env):
+def oid(value):
+    if not re.fullmatch(r"[0-9a-f]{40}", value) or value == "0" * 40:
+        raise ValueError
+    return value
+
+
+def main_tip(gh, env):
     repo = "kamonabe1927/Tsumugi"
     ref = "refs/heads/main"
     workflow = env["GITHUB_WORKFLOW_SHA"]
+    oid(workflow)
     if (env["GITHUB_EVENT_NAME"] != "pull_request_target"
             or env["REPO"] != repo or env["GITHUB_REPOSITORY"] != repo
             or env["GITHUB_REF"] != ref
             or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/frozen-guard.yml@{ref}"
-            or not re.fullmatch(r"[0-9a-f]{40}", workflow) or workflow == "0" * 40
             or env["GITHUB_SHA"] != workflow):
         raise ValueError
     # Independent REST lookup, not a second copy of a runner variable.
     current = gh.call("GET", "/git/ref/heads/main")
-    if (current["ref"] != ref or current["object"]["type"] != "commit"
-            or current["object"]["sha"] != workflow):
+    if current["ref"] != ref or current["object"]["type"] != "commit":
+        raise ValueError
+    return oid(current["object"]["sha"])
+
+
+def guard_tree(gh, commit, parent=None):
+    obj = gh.call("GET", "/git/commits/" + oid(commit))
+    if obj["sha"] != commit or (parent and [p["sha"] for p in obj["parents"]] != [parent]):
+        raise ValueError
+    root = oid(obj["tree"]["sha"])
+    tree = gh.call("GET", "/git/trees/" + root)
+    if tree["sha"] != root or tree["truncated"] is not False:
+        raise ValueError
+    entry, = [e for e in tree["tree"] if e["path"] == ".github"]
+    if entry["type"] != "tree" or entry["mode"] != "040000":
+        raise ValueError
+    return oid(entry["sha"])
+
+
+def verified_revocation(gh, env, pr_no, head, base, current):
+    # Only an already trusted execution may deny after one unrelated main update.
+    with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+        event = json.load(source, object_pairs_hook=unique, parse_constant=invalid_number)
+    repo = env["REPO"]
+    if (event["action"] != "unlabeled" or event["label"]["name"] != FROZEN_OK
+            or event["number"] != pr_no or event["repository"]["full_name"] != repo
+            or event["pull_request"]["head"]["sha"] != head
+            or event["pull_request"]["base"]["sha"] != base
+            or event["pull_request"]["base"]["ref"] != "main"
+            or guard_tree(gh, base) != guard_tree(gh, current, base)):
+        raise ValueError
+    pr = gh.call("GET", f"/pulls/{pr_no}", strict=True)
+    if (pr["number"] != pr_no or pr["state"] != "open" or pr["head"]["sha"] != head
+            or pr["base"]["ref"] != "main" or pr["base"]["repo"]["full_name"] != repo
+            or pr["base"]["sha"] != current or type(pr["labels"]) is not list
+            or any(label["name"] == FROZEN_OK for label in pr["labels"])
+            or main_tip(gh, env) != current):
         raise ValueError
 
 
@@ -250,7 +291,9 @@ def evaluate():
 
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         raise ValueError
-    verify_base(gh, env)
+    base = main_tip(gh, env)
+    if base != env["GITHUB_WORKFLOW_SHA"]:
+        raise ValueError
 
     def status(ok: bool, msg: str) -> int:
         return gh.call("POST", f"/statuses/{head}", {
@@ -309,7 +352,15 @@ def evaluate():
     trusted_message = decided and not unsafe(msg)
     if not trusted_message:
         ok, msg = False, "判定できませんでした"
-    verify_base(gh, env)
+    current = main_tip(gh, env)
+    if current != base:
+        if (ok or not trusted_message or action != "unlabeled"
+                or "guard" not in frozen.values() or pr_ok
+                or env["GITHUB_WORKFLOW_SHA"] != base):
+            raise ValueError
+        verified_revocation(gh, env, pr_no, head, base, current)
+        status(False, "frozen-ok の取消を確認しました")
+        return 1, None
     result = status(ok, msg)
     return (0 if ok else 1), (result if trusted_message else None)
 
@@ -323,6 +374,11 @@ def quiet_job():
             stack.callback(os.close, saved)
             stack.callback(os.dup2, saved, fd)
             os.dup2(sink.fileno(), fd)
+        # ExitStack restores the Python references first, drains their buffers
+        # into devnull even on exceptions, then restores the two descriptors.
+        for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+            if stream is not None:
+                stack.callback(stream.flush)
         stack.enter_context(contextlib.redirect_stdout(sink))
         stack.enter_context(contextlib.redirect_stderr(sink))
         yield

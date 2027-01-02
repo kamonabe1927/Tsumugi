@@ -178,3 +178,99 @@ sys.exit(g.main())
             self.assertEqual(run.stdout,b"" if mode=="fail" else b"FROZEN_STATUS_ID=42\n")
             self.assertNotIn(b"private-marker",run.stderr)
             self.assertNotIn(b"FROZEN_STATUS_ID",run.stderr)
+
+    def test_saved_pipe_references(self):
+        script = """
+import sys, frozen_guard as g
+out, err = sys.stdout, sys.stderr
+def noisy():
+    out.write('FROZEN_STATUS_ID=888\\n')
+    out.buffer.write(b'private-marker\\n')
+    err.write('private-marker')
+    sys.__stdout__.write('private-marker')
+    if sys.argv[1]=='fail':
+        raise TimeoutError('private-marker')
+    return 0,42
+g.evaluate=noisy
+sys.exit(g.main())
+"""
+        for mode in ("fail","pass"):
+            run=subprocess.run([sys.executable,"-B","-c",script,mode],
+                               cwd=os.path.dirname(g.__file__),capture_output=True,timeout=10)
+            self.assertEqual(run.returncode,int(mode=="fail"))
+            self.assertEqual(run.stdout,b"" if mode=="fail" else b"FROZEN_STATUS_ID=42\n")
+            self.assertNotIn(b"private-marker",run.stderr)
+            self.assertNotIn(b"FROZEN_STATUS_ID",run.stderr)
+
+
+class Denial(unittest.TestCase):
+    def simulate(self, case):
+        import tempfile
+        new="c"*40
+        posts=[]
+        phases=[]
+        def call(api, method, path, body=None, *, strict=False):
+            if method=="POST":
+                posts.append((path,body["state"],body["context"]))
+                if case=="lost":
+                    raise TimeoutError(LEAK)
+                return 42
+            if path=="/git/ref/heads/main":
+                phases.append("lookup")
+                value=BASE if len(phases)==1 or case=="stable" else new
+                if case=="initial":
+                    value=new
+                if case=="again" and len(phases)==3:
+                    value="d"*40
+                if case=="unavailable" and len(phases)==2:
+                    raise TimeoutError(LEAK)
+                return dict(ref=REF,object=dict(type="commit",sha=value))
+            if path.startswith("/git/commits/"):
+                sha=path.split("/")[-1]
+                return dict(sha=sha,parents=[dict(sha=HEAD if case=="parent" else BASE)],
+                            tree=dict(sha="1"*40 if sha==BASE else "2"*40))
+            if path.startswith("/git/trees/"):
+                root=path.split("/")[-1]
+                value="4"*40 if case=="modified" and root=="2"*40 else "3"*40
+                return dict(sha=root,truncated=case=="truncated",
+                            tree=[dict(path=".github",mode="040000",type="tree",sha=value)])
+            if path=="/pulls/2":
+                return dict(changed_files=1,number=2,state="open",
+                            head=dict(sha=new if case=="head" else HEAD),
+                            labels=[dict(name="frozen-ok")] if strict and case=="restored" else [],
+                            base=dict(ref="main",sha=new,repo=dict(full_name=REPO)))
+            if "check-suites" in path:
+                return dict(check_suites=[dict(created_at="2027-01-01T00:00:00Z")])
+            raise ValueError
+        def pages(api,path):
+            if case=="unknown":
+                raise TimeoutError(LEAK)
+            return [dict(filename="README.md" if case=="allow" else ".github/scripts/frozen_guard.py")] if path.endswith("/files") else []
+        out,err=io.StringIO(),io.StringIO()
+        with tempfile.NamedTemporaryFile("w") as payload:
+            json.dump(dict(action="unlabeled",number=2,repository=dict(full_name=REPO),
+                           pull_request=dict(head=dict(sha=HEAD),base=dict(sha=BASE,ref="main")),
+                           label=dict(name="other" if case=="other" else "frozen-ok")),payload)
+            payload.flush()
+            env=dict(runtime(),GITHUB_EVENT_PATH=payload.name,EVENT_ACTION="unlabeled",PR_NUMBER="2",
+                     GITHUB_TOKEN="dummy",REPO=REPO,HEAD_SHA=HEAD)
+            with patch.dict(os.environ,env,clear=True),patch.object(g.GitHub,"call",call),patch.object(g.GitHub,"pages",pages),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                self.assertEqual(g.main(),1)
+        self.assertNotIn(MARK,err.getvalue())
+        self.assertNotIn("private-marker",err.getvalue()+out.getvalue())
+        self.assertEqual(out.getvalue(),MARK+"42\n" if case=="stable" else "")
+        self.assertTrue(all(x==("/statuses/"+HEAD,"failure",g.STATUS_CONTEXT) for x in posts))
+        return len(posts),len(phases)
+
+    def test_direct_child_denial(self):
+        self.assertEqual(self.simulate("unchanged_guard"),(1,3))
+        self.assertEqual(self.simulate("stable"),(1,2))
+
+    def test_uncertain_response(self):
+        self.assertEqual(self.simulate("lost"),(1,3))
+
+    def test_reject(self):
+        for case in ("initial","again","parent","modified","truncated","unavailable",
+                     "head","restored","other","allow","unknown"):
+            with self.subTest(case=case):
+                self.assertEqual(self.simulate(case)[0],0)
