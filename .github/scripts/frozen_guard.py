@@ -9,12 +9,13 @@
     FROZEN_FILE（省略時 .github/frozen-paths.txt）
 
 結果は PR の最新 commit に commit status（context: Frozen guard (status)）として付け、
-許可が無ければ終了コード 1 で終わる。
+許可が無ければ終了コード 1 で終わる。実行基点と発行応答の照合は番号の記録にだけ使う。
 """
 
 from __future__ import annotations
 
 import fnmatch
+import contextlib
 import json
 import os
 import re
@@ -135,6 +136,51 @@ def decide(
 # ---------------------------------------------------------------- GitHub API
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def unsafe(value):
+    if isinstance(value, str):
+        return "FROZEN_STATUS_ID" in value or any(not c.isprintable() for c in value)
+    if isinstance(value, list):
+        return any(unsafe(v) for v in value)
+    if isinstance(value, dict):
+        return any(unsafe(k) or unsafe(v) for k, v in value.items())
+    return False
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def invalid_number(_):
+    raise ValueError
+
+
+def result_id(req, body, head, response, data):
+    if type(response.status) is not int or response.status != 201 or response.geturl() != req.full_url:
+        raise ValueError
+    lengths = response.headers.get_all("Content-Length", [])
+    if lengths and lengths != [str(len(data))]:
+        raise ValueError
+    if len(data) > 65536:
+        raise ValueError
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                     parse_constant=invalid_number, parse_float=invalid_number)
+    if (type(obj) is not dict or unsafe(obj) or json.loads(req.data) != body
+            or type(obj.get("id")) is not int or obj["id"] <= 0
+            or obj.get("url") != req.full_url or obj.get("sha", head) != head
+            or obj["target_url"] is not None
+            or any(obj.get(k) != v for k, v in body.items())):
+        raise ValueError
+    return obj["id"]
+
+
 class GitHub:
     def __init__(self, token: str, repo: str):
         self.token = token
@@ -153,7 +199,14 @@ class GitHub:
         )
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
-        return json.loads(data) if data else None
+        parsed = json.loads(data) if data else None
+        if method == "POST":
+            # Validate the already received response. Never repeat the request.
+            try:
+                return result_id(req, body, path.rsplit("/", 1)[-1], r, data)
+            except Exception:
+                return None
+        return parsed
 
     def pages(self, path: str, limit: int = 30) -> list:
         out = []
@@ -166,20 +219,59 @@ class GitHub:
         return out
 
 
-def main() -> int:
+def oid(value):
+    if not re.fullmatch(r"[0-9a-f]{40}", value) or value == "0" * 40:
+        raise ValueError
+    return value
+
+
+def trusted_runtime(env):
+    repo = "kamonabe1927/Tsumugi"
+    ref = "refs/heads/main"
+    workflow = env["GITHUB_WORKFLOW_SHA"]
+    oid(workflow)
+    if (env["GITHUB_EVENT_NAME"] != "pull_request_target"
+            or env["REPO"] != repo or env["GITHUB_REPOSITORY"] != repo
+            or env["GITHUB_REF"] != ref
+            or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/frozen-guard.yml@{ref}"
+            or env["GITHUB_SHA"] != workflow):
+        raise ValueError
+    return workflow
+
+
+def verified(gh, env):
+    try:
+        workflow = trusted_runtime(env)
+        oid(env["HEAD_SHA"])
+        req = urllib.request.Request(gh.base + "/git/ref/heads/main",
+                                     headers={"Authorization": f"Bearer {gh.token}"})
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+            if response.status != 200 or response.geturl() != req.full_url:
+                return False
+            obj = json.loads(response.read(), object_pairs_hook=unique, parse_constant=invalid_number)
+        return (obj["ref"] == "refs/heads/main" and obj["object"]["type"] == "commit"
+                and obj["object"]["sha"] == workflow)
+    except Exception:
+        return False
+
+
+def evaluate():
     env = os.environ
     gh = GitHub(env["GITHUB_TOKEN"], env["REPO"])
     pr_no = int(env["PR_NUMBER"])
     head = env["HEAD_SHA"]
     action = env.get("EVENT_ACTION", "")
 
-    def status(ok: bool, msg: str) -> None:
-        gh.call("POST", f"/statuses/{head}", {
+    initial = verified(gh, env)
+
+    def status(ok: bool, msg: str) -> int | None:
+        return gh.call("POST", f"/statuses/{head}", {
             "state": "success" if ok else "failure",
             "context": STATUS_CONTEXT,
             "description": msg[:139],
         })
 
+    decided = False
     try:
         with open(env.get("FROZEN_FILE", ".github/frozen-paths.txt"), encoding="utf-8") as fp:
             rules = parse_frozen(fp.read())
@@ -222,17 +314,51 @@ def main() -> int:
                     if labeled_by_owner(MANIFESTO_CHANGE, ilabels, gh.pages(f"/issues/{n}/events")):
                         issues_ok.append(n)
         ok, msg = decide(frozen, pr_ok, issues_ok)
+        decided = True
     except Exception as e:  # noqa: BLE001 判定できないときは通さない（fail-closed）
         ok, msg = False, f"判定できませんでした: {type(e).__name__}: {e}"
 
-    print(("OK: " if ok else "NG: ") + msg)
+    # Observation never changes the existing status decision or retries the POST.
+    record = decided and initial and verified(gh, env) and not unsafe(msg)
+    result = status(ok, msg)
+    return (0 if ok else 1), (result if record else None)
+
+
+@contextlib.contextmanager
+def quiet_job():
+    # Single-process CLI. Suppress Python prints and direct writes to fd 1/2.
+    with open(os.devnull, "w") as sink, contextlib.ExitStack() as stack:
+        for fd in (1, 2):
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            stack.callback(os.dup2, saved, fd)
+            os.dup2(sink.fileno(), fd)
+        # ExitStack restores the Python references first, drains their buffers
+        # into devnull even on exceptions, then restores the two descriptors.
+        for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+            if stream is not None:
+                stack.callback(stream.flush)
+        stack.enter_context(contextlib.redirect_stdout(sink))
+        stack.enter_context(contextlib.redirect_stderr(sink))
+        yield
+
+
+def main() -> int:
     try:
-        status(ok, msg)
-    except Exception as e:  # noqa: BLE001
-        print(f"commit status を付けられませんでした: {e}", file=sys.stderr)
+        with quiet_job():
+            code, result = evaluate()
+        if result is not None:
+            if type(result) is not int or result <= 0:
+                return 1
+            print(f"FROZEN_STATUS_ID={result}", flush=True)
+    except Exception:
+        print("commit status の発行結果を確認できませんでした", file=sys.stderr)
         return 1
-    return 0 if ok else 1
+    return code
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(1)
