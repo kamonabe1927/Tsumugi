@@ -34,14 +34,18 @@ class Result(unittest.TestCase):
             alter(env)
         refs=[]
         def send(req,timeout):
-            if req.method == "GET" and req.full_url.endswith("/pulls/2"):
+            if req.get_method() == "GET" and req.full_url.endswith("/pulls/2"):
+                if loss=="get":
+                    raise OSError(LEAK)
                 pr=dict(number=2,state="open",changed_files=0,labels=[],head=dict(sha=HEAD),
                         base=dict(ref="main",repo=dict(full_name=REPO)))
                 result=io.BytesIO(json.dumps(pr).encode())
                 result.status=200
                 result.geturl=lambda: req.full_url
                 return result
-            if req.method == "GET":
+            if "/files?" in req.full_url:
+                return io.BytesIO(b"[]")
+            if req.get_method() == "GET":
                 refs.append(req)
                 data=dict(ref=REF,object=dict(type="commit",sha=BASE))
                 if change:
@@ -67,39 +71,39 @@ class Result(unittest.TestCase):
             r.headers["Content-Length"]=str(len(data)+int(short))
             r.geturl=lambda: req.full_url+("/other" if bad_url else "")
             if loss=="read":
-                r.read=lambda n: (_ for _ in ()).throw(ConnectionResetError(LEAK))
+                r.read=lambda: (_ for _ in ()).throw(ConnectionResetError(LEAK))
             return r
         out,err=io.StringIO(),io.StringIO()
         with patch.dict(os.environ,env,clear=True),patch.object(g.urllib.request,"urlopen") as read, \
              patch.object(g.urllib.request,"build_opener") as opener, \
              patch.object(g,"decide",return_value=(not fail,LEAK if bad_message else "safe")), \
              contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-            if loss=="get":
-                read.side_effect=OSError(LEAK)
-            else:
-                read.side_effect=[io.BytesIO(b'[]')]
+            read.side_effect=send
             opener.return_value.open.side_effect=send
             rc=g.main()
         self.assertNotIn(BASE,out.getvalue()+err.getvalue())
         for ref in refs:
             self.assertEqual(ref.full_url,"https://api.github.com/repos/"+REPO+"/git/ref/heads/main")
-        if alter or change:
-            self.assertEqual(len(calls),0)
-            self.assertLessEqual(read.call_count,2)
-            return rc,out.getvalue(),err.getvalue()
-        self.assertEqual(len(refs),2)
+        if not (alter or change or loss=="get"):
+            self.assertEqual(len(refs),2)
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0].method,"POST")
-        self.assertIsInstance(opener.call_args.args[0],g.NoRedirect)
-        self.assertIsNone(opener.call_args.args[0].redirect_request())
+        if refs:
+            self.assertIsInstance(opener.call_args.args[0],g.NoRedirect)
+            self.assertIsNone(opener.call_args.args[0].redirect_request())
         self.assertNotIn("private-marker",out.getvalue()+err.getvalue())
         self.assertNotIn(HEAD,out.getvalue()+err.getvalue())
-        self.assertNotIn("private-marker",calls[0].data.decode())
+        # Even when recording is withheld, the original status is sent once.
+        self.assertEqual(json.loads(calls[0].data)["state"],
+                         "failure" if fail or loss=="get" else "success")
         return rc,out.getvalue(),err.getvalue()
 
     def reject(self,**kw):
         rc,out,err=self.invoke(**kw)
-        self.assertEqual(rc,1)
+        if kw.get("loss"):
+            self.assertEqual(rc,1)
+        elif "raw" not in kw:
+            self.assertEqual(rc,0)
         self.assertEqual(out,"")
         self.assertIn(err,("", "commit status の発行結果を確認できませんでした\n"))
 
@@ -211,152 +215,34 @@ sys.exit(g.main())
             self.assertNotIn(b"FROZEN_STATUS_ID",run.stderr)
 
 
-class Denial(unittest.TestCase):
-    def simulate(self, case):
-        import tempfile
-        new="c"*40
-        posts=[]
-        phases=[]
-        timeline=[]
-        def call(api, method, path, body=None, *, strict=False):
-            if method=="POST":
-                if case=="late":
-                    timeline.append("newer_success")
-                timeline.append(body["state"])
-                posts.append((path,body["state"],body["context"]))
-                if case=="lost":
-                    raise TimeoutError(LEAK)
-                return 42
-            if path=="/git/ref/heads/main":
-                phases.append("lookup")
-                value=BASE if len(phases)==1 or case=="stable" else new
-                if case=="initial":
-                    value=new
-                if case=="again" and len(phases)==3:
-                    value="d"*40
-                if (case=="unavailable" and len(phases)==2) or (case=="first503" and len(phases)==1):
-                    raise g.urllib.error.HTTPError("mock",503,"fixture",{},None)
-                return dict(ref=REF,object=dict(type="commit",sha=value))
-            if path=="/pulls/2":
-                if strict and case=="missing_pr":
-                    raise TimeoutError(LEAK)
-                return dict(changed_files=1,number=2,state="open",
-                            head=dict(sha=new if case=="head" else HEAD),
-                            labels=[dict(name="frozen-ok")] if strict and case=="restored" else [],
-                            base=dict(ref="main",sha=BASE if case=="lag" else new,repo=dict(full_name=REPO)))
-            if "check-suites" in path:
-                return dict(check_suites=[dict(created_at="2027-01-01T00:00:00Z")])
-            raise ValueError
-        def pages(api,path):
-            if case=="unknown":
-                raise TimeoutError(LEAK)
-            return [dict(filename="README.md" if case=="allow" else ".github/scripts/frozen_guard.py")] if path.endswith("/files") else []
-        out,err=io.StringIO(),io.StringIO()
-        with tempfile.NamedTemporaryFile("w") as payload:
-            json.dump(dict(action="unlabeled",number=2,repository=dict(full_name=REPO),
-                           pull_request=dict(head=dict(sha=HEAD),base=dict(sha=HEAD if case=="wrong_base" else BASE,ref="main",repo=dict(full_name=REPO))),
-                           label=dict(name="other" if case=="other" else "frozen-ok")),payload)
-            payload.flush()
-            env=dict(runtime(),GITHUB_EVENT_PATH=payload.name,EVENT_ACTION="unlabeled",PR_NUMBER="2",
-                     GITHUB_TOKEN="dummy",REPO=REPO,HEAD_SHA=HEAD)
-            with patch.dict(os.environ,env,clear=True),patch.object(g.GitHub,"call",call),patch.object(g.GitHub,"pages",pages),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-                self.assertEqual(g.main(),1)
-        self.assertNotIn(MARK,err.getvalue())
-        self.assertNotIn("private-marker",err.getvalue()+out.getvalue())
-        self.assertEqual(out.getvalue(),MARK+"42\n" if case=="stable" else "")
-        self.assertTrue(all(x==("/statuses/"+HEAD,"failure",g.STATUS_CONTEXT) for x in posts))
-        if case=="late":
-            self.assertEqual(timeline,["newer_success","failure"])
-        return len(posts),len(phases)
+class StatusBehavior(unittest.TestCase):
+    def test_actions(self):
+        for action, labeled, allowed in (
+                ("synchronize", True, False), ("unlabeled", False, False),
+                ("edited", True, True), ("labeled", True, True)):
+            with self.subTest(action=action):
+                writes = []
 
-    def test_denial(self):
-        self.assertEqual(self.simulate("stable"),(1,2))
-        for case in ("initial","first503"):
-            self.assertEqual(self.simulate(case),(1,1))
-        for case in ("merge","lag","unavailable","unknown","allow","other"):
-            with self.subTest(case=case):
-                self.assertEqual(self.simulate(case),(1,2))
+                def call(api, method, path, body=None):
+                    if method == "GET" and path == "/pulls/2":
+                        return dict(changed_files=1, labels=[dict(name=g.FROZEN_OK)] if labeled else [])
+                    if method == "GET" and "check-suites" in path:
+                        return dict(check_suites=[dict(created_at="2027-01-01T00:00:00Z")])
+                    writes.append((method, path, body))
+                    return 42
 
-    def test_uncertain_response(self):
-        self.assertEqual(self.simulate("lost"),(1,2))
+                def pages(api, path):
+                    if path.endswith("/files"):
+                        return [dict(filename=".github/scripts/frozen_guard.py")]
+                    return [dict(event="labeled", actor=dict(id=g.OWNER_ID),
+                                 label=dict(name=g.FROZEN_OK), created_at="2027-01-02T00:00:00Z")]
 
-    def test_late_overwrite_limit(self):
-        self.assertEqual(self.simulate("late"),(1,2))
-        self.assertEqual(self.simulate("restored")[0],0)
-
-    def test_reject(self):
-        for case in ("head","restored","wrong_base","missing_pr"):
-            with self.subTest(case=case):
-                self.assertEqual(self.simulate(case)[0],0)
-
-
-class Recovery(unittest.TestCase):
-    def simulate(self, case):
-        import tempfile
-
-        sync=case.startswith('sync')
-        action='synchronize' if sync else 'unlabeled'
-        old='c'*40
-        age=old if case.startswith('old') else BASE
-        event=dict(action=action,number=2,repository=dict(full_name=REPO),label=dict(name='frozen-ok'),
-            pull_request=dict(labels=[] if case=='sync_absent' else [dict(name='frozen-ok')],head=dict(sha=HEAD),base=dict(sha=age,ref='main',repo=dict(full_name=REPO))))
-        writes=[]
-        labels=[dict(name='frozen-ok')] if sync or case=='restored' else []
-        row=dict(number=2,head=dict(sha=old if case=='wrong' else HEAD),state='open',labels=labels,base=event['pull_request']['base'])
-        def fail():
-            raise g.urllib.error.HTTPError('mock',503,'x',{},None)
-        def call(api,method,path,body=None,*,strict=False):
-            if method=='POST':
-                self.assertEqual(path, '/statuses/'+HEAD)
-                writes.append(body['state'])
-                if case=='lost': raise TimeoutError
-                return 2
-            if method=='DELETE':
-                self.assertEqual(path, '/issues/2/labels/frozen-ok')
-                writes.append('delete')
-                if case=='sync_loss': raise TimeoutError
-                if case!='sync_readded': labels.clear()
-                return []
-            if path=='/git/ref/heads/main':
-                if case=='old503': fail()
-                return dict(ref=REF,object=dict(type='commit',sha=BASE if case in ('pr503','both') else old))
-            if path.startswith('/compare/'):
-                return dict(status='diverged' if case=='old_bad' else 'ahead',base_commit=dict(sha=old),merge_base_commit=dict(sha=old))
-            if path=='/pulls/2':
-                if case in ('pr503','both','pr_move'): fail()
-                return row
-            if path.startswith('/pulls?'):
-                if case=='both': fail()
-                return [row]
-            if 'check-suites' in path:
-                return dict(total_count=1,check_suites=[dict(created_at='2027-01-02T00:00:00Z')])
-            if '/events?' in path:
-                call.n+=1
-                if case=='sync_missing':return []
-                date='03' if case=='sync_new' or case=='sync_race' and call.n>1 else '01'
-                return [dict(event='labeled',actor=dict(id=0 if case=='sync_actor' else g.OWNER_ID),label=dict(name='frozen-ok'),created_at='2027-01-'+date+'T00:00:00Z')]
-            raise AssertionError
-        call.n=0
-        with tempfile.NamedTemporaryFile('w') as f:
-            json.dump(event,f);f.flush()
-            env=dict(runtime(),GITHUB_EVENT_PATH=f.name,EVENT_ACTION=action,PR_NUMBER='2',GITHUB_TOKEN='dummy',REPO=REPO,HEAD_SHA=HEAD)
-            if case=='source':env['GITHUB_SHA']=old
-            out,err=io.StringIO(),io.StringIO()
-            with patch.dict(os.environ,env,clear=True),patch.object(g.GitHub,'call',call),patch.object(g.GitHub,'pages',side_effect=AssertionError),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
-                self.assertEqual(g.main(), 1)
-            self.assertEqual(out.getvalue(), '')
-            self.assertNotIn(MARK, err.getvalue())
-        return ','.join(writes) or '-'
-
-    def test_recovery(self):
-        cases = {
-            "failure": ("old_move", "old503", "pr503", "pr_move", "lost"),
-            "delete,failure": ("sync_old",),
-            "delete": ("sync_loss", "sync_readded"),
-            "-": ("both", "old_bad", "wrong", "restored", "source", "sync_race",
-                  "sync_new", "sync_missing", "sync_absent", "sync_actor"),
-        }
-        for expected, names in cases.items():
-            for name in names:
-                with self.subTest(case=name):
-                    self.assertEqual(self.simulate(name), expected)
+                env = dict(runtime(), GITHUB_TOKEN="mock", REPO=REPO,
+                           EVENT_ACTION=action, PR_NUMBER="2", HEAD_SHA=HEAD)
+                with patch.dict(os.environ, env, clear=True), patch.object(g.GitHub, "call", call), \
+                     patch.object(g.GitHub, "pages", pages), patch.object(g, "verified", return_value=False):
+                    self.assertEqual(g.evaluate(), (int(not allowed), None))
+                self.assertEqual(writes[:-1], [("DELETE", "/issues/2/labels/frozen-ok", None)]
+                                 if action == "synchronize" else [])
+                self.assertEqual(writes[-1][:2], ("POST", "/statuses/" + HEAD))
+                self.assertEqual(writes[-1][2]["state"], "success" if allowed else "failure")

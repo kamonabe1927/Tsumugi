@@ -6,21 +6,16 @@
 
 環境変数:
     GITHUB_TOKEN  REPO  PR_NUMBER  HEAD_SHA  EVENT_ACTION
-    GITHUB_EVENT_NAME  GITHUB_EVENT_PATH  GITHUB_REPOSITORY  GITHUB_REF
-    GITHUB_SHA  GITHUB_WORKFLOW_SHA  GITHUB_WORKFLOW_REF
     FROZEN_FILE（省略時 .github/frozen-paths.txt）
 
-対象はイベントの PR 先端。成功と結果番号には判定前と発行直前の main 一致が必要。
-main の照合不能・不一致や取消時の PR 詳細 503 では、信頼済み実行と対象を別途確認できた場合だけ
-Frozen guard (status) の failure を一度試みる。番号は出さず、終了コードは 1。
-対象不明なら書き込まない。発行後の例外では再送しない。
+結果は PR の最新 commit に commit status（context: Frozen guard (status)）として付け、
+許可が無ければ終了コード 1 で終わる。実行基点と発行応答の照合は番号の記録にだけ使う。
 """
 
 from __future__ import annotations
 
-import contextlib
-import datetime
 import fnmatch
+import contextlib
 import json
 import os
 import re
@@ -167,15 +162,12 @@ def invalid_number(_):
     raise ValueError
 
 
-def publish(req, body, head):
-    # One POST only. Never follow redirects or print untrusted response data.
-    with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
-        if type(response.status) is not int or response.status != 201 or response.geturl() != req.full_url:
-            raise ValueError
-        lengths = response.headers.get_all("Content-Length", [])
-        data = response.read(65537)
-        if lengths and lengths != [str(len(data))]:
-            raise ValueError
+def result_id(req, body, head, response, data):
+    if type(response.status) is not int or response.status != 201 or response.geturl() != req.full_url:
+        raise ValueError
+    lengths = response.headers.get_all("Content-Length", [])
+    if lengths and lengths != [str(len(data))]:
+        raise ValueError
     if len(data) > 65536:
         raise ValueError
     obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
@@ -194,7 +186,7 @@ class GitHub:
         self.token = token
         self.base = f"https://api.github.com/repos/{repo}"
 
-    def call(self, method: str, path: str, body: dict | None = None, *, strict=False):
+    def call(self, method: str, path: str, body: dict | None = None):
         req = urllib.request.Request(
             self.base + path,
             method=method,
@@ -205,17 +197,16 @@ class GitHub:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        if method == "POST":
-            return publish(req, body, path.rsplit("/", 1)[-1])
-        if path.startswith("/git/") or strict:
-            with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as r:
-                if r.status != 200 or r.geturl() != req.full_url:
-                    raise ValueError
-                return json.loads(r.read().decode("utf-8"), object_pairs_hook=unique,
-                                  parse_constant=invalid_number)
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
-        return json.loads(data, object_pairs_hook=unique, parse_constant=invalid_number) if data else None
+        parsed = json.loads(data) if data else None
+        if method == "POST":
+            # Validate the already received response. Never repeat the request.
+            try:
+                return result_id(req, body, path.rsplit("/", 1)[-1], r, data)
+            except Exception:
+                return None
+        return parsed
 
     def pages(self, path: str, limit: int = 30) -> list:
         out = []
@@ -248,122 +239,20 @@ def trusted_runtime(env):
     return workflow
 
 
-def main_matches(gh, workflow):
-    ref = "refs/heads/main"
+def verified(gh, env):
     try:
-        current = gh.call("GET", "/git/ref/heads/main")
-        return (current["ref"] == ref and current["object"]["type"] == "commit"
-                and oid(current["object"]["sha"]) == workflow)
+        workflow = trusted_runtime(env)
+        oid(env["HEAD_SHA"])
+        req = urllib.request.Request(gh.base + "/git/ref/heads/main",
+                                     headers={"Authorization": f"Bearer {gh.token}"})
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+            if response.status != 200 or response.geturl() != req.full_url:
+                return False
+            obj = json.loads(response.read(), object_pairs_hook=unique, parse_constant=invalid_number)
+        return (obj["ref"] == "refs/heads/main" and obj["object"]["type"] == "commit"
+                and obj["object"]["sha"] == workflow)
     except Exception:
         return False
-
-
-def target(gh, repo, pr_no, head):
-    pr = gh.call("GET", f"/pulls/{pr_no}", strict=True)
-    return validate(pr, repo, pr_no, head)
-
-
-def validate(pr, repo, pr_no, head):
-    if (type(pr["number"]) is not int or pr["number"] != pr_no or pr["state"] != "open"
-            or pr["head"]["sha"] != head or pr["base"]["ref"] != "main"
-            or pr["base"]["repo"]["full_name"] != repo or type(pr["labels"]) is not list):
-        raise ValueError
-    return pr
-
-
-def sync_label(gh, repo, number, head):
-    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
-        event = json.load(source, object_pairs_hook=unique, parse_constant=invalid_number)
-    snapshot = event["pull_request"]
-    if (event["action"] != "synchronize" or type(event["number"]) is not int
-            or event["number"] != number or number <= 0
-            or event["repository"]["full_name"] != repo or snapshot["head"]["sha"] != head
-            or snapshot["base"]["repo"]["full_name"] != repo or snapshot["base"]["ref"] != "main"
-            or not any(x["name"] == FROZEN_OK for x in snapshot["labels"])):
-        raise ValueError
-    # Never retry DELETE. Require a single, complete history page and recheck.
-    def old():
-        events = gh.call("GET", f"/issues/{number}/events?per_page=100", strict=True)
-        if type(events) is not list or len(events) >= 100:
-            raise ValueError
-        changes = [e for e in events if e["event"] in ("labeled", "unlabeled")
-                   and e["label"]["name"] == FROZEN_OK]
-        if not changes or changes[-1]["event"] != "labeled":
-            raise ValueError
-        if changes[-1]["actor"]["id"] != OWNER_ID:
-            raise ValueError
-        stamps = [e["created_at"] for e in changes]
-        if stamps != sorted(set(stamps)):
-            raise ValueError
-        return changes[-1]
-    first = old()
-    suites = gh.call("GET", f"/commits/{head}/check-suites?per_page=100", strict=True)
-    items = suites["check_suites"]
-    if not items or type(suites["total_count"]) is not int or suites["total_count"] != len(items):
-        raise ValueError
-    times = [item["created_at"] for item in items] + [first["created_at"]]
-    if not all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t) for t in times):
-        raise ValueError
-    for stamp in times:
-        datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
-    if first["created_at"] >= min(times[:-1]):
-        raise ValueError
-    current = target(gh, repo, number, head)
-    if not any(x["name"] == FROZEN_OK for x in current["labels"]) or old() != first:
-        raise ValueError
-    gh.call("DELETE", f"/issues/{number}/labels/{FROZEN_OK}")
-
-
-def deny_unverified_base(gh, env, workflow, pr_no, head, *, alternate=False, sync=False):
-    # A negative status is still a write. Require independent event and PR evidence.
-    if trusted_runtime(env) != workflow or pr_no <= 0:
-        raise ValueError
-    with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
-        event = json.load(source, object_pairs_hook=unique, parse_constant=invalid_number)
-    repo = env["REPO"]
-    action = env["EVENT_ACTION"]
-    base = event["pull_request"]["base"]
-    if (action not in {"opened","synchronize","reopened","edited","labeled","unlabeled"}
-            or event["action"] != action or type(event["number"]) is not int
-            or event["number"] != pr_no or event["repository"]["full_name"] != repo
-            or event["pull_request"]["head"]["sha"] != head
-            or base["repo"]["full_name"] != repo or base["ref"] != "main" or oid(base["sha"]) == head):
-        raise ValueError
-    cancellation = action == "unlabeled" and event["label"]["name"] == FROZEN_OK
-    if base["sha"] != workflow:
-        if not cancellation:
-            raise ValueError
-        ancestor = oid(base["sha"])
-        compare = gh.call("GET", f"/compare/{ancestor}...{workflow}?per_page=1", strict=True)
-        if (compare["status"] != "ahead" or compare["base_commit"]["sha"] != ancestor
-                or compare["merge_base_commit"]["sha"] != ancestor):
-            raise ValueError
-    if not alternate:
-        try:
-            pr = target(gh, repo, pr_no, head)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 503:
-                raise
-            alternate = True
-    if alternate:
-        if not cancellation:
-            raise ValueError
-        rows = gh.call("GET", "/pulls?state=open&base=main&per_page=100", strict=True)
-        [row] = [r for r in rows if r["number"] == pr_no]
-        pr = validate(row, repo, pr_no, head)
-    if action == "synchronize" and any(x["name"] == FROZEN_OK for x in pr["labels"]):
-        if not sync or alternate:
-            raise ValueError
-        sync_label(gh, repo, pr_no, head)
-        pr = target(gh, repo, pr_no, head)
-    if cancellation or action == "synchronize":
-        if any(label["name"] == FROZEN_OK for label in pr["labels"]):
-            raise ValueError
-    gh.call("POST", f"/statuses/{head}", {
-        "state": "failure", "context": STATUS_CONTEXT,
-        "description": "実行基点または対象の通常照合を完了できませんでした",
-    })
-    return 1, None
 
 
 def evaluate():
@@ -373,34 +262,30 @@ def evaluate():
     head = env["HEAD_SHA"]
     action = env.get("EVENT_ACTION", "")
 
-    oid(head)
-    base = trusted_runtime(env)
-    if not main_matches(gh, base):
-        return deny_unverified_base(gh, env, base, pr_no, head, sync=True)
+    initial = verified(gh, env)
 
-    def status(ok: bool, msg: str) -> int:
+    def status(ok: bool, msg: str) -> int | None:
         return gh.call("POST", f"/statuses/{head}", {
             "state": "success" if ok else "failure",
             "context": STATUS_CONTEXT,
             "description": msg[:139],
         })
 
-    try:
-        pr = target(gh, env["REPO"], pr_no, head)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 503:
-            raise
-        return deny_unverified_base(gh, env, base, pr_no, head, alternate=True)
-    if action == "synchronize" and any(x["name"] == FROZEN_OK for x in pr["labels"]):
-        sync_label(gh, env["REPO"], pr_no, head)
-        pr = target(gh, env["REPO"], pr_no, head)
-        if any(x["name"] == FROZEN_OK for x in pr["labels"]):
-            raise ValueError
     decided = False
     try:
         with open(env.get("FROZEN_FILE", ".github/frozen-paths.txt"), encoding="utf-8") as fp:
             rules = parse_frozen(fp.read())
+        pr = gh.call("GET", f"/pulls/{pr_no}")
         labels = [lb["name"] for lb in pr.get("labels", [])]
+
+        # 新しい commit が足されたら、許可は付け直す（loop-guard §3.2）
+        if action == "synchronize" and FROZEN_OK in labels:
+            try:
+                gh.call("DELETE", f"/issues/{pr_no}/labels/{FROZEN_OK}")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+            labels.remove(FROZEN_OK)
 
         files = gh.pages(f"/pulls/{pr_no}/files")
         if len(files) != pr.get("changed_files"):
@@ -430,18 +315,13 @@ def evaluate():
                         issues_ok.append(n)
         ok, msg = decide(frozen, pr_ok, issues_ok)
         decided = True
-    except Exception:  # 判定不能時も既存どおり failure を発行する
-        ok, msg = False, "判定できませんでした"
+    except Exception as e:  # noqa: BLE001 判定できないときは通さない（fail-closed）
+        ok, msg = False, f"判定できませんでした: {type(e).__name__}: {e}"
 
-    trusted_message = decided and not unsafe(msg)
-    if not trusted_message:
-        ok, msg = False, "判定できませんでした"
-    if trusted_runtime(env) != base:
-        raise ValueError
-    if not main_matches(gh, base):
-        return deny_unverified_base(gh, env, base, pr_no, head)
+    # Observation never changes the existing status decision or retries the POST.
+    record = decided and initial and verified(gh, env) and not unsafe(msg)
     result = status(ok, msg)
-    return (0 if ok else 1), (result if trusted_message else None)
+    return (0 if ok else 1), (result if record else None)
 
 
 @contextlib.contextmanager
