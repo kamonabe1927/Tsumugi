@@ -2496,7 +2496,7 @@ fn shared_dag_sort_is_bounded_in_both_engines() {
     source.push_str(&format!("print(sort([d{depth}, d{depth}]))\n"));
 
     for use_vm in [false, true] {
-        // default profile（revision 0.21）。fuel（step）上限が bound になる。
+        // default profile（既定は `CURRENT`）。fuel（step）上限が bound になる。
         let output = run_repl_process(&source, use_vm, &[]);
         let (_stdout, stderr) = output_text(&output);
         let mode = if use_vm { "VM" } else { "tree" };

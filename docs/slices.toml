@@ -3797,11 +3797,12 @@ order      = 164
 [[slice]]
 id         = "placeholder-rev-011"
 title      = "言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる（REV-011）"
-status     = "ready"
+status     = "done"
 parent     = "REV-011"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-rev-011 実装スライス（言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる）" }
 acceptance = ["VDC-AT-01..05"]
 design_pr  = 887
+impl_pr    = 907
 order      = 165
 
 # placeholder-rev-011（REV-011）の設計で、engine 差の分を分けた（判断役が選択（PR #887）、Q2=A）。verification-release-operations §4.2 の「language-spec.md が既知 backend 差として

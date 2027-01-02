@@ -43,7 +43,7 @@
 | REV-007 | `ExecutionContext` の session state と run meter を request ごとに分離 | 🟡 | [実行予算・協調実行仕様](execution-control.md) |
 | REV-008 | 全 stable execution へ transaction を適用（REPL は AUD-024 で完了） | 🟡 | [組み込みAPI仕様](embedding-api.md)・[実行予算・協調実行仕様](execution-control.md) |
 | REV-010 | 32-bit target の `i64 as usize` wrap を `try_from`/checked へ | ✅ | [実行予算・協調実行仕様](execution-control.md) |
-| REV-011 | language revision・engine 差・status を機械可読な単一正本から生成 | ⬜ | — |
+| REV-011 | language revision・engine 差・status を機械可読な単一正本から生成 | 🟡 | [検証・リリース・運用設計](verification-release-operations.md) §3.1・§3.2・§4.2 |
 | REV-012 | call 評価順の status / doc drift 解消（意味論正本は第5節＝AUD-017）。`depth-counting`（128 user frame の統一）: 済み。`callee-precedence`（callee 先行への precedence 変更）: 未着手。`src/limits.rs` の doc の整理は fix-limits-call-order-doc | 🟡 | [次期意味論・実装決定](semantic-decisions.md) §17.5 |
 | REV-014 | sandbox/env/limits/stdio/clock を `EngineConfig`/`ExecutionRequest` へ移す | ⬜ | [Capability Model仕様](capability-model.md)・[組み込みAPI仕様](embedding-api.md) |
 | REV-016 | script からの Rc cycle による回収不能 heap（baseline 課金・clear・tenant 分離） | ⬜ | [設計](design.md) |
