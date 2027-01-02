@@ -494,15 +494,16 @@ stdoutだけの一致、hello smoke、benchmark優位性はconformanceの証拠�
 
 ```bash
 # source checkoutから開発版をinstall
-cargo install --locked --path .
+cargo install --locked --path . --bin tsumugi
 
 # 同じpackageを明示的に再install
-cargo install --locked --path . --force
+cargo install --locked --path . --bin tsumugi --force
 
 # 公開済みrelease tagからinstall
-cargo install --locked --git https://github.com/kamonabe1927/tsumugi.git --tag v<semver> tsumugi
+cargo install --locked --git https://github.com/kamonabe1927/tsumugi.git --tag v<semver> --bin tsumugi tsumugi
 ```
 
+- `--bin tsumugi`を必ず付け、開発用のbin（`gen_builtins_doc`）を利用者の`bin`へ入れない（理由はplaceholder-aud-045の決定記録のQ2）。
 - install先はCargo既定の`$CARGO_HOME/bin`、未設定時は`~/.cargo/bin`とする。
 - PATHへ`$HOME/.cargo/bin`を追加する。
 - bare `cargo install tsumugi`はcrates.io publishを別途承認するまでsupported手順に記載しない。
@@ -974,6 +975,7 @@ release gateの100%は統計的availabilityではなく、1件でも欠ければ
 cargo install --locked --force \
   --git https://github.com/kamonabe1927/tsumugi.git \
   --tag v<previous-semver> \
+  --bin tsumugi \
   tsumugi
 ```
 
@@ -1026,7 +1028,7 @@ cargo llvm-cov --all-features --workspace \
 cargo metadata --locked --no-deps --format-version 1
 cargo package --locked
 cargo package --locked --list
-cargo install --locked --path . --force
+cargo install --locked --path . --bin tsumugi --force
 
 smoke_file="$(mktemp)"
 printf 'print("tsumugi smoke ok")\n' > "$smoke_file"
@@ -2153,6 +2155,64 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - **Q1 = A**（AUD-022 の残りの分け方と最初のスライス）: §6.2 の budget の境界の表を本スライスにし、残りを後続 5 本（`todo`）に分ける。理由: §16 Slice 3 の変更対象は 4 つの仕組み（fuzz target、schedule、matrix harness、stress・failure injection）を並べていて、1 本では[開発ループ手順書](loop-runbook.md) §14.1 に収まらない。budget の表は `src/`・依存・凍結ファイルを変えず、今の CI の `cargo test` で走るので、すぐに再現可能な検証になる（原則 3・9、優先順位の表「再現可能な検証」）。本スライスの範囲は §6.2 の表の境界だけで、同節の「全fieldで次も必須とする」の箇条は `aud-022-audit-budget-matrix` に残る。採らなかった案: B（fuzz target を先にする）は、nightly と依存 crate を本体の build・MSRV から切り離す形の判断が先に要り、PR の `fuzz-smoke` は `.github/**`（凍結）なので CI で走らせる場所がまだ無い。C（capability・budget・audit の matrix を 1 本にまとめる）は、仕組みが 3 つになり、受入基準も 5 項目を超えて §14.1 の上限に収まらない（原則 8）。
   - **Q2 = A**（目標との差 1・2 の扱い）: 実装 PR で逸脱一覧に行を足し、テストは今の値を「既知の差」の表として持つ。`src/` は変えず、直すスライスは足さない。理由: 差が記録に残り、差が消えたらテストが落ちて行を消すことに気づける（原則 9）。テストを足すスライスに tree と VM の `src/` の変更を混ぜない（原則 8、手順書 §14.1）。逸脱一覧の行をスライスにするのは週次計画か kamonabe の issue、という流入の弁（手順書 §12.3）にも合う。どちらの差も上限の判定は効いたままで、main に前からあり、このスライスが作るものでも広げるものでもない。**守ること:** 既知の差の表は目標を変えない（実装範囲 5）。審査が引き継ぎとして後続のスライスを求めたときは、[開発ループの守り](loop-guard.md) §4.3 に従う（この決定は審査の結論を先取りしない）。採らなかった案: B（collection の peak だけを直す）は、tree と VM の `src/` の変更が入って仕組みが 2 つになり、課金・監査の観測値を変える変更として別の受入基準と差分テストが要る。差 2 は残り、扱いも揃わない。C（差を書かない）は、分かった差を記録せず、原則 9「未解決事項も記録」に反しうる。
   - **Q3 = A**（N−1・N・N+1 の作り方）: script を固定し、上限を使用量 U の U+1・U・U−1（と 0）にする。§6.2 の「消費量を厳密に`N-1`、`N`、`N+1`へ構成する」は、この形で満たすと読む。§6.2 の本文（目標）は書き換えない。理由: 「消費 U・上限 U+1／U／U−1」は「上限 N・消費 N−1／N／N+1」と同じ大小関係で、§6.2 が確かめたい境界をそのまま見る。fuel と heap は課金表の版で値が動き、1 刻みの script を 3 本ずつ持つ形は版のたびに作り直しになる。1 つの形で 19 個を書け（原則 8）、fuel と heap 以外の U を表に数で書くので、読み方と課金が同じ向きに誤っても気づける（原則 9）。挙動・公開 API は変えない。採らなかった案: B（上限を N に固定し、消費の違う script を 3 本ずつ作る）は §6.2 の字面どおりだが、fuel と heap で 1 刻みの script を作りにくい。確かめられる関係は A と同じで、壊れやすさだけが増える。
+
+### placeholder-aud-045 実装スライス（README に install の案内を書き、案内の command を `cargo test` で確かめる）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-045` を正とする。AUD-045（MSRV・CI・install・release・OCI・運用 gate）の残りのうち、§16 Slice 1 で未了の install の案内（§7.1）を切る。判断の候補 Q1〜Q4 を設計 PR #906 に出し、判断役が Q1〜Q4 = A を選択した（PR #906）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
+
+- **設計時点の事実**（main `897749b`。cargo 1.99.1・macOS で、リポジトリの外の一時 directory に install して確かめた）:
+  1. `README.md`・`README.ja.md` に `cargo install`・`.cargo/bin`・uninstall の記述は無い（`install`・`PATH` を文字列で探した）。package version と言語 revision が独立した番号であることは `README.ja.md:32` にある。§16 Slice 1 のほかの変更対象（`rust-version`、`msrv` job）は入っている（`Cargo.toml`、`.github/workflows/ci.yml`）。
+  2. Git tag と GitHub Release は 0 件である（GitHub の API）。§7.1 の tag からの install は、まだ実行できない。
+  3. `cargo install --locked --path .` は成功し、install した `tsumugi` は script の出力を出して終了コード 0 になる。同じ version をもう一度 install すると、`--force` の有無によらず置き換わる。`cargo uninstall tsumugi` は入れた実行ファイルを消す。
+  4. **分かった問題:** main `897749b` の §7.1 の command（`--bin` が無い）だと、`tsumugi` のほかに開発用の `gen_builtins_doc` も install される（`src/bin/gen_builtins_doc.rs`。実行した場所に `docs/generated/builtins.md` を作るツール）。`--bin tsumugi` を付けると `tsumugi` だけになる。§7.2 の archive は binary を 1 つだけ置く形で、`gen_builtins_doc` を配る想定は無い。
+  5. tag からの経路は、リポジトリの写しに `v0.1.0`・`v0.2.0` の tag を付けた一時リポジトリを `--git file://…` に渡して試した。`--tag` と `--bin tsumugi` を付けた install、新しい tag への更新、`--force` を付けた古い tag への戻し、uninstall がどれも成功し、`tsumugi --version` の番号が tag に合って変わった。
+  6. 空の `CARGO_HOME` で `cargo test --no-run --locked --all-features --test slices_contract` を走らせたあと、`cargo install` は `--offline` で成功した。debug build で約 5 秒だった。
+  7. 子の cargo を呼ぶテストの先例は `tests/no_default_features_build.rs`（専用の `--target-dir`）。`cargo install` を走らせるテストは無い（`tests/` を `cargo install` で探した）。`--version` の stdout を完全一致で見るテストも無い（`tests/cli_vm_warning.rs:112` は warning の数だけを見る）。
+  8. main の ruleset の必須 check は `Lint (fmt + clippy)`・`Loop scripts (python)`・`Test`（3 OS）・`MSRV (1.97.0)`・`Coverage` の 7 つである（GitHub の API）。VRO-AT-01 の「required」に当たる設定は入っているが、リポジトリの外の設定なので `cargo test` では確かめられない。
+- **AUD-045 の残りの仕分け**（Q1）:
+
+  | 残り | 扱い |
+  |---|---|
+  | README の install の案内（§7.1） | 本スライス |
+  | `tsumugi --version` の固定の出力（§7.1） | 後続の `aud-045-version-output`（`todo`） |
+  | `coverage`・`docs`・`manifest` の job、SHA pin、artifact の保存期間、release の workflow（§4・§7・§8） | `.github/**` は凍結ファイルで、ループは変えない（[開発ループの守り](loop-guard.md) §3.1）。冒頭の逸脱一覧の行に残す |
+  | OCI image（§9） | 検証済みの draft release のあとに始める（§16 Slice 5 の開始条件）。逸脱一覧の行に残す |
+  | Kubernetes の参照用 Job（§10・§11） | image の公開前に作らない（§1.1）。逸脱一覧の行に残す |
+  | 運用 SLO・証跡（§13） | 参照用 Job のあと（§16 Slice 7）。逸脱一覧の行に残す |
+- **実装範囲**（`README.md`・`README.ja.md` と、新しい `tests/install_contract.rs`。`src/` は変えず、依存 crate も足さない）:
+  1. **README**: `README.ja.md` に「## インストール」、`README.md` に「## Install」を、クイックスタートの前に足す。中身は次のとおり。
+     - source からの install: `cargo install --locked --path . --bin tsumugi`
+     - 同じものの再 install: `cargo install --locked --path . --bin tsumugi --force`
+     - release tag からの install: `cargo install --locked --git https://github.com/kamonabe1927/tsumugi.git --tag v<semver> --bin tsumugi tsumugi`。公開した release はまだ無く、最初の release のあとに使えることを、command のすぐ前に書く（Q3）。この注記は command から離さず、最初の release の PR で消す。
+     - install 先（`$CARGO_HOME/bin`、未設定なら `~/.cargo/bin`）と、PATH への追加: `export PATH="$HOME/.cargo/bin:$PATH"`（Windows は `%USERPROFILE%\.cargo\bin`）。`CARGO_HOME` を変えているときは、その `bin` を足す。
+     - uninstall: `cargo uninstall tsumugi`
+     - 要る Rust は `Cargo.toml` の `rust-version` を見ること（番号は写さない。写しを増やすと placeholder-rev-011 の検査の表に足すことになる）。
+     - crates.io には公開していないこと、tag からの install は低保証の経路で、署名ずみ binary と同じ保証を持たないこと（§7.1）。
+  2. **目標の章の command**（本設計 PR で直した。Q2）: §7.1 の 3 つの `cargo install` と、§14.1・§15.3 の `cargo install` に `--bin tsumugi` を足した。変わるのは command の文面だけで、実装 PR では変えない。
+  3. **文書の検査**: 両方の README の install の節の `bash` のブロックに上の 5 つの command が 1 行ずつあること、README 全体で `cargo install` で始まる行がどれも `--locked` と `--bin tsumugi` を持ち、`--path .` か `--git … --tag …` のどちらかを使うこと（`cargo install tsumugi` を案内しない）を確かめる。§7.1 の 3 つの command が README と同じであることも確かめる。検査は「ファイルの中身 → 問題の一覧」の関数にし、崩した文字列で落ちることを同じファイルのテストで確かめる。改行は CRLF を LF に直してから読む。
+  4. **実行の検査**（Q4）: README の source からの command を、`CARGO_TARGET_TMPDIR` の下の `--root`・`--target-dir` に向けて子の cargo で走らせる。足す引数はこの 2 つと `--offline`・`--debug` だけで、`RUSTFLAGS`・`CARGO_ENCODED_RUSTFLAGS` は外す。install した実行ファイルを §15.3 の smoke の script で走らせ、`--force` で入れ直し、uninstall する。CI で延びる時間は測っていない（事実 6 は手元の値）ので、実装 PR の本文に CI の実測を書く。
+- **範囲外（逸脱）:**
+  - 上の表で本スライス以外に回したもの。冒頭の逸脱一覧の行はそのまま残る。
+  - tag からの install・更新・戻しを `cargo test` で確かめること。release tag がまだ無い。事実 5 は一時リポジトリでの確かめで、GitHub の release tag で再現できること（VRO-AT-11）の証拠にはしない。
+  - rollback の案内（§14.1）。戻す先の release が無いので、§16 Slice 4 の install/rollback runbook で書く。
+  - PATH の command の実行。shell と OS で違うので、文があることだけを確かめる。
+  - release build での install。検査は時間を抑えるため `--debug` で走らせる。
+  - `gen_builtins_doc` を bin でなくすこと（Q2 の B）。`--bin` を付けずに install した人には、今と同じく両方が入る。
+- **既存テスト:** 変えるものは無い。`markdown_relative_links_resolve`（`tests/slices_contract.rs`）は README も読むので、足すリンクは実在するファイルに向ける。
+- **done にする実装 PR で直す文書:** 冒頭の逸脱一覧から README の install の行を消す。`docs/phase-gates.toml` は VRO-AT-01〜03・10〜15 の `open` から `placeholder-aud-045` を外す。どの行も確かめていない要素が残るので `tests = []` のままにし（§19.2 の D-198 の決定記録）、残りの数は変わらない。VRO-AT-11 の `note` には、source からの install はこのテストが確かめ、GitHub の release tag からの install・更新・rollback は確かめていないことを書く（`open` の `aud-045-version-output` は残す）。`README.ja.md` の `tests/` の一覧に 1 行足す。ロードマップの AUD-045 は 🟡 のままにする。
+- **想定の変更規模:** `src/` 0 行、テスト 150〜250 行、文書 50〜70 行。触る仕組みは install の契約テスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、同節の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威:** [脅威モデル](threat-model.md) §6 の B1〜B6 の実行時の挙動は変えない。配布の経路は TM-012（改竄された依存・更新）に関わり、`--locked` を必ず付けること、tag からの install が低保証であることを README に書く（INS-AT-01・02）。
+- **受入基準:**
+  - **INS-AT-01（案内の command）:** 両方の README の install の節に、source からの install・再 install・tag からの install・PATH への追加・uninstall の 5 つの command があり、`cargo install` の 3 つは §7.1 と一致する。確かめ方: `tests/install_contract.rs`。
+  - **INS-AT-02（誤った案内をしない）:** README の `cargo install` の行は、どれも `--locked` と `--bin tsumugi` を持ち、`--path .` か `--git … --tag …` を使う。公開した release がまだ無いこと（tag からの command のすぐ前）、crates.io に無いこと、tag からの install が低保証であることが両方の README にある。確かめ方: 行の形は同上、3 つの文は差分のレビュー。
+  - **INS-AT-03（実行）:** source からの command で install すると、`bin` に入るのは `tsumugi` だけで、smoke の script の stdout が `tsumugi smoke ok` と改行に完全に一致し、終了コードが 0、`--version` の stdout が `tsumugi <package version>` で始まる（後続の `aud-045-version-output` が続きを足しても通る形）。`--force` の入れ直しが成功し、uninstall のあとに実行ファイルが残らない。確かめ方: 同上（3 OS の CI）。
+  - **INS-AT-04（崩すと落ちる）:** 次の文字列をそれぞれ渡すと、そのファイルを挙げた問題が返る: 5 つの command のどれか 1 つを消す、`--locked` を外す、`--bin tsumugi` を外す、`cargo install tsumugi` を足す、`--tag` を `--branch main` にする、install の節を消す、§7.1 の command だけを変える。確かめ方: 同じファイルのテスト。
+  - **INS-AT-05（変えない範囲）:** 差分に `src/`・`.github/`・`Cargo.toml`・`Cargo.lock` が無く、既存テストを変えずに CI が通る。確かめ方: 差分と CI。
+- **決定記録（判断役が選択（PR #906）。Q1=A・Q2=A・Q3=A・Q4=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/906#issuecomment-8301899274 、決定 https://github.com/kamonabe1927/Tsumugi/pull/906#issuecomment-8301938367 。
+  - **Q1 = A**（AUD-045 の残りの分け方）: README の install の案内と契約テストを本スライスにし、`--version` の固定の出力を後続の `aud-045-version-output`（`todo`）に分ける。`.github/**` の変更が要る分と、release・image の公開を待つ分はスライスにせず、逸脱一覧の行に残す。理由: §16 は依存順を固定していて、Slice 1 の未了分が先である。`src/` を変えない 1 つの仕組みに収まる（原則 8、[開発ループ手順書](loop-runbook.md) §14.1）。ループは `guard` 区分のファイルを変える PR を自分から出さず（[開発ループの守り](loop-guard.md) §3.1。先例は placeholder-rev-024 の Q3=A）、残りは逸脱一覧に記録が残る（原則 9）。採らなかった案: B（`--version` も入れる）は、commit の SHA の取り方という別の判断と `src/`・build script の変更が入り、仕組みが 2 つになる。C（残りを全部スライスにする）は、凍結と開始条件が解けないかぎり進まず、寝かせと目覚めを繰り返すだけで、逸脱一覧より見える情報も増えない。
+  - **Q2 = A**（`gen_builtins_doc` も入ること）: 案内する `cargo install` に `--bin tsumugi` を付け、§7.1・§14.1・§15.3 の command も同じ形に直す。理由: `src/`・`Cargo.toml` を変えずに、利用者に入るものを `tsumugi` だけにでき、変更が最も小さい（原則 8）。§7.2 の archive が binary を 1 つだけ置く形ともそろう。言語の挙動・公開 API は変えない。採らなかった案: B（`examples/` に移す）は、生成の command と、それを書いた文書・生成物・監査テストの除外の一覧を直す別の変更が入る。C（そのままにして README に書く）は、実行した場所にファイルを作る開発用ツールが利用者の PATH に残る。
+  - **Q3 = A**（release の前に tag からの install を書くか）: command を書き、公開した release はまだ無く最初の release のあとに使えることを、すぐ前に書く。理由: §7.1 は tag からの install を supported な経路に挙げ、逸脱一覧の README の行もこの案内が無いことを逸脱とする。今は使えないことを同じ場所に書くので、確かめていない経路を使えるようには見せない（原則 9）。**守ること:** GitHub の release tag で確かめていないことを、範囲外の記述と VRO-AT-11 の `open`・`note` に残す。注記は最初の release の PR まで command から離さない。採らなかった案: B（最初の release まで書かない）は、逸脱一覧の行が半分残り、案内とテストの変更が release の作業に持ち越される。C（注記なしで書く）は、今は失敗する command を使えるものとして案内し、原則 9 に反しうるとして外した。
+  - **Q4 = A**（確かめ方）: 文の検査に加えて、source からの install・smoke・入れ直し・uninstall を `cargo test` の中で子の cargo に実行させる。理由: §15.3 の install smoke を 3 OS の CI で毎回再現でき、`bin` に入るのが `tsumugi` だけであることも実行で確かめられる（原則 9、優先順位の表「再現可能な検証」）。**守ること:** 実装 PR に CI の実測の時間を書く。採らなかった案: B（文の検査だけ）は、command や bin の構成が変わって壊れても気づけない。
 
 ## 17. 最終受入基準
 
