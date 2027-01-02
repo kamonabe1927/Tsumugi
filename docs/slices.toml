@@ -3831,11 +3831,12 @@ order      = 193
 [[slice]]
 id         = "placeholder-rev-014"
 title      = "同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する（REV-014）"
-status     = "ready"
+status     = "done"
 parent     = "REV-014"
 spec       = { doc = "docs/embedding-api.md", section = "placeholder-rev-014 実装スライス（同一 process の tenant ごとに capability・引数・budget・clock が分かれることをテストで固定する）" }
 acceptance = ["EIS-AT-01..05"]
 design_pr  = 888
+impl_pr    = 909
 order      = 166
 
 # placeholder-rev-014（REV-014）の設計で見つけた残りを分けた（判断役が選択（PR #888）、Q3=A）。legacy の filesystem（FilesystemCapability::new_legacy）が、相対 path を操作のたびに process の CWD で

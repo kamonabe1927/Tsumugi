@@ -570,3 +570,77 @@ fn fhb_at_05_rustix_outside_adapter() {
         );
     }
 }
+
+// EIS-AT-05: 同じ宣言が別の場所に増えても検出するため、行の重複を残す。
+fn shared_state(file: &str, source: &str) -> Vec<(String, String)> {
+    let patterns = [Pattern {
+        key: "shared",
+        texts: &[
+            "static",
+            "thread_local",
+            "OnceLock",
+            "LazyLock",
+            "OnceCell",
+            "LazyCell",
+        ],
+        use_paths: &[
+            "std::thread_local",
+            "std::sync::OnceLock",
+            "std::sync::LazyLock",
+            "std::cell::OnceCell",
+            "std::cell::LazyCell",
+            "core::cell::OnceCell",
+            "core::cell::LazyCell",
+        ],
+        use_modules: &[],
+    }];
+    source_scan::scan_source(file, &source.replace("'static", "'lifetime"), &patterns)
+        .into_iter()
+        // Chunk ごとの名前キャッシュで、process・thread 全体には共有しない。
+        .filter(|v| !(file == "chunk.rs" && v.text == "names: std::cell::OnceCell<Box<[String]>>,"))
+        .map(|v| (v.file, v.text))
+        .collect()
+}
+
+#[test]
+fn production_shared_state_is_limited_to_ids_and_callback_guard() {
+    let counter = "static COUNTER: AtomicU64 = AtomicU64::new(1);";
+    let mut allowed = [
+        ("budget.rs", counter), // clock domain ID の採番
+        ("embedding.rs", counter), // EngineId の採番
+        ("embedding.rs", counter), // fault ID の採番
+        ("main.rs", "static NEXT: AtomicU64 = AtomicU64::new(1);"), // CLI link operation ID
+        // 監査 callback の再入検出だけを EngineId ごとに行う。
+        ("audit.rs", "thread_local! {"),
+        ("audit.rs", "static SINK_CALLBACK_STACK: RefCell<Vec<SinkCallbackEntry>> = const { RefCell::new(Vec::new()) };"),
+    ].map(|(file,line)| (file.to_owned(),line.to_owned()));
+    allowed.sort();
+    let mut files = Vec::new();
+    collect_rs(&src_dir(), &mut files);
+    let mut actual = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(src_dir())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        actual.extend(shared_state(&rel, &std::fs::read_to_string(file).unwrap()));
+    }
+    let matches = |mut rows: Vec<_>| {
+        rows.sort();
+        rows == allowed
+    };
+    assert!(matches(actual.clone()), "{actual:#?}");
+    for injected in [
+        "static POLICY: usize = 1;",
+        "use std::sync::{OnceLock as Cache};",
+        "fn f(x: OnceLock<u8>) {}",
+    ] {
+        let mut extra = actual.clone();
+        extra.extend(shared_state("budget.rs", injected));
+        assert!(!matches(extra), "{injected}");
+    }
+    actual.pop();
+    assert!(!matches(actual));
+    assert!(shared_state("lib.rs", "fn f(x: &'static str) {}").is_empty());
+}
