@@ -45,7 +45,7 @@
 | REV-010 | 32-bit target の `i64 as usize` wrap を `try_from`/checked へ | ✅ | [実行予算・協調実行仕様](execution-control.md) |
 | REV-011 | language revision・engine 差・status を機械可読な単一正本から生成 | 🟡 | [検証・リリース・運用設計](verification-release-operations.md) §3.1・§3.2・§4.2 |
 | REV-012 | call 評価順の status / doc drift 解消（意味論正本は第5節＝AUD-017）。`depth-counting`（128 user frame の統一）: 済み。`callee-precedence`（callee 先行への precedence 変更）: 未着手。`src/limits.rs` の doc の整理は fix-limits-call-order-doc | 🟡 | [次期意味論・実装決定](semantic-decisions.md) §17.5 |
-| REV-014 | sandbox/env/limits/stdio/clock を `EngineConfig`/`ExecutionRequest` へ移す | ⬜ | [Capability Model仕様](capability-model.md)・[組み込みAPI仕様](embedding-api.md) |
+| REV-014 | sandbox/env/limits/stdio/clock を `EngineConfig`/`ExecutionRequest` へ移す（facade の分離を検証済み。残りは scheduler の request（E10）と legacy の CWD（`rev-014-legacy-cwd-snapshot`）） | 🟡 | [Capability Model仕様](capability-model.md)・[組み込みAPI仕様](embedding-api.md) |
 | REV-016 | script からの Rc cycle による回収不能 heap（baseline 課金・clear・tenant 分離） | ⬜ | [設計](design.md) |
 | REV-017 | HumanDisplay/CanonicalRepr/TotalOrder の分離による sort/list_dir 全順序化（設計確定・実装済み、revision 0.21、REV-001 と連動） | ✅ | [次期意味論・実装決定](semantic-decisions.md) §17.8 |
 | REV-019 | `now()` の epoch 前/clock error と `u64 as i64` を clock capability + checked で扱う | ⬜ | [Capability Model仕様](capability-model.md)・[実行予算・協調実行仕様](execution-control.md) |
