@@ -11,7 +11,7 @@
     FROZEN_FILE（省略時 .github/frozen-paths.txt）
 
 対象はイベントの PR 先端。成功と結果番号には判定前と発行直前の main 一致が必要。
-main の照合不能・不一致では、信頼済み実行と対象を別途確認できた場合だけ
+main の照合不能・不一致や取消時の PR 詳細 503 では、信頼済み実行と対象を別途確認できた場合だけ
 Frozen guard (status) の failure を一度試みる。番号は出さず、終了コードは 1。
 対象不明なら書き込まない。発行後の例外では再送しない。
 """
@@ -19,6 +19,7 @@ Frozen guard (status) の failure を一度試みる。番号は出さず、終�
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fnmatch
 import json
 import os
@@ -259,6 +260,10 @@ def main_matches(gh, workflow):
 
 def target(gh, repo, pr_no, head):
     pr = gh.call("GET", f"/pulls/{pr_no}", strict=True)
+    return validate(pr, repo, pr_no, head)
+
+
+def validate(pr, repo, pr_no, head):
     if (type(pr["number"]) is not int or pr["number"] != pr_no or pr["state"] != "open"
             or pr["head"]["sha"] != head or pr["base"]["ref"] != "main"
             or pr["base"]["repo"]["full_name"] != repo or type(pr["labels"]) is not list):
@@ -266,7 +271,50 @@ def target(gh, repo, pr_no, head):
     return pr
 
 
-def deny_unverified_base(gh, env, workflow, pr_no, head):
+def sync_label(gh, repo, number, head):
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+        event = json.load(source, object_pairs_hook=unique, parse_constant=invalid_number)
+    snapshot = event["pull_request"]
+    if (event["action"] != "synchronize" or type(event["number"]) is not int
+            or event["number"] != number or number <= 0
+            or event["repository"]["full_name"] != repo or snapshot["head"]["sha"] != head
+            or snapshot["base"]["repo"]["full_name"] != repo or snapshot["base"]["ref"] != "main"
+            or not any(x["name"] == FROZEN_OK for x in snapshot["labels"])):
+        raise ValueError
+    # Never retry DELETE. Require a single, complete history page and recheck.
+    def old():
+        events = gh.call("GET", f"/issues/{number}/events?per_page=100", strict=True)
+        if type(events) is not list or len(events) >= 100:
+            raise ValueError
+        changes = [e for e in events if e["event"] in ("labeled", "unlabeled")
+                   and e["label"]["name"] == FROZEN_OK]
+        if not changes or changes[-1]["event"] != "labeled":
+            raise ValueError
+        if changes[-1]["actor"]["id"] != OWNER_ID:
+            raise ValueError
+        stamps = [e["created_at"] for e in changes]
+        if stamps != sorted(set(stamps)):
+            raise ValueError
+        return changes[-1]
+    first = old()
+    suites = gh.call("GET", f"/commits/{head}/check-suites?per_page=100", strict=True)
+    items = suites["check_suites"]
+    if not items or type(suites["total_count"]) is not int or suites["total_count"] != len(items):
+        raise ValueError
+    times = [item["created_at"] for item in items] + [first["created_at"]]
+    if not all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t) for t in times):
+        raise ValueError
+    for stamp in times:
+        datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    if first["created_at"] >= min(times[:-1]):
+        raise ValueError
+    current = target(gh, repo, number, head)
+    if not any(x["name"] == FROZEN_OK for x in current["labels"]) or old() != first:
+        raise ValueError
+    gh.call("DELETE", f"/issues/{number}/labels/{FROZEN_OK}")
+
+
+def deny_unverified_base(gh, env, workflow, pr_no, head, *, alternate=False, sync=False):
     # A negative status is still a write. Require independent event and PR evidence.
     if trusted_runtime(env) != workflow or pr_no <= 0:
         raise ValueError
@@ -279,15 +327,41 @@ def deny_unverified_base(gh, env, workflow, pr_no, head):
             or event["action"] != action or type(event["number"]) is not int
             or event["number"] != pr_no or event["repository"]["full_name"] != repo
             or event["pull_request"]["head"]["sha"] != head
-            or base["repo"]["full_name"] != repo or base["ref"] != "main" or base["sha"] != workflow):
+            or base["repo"]["full_name"] != repo or base["ref"] != "main" or oid(base["sha"]) == head):
         raise ValueError
-    pr = target(gh, repo, pr_no, head)
-    if action == "unlabeled" and event["label"]["name"] == FROZEN_OK:
+    cancellation = action == "unlabeled" and event["label"]["name"] == FROZEN_OK
+    if base["sha"] != workflow:
+        if not cancellation:
+            raise ValueError
+        ancestor = oid(base["sha"])
+        compare = gh.call("GET", f"/compare/{ancestor}...{workflow}?per_page=1", strict=True)
+        if (compare["status"] != "ahead" or compare["base_commit"]["sha"] != ancestor
+                or compare["merge_base_commit"]["sha"] != ancestor):
+            raise ValueError
+    if not alternate:
+        try:
+            pr = target(gh, repo, pr_no, head)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503:
+                raise
+            alternate = True
+    if alternate:
+        if not cancellation:
+            raise ValueError
+        rows = gh.call("GET", "/pulls?state=open&base=main&per_page=100", strict=True)
+        [row] = [r for r in rows if r["number"] == pr_no]
+        pr = validate(row, repo, pr_no, head)
+    if action == "synchronize" and any(x["name"] == FROZEN_OK for x in pr["labels"]):
+        if not sync or alternate:
+            raise ValueError
+        sync_label(gh, repo, pr_no, head)
+        pr = target(gh, repo, pr_no, head)
+    if cancellation or action == "synchronize":
         if any(label["name"] == FROZEN_OK for label in pr["labels"]):
             raise ValueError
     gh.call("POST", f"/statuses/{head}", {
         "state": "failure", "context": STATUS_CONTEXT,
-        "description": "実行基点と現在の main の一致を確認できませんでした",
+        "description": "実行基点または対象の通常照合を完了できませんでした",
     })
     return 1, None
 
@@ -302,7 +376,7 @@ def evaluate():
     oid(head)
     base = trusted_runtime(env)
     if not main_matches(gh, base):
-        return deny_unverified_base(gh, env, base, pr_no, head)
+        return deny_unverified_base(gh, env, base, pr_no, head, sync=True)
 
     def status(ok: bool, msg: str) -> int:
         return gh.call("POST", f"/statuses/{head}", {
@@ -311,21 +385,22 @@ def evaluate():
             "description": msg[:139],
         })
 
-    pr = target(gh, env["REPO"], pr_no, head)
+    try:
+        pr = target(gh, env["REPO"], pr_no, head)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 503:
+            raise
+        return deny_unverified_base(gh, env, base, pr_no, head, alternate=True)
+    if action == "synchronize" and any(x["name"] == FROZEN_OK for x in pr["labels"]):
+        sync_label(gh, env["REPO"], pr_no, head)
+        pr = target(gh, env["REPO"], pr_no, head)
+        if any(x["name"] == FROZEN_OK for x in pr["labels"]):
+            raise ValueError
     decided = False
     try:
         with open(env.get("FROZEN_FILE", ".github/frozen-paths.txt"), encoding="utf-8") as fp:
             rules = parse_frozen(fp.read())
         labels = [lb["name"] for lb in pr.get("labels", [])]
-
-        # 新しい commit が足されたら、許可は付け直す（loop-guard §3.2）
-        if action == "synchronize" and FROZEN_OK in labels:
-            try:
-                gh.call("DELETE", f"/issues/{pr_no}/labels/{FROZEN_OK}")
-            except urllib.error.HTTPError as e:
-                if e.code != 404:
-                    raise
-            labels.remove(FROZEN_OK)
 
         files = gh.pages(f"/pulls/{pr_no}/files")
         if len(files) != pr.get("changed_files"):

@@ -288,3 +288,75 @@ class Denial(unittest.TestCase):
         for case in ("head","restored","wrong_base","missing_pr"):
             with self.subTest(case=case):
                 self.assertEqual(self.simulate(case)[0],0)
+
+
+class Recovery(unittest.TestCase):
+    def simulate(self, case):
+        import tempfile
+
+        sync=case.startswith('sync')
+        action='synchronize' if sync else 'unlabeled'
+        old='c'*40
+        age=old if case.startswith('old') else BASE
+        event=dict(action=action,number=2,repository=dict(full_name=REPO),label=dict(name='frozen-ok'),
+            pull_request=dict(labels=[] if case=='sync_absent' else [dict(name='frozen-ok')],head=dict(sha=HEAD),base=dict(sha=age,ref='main',repo=dict(full_name=REPO))))
+        writes=[]
+        labels=[dict(name='frozen-ok')] if sync or case=='restored' else []
+        row=dict(number=2,head=dict(sha=old if case=='wrong' else HEAD),state='open',labels=labels,base=event['pull_request']['base'])
+        def fail():
+            raise g.urllib.error.HTTPError('mock',503,'x',{},None)
+        def call(api,method,path,body=None,*,strict=False):
+            if method=='POST':
+                self.assertEqual(path, '/statuses/'+HEAD)
+                writes.append(body['state'])
+                if case=='lost': raise TimeoutError
+                return 2
+            if method=='DELETE':
+                self.assertEqual(path, '/issues/2/labels/frozen-ok')
+                writes.append('delete')
+                if case=='sync_loss': raise TimeoutError
+                if case!='sync_readded': labels.clear()
+                return []
+            if path=='/git/ref/heads/main':
+                if case=='old503': fail()
+                return dict(ref=REF,object=dict(type='commit',sha=BASE if case in ('pr503','both') else old))
+            if path.startswith('/compare/'):
+                return dict(status='diverged' if case=='old_bad' else 'ahead',base_commit=dict(sha=old),merge_base_commit=dict(sha=old))
+            if path=='/pulls/2':
+                if case in ('pr503','both','pr_move'): fail()
+                return row
+            if path.startswith('/pulls?'):
+                if case=='both': fail()
+                return [row]
+            if 'check-suites' in path:
+                return dict(total_count=1,check_suites=[dict(created_at='2027-01-02T00:00:00Z')])
+            if '/events?' in path:
+                call.n+=1
+                if case=='sync_missing':return []
+                date='03' if case=='sync_new' or case=='sync_race' and call.n>1 else '01'
+                return [dict(event='labeled',actor=dict(id=0 if case=='sync_actor' else g.OWNER_ID),label=dict(name='frozen-ok'),created_at='2027-01-'+date+'T00:00:00Z')]
+            raise AssertionError
+        call.n=0
+        with tempfile.NamedTemporaryFile('w') as f:
+            json.dump(event,f);f.flush()
+            env=dict(runtime(),GITHUB_EVENT_PATH=f.name,EVENT_ACTION=action,PR_NUMBER='2',GITHUB_TOKEN='dummy',REPO=REPO,HEAD_SHA=HEAD)
+            if case=='source':env['GITHUB_SHA']=old
+            out,err=io.StringIO(),io.StringIO()
+            with patch.dict(os.environ,env,clear=True),patch.object(g.GitHub,'call',call),patch.object(g.GitHub,'pages',side_effect=AssertionError),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                self.assertEqual(g.main(), 1)
+            self.assertEqual(out.getvalue(), '')
+            self.assertNotIn(MARK, err.getvalue())
+        return ','.join(writes) or '-'
+
+    def test_recovery(self):
+        cases = {
+            "failure": ("old_move", "old503", "pr503", "pr_move", "lost"),
+            "delete,failure": ("sync_old",),
+            "delete": ("sync_loss", "sync_readded"),
+            "-": ("both", "old_bad", "wrong", "restored", "source", "sync_race",
+                  "sync_new", "sync_missing", "sync_absent", "sync_actor"),
+        }
+        for expected, names in cases.items():
+            for name in names:
+                with self.subTest(case=name):
+                    self.assertEqual(self.simulate(name), expected)
