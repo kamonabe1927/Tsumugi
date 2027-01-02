@@ -4390,3 +4390,73 @@ fn cpb_at_04_cli_file_compile_budget_matches_in_both_engines() {
     );
     assert_eq!(tree, vm);
 }
+
+// CUC-AT-04
+#[test]
+fn checked_slice_and_range_output_matches() {
+    let dir = ImportTestDir::new("CUC-AT-04");
+    let script = dir.path.join("bounds.tsg");
+    std::fs::write(
+        &script,
+        r#"
+print(slice([1, 2], 0, 4294967296))
+print(slice("あb", 0, 4294967296))
+print(slice([1, 2], 4294967296, 9223372036854775807))
+print(len(slice("あb", 4294967296, 9223372036854775807)))
+try
+    print(range(-9223372036854775807, 9223372036854775807))
+catch e
+    print(e)
+end
+"#,
+    )
+    .unwrap();
+    let run = |vm| fbcb_run_cli(&script, vm, &[], &[], &script, &[], 10000);
+    let tree = run(false);
+    assert_eq!(tree, run(true));
+    assert!(tree.0, "{tree:?}");
+    assert_eq!(
+        tree.1,
+        "[1, 2]\nあb\n[]\n0\n整数オーバーフロー: range の範囲が大きすぎます\n"
+    );
+}
+
+// CUC-AT-04
+#[test]
+fn checked_index_and_range_errors_match() {
+    use tsumugi::error::ErrorKind;
+    for i in ["4294967296", "-4294967297", "-9223372036854775807 - 1"] {
+        for expr in ["let y = xs[I]", "let y = s[I]", "xs[I] = 1"] {
+            let source = format!(
+                "let xs = [1, 2]\nlet s = \"あb\"\n{}\n",
+                expr.replace('I', i)
+            );
+            let err = run_tree_single(&source, Limits::Default).1.unwrap_err();
+            assert_eq!(err, run_vm_single(&source, Limits::Default).1.unwrap_err());
+            assert_eq!(err.kind(), Some(ErrorKind::Index));
+        }
+    }
+    let overflow = "let r = range(-9223372036854775807, 9223372036854775807)\n";
+    let err = run_tree_single(overflow, Limits::Default).1.unwrap_err();
+    assert_eq!(err, run_vm_single(overflow, Limits::Default).1.unwrap_err());
+    assert_eq!(err.kind(), Some(ErrorKind::IntOverflow));
+
+    for (end, limit, requested, fuel) in [
+        (4294967296u64, 1_000_000, 4294967296u64, 100),
+        (1 << 62, u64::MAX, u64::MAX, 100),
+        (1 << 62, u64::MAX, u64::MAX, u64::MAX),
+    ] {
+        let source = format!("try\n let r = range(0, {end})\ncatch e\n let caught = 1\nend\n");
+        let program = Parser::new(Lexer::new(&source).tokenize()).parse().unwrap();
+        let config = BudgetConfig::for_legacy(fuel, limit);
+        let mut tree = Evaluator::with_budget(config);
+        let mut vm = Vm::with_budget(Compiler::new().compile(&program).unwrap(), config);
+        let err = tree.run(&program, source.len() as u64).unwrap_err();
+        assert_eq!(err, vm.run().unwrap_err());
+        assert_eq!(err.kind(), Some(ErrorKind::CollectionLimit));
+        assert_eq!(
+            err.message(),
+            TsumugiError::collection_limit(2, requested, limit).message()
+        );
+    }
+}

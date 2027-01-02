@@ -3170,6 +3170,7 @@ impl BudgetLedger {
 /// `_committed_fuel` は以前 cancel/deadline の step 上限 fallback 表示に使っていたが、両者を
 /// 専用 error へ写すようになった現在は未使用（呼び出し側の多い公開シグネチャを保つため引数
 /// だけ残す。budget 超過の上限は各 `BudgetExceeded` の `limit` を使う）。
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn control_stop_to_error(
     stop: ControlStop,
     _committed_fuel: u64,
@@ -3179,7 +3180,7 @@ pub fn control_stop_to_error(
     match stop {
         ControlStop::BudgetExceeded(e) => match e.resource {
             BudgetResource::CollectionElements => {
-                TsumugiError::collection_limit(line, e.requested as usize, e.limit as usize)
+                TsumugiError::collection_limit(line, e.requested, e.limit)
             }
             BudgetResource::SingleStringBytes => {
                 TsumugiError::single_string_limit(line, e.requested, e.limit)

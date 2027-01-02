@@ -674,7 +674,7 @@ impl TsumugiError {
     }
 
     /// collection 上限超過
-    pub fn collection_limit(line: usize, requested: usize, limit: usize) -> Self {
+    pub fn collection_limit(line: usize, requested: u64, limit: u64) -> Self {
         Self::runtime_with_kind(
             line,
             ErrorKind::CollectionLimit,

@@ -42,7 +42,7 @@
 | REV-015 | source/string/heap/I-O/bulk work の包括 budget・deadline・cancel（budget 本体は tree/VM 完了。fuel の課金点は F-1 で tree/VM を揃えた。§4.1 課金表の主要 charge point への移行〔F-2〕は F-2a〜F-2c で移行済み（`fuel_accounting_revision` の現在版は [実行予算・協調実行仕様](execution-control.md) §3.1）。bulk builtin の課金は fuel-bulk-charge〔a〜c に分割〕、CAP-AT-17 の source/import 本数 N 境界受入試験は tree 経路で完了。残りは Phase 6 への伝播。うち `BudgetCharged`・host-call lifecycle 3 event〔fs builtin の範囲〕・yield/resume 2 event（`Yielded` / `Resumed`）emission は tree backend で実装済み） | 🟡 | [実行予算・協調実行仕様](execution-control.md) |
 | REV-007 | `ExecutionContext` の session state と run meter を request ごとに分離 | 🟡 | [実行予算・協調実行仕様](execution-control.md) |
 | REV-008 | 全 stable execution へ transaction を適用（REPL は AUD-024 で完了） | 🟡 | [組み込みAPI仕様](embedding-api.md)・[実行予算・協調実行仕様](execution-control.md) |
-| REV-010 | 32-bit target の `i64 as usize` wrap を `try_from`/checked へ | ⬜ | [実行予算・協調実行仕様](execution-control.md) |
+| REV-010 | 32-bit target の `i64 as usize` wrap を `try_from`/checked へ | ✅ | [実行予算・協調実行仕様](execution-control.md) |
 | REV-011 | language revision・engine 差・status を機械可読な単一正本から生成 | ⬜ | — |
 | REV-012 | call 評価順の status / doc drift 解消（意味論正本は第5節＝AUD-017）。`depth-counting`（128 user frame の統一）: 済み。`callee-precedence`（callee 先行への precedence 変更）: 未着手。`src/limits.rs` の doc の整理は fix-limits-call-order-doc | 🟡 | [次期意味論・実装決定](semantic-decisions.md) §17.5 |
 | REV-014 | sandbox/env/limits/stdio/clock を `EngineConfig`/`ExecutionRequest` へ移す | ⬜ | [Capability Model仕様](capability-model.md)・[組み込みAPI仕様](embedding-api.md) |

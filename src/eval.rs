@@ -4534,6 +4534,7 @@ impl Evaluator {
     }
 
     /// インデックスアクセスの評価
+    #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn eval_index(
         &mut self,
         object: &Value,
@@ -4548,12 +4549,9 @@ impl Evaluator {
                 let Value::Int(i) = index else {
                     return Err(TsumugiError::list_index_type(line, index));
                 };
-                let len = list.len() as i64;
-                let actual = if *i < 0 { len + *i } else { *i };
-                if actual < 0 || actual >= len {
-                    return Err(TsumugiError::list_index_out_of_range(line, *i, list.len()));
-                }
-                Ok(list[actual as usize].clone())
+                let actual = crate::builtin_core::resolve_index(*i, list.len())
+                    .ok_or_else(|| TsumugiError::list_index_out_of_range(line, *i, list.len()))?;
+                Ok(list[actual].clone())
             }
             Value::Str(s) => {
                 let Value::Int(i) = index else {
@@ -4565,12 +4563,9 @@ impl Evaluator {
                     .charge_utf8_scan(s.len() as u64, ExecutionPhase::Run)
                     .map_err(|stop| self.control_stop_to_error(stop, line))?;
                 let count = s.chars().count();
-                let len = count as i64;
-                let actual = if *i < 0 { len + *i } else { *i };
-                if actual < 0 || actual >= len {
-                    return Err(TsumugiError::str_index_out_of_range(line, *i, count));
-                }
-                let ch = s.chars().nth(actual as usize).unwrap();
+                let actual = crate::builtin_core::resolve_index(*i, count)
+                    .ok_or_else(|| TsumugiError::str_index_out_of_range(line, *i, count))?;
+                let ch = s.chars().nth(actual).unwrap();
                 let result = ch.to_string();
                 // 結果の 1 文字の copy の fuel（範囲の検査の後。版 `6` から。fuel-bulk-charge-b2）。
                 self.budget
