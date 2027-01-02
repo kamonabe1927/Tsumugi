@@ -31,8 +31,67 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check frozen files
-        run: python3 .github/scripts/frozen_guard.py
+      - name: Frozen guard result
+        id: frozen_status
+        shell: bash
+        run: |
+          python3 -I -B - 3>&1 >/dev/null 2>&1 <<'PYTHON'
+          import hashlib, os, subprocess, sys
+          from pathlib import Path
+
+          output = os.dup(3)
+          os.close(3)
+          script = ".github/scripts/frozen_guard.py"
+          definition = ".github/workflows/frozen-guard.yml"
+          rules = ".github/frozen-paths.txt"
+
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", "--no-replace-objects", *args], timeout=10,
+                  env={"PATH": os.environ["PATH"], "GIT_OPTIONAL_LOCKS": "0"})
+
+          repo = "kamonabe1927/Tsumugi"
+          ref = "refs/heads/main"
+
+          def trusted():
+              env = os.environ
+              return (env.get("GITHUB_REPOSITORY") == env.get("REPO") == repo
+                      and env.get("GITHUB_EVENT_NAME") == "pull_request_target"
+                      and env.get("GITHUB_WORKFLOW_REF") == f"{repo}/{definition}@{ref}"
+                      and env.get("GITHUB_REF") == ref
+                      and env.get("GITHUB_WORKFLOW_SHA") == env.get("GITHUB_SHA") == revision)
+
+          def matches():
+              try:
+                  if (not revision or not trusted()
+                          or git("rev-parse", "HEAD").decode().strip() != revision
+                          or os.environ.get("FROZEN_FILE", rules) != rules):
+                      return False
+                  for name in (script, definition, rules):
+                      path = Path(name)
+                      if (path.resolve() != path.absolute() or not path.is_file()
+                              or path.read_bytes() != git("cat-file", "blob", revision + ":" + name)):
+                          return False
+                  return True
+              except Exception:
+                  return False
+
+          # Review-time pin in the trusted workflow. Never execute unverified bytes.
+          path = Path(script)
+          if path.resolve() != path.absolute() or not path.is_file():
+              sys.exit(1)
+          source = path.read_bytes()
+          if hashlib.sha256(source).hexdigest() != "ace99487cfb4aee3b4e8b63552024358618d70179706da3319c535c92c0dcdbb":
+              sys.exit(1)
+          revision = os.environ.get("GITHUB_SHA")
+          guard = {"__name__": "frozen_guard", "__file__": script}
+          exec(compile(source, script, "exec"), guard)
+          initial = matches()
+          code, result = guard["evaluate"]()
+          if initial and type(result) is int and result > 0 and matches():
+              os.write(output, ("FROZEN_" + "STATUS_ID=" + str(result) + "\n").encode("ascii"))
+          sys.exit(code)
+          PYTHON
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
