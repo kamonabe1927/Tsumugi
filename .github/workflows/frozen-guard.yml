@@ -31,8 +31,87 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check frozen files
-        run: python3 .github/scripts/frozen_guard.py
+      - name: Frozen guard result
+        id: frozen_status
+        shell: bash
+        run: |
+          python3 -I -B - 3>&1 >/dev/null 2>&1 <<'PYTHON'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          output = os.dup(3)
+          os.close(3)
+          script = ".github/scripts/frozen_guard.py"
+          definition = ".github/workflows/frozen-guard.yml"
+          rules = ".github/frozen-paths.txt"
+
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", "--no-replace-objects", *args], timeout=10,
+                  env={"PATH": os.environ["PATH"], "GIT_OPTIONAL_LOCKS": "0"})
+
+          repo = "kamonabe1927/Tsumugi"
+          ref = "refs/heads/main"
+
+          def trusted():
+              env = os.environ
+              return (env.get("GITHUB_REPOSITORY") == env.get("REPO") == repo
+                      and env.get("GITHUB_EVENT_NAME") == "pull_request_target"
+                      and env.get("GITHUB_WORKFLOW_REF") == f"{repo}/{definition}@{ref}"
+                      and env.get("GITHUB_REF") == ref
+                      and env.get("GITHUB_WORKFLOW_SHA") == env.get("GITHUB_SHA") == revision)
+
+          def matches():
+              try:
+                  if (not trusted()
+                          or git("rev-parse", "HEAD").decode().strip() != revision
+                          or os.environ.get("FROZEN_FILE", rules) != rules):
+                      return False
+                  for name in (script, definition, rules):
+                      path = Path(name)
+                      if (path.resolve() != path.absolute() or not path.is_file()
+                              or path.read_bytes() != git("cat-file", "blob", revision + ":" + name)):
+                          return False
+                  return True
+              except Exception:
+                  return False
+
+          # Execute immutable bytes, never import a modified workspace module.
+          revision = os.environ.get("GITHUB_SHA") or os.environ["GITHUB_WORKFLOW_SHA"]
+          if not re.fullmatch("[0-9a-f]{40}", revision):
+              sys.exit(1)
+          try:
+              source = git("cat-file", "blob", revision + ":" + script)
+              local = True
+          except (OSError, subprocess.SubprocessError):
+              # Read the exact same trusted revision once. Never retry evaluation.
+              import urllib.request
+              if not trusted():
+                  sys.exit(1)
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args):
+                      return None
+              url = f"https://api.github.com/repos/{repo}/contents/{script}?ref={revision}"
+              request = urllib.request.Request(url, headers={
+                  "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                  "Accept": "application/vnd.github.raw+json"})
+              with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as r:
+                  if r.status != 200 or r.geturl() != url:
+                      sys.exit(1)
+                  source = r.read(1048577)
+              path = Path(script)
+              if (not source or len(source) > 1048576 or path.resolve() != path.absolute()
+                      or not path.is_file() or source != path.read_bytes()):
+                  sys.exit(1)
+              local = False
+          guard = {"__name__": "frozen_guard", "__file__": script}
+          exec(compile(source, script, "exec"), guard)
+          initial = local and matches()
+          code, result = guard["evaluate"]()
+          if initial and type(result) is int and result > 0 and matches():
+              os.write(output, ("FROZEN_" + "STATUS_ID=" + str(result) + "\n").encode("ascii"))
+          sys.exit(code)
+          PYTHON
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
