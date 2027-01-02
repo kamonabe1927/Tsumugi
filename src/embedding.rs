@@ -48,9 +48,8 @@ pub enum Backend {
 
 /// 言語仕様 revision（仕様第3節 `LanguageRevision`）。
 ///
-/// 仕様文書の擬似コードは執筆時点の `V0_11` を例示するが、実装の現行 revision は 0.21 で
-/// あるため、実装は現行の `V0_21` を持つ。番号体系は Cargo package version（0.1.0）とは
-/// 独立に管理する（`docs/roadmap.md`「バージョン番号の扱い」）。
+/// 番号の正本は `docs/language-spec.md`。Cargo package version とは独立に管理する
+/// （`docs/verification-release-operations.md` §3.1）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum LanguageRevision {
     /// language-spec revision 0.19。
@@ -59,7 +58,7 @@ pub enum LanguageRevision {
     /// 新規 builtin `remove_tree`（capability `RecursiveDelete`）へ分離した破壊的変更（REV-021）。
     /// 0.20 以下は sort / `list_dir` の整列を従来の文字列表現比較で行う（REV-017 §17.8.7）。
     V0_20,
-    /// language-spec revision 0.21（現行）。sort / `list_dir` の整列を全値型を覆う単一の
+    /// language-spec revision 0.21。sort / `list_dir` の整列を全値型を覆う単一の
     /// 全順序 `TotalOrder` へ移した破壊的変更（REV-017 §17.8）。`sort([3, 10, 2])` が
     /// `[10, 2, 3]`（文字列順）から `[2, 3, 10]`（数値順）へ変わる。新順序は revision 0.21 を
     /// 要求する script にのみ適用し、0.20 以下は従来挙動のまま。

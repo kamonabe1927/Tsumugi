@@ -33,7 +33,7 @@ D-99・D-100 で capability-model に合わせた）。
 |---|---|---|
 | CI の coverage は gate になっていない。`ci.yml` の `coverage` job は `cargo llvm-cov --all-features --lcov --output-path lcov.info` で `lcov.info` を作って artifact にするだけで、line coverage 80% 未満でも失敗しない（`--fail-under-lines` が無い）。目標の command（§4.1・§15.2）の `--workspace` も無い。VRO-AT-02 の coverage 80% の分 | §4.1・§15.2・§17 VRO-AT-02 | — |
 | `fmt` と `clippy` が別の job になっていない。`ci.yml` は 1 つの `lint` job（「Lint (fmt + clippy)」）で `cargo fmt --check` と `cargo clippy` を続けて走らせる | §4.1 | — |
-| docs link・drift を検査する `docs` job と、manifest を検査する `manifest` job（`cargo metadata`・`cargo package`・`actionlint`）が `ci.yml` に無い。VRO-AT-02 の docs drift・manifest validation の分 | §4.2・§4.3・§17 VRO-AT-02 | — |
+| docs link・drift を検査する `docs` job と、manifest を検査する `manifest` job（`cargo metadata`・`cargo package`・`actionlint`）が `ci.yml` に無い。VRO-AT-02 の docs drift・manifest validation の分。言語 revision・package version・MSRV の一致は `cargo test`（`tests/version_contract.rs`）で検査する | §4.2・§4.3・§17 VRO-AT-02 | — |
 | `ci.yml` と `frozen-guard.yml` の `uses:` が 40 桁の commit SHA に固定されていない。`ci.yml` は `actions/checkout@v7`・`actions/cache@v6`・`actions/upload-artifact@v7`・`dtolnay/rust-toolchain@stable`・`dtolnay/rust-toolchain@master`・`taiki-e/install-action@cargo-llvm-cov`、`frozen-guard.yml` は `actions/checkout@v7` の mutable な参照だけである | §4.4・§17 VRO-AT-03 | — |
 | `lcov.info` の保存期間を 30 日に指定していない。`ci.yml` の `actions/upload-artifact` に `retention-days` が無く、リポジトリの既定の保存期間に従う | §4.5 | — |
 | `README.md`・`README.ja.md` に Git tag からの `cargo install`・`$HOME/.cargo/bin` を PATH に足す手順・uninstall の案内が無い | §7.1・§16 Slice 1 | Slice 1 |

@@ -247,7 +247,7 @@ pub struct Vm {
 
     /// この実行の言語 revision（REV-017 §17.8.7）。sort / `list_dir` の整列が参照する全順序の
     /// 既定/全順序切替をこれで分岐する。tree engine（`Evaluator`）と同一シグネチャで持ち、
-    /// backend 固有分岐を作らない。CLI/テストは既定 `CURRENT`（=0.21）で動く。
+    /// backend 固有分岐を作らない。CLI/テストは既定の `CURRENT` で動く。
     language_revision: crate::embedding::LanguageRevision,
 
     /// host-call lifecycle 監査 event（triple と、host call 開始前に flush した `BudgetCharged`）の
@@ -491,7 +491,7 @@ impl Vm {
             // frozen set を注入する。
             capabilities: crate::capability::CapabilitySet::empty(),
             pending_exit: None,
-            // 既定は現行 revision（=0.21）。埋め込み host が set_language_revision で上書きする。
+            // 既定は `CURRENT`。埋め込み host が set_language_revision で上書きする。
             language_revision: crate::embedding::LanguageRevision::CURRENT,
             // host-call 監査（audit-vm-triple-a）は execution の開始で 0・空から始める。
             audit_events: Vec::new(),
@@ -552,7 +552,7 @@ impl Vm {
             // で frozen set を注入する。
             capabilities: crate::capability::CapabilitySet::empty(),
             pending_exit: None,
-            // 既定は現行 revision（=0.21）。埋め込み host が set_language_revision で上書きする。
+            // 既定は `CURRENT`。埋め込み host が set_language_revision で上書きする。
             language_revision: crate::embedding::LanguageRevision::CURRENT,
             // host-call 監査（audit-vm-triple-a）は execution の開始で 0・空から始める。
             audit_events: Vec::new(),

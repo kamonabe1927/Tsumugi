@@ -719,7 +719,7 @@ pub struct Evaluator {
     yield_for_audit_queue: bool,
     /// この実行の言語 revision（REV-017 §17.8.7）。sort / `list_dir` の整列が参照する全順序の
     /// 既定/全順序切替をこれで分岐する。`set_capabilities` と対称に、埋め込み host が実行単位で
-    /// 注入し（`set_language_revision`）、CLI/テストは既定 `CURRENT`（=0.21）で動く。
+    /// 注入し（`set_language_revision`）、CLI/テストは既定の `CURRENT` で動く。
     /// backend 固有分岐を作らないため VM 側（`Vm`）と同一シグネチャで持つ。
     language_revision: crate::embedding::LanguageRevision,
     /// host-call payload の redaction policy（Phase 6 R-1、§9.1）。既定は
@@ -816,7 +816,7 @@ impl Evaluator {
             audit_queue: None,
             audit_queue_progress: false,
             yield_for_audit_queue: false,
-            // 既定は現行 revision（=0.21）。埋め込み host が set_language_revision で上書きする。
+            // 既定は `CURRENT`。埋め込み host が set_language_revision で上書きする。
             language_revision: crate::embedding::LanguageRevision::CURRENT,
             // host-call redaction policy（Phase 6 R-1）。既定は default-r1。監査付きの経路が
             // 実行単位で set_redaction_policy で注入する（非監査経路は無視）。

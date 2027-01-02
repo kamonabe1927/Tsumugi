@@ -3797,7 +3797,7 @@ order      = 164
 [[slice]]
 id         = "placeholder-rev-011"
 title      = "言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる（REV-011）"
-status     = "ready"
+status     = "done"
 parent     = "REV-011"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-rev-011 実装スライス（言語 revision・package version・MSRV の現在値を、正本と契約テストで突き合わせる）" }
 acceptance = ["VDC-AT-01..05"]
