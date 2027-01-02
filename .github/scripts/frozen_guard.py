@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -135,6 +136,54 @@ def decide(
 # ---------------------------------------------------------------- GitHub API
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def unsafe(value):
+    if isinstance(value, str):
+        return "FROZEN_STATUS_ID" in value or any(not c.isprintable() for c in value)
+    if isinstance(value, list):
+        return any(unsafe(v) for v in value)
+    if isinstance(value, dict):
+        return any(unsafe(k) or unsafe(v) for k, v in value.items())
+    return False
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def invalid_number(_):
+    raise ValueError
+
+
+def publish(req, body, head):
+    # One POST only. Never follow redirects or print untrusted response data.
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
+        if type(response.status) is not int or response.status != 201 or response.geturl() != req.full_url:
+            raise ValueError
+        lengths = response.headers.get_all("Content-Length", [])
+        data = response.read(65537)
+        if lengths and lengths != [str(len(data))]:
+            raise ValueError
+    if len(data) > 65536:
+        raise ValueError
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                     parse_constant=invalid_number, parse_float=invalid_number)
+    if (type(obj) is not dict or unsafe(obj) or json.loads(req.data) != body
+            or type(obj.get("id")) is not int or obj["id"] <= 0
+            or obj.get("url") != req.full_url or obj.get("sha", head) != head
+            or obj["target_url"] is not None
+            or any(obj.get(k) != v for k, v in body.items())):
+        raise ValueError
+    return obj["id"]
+
+
 class GitHub:
     def __init__(self, token: str, repo: str):
         self.token = token
@@ -151,9 +200,17 @@ class GitHub:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
+        if method == "POST":
+            return publish(req, body, path.rsplit("/", 1)[-1])
+        if path == "/git/ref/heads/main":
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as r:
+                if r.status != 200 or r.geturl() != req.full_url:
+                    raise ValueError
+                return json.loads(r.read().decode("utf-8"), object_pairs_hook=unique,
+                                  parse_constant=invalid_number)
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
-        return json.loads(data) if data else None
+        return json.loads(data, object_pairs_hook=unique, parse_constant=invalid_number) if data else None
 
     def pages(self, path: str, limit: int = 30) -> list:
         out = []
@@ -166,20 +223,43 @@ class GitHub:
         return out
 
 
-def main() -> int:
+def verify_base(gh, env):
+    repo = "kamonabe1927/Tsumugi"
+    ref = "refs/heads/main"
+    workflow = env["GITHUB_WORKFLOW_SHA"]
+    if (env["GITHUB_EVENT_NAME"] != "pull_request_target"
+            or env["REPO"] != repo or env["GITHUB_REPOSITORY"] != repo
+            or env["GITHUB_REF"] != ref
+            or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/frozen-guard.yml@{ref}"
+            or not re.fullmatch(r"[0-9a-f]{40}", workflow) or workflow == "0" * 40
+            or env["GITHUB_SHA"] != workflow):
+        raise ValueError
+    # Independent REST lookup, not a second copy of a runner variable.
+    current = gh.call("GET", "/git/ref/heads/main")
+    if (current["ref"] != ref or current["object"]["type"] != "commit"
+            or current["object"]["sha"] != workflow):
+        raise ValueError
+
+
+def evaluate():
     env = os.environ
     gh = GitHub(env["GITHUB_TOKEN"], env["REPO"])
     pr_no = int(env["PR_NUMBER"])
     head = env["HEAD_SHA"]
     action = env.get("EVENT_ACTION", "")
 
-    def status(ok: bool, msg: str) -> None:
-        gh.call("POST", f"/statuses/{head}", {
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError
+    verify_base(gh, env)
+
+    def status(ok: bool, msg: str) -> int:
+        return gh.call("POST", f"/statuses/{head}", {
             "state": "success" if ok else "failure",
             "context": STATUS_CONTEXT,
             "description": msg[:139],
         })
 
+    decided = False
     try:
         with open(env.get("FROZEN_FILE", ".github/frozen-paths.txt"), encoding="utf-8") as fp:
             rules = parse_frozen(fp.read())
@@ -222,17 +302,48 @@ def main() -> int:
                     if labeled_by_owner(MANIFESTO_CHANGE, ilabels, gh.pages(f"/issues/{n}/events")):
                         issues_ok.append(n)
         ok, msg = decide(frozen, pr_ok, issues_ok)
-    except Exception as e:  # noqa: BLE001 判定できないときは通さない（fail-closed）
-        ok, msg = False, f"判定できませんでした: {type(e).__name__}: {e}"
+        decided = True
+    except Exception:  # 判定不能時も既存どおり failure を発行する
+        ok, msg = False, "判定できませんでした"
 
-    print(("OK: " if ok else "NG: ") + msg)
+    trusted_message = decided and not unsafe(msg)
+    if not trusted_message:
+        ok, msg = False, "判定できませんでした"
+    verify_base(gh, env)
+    result = status(ok, msg)
+    return (0 if ok else 1), (result if trusted_message else None)
+
+
+@contextlib.contextmanager
+def quiet_job():
+    # Single-process CLI. Suppress Python prints and direct writes to fd 1/2.
+    with open(os.devnull, "w") as sink, contextlib.ExitStack() as stack:
+        for fd in (1, 2):
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            stack.callback(os.dup2, saved, fd)
+            os.dup2(sink.fileno(), fd)
+        stack.enter_context(contextlib.redirect_stdout(sink))
+        stack.enter_context(contextlib.redirect_stderr(sink))
+        yield
+
+
+def main() -> int:
     try:
-        status(ok, msg)
-    except Exception as e:  # noqa: BLE001
-        print(f"commit status を付けられませんでした: {e}", file=sys.stderr)
+        with quiet_job():
+            code, result = evaluate()
+        if result is not None:
+            if type(result) is not int or result <= 0:
+                return 1
+            print(f"FROZEN_STATUS_ID={result}", flush=True)
+    except Exception:
+        print("commit status の発行結果を確認できませんでした", file=sys.stderr)
         return 1
-    return 0 if ok else 1
+    return code
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(1)
