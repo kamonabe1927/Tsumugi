@@ -2101,6 +2101,59 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
   - **Q2 = A**（走らせない例・エラーになる例をどこで見分けるか）: テストの中の例外の一覧（19 個）で見分ける。理由: 言語仕様の例と、LANG_GUIDE の `tsg` の印が付いた例では、一覧に無いものは必ず走るので、新しく足した例が黙って対象から外れない（原則 9）。LANG_GUIDE の印の無い例には当たらない（上の「範囲外」）。文書を変えずに済み（原則 8）、一覧にあるのに文書に無い項目も失敗になる。採らなかった案: B（文書のブロックの印で分ける）は、言語仕様の印の無い 45 個すべてに印を付ける変更が要り、付け忘れ・付け替えで例が黙って外れる弱さが、LANG_GUIDE だけでなく言語仕様にも広がる。
   - **Q3 = A**（`design.md` の照合の扱い）: 後続の `aud-021-design-reconcile`（`todo`）に分ける。理由: [設計](design.md) は 1,271 行で逸脱一覧を持たず、照合の範囲を先に決める必要がある。テストの追加とは読む対象も決めることも別である（原則 8、[開発ループ手順書](loop-runbook.md) §14.1、[ドキュメント運用ガイド](documentation-guide.md)「逸脱一覧の持ち方」）。**後続のスライスで守ること:** 同ガイドの移行中の注記「事実を確かめたものから寄せる（まとめて一度には作らない）」を字義どおりに読み、逸脱一覧には、照合して事実を確かめた節の行だけを書く（先例: [言語仕様](language-spec.md) などの「照合した節の分だけ」）。照合の範囲はそのスライスの設計で決める。採らなかった案: B（本スライスに含める）は、約 1,300 行の照合で規模を見積もれず、テストの追加がその判断で止まりうる。C（スライスを作らず輪番と次の done の実装 PR に任せる）は、design の分がいつ終わるかが決まらず、ロードマップの 🟡 を閉じる条件が残らない。
 
+### placeholder-aud-022 実装スライス（`BudgetConfig` の全 field の境界を、tree と VM の同じ表で確かめる）
+
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-022` を正とする。AUD-022（fuzz・stress・failure injection・網羅 matrix の gate）の残りのうち、§6.2 の budget の境界の表を切る。判断の候補 Q1〜Q3 を設計 PR #902 に出し、判断役が Q1〜Q3 = A を選択した（PR #902）。下の実装範囲・受入基準はその形で書いてある。選んだ内容と理由は下の「決定記録」に書く。
+
+- **設計時点の事実**（main `541d91e`。値は、実装範囲の形を試作したテスト〔commit していない〕を `cargo test` で走らせて得た）:
+  1. §6.2 の表の field は 22 個（版 2、上限 19、`deadline`）ある。上限の境界のテストは `src/budget.rs`・`src/embedding.rs`・`tests/integration.rs`・`tests/host_function_call_charge.rs` などに散らばっていて、全 field を 1 つの表で tree と VM の両方に流すテストは無い（`tests/` と `src/` を `max_` の field 名と `limit`・`boundary` を含むテスト名で探した。別の名前のテストは残りうる）。
+  2. 下の表の script を、公開の埋め込み API（`compile` → `link` → `run_audited`。backend は `TreeWalk` と `VmExperimental`）に既定の budget で流すと、使用量 U は次のとおりで、`heap` 以外は tree と VM で同じだった。
+
+     | 上限の field | script の中身 | U |
+     |---|---|---|
+     | `total_fuel` | `while` を 5 回 | 79 |
+     | `max_live_heap_bytes` | List literal と文字列の連結 | tree 954・VM 1012（peak） |
+     | `max_string_allocations`・`max_string_bytes`・`max_single_string_bytes` | `"ab" + "cd"` と、それに `"e"` を連結 | 5・14・5 |
+     | `max_source_count`・`max_source_bytes`・`max_import_count`・`max_import_bytes` | 10 byte の module を 2 つ import する 46 byte の root | 3・66・2・20 |
+     | `max_single_source_bytes` | 10 byte の root | 10 |
+     | `max_collection_elements` | `[1,2,3]` | 3 |
+     | `max_input_calls`・`max_input_bytes` | 5 byte の行を `input()` で 2 回 | 2・10 |
+     | `max_output_calls`・`max_output_bytes`・`max_host_request_bytes` | `print(1)` と `print(2)` | 2・4・4 |
+     | `max_host_calls`・`max_host_response_bytes`・`max_host_call_bytes` | 5 byte の名前を返す `list_dir` を 2 回 | 2・10・10 |
+  3. run の budget の上限を U+1・U にすると `Completed`、U−1 と 0 にすると監査の Terminal が `BudgetExceeded(<その resource>)` になった（19 個すべて、tree と VM）。U−1 で止まった run の使用量は上限以下、`usage.reserved` は 0 だった。上限を `u64::MAX`（`u32` の field は `u32::MAX`）にした run は `Completed` だった。
+  4. 上限が 0 で消費も 0 の run は、空の script で `Completed` になる。例外は 2 つで、空の script でも root の 1 本を数える `max_source_count` と、実行の土台を数える `max_live_heap_bytes` は `BudgetExceeded` になる。この 2 つは消費 0 の入力を作れない。
+  5. 上限を U−1 にしたときの adapter の呼び出しの回数は、`max_input_calls`・`max_output_calls`・`max_output_bytes`・`max_host_calls`・`max_host_request_bytes` が 1 回（超える 2 回目を呼ばない）、`max_input_bytes`・`max_host_response_bytes`・`max_host_call_bytes` が 2 回（応答を受け取ってから数える）だった。`input` を読み切ってから数えることは [Capability Model仕様](capability-model.md) の逸脱一覧（§7・§10・§19 の行）にある。
+  6. 表の script を `try` で囲み `catch` に `print` を置いた script は、その script の使用量より 1 小さい上限で `BudgetExceeded` になり、`catch` の `print` は呼ばれなかった（tree・VM）。import は top level にしか書けないので、import を使う 4 個では試していない。
+  7. `deadline`（作成時 + 30 秒）の 1 ns 前に始めた run は `Completed`、ちょうどと 1 ns 後は `DeadlineExceeded` で、`print` は 0 回だった（tree・VM）。版の 2 つは、現在の値の前後の版を `BudgetConfig::validate` と `EmbeddingRequest::new` がそれぞれの `ConfigError` で拒否した。
+  8. **目標との差 1:** `BudgetUsage.peaks.collection_elements` は、共有の builtin と index 代入で作った要素数を映さない。`range(0, 7)`・`split`（3 要素）・`list_dir`（2 件）・空の Dict への新しい key の代入は、上限の判定は正しく効く（U−1 で `BudgetExceeded`）のに peak は 0 のままである（tree・VM）。`src/builtin_core.rs` の `check_collection_size` が上限だけを見て、`src/budget.rs` の `note_collection_elements` を呼ぶ所が無い。[実行予算・協調実行仕様](execution-control.md) §3 は成功した検査で peak を更新すると定める。同仕様の Slice 1 の小節に「未接続」の記録はあるが、逸脱一覧に行は無い。
+  9. **目標との差 2:** `Engine::link` は `max_import_count` を超える import でも resolver を 1 回呼ぶ（上限 1 で 2 つ import すると 2 回、上限 0 で 1 回。tree・VM）。§6.2 の表は「resolver副作用前拒否」とする。module を読み終えてから数える順（`src/embedding.rs:1731-1735`）は [組み込みAPI仕様](embedding-api.md) の fix-link-request-budget-charge で決めたものだが、§6.2 との差は逸脱一覧に無い。
+- **実装範囲**（`tests/budget_boundary_matrix.rs` を足す。`src/` は変えず、依存 crate も足さない）:
+  1. **表**: 事実 2 の 19 個の上限を 1 行ずつ、field の設定・使用量の読み方・script・期待する U・U−1 のときの adapter の呼び出しの回数として持つ。U は `total_fuel` と `max_live_heap_bytes` だけ既定の budget の run から取り、ほかは表に数で書く（読み方と課金が同じ向きに誤ったときに気づくため）。
+  2. **境界**: 行ごとに、上限を U+1・U・U−1 にして tree と VM で流す。script の消費が上限に対して N−1・N・N+1 になることに当たる（Q3）。上限 0 は、空の script の成功と、消費する script の失敗を別のテストにする（§6.2 の「0消費成功と1消費失敗を別test」）。
+  3. **`BudgetConfig` の field の数え漏れ**: テストの中で `BudgetConfig` を `..` なしで分解し、field が増えたらコンパイルが通らないようにする。
+  4. **link**: source と import の 5 個は、`LinkRequest` の budget でも U と U−1 を流し、`LinkError::BudgetExceeded` の resource と phase、resolver の呼び出しの回数を見る。
+  5. **既知の差**: 事実 8・9 は、今の値を期待として持つ別の表にし、差が消えたらテストが落ちて表と逸脱一覧の行を消すことに気づけるようにする。失敗の文にそう書く。表の注記と失敗の文には、この表が目標を変えるものではないこと（§6.2 の「resolver副作用前拒否」と[実行予算・協調実行仕様](execution-control.md) §3 の peak の更新は目標のまま）も書く（Q2）。
+- **範囲外（逸脱）:**
+  - AUD-022 のほかの残り。§6.1 は `aud-022-capability-matrix`、§6.3 と §6.2 の「全fieldで次も必須とする」の箇条は `aud-022-audit-budget-matrix`、§5.3 は `aud-022-failure-stress`、§5.2 は `aud-022-fuzz-targets`、§6.4 は `aud-022-backend-conformance`（どれも `todo`。Q1）。
+  - adapter を通らない上限の「操作の前の拒否」の順序（§6.2 の `max_live_heap_bytes` の「allocation前」、`max_source_count` の「parse前拒否」、`max_collection_elements` の「mutation前拒否」など）。本スライスの表は停止の理由・使用量・adapter の呼び出しの回数だけを見るので、確保や parse をしてから止まる実装でも通る。`aud-022-audit-budget-matrix` が持つ。一部は既存テストが見ている（REPL の `push` が上限で止まったときに List が変わらないことは `tests/integration.rs` の `collection_limit_is_consistent_in_both_engines`、link が module の parse の前に課金することは `src/embedding.rs` の `lrb_at_03_cache_hit_and_charge_before_parse`）。
+  - 目標との差 1・2 を直すこと（Q2）。
+  - 受け取る byte を溜める前に止めること（Capability Model仕様の逸脱一覧の行）、`input`・`args()` の String を数えること（`fix-str-result-heap-track`）、compile の budget（`tests/compile_parse_budget.rs`）、登録 host function の課金（`tests/host_function_call_charge.rs`）、REPL と scheduler の経路。
+  - `.github/**` の変更が要る分（§4.1 の `fuzz-smoke`、§5.1 の weekly・release の実行、§5.3 の資源制約の job）。凍結ファイルなのでループは変えない（[開発ループの守り](loop-guard.md) §3.1）。placeholder-rev-024 の Q3=A と同じく、スライスにせず冒頭の逸脱一覧の行に残す。
+- **既存テスト:** 変えるものは無い。`src/` を変えず新しいファイルを足すだけで、期待値は事実 2〜9 の今の挙動である。
+- **done にする実装 PR で直す文書:** [実行予算・協調実行仕様](execution-control.md) の逸脱一覧に目標との差 1、本書の逸脱一覧に目標との差 2 の行を足す。[脅威モデル](threat-model.md) の逸脱一覧の TM-019 の行にも、差 2（上限を超える import で resolver を 1 回呼び、残余リスクの「budget上限までのresolver呼出し」を超える）を、本書の行を参照する形で書き足す。`docs/phase-gates.toml` は VRO-AT-04〜09 の `open` から `placeholder-aud-022` を外す（後続のスライスの id は設計 PR で `open` に足してある）。VRO-AT-07 は、範囲外の要素が残るので `open` を残し、`tests` にこのテストを足して `note` を直す。ロードマップの AUD-022 は 🟡 のままにする。
+- **想定の変更規模:** `src/` 0 行、テスト 350〜450 行、文書 5〜10 行。触る仕組みは budget の境界のテスト 1 つ、受入基準は 5 項目で、[開発ループ手順書](loop-runbook.md) §14.1 に収まる。言語の挙動・課金・監査を変えないので、同節の tree と VM の規則は当たらない。
+- **触る trust boundary と脅威:** テストを足すだけで、[脅威モデル](threat-model.md) §6 の B1〜B6 の実行時の挙動は変えない。確かめる性質は TM-005・TM-006・TM-018・TM-019（資源の枯渇）、TM-016（budget の停止を catch できない）、TM-017（backend の差）に当たり、BBM-AT-01〜04 が示す。
+- **受入基準:**
+  - **BBM-AT-01（境界）:** 19 個の上限のそれぞれで、U+1 と U は `Completed`、U−1 は `BudgetExceeded` になり、監査の Terminal の resource がその field のものである。U は tree と VM で同じ（`max_live_heap_bytes` を除く）。確かめ方: `tests/budget_boundary_matrix.rs`。
+  - **BBM-AT-02（0）:** 上限 0 で、消費する script は `BudgetExceeded`、空の script は `Completed` になる。消費 0 の入力を作れない `max_source_count` と `max_live_heap_bytes` は、空の script でも `BudgetExceeded` になることを確かめる。消費する script と空の script は別のテストにする。確かめ方: 同上。
+  - **BBM-AT-03（止まり方）:** U−1 の run で、adapter の呼び出しの回数が表のとおりで、使用量は上限以下、`usage.reserved` は全部 0 である。import を使わない 15 個は、`try` で囲んでも `catch` の中の `print` が呼ばれない。確かめ方: 同上。
+  - **BBM-AT-04（版・deadline・link）:** 版の 2 つは前後の版を `ConfigError` で拒否し、`deadline` は 1 ns 前で `Completed`、ちょうどで `DeadlineExceeded`（`print` 0 回）になる。link は実装範囲 4 のとおりになる。確かめ方: 同上。
+  - **BBM-AT-05（既知の差と変えない範囲）:** 実装範囲 5 の表が今の挙動と一致し、目標を変えないことが表の注記と失敗の文にあり、差 1 の行が実行予算・協調実行仕様の、差 2 の行が本書の逸脱一覧にあり、脅威モデルの逸脱一覧の TM-019 の行にも差 2 がある。差分に `src/`・`.github/`・`Cargo.toml`・`Cargo.lock` が無く、既存テストを変えずに 3 OS の `cargo test` が通る。確かめ方: 同上、差分と CI。
+- **決定記録（判断役が選択（PR #902）。Q1=A・Q2=A・Q3=A）**: 判断の候補 https://github.com/kamonabe1927/Tsumugi/pull/902#issuecomment-8289172933 、決定 https://github.com/kamonabe1927/Tsumugi/pull/902#issuecomment-8289215289 。
+  - **Q1 = A**（AUD-022 の残りの分け方と最初のスライス）: §6.2 の budget の境界の表を本スライスにし、残りを後続 5 本（`todo`）に分ける。理由: §16 Slice 3 の変更対象は 4 つの仕組み（fuzz target、schedule、matrix harness、stress・failure injection）を並べていて、1 本では[開発ループ手順書](loop-runbook.md) §14.1 に収まらない。budget の表は `src/`・依存・凍結ファイルを変えず、今の CI の `cargo test` で走るので、すぐに再現可能な検証になる（原則 3・9、優先順位の表「再現可能な検証」）。本スライスの範囲は §6.2 の表の境界だけで、同節の「全fieldで次も必須とする」の箇条は `aud-022-audit-budget-matrix` に残る。採らなかった案: B（fuzz target を先にする）は、nightly と依存 crate を本体の build・MSRV から切り離す形の判断が先に要り、PR の `fuzz-smoke` は `.github/**`（凍結）なので CI で走らせる場所がまだ無い。C（capability・budget・audit の matrix を 1 本にまとめる）は、仕組みが 3 つになり、受入基準も 5 項目を超えて §14.1 の上限に収まらない（原則 8）。
+  - **Q2 = A**（目標との差 1・2 の扱い）: 実装 PR で逸脱一覧に行を足し、テストは今の値を「既知の差」の表として持つ。`src/` は変えず、直すスライスは足さない。理由: 差が記録に残り、差が消えたらテストが落ちて行を消すことに気づける（原則 9）。テストを足すスライスに tree と VM の `src/` の変更を混ぜない（原則 8、手順書 §14.1）。逸脱一覧の行をスライスにするのは週次計画か kamonabe の issue、という流入の弁（手順書 §12.3）にも合う。どちらの差も上限の判定は効いたままで、main に前からあり、このスライスが作るものでも広げるものでもない。**守ること:** 既知の差の表は目標を変えない（実装範囲 5）。審査が引き継ぎとして後続のスライスを求めたときは、[開発ループの守り](loop-guard.md) §4.3 に従う（この決定は審査の結論を先取りしない）。採らなかった案: B（collection の peak だけを直す）は、tree と VM の `src/` の変更が入って仕組みが 2 つになり、課金・監査の観測値を変える変更として別の受入基準と差分テストが要る。差 2 は残り、扱いも揃わない。C（差を書かない）は、分かった差を記録せず、原則 9「未解決事項も記録」に反しうる。
+  - **Q3 = A**（N−1・N・N+1 の作り方）: script を固定し、上限を使用量 U の U+1・U・U−1（と 0）にする。§6.2 の「消費量を厳密に`N-1`、`N`、`N+1`へ構成する」は、この形で満たすと読む。§6.2 の本文（目標）は書き換えない。理由: 「消費 U・上限 U+1／U／U−1」は「上限 N・消費 N−1／N／N+1」と同じ大小関係で、§6.2 が確かめたい境界をそのまま見る。fuel と heap は課金表の版で値が動き、1 刻みの script を 3 本ずつ持つ形は版のたびに作り直しになる。1 つの形で 19 個を書け（原則 8）、fuel と heap 以外の U を表に数で書くので、読み方と課金が同じ向きに誤っても気づける（原則 9）。挙動・公開 API は変えない。採らなかった案: B（上限を N に固定し、消費の違う script を 3 本ずつ作る）は §6.2 の字面どおりだが、fuel と heap で 1 刻みの script を作りにくい。確かめられる関係は A と同じで、壊れやすさだけが増える。
+
 ## 17. 最終受入基準
 
 本文書の「実装済み」への変更は次をすべて満たした場合だけ許可する。
