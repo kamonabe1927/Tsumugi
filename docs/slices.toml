@@ -4028,8 +4028,8 @@ status     = "todo"
 parent     = "AUD-022"
 order      = 201
 
-# 見積もり: MSRV・CI・install / release・artifact・署名 / SBOM / OCI・運用 gate（verification-release-operations Slice 1〜7）。
-#   .github/**（凍結）に触れる分が多く、ループの外の分がある。5〜10 本。
+# 見積もり: 設計で、README の install の案内（本スライス。src/ 0 行、テスト 150〜250 行、受入基準 5）と、後続の aud-045-version-output 1 本に分けた。
+#   .github/**（凍結）の変更が要る分と、release・image の公開のあとにしか始められない分（OCI・Kubernetes・SLO）はスライスにせず、逸脱一覧に残す。
 # order の付け直し: 146 → 147（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 147 → 148（audit-import-resolver-scope の 2 回目の設計し直しの PR（needs-design issue #775 の Q9=A）で、審査の引き継ぎ audit-import-resolver-deny を元の次の 121 に差し込んだため。118〜120 は done で動かさない。todo・ready どうしの相対順は変えない。done の order は変えない）。
 # order の付け直し: 155 → 158（PR #790（issue #787）で、fix-link-audit-terminal-sink-panic・fix-host-unwind-payload-drop・fix-run-audit-sink-panic の 3 本を、done の fix-host-function-call-charge〔123〕・124・125 の次の 126〜128 に置いたため。126 以降に空きが無い。done の order は変えない。todo・ready どうしの相対順は変えない）。
@@ -4038,10 +4038,24 @@ order      = 201
 # order の付け直し: 164 → 165（PR #845 の審査の引き継ぎ audit-yield-deferred-failure-acked-terminal を元のスライス audit-yield-emission-engine-poll（116）の次の 121 に差し込んだため。117〜120 は done。todo・ready どうしの相対順は変えない。done の order は変えない）。
 [[slice]]
 id         = "placeholder-aud-045"
-title      = "placeholder: MSRV・stable / MSRV CI・install / release・artifact・署名 / SBOM / OCI・運用 gate（AUD-045。分割前）"
+title      = "README に install の案内を書き、案内の command を cargo test で確かめる（AUD-045）"
+status     = "ready"
+parent     = "AUD-045"
+spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-045 実装スライス（README に install の案内を書き、案内の command を `cargo test` で確かめる）" }
+acceptance = ["INS-AT-01..05"]
+order      = 173
+
+# placeholder-aud-045（AUD-045）の設計で分けた後続。verification-release-operations §7.1 の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)`。
+#   commit の SHA をどこから取るか（build script で git を読む・環境変数で渡す）と、分からないとき（.git の無い source など）の出力を、設計の判断で決める。
+#   §16 Slice 4 の変更対象だが、Slice 4 の開始条件（tag の ruleset・environment の承認など）は公開の job のためのもので、この出力に当てるかも設計で確かめる。
+#   見積もり: src/ 10〜40 行、build script 0〜60 行、テスト 50〜150 行。受入基準 3〜5。1 本。
+#   lineage は付けない（前提の見直し・審査の引き継ぎのどちらでもない。先例 rev-011-backend-deviations）。order はすべてのスライスより後。
+[[slice]]
+id         = "aud-045-version-output"
+title      = "tsumugi --version の stdout を、package version・言語 revision・commit を含む固定の 1 行にする（verification-release-operations §7.1、AUD-045 の残り）"
 status     = "todo"
 parent     = "AUD-045"
-order      = 173
+order      = 202
 
 # 見積もり: determinism Slice 2〜6（HostBoundary / FakeHost・VM parity・audit normalize・record/replay 等）の残り。VM parity は §6.7 のフェーズのスライスが持つ。5〜10 本。
 # order の付け直し: 147 → 148（fix-resumed-host-call-leak を loop-runbook §8 の「不具合の報告」の既定どおり今ある ready（audit-record-replay）より前の 112 に差し込んだため。0〜111 に空きが無い。todo・ready どうしの相対順は変えない。done の order は変えない）。

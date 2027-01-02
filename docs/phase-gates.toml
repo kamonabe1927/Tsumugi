@@ -533,7 +533,7 @@ phase  = 7
 id     = "VRO-AT-11"
 source = { doc = "docs/verification-release-operations.md", section = "17. 最終受入基準" }
 tests  = []
-open   = ["placeholder-aud-045"]
+open   = ["placeholder-aud-045", "aud-045-version-output"]
 note   = "release tag での Cargo install・upgrade・uninstall・rollback の再現は未検証。逸脱一覧 §7・8 の release と §7.1 の README の install・PATH・uninstall 案内が無い。"
 
 [[gate]]
