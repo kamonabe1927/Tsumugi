@@ -47,6 +47,8 @@ def request(req, timeout):
         writes.append(("DELETE", "frozen-ok"))
         data = []
     elif url.endswith("/git/ref/heads/main"):
+        if os.environ.get("FAULT") in ("offline", "double"):
+            raise TimeoutError
         data = dict(ref="refs/heads/main", object=dict(type="commit", sha=os.environ.get("GITHUB_SHA")))
     elif url.endswith("/pulls/2"):
         data = dict(changed_files=1, labels=[dict(name="frozen-ok")] if case=="sync" else [])
@@ -81,6 +83,14 @@ if writes != expected:
 
 
 class Step(unittest.TestCase):
+    def test_reviewed_source_pin(self):
+        import hashlib
+        import re
+        pins = re.findall(r'if hashlib[.]sha256[(]source[)][.]hexdigest[(][)] != "([a-f0-9]{64})":',
+                          (ROOT / WORKFLOW).read_text())
+        self.assertTrue(len(pins) == 1 and pins[0] == hashlib.sha256((ROOT / SCRIPT).read_bytes()).hexdigest(),
+                        "Review frozen_guard.py and its workflow pin together")
+
     def test_checkout(self):
         workflow = (ROOT / WORKFLOW).read_text()
         command = textwrap.dedent(workflow.split("id: frozen_status", 1)[1]
@@ -138,7 +148,7 @@ class Step(unittest.TestCase):
                             Path(folder, SCRIPT).symlink_to(ROOT / SCRIPT)
                     r = subprocess.run(["bash","-ec",command],cwd=folder,env=env,
                                        capture_output=True,timeout=15)
-                    self.assertEqual(r.returncode, int(case in ("sync","cancel","lost")))
+                    self.assertEqual(r.returncode, int(case in ("sync","cancel","lost","script","absent","symlink")))
                     self.assertEqual(r.stderr, b"")
                     self.assertEqual(r.stdout, b"FROZEN_STATUS_ID=7\n"
                                      if case in ("ok","noise","sync","cancel") else b"")
@@ -155,6 +165,14 @@ class Step(unittest.TestCase):
                                          capture_output=True,timeout=15)
                     self.assertEqual(run.returncode, int(case != "ok"))
                     self.assertEqual(run.stdout + run.stderr, b"")
+            for case in ("cancel", "sync", "edited"):
+                with self.subTest(double_failure=case):
+                    env.update(CASE=case, FAULT="double",
+                               EVENT_ACTION={"sync":"synchronize","cancel":"unlabeled"}.get(case,"edited"))
+                    run = subprocess.run(["bash","-ec",command],cwd=folder,env=env,
+                                         capture_output=True,timeout=15)
+                    self.assertEqual(run.returncode, int(case != "edited"))
+                    self.assertEqual(run.stdout + run.stderr, b"")
             for fault in ("offline", "changed", "missing"):
                 with self.subTest(fault=fault):
                     env.update(CASE="ok", FAULT=fault, EVENT_ACTION="opened")
@@ -164,5 +182,5 @@ class Step(unittest.TestCase):
                         Path(folder, SCRIPT).unlink()
                     run = subprocess.run(["bash","-ec",command],cwd=folder,env=env,
                                          capture_output=True,timeout=15)
-                    self.assertEqual(run.returncode, 1)
+                    self.assertEqual(run.returncode, int(fault != "offline"))
                     self.assertEqual(run.stdout + run.stderr, b"")

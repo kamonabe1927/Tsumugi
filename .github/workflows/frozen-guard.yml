@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           python3 -I -B - 3>&1 >/dev/null 2>&1 <<'PYTHON'
-          import os, re, subprocess, sys
+          import hashlib, os, subprocess, sys
           from pathlib import Path
 
           output = os.dup(3)
@@ -63,7 +63,7 @@ jobs:
 
           def matches():
               try:
-                  if (not trusted()
+                  if (not revision or not trusted()
                           or git("rev-parse", "HEAD").decode().strip() != revision
                           or os.environ.get("FROZEN_FILE", rules) != rules):
                       return False
@@ -76,37 +76,17 @@ jobs:
               except Exception:
                   return False
 
-          # Execute immutable bytes, never import a modified workspace module.
-          revision = os.environ.get("GITHUB_SHA") or os.environ["GITHUB_WORKFLOW_SHA"]
-          if not re.fullmatch("[0-9a-f]{40}", revision):
+          # Review-time pin in the trusted workflow. Never execute unverified bytes.
+          path = Path(script)
+          if path.resolve() != path.absolute() or not path.is_file():
               sys.exit(1)
-          try:
-              source = git("cat-file", "blob", revision + ":" + script)
-              local = True
-          except (OSError, subprocess.SubprocessError):
-              # Read the exact same trusted revision once. Never retry evaluation.
-              import urllib.request
-              if not trusted():
-                  sys.exit(1)
-              class NoRedirect(urllib.request.HTTPRedirectHandler):
-                  def redirect_request(self, *args):
-                      return None
-              url = f"https://api.github.com/repos/{repo}/contents/{script}?ref={revision}"
-              request = urllib.request.Request(url, headers={
-                  "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
-                  "Accept": "application/vnd.github.raw+json"})
-              with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as r:
-                  if r.status != 200 or r.geturl() != url:
-                      sys.exit(1)
-                  source = r.read(1048577)
-              path = Path(script)
-              if (not source or len(source) > 1048576 or path.resolve() != path.absolute()
-                      or not path.is_file() or source != path.read_bytes()):
-                  sys.exit(1)
-              local = False
+          source = path.read_bytes()
+          if hashlib.sha256(source).hexdigest() != "ace99487cfb4aee3b4e8b63552024358618d70179706da3319c535c92c0dcdbb":
+              sys.exit(1)
+          revision = os.environ.get("GITHUB_SHA")
           guard = {"__name__": "frozen_guard", "__file__": script}
           exec(compile(source, script, "exec"), guard)
-          initial = local and matches()
+          initial = matches()
           code, result = guard["evaluate"]()
           if initial and type(result) is int and result > 0 and matches():
               os.write(output, ("FROZEN_" + "STATUS_ID=" + str(result) + "\n").encode("ascii"))
