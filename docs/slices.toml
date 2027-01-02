@@ -4043,6 +4043,7 @@ status     = "ready"
 parent     = "AUD-045"
 spec       = { doc = "docs/verification-release-operations.md", section = "placeholder-aud-045 実装スライス（README に install の案内を書き、案内の command を `cargo test` で確かめる）" }
 acceptance = ["INS-AT-01..05"]
+design_pr  = 906
 order      = 173
 
 # placeholder-aud-045（AUD-045）の設計で分けた後続。verification-release-operations §7.1 の `tsumugi <package-version> (language <revision>, commit <12桁SHA>)`。

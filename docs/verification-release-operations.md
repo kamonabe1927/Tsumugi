@@ -2156,7 +2156,7 @@ Phase 2〜4 の行（phase-gates-b・b2）には依存しない。
 
 ### placeholder-aud-045 実装スライス（README に install の案内を書き、案内の command を `cargo test` で確かめる）
 
-> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-045` を正とする。AUD-045（MSRV・CI・install・release・OCI・運用 gate）の残りのうち、§16 Slice 1 で未了の install の案内（§7.1）を切る。判断の候補 Q1〜Q4 を設計 PR に出した。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、判断役の選択のあとに合わせて直し、決定記録を足す。
+> 状態: **ready**（本小節は設計時点の記録）。進捗は [`slices.toml`](slices.toml) の `placeholder-aud-045` を正とする。AUD-045（MSRV・CI・install・release・OCI・運用 gate）の残りのうち、§16 Slice 1 で未了の install の案内（§7.1）を切る。判断の候補 Q1〜Q4 を設計 PR #906 に出した（https://github.com/kamonabe1927/Tsumugi/pull/906#issuecomment-8301899274 ）。下の実装範囲・受入基準は推奨案（Q1〜Q4 = A）の形で書いてあり、判断役の選択のあとに合わせて直し、決定記録を足す。
 
 - **設計時点の事実**（main `897749b`。cargo 1.99.1・macOS で、リポジトリの外の一時 directory に install して確かめた）:
   1. `README.md`・`README.ja.md` に `cargo install`・`.cargo/bin`・uninstall の記述は無い（`install`・`PATH` を文字列で探した）。package version と言語 revision が独立した番号であることは `README.ja.md:32` にある。§16 Slice 1 のほかの変更対象（`rust-version`、`msrv` job）は入っている（`Cargo.toml`、`.github/workflows/ci.yml`）。
